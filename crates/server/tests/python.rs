@@ -57,10 +57,14 @@ async fn put_dag(cluster: &Cluster, dag_id: &str, file: &str, tasks: Vec<Value>)
 }
 
 async fn trigger(cluster: &Cluster, dag_id: &str, conf: Value) {
+    trigger_at(cluster, dag_id, "manual__1", 1_767_225_600_000, conf).await;
+}
+
+async fn trigger_at(cluster: &Cluster, dag_id: &str, run_key: &str, logical_at: i64, conf: Value) {
     let request = TriggerRequest {
         dag_id: dag_id.into(),
-        run_key: "manual__1".into(),
-        logical_at: Some(1_767_225_600_000),
+        run_key: run_key.into(),
+        logical_at: Some(logical_at),
         conf_json: conf.to_string(),
     };
     ask(&cluster.addresses(), |mut client| {
@@ -235,6 +239,44 @@ async fn deferred_rescheduled_and_unsupported_tasks_end_as_they_should() {
     let log = String::from_utf8(log.stdout).unwrap();
     for reason in ["Trigger failed", "Trigger timeout", "values over 64 KiB", "does not support this call"] {
         assert!(log.contains(reason), "the user is not told: {reason}");
+    }
+    clean_up(cluster);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tasks_can_ask_about_other_runs() {
+    let Some(cluster) = start("python_asks", &[]).await else { return };
+    let ended = [
+        ("for_a_run", "success", 1),
+        ("for_a_task", "success", 1),
+        ("deferred", "success", 1),
+        ("for_a_failure", "failed", 1),
+    ];
+    put_dag(&cluster, "other", "live.py", vec![task("only", &[], json!({}))]).await;
+    put_dag(&cluster, "asks", "live.py", ended.map(|(id, ..)| task(id, &[], json!({}))).into()).await;
+    trigger(&cluster, "asks", json!({})).await;
+    trigger(&cluster, "other", json!({"a": 1})).await;
+    expect(&cluster, "asks", &ended).await;
+
+    put_dag(&cluster, "history", "live.py", vec![task("previous", &[], json!({}))]).await;
+    let first = 1_767_225_600_000;
+    for (run_key, at, expected) in [
+        ("second", first + 86_400_000, json!([null, "None"])), // there is no earlier one yet
+        ("first", first, json!([null, "None"])),
+        ("third", first + 2 * 86_400_000, json!(["second", "2026-01-02 00:00:00+00:00"])),
+    ] {
+        trigger_at(&cluster, "history", run_key, at, json!({})).await;
+        let sql = "select x.value from xcom x join run r on (r.shard, r.id) = (x.shard, x.run)
+                   where r.run_key = $1 and r.state = 'success'";
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let found: String = loop {
+            match sqlx::query_scalar(sql).bind(run_key).fetch_optional(&cluster.db).await.unwrap() {
+                Some(value) => break value,
+                None => assert!(Instant::now() < deadline, "see {}", cluster.directory.display()),
+            }
+            sleep(Duration::from_millis(100)).await;
+        };
+        assert_eq!(serde_json::from_str::<Value>(&found).unwrap(), expected, "{run_key}");
     }
     clean_up(cluster);
 }

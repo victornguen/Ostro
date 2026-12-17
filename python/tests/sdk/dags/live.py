@@ -2,10 +2,11 @@
 
 import os
 import time
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import live_triggers
+from airflow.providers.standard.sensors.external_task import ExternalTaskSensor
 from airflow.providers.standard.sensors.time_delta import TimeDeltaSensor
 from airflow.sdk import DAG, BaseOperator, PokeReturnValue, get_current_context, task
 
@@ -93,3 +94,20 @@ with DAG("other", schedule=None, start_date=START):
         assert get_current_context()["dag_run"].conf == {"a": 1}
 
     only()
+
+with DAG("asks", schedule=None, start_date=START):
+    other = {"external_dag_id": "other", "execution_date_fn": lambda _: START.replace(tzinfo=UTC), "poke_interval": 1}
+    ExternalTaskSensor(task_id="for_a_run", **other)
+    ExternalTaskSensor(task_id="for_a_task", external_task_id="only", failed_states=["failed"], **other)
+    ExternalTaskSensor(task_id="deferred", external_task_id="only", deferrable=True, **other)
+    ExternalTaskSensor(task_id="for_a_failure", external_task_id="only", allowed_states=["failed"], timeout=2, **other)
+
+with DAG("history", schedule=None, start_date=START):
+
+    @task
+    def previous():
+        context = get_current_context()
+        before = context["ti"].get_previous_dagrun(state="success")
+        return [before and before.run_id, str(context["prev_data_interval_end_success"])]
+
+    previous()

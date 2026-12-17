@@ -8,7 +8,7 @@ service Control {
   rpc Attach(stream FromAgent) returns (stream ToAgent);
   // Any node answers.
   rpc GetXCom(GetXComRequest) returns (GetXComReply);
-  rpc GetRun(GetRunRequest) returns (GetRunReply);
+  rpc FindRuns(FindRunsRequest) returns (FindRunsReply);
   // Only the active core answers these. They return after the change is committed.
   rpc PutDag(PutDagRequest) returns (Done);
   rpc PauseDag(PauseDagRequest) returns (Done);
@@ -162,14 +162,27 @@ message XComItem {
   string value = 2;
 }
 
-message GetRunRequest {
+// Runs of one DAG, the latest first. At least one of `logical_at`, `run_keys` and `before` has to be given.
+message FindRunsRequest {
   string dag_id = 1;
-  string run_key = 2;
+  repeated int64 logical_at = 2;
+  repeated string run_keys = 3;
+  // Only the latest run with an earlier logical date.
+  optional int64 before = 4;
+  // Any state if empty.
+  string state = 5;
+  bool with_tasks = 6;
 }
 
-message GetRunReply {
-  string state = 1;
-  repeated TaskStatus tasks = 2;
+message FindRunsReply {
+  repeated FoundRun runs = 1;
+}
+
+message FoundRun {
+  Run run = 1;
+  string state = 2;
+  optional int64 finished_at = 3;
+  repeated TaskStatus tasks = 4;
 }
 
 message TaskStatus {

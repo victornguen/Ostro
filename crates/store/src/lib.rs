@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ostro_core::graph::{Dag, Graph};
-use ostro_core::model::{AttemptId, Change, DagRow, Ms, PoolRow, RunId, RunRow, RunState, TaskKey, TaskRow};
+use ostro_core::model::{AttemptId, Change, DagRow, Ms, PoolRow, RunId, RunRow, TaskKey, TaskRow};
 use ostro_core::{RestoreError, Rows};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -65,6 +65,31 @@ pub struct TaskStatus {
     pub task_id: String,
     pub state: String,
     pub try_number: u32,
+}
+
+/// `select` for [`RunRow`]s.
+macro_rules! run_rows {
+    () => {
+        "select json_build_object('id', id, 'dag_id', dag_id, 'version', version, 'run_key', run_key,
+                'kind', kind, 'state', state, 'logical_at', to_ms(logical_at),
+                'interval_start', to_ms(interval_start), 'interval_end', to_ms(interval_end),
+                'run_after', to_ms(run_after), 'created_at', to_ms(created_at),
+                'started_at', to_ms(started_at), 'finished_at', to_ms(finished_at), 'conf', conf)::text
+         from run"
+    };
+}
+
+/// [`Store::find_runs`] returns at most this many. Whoever gets that many has to assume that there are more.
+pub const MOST_RUNS: usize = 1000;
+
+/// Empty fields do not restrict anything.
+#[derive(Debug, Default)]
+pub struct RunFilter {
+    pub logical_at: Vec<i64>,
+    pub run_keys: Vec<String>,
+    /// Only the latest run with an earlier logical date.
+    pub before: Option<i64>,
+    pub state: String,
 }
 
 #[derive(Debug, Clone)]
@@ -229,16 +254,8 @@ impl Store {
         let pools: Vec<PoolRow> = self
             .rows("select json_build_object('name', name, 'slots', slots)::text from pool where shard = $1")
             .await?;
-        let runs: Vec<RunRow> = self
-            .rows(
-                "select json_build_object('id', id, 'dag_id', dag_id, 'version', version, 'run_key', run_key,
-                        'kind', kind, 'state', state, 'logical_at', to_ms(logical_at),
-                        'interval_start', to_ms(interval_start), 'interval_end', to_ms(interval_end),
-                        'run_after', to_ms(run_after), 'created_at', to_ms(created_at),
-                        'started_at', to_ms(started_at), 'finished_at', to_ms(finished_at), 'conf', conf)::text
-                 from run where shard = $1 and state in ('queued', 'running')",
-            )
-            .await?;
+        let runs: Vec<RunRow> =
+            self.rows(concat!(run_rows!(), " where shard = $1 and state in ('queued', 'running')")).await?;
         let tasks: Vec<TaskRow> = self
             .rows(
                 "select json_build_object('run', t.run, 'task', t.task, 'map', t.map, 'state', t.state,
@@ -258,12 +275,28 @@ impl Store {
         rows.iter().map(|row| Ok(serde_json::from_str(row)?)).collect()
     }
 
-    /// The state of a run, finished or not.
-    pub async fn find_run(&self, dag_id: &str, run_key: &str) -> Result<Option<(RunId, RunState)>, StoreError> {
-        let sql = "select id, to_json(state)::text from run where shard = $1 and dag_id = $2 and run_key = $3";
-        let row: Option<(i64, String)> =
-            sqlx::query_as(sql).bind(self.shard).bind(dag_id).bind(run_key).fetch_optional(&self.pool).await?;
-        row.map(|(id, state)| Ok((id, serde_json::from_str(&state)?))).transpose()
+    /// Runs of a DAG, finished or not, the latest first.
+    pub async fn find_runs(&self, dag_id: &str, filter: &RunFilter) -> Result<Vec<RunRow>, StoreError> {
+        let sql = concat!(
+            run_rows!(),
+            " where shard = $1 and dag_id = $2
+                and ($3::bigint[] = '{}' or logical_at = any (array(select from_ms(ms) from unnest($3) as ms)))
+                and ($4::text[] = '{}' or run_key = any ($4))
+                and ($5::bigint is null or logical_at < from_ms($5))
+                and ($6::text = '' or state = $6)
+              order by logical_at desc nulls last, id desc limit $7"
+        );
+        let rows: Vec<String> = sqlx::query_scalar(sql)
+            .bind(self.shard)
+            .bind(dag_id)
+            .bind(&filter.logical_at)
+            .bind(&filter.run_keys)
+            .bind(filter.before)
+            .bind(&filter.state)
+            .bind(if filter.before.is_some() { 1 } else { MOST_RUNS as i64 })
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter().map(|row| Ok(serde_json::from_str(row)?)).collect()
     }
 
     pub async fn tasks_of(&self, run: RunId) -> Result<Vec<TaskStatus>, StoreError> {

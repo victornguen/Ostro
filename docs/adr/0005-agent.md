@@ -22,6 +22,8 @@ SDK itself is not changed.
   after it has reported success. They are committed together or not at all.
 - Connections and variables come from the environment or the secrets backend of the worker. The SDK asks those first, so
   the facade only says "not found". The core never sees a secret.
+- Questions about other runs (`ExternalTaskSensor`, the previous successful run in templates) go to the journal through one
+  RPC, `FindRuns`, and the facade puts the answer in Airflow's terms. They never reach the active core's memory.
 - A call that is not supported fails the task and says why.
 
 **Nothing outlives its agent** (invariant 9). Every process of every attempt holds a file lock. A new agent in the same
@@ -50,5 +52,8 @@ original task goes on with the event.
 ## Not supported yet, so the task fails with a message
 
 `Variable.set`, XComs over 64 KiB or of earlier runs (`include_prior_dates`), `reset_dag_run` for an existing run, runs
-triggered for later, the state queries of `ExternalTaskSensor`, assets, the previous successful run in templates,
-human-in-the-loop, task and asset state stores.
+triggered for later, `ExternalTaskSensor` for a task group, reading assets and their events, human-in-the-loop, task and
+asset state stores.
+
+Asset events that a task produces are dropped with a warning in the agent's log. The compiler refuses such tasks unless the
+owner accepts that (`--allow asset-events`).

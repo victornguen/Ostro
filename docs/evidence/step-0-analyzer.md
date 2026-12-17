@@ -13,14 +13,16 @@ cd python && uv run python -m analyzer DAG_DIRECTORY --json report.json --summar
 | Classification | Core examples | Standard provider examples |
 | --- | ---: | ---: |
 | manual | 0 | 0 |
-| unknown | 59 | 3 |
+| unknown | 59 | 5 |
 | needs_inputs | 0 | 1 |
-| unchanged | 30 | 21 |
+| unchanged | 30 | 19 |
 | **total** | 89 | 25 |
 
 "Unknown" includes everything that the prototype does not have, such as schedules that depend on assets. The compiler
 imports the same files and gives a second opinion: it refuses no DAG that is "unchanged" here. In the other direction the
-analyzer is stricter for 8 DAGs that do compile, because it cannot see some arguments without running the file.
+analyzer is stricter for 10 DAGs that do compile: it cannot see some arguments without running the file, and it names
+sensors that compile but fail when they run (assets, task groups of other DAGs). It does not notice a task that uses a
+state store; the comparison in Step 6 did.
 
 Files that could not be determined: 2.
 

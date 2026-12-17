@@ -1,0 +1,110 @@
+same      asset_alias_example_alias_producer success success 
+same      asset_s3_bucket_producer success success 
+same      asset_alias_example_alias_producer_with_no_taskflow success success 
+same      asset_s3_bucket_producer_with_no_taskflow success success 
+same      team_analytics_producer success success 
+same      asset1_producer success success 
+not built asset2_producer success failed Ostro does not support this call: GET assets/by-name
+           asset2_producer[-1] success failed
+not built example_asset_state_store_producer success failed Ostro does not support this call: GET store/asset/by-name/value
+           load[-1] success failed
+same      asset_produces_1 success success 
+same      asset_produces_2 success success 
+same      example_branch_labels success success 
+same      example_branch_dop_operator_v3 success success 
+same      example_complex success success 
+same      example_dag_decorator failed failed 
+same      example_deadline_alert success success 
+same      example_display_name success success 
+same      example_dynamic_task_mapping success success 
+same      example_task_mapping_second_order success success 
+same      example_dynamic_task_mapping_with_no_taskflow_operators success success 
+same      example_failed_dag failed failed 
+not built read_asset_event failed failed Ostro does not support this call: GET asset-events/by-asset
+not built read_asset_event_from_classic failed failed Ostro does not support this call: GET asset-events/by-asset
+same      latest_only_with_trigger success success 
+same      example_nested_branch_dag success success 
+same      asset_with_extra_by_context success success 
+same      asset_with_extra_by_yield success success 
+same      asset_with_extra_from_classic_operator success success 
+same      example_params_trigger_ui success success 
+different example_params_ui_tutorial no answer failed 
+           show_params[-1] None failed
+same      example_passing_params_via_test_command failed failed 
+same      example_retry_policy failed failed 
+same      example_setup_teardown success success 
+same      example_setup_teardown_taskflow success success 
+same      example_simplest_dag success success 
+same      example_skip_dag success success 
+same      example_task_group success success 
+same      example_task_group_decorator success success 
+not built example_task_state_store success failed Ostro does not support this call: GET store/ti/…/job_id
+           run_job[-1] success failed
+not built example_task_state_store_async failed failed Ostro does not support this call: GET store/ti/…/progress
+not built example_task_state_store_mapped success failed Ostro does not support this call: PUT store/ti/…/status
+           process_table[0] success failed
+           process_table[1] success failed
+           process_table[2] success failed
+same      example_time_delta_sensor_async success success 
+same      example_trigger_target_dag success success 
+same      example_workday_timetable success success 
+same      example_xcom success success 
+same      example_xcom_args success success 
+same      example_xcom_args_with_operators success success 
+same      tutorial success success 
+same      tutorial_dag success success 
+same      tutorial_objectstorage failed failed 
+same      tutorial_taskflow_api success success 
+same      tutorial_taskflow_api_virtualenv failed failed 
+same      tutorial_taskflow_templates success success 
+not built example_asset_sensor running failed Ostro does not support this call: GET asset-events/by-asset
+           prepare[-1] not ended success
+           process[-1] not ended upstream_failed
+           wait_for_asset_event[-1] not ended failed
+           wait_for_latest_asset_event[-1] not ended failed
+           wait_for_partition_events[-1] not ended failed
+same      example_bash_decorator success success 
+same      example_bash_operator success success 
+same      example_branch_datetime_operator success success 
+same      example_branch_datetime_operator_2 success success 
+same      example_branch_datetime_operator_3 success success 
+same      example_weekday_branch_operator success success 
+different example_branch_operator failed failed 
+           branch_a[-1] skipped success
+           branch_b[-1] success skipped
+           ext_py_c[-1] skipped success
+           ext_py_d[-1] success skipped
+           follow_a[-1] skipped success
+           follow_b[-1] success skipped
+different example_branch_python_operator_decorator failed failed 
+           branch_b[-1] skipped success
+           branch_c[-1] success skipped
+           ext_py_a[-1] success skipped
+           ext_py_c[-1] skipped success
+           follow_b[-1] skipped success
+           follow_c[-1] success skipped
+same      child_dag success success 
+not built example_external_task_marker_child running failed Ostro does not know task groups, only tasks (external_task_group_id)
+           child_task1[-1] not ended success
+           child_task2[-1] not ended failed
+           child_task3[-1] not ended upstream_failed
+same      example_external_task_marker_parent success success 
+different example_external_task running running 
+           trigger_child_task[-1] not ended success
+not built example_hitl_request_input running failed Ostro does not support this call: POST hitlDetails/…
+           refund[-1] not ended failed
+same      latest_only success success 
+same      example_measurement_correction_decorator success success 
+same      example_measurement_correction_operator success success 
+same      example_python_decorator failed failed 
+same      example_python_operator failed failed 
+same      example_sensor_decorator success success 
+different example_sensors running running 
+           print_date_in_bash[-1] not ended upstream_failed
+           wait_for_file[-1] not ended failed
+           wait_for_file_async[-1] not ended upstream_failed
+           week_day_sensor_failing_on_timeout[-1] not ended skipped
+same      example_short_circuit_decorator success success 
+same      example_short_circuit_operator success success 
+same      example_trigger_controller_dag success success 
+{'same': 61, 'not built': 10, 'different': 5}

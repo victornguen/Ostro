@@ -23,7 +23,7 @@ const USAGE: &str = "usage:
   ostro-server check-dag GRAPH_JSON_FILE ...   needs no server
   ostro-server put-dag GRAPH_JSON_FILE VERSION
   ostro-server set-pool NAME SLOTS
-  ostro-server trigger DAG_ID RUN_KEY [CONF_JSON]
+  ostro-server trigger DAG_ID RUN_KEY [CONF_JSON [LOGICAL_DATE]]
   ostro-server pause DAG_ID | unpause DAG_ID
   ostro-server status DAG_ID RUN_KEY
   ostro-server worker-gone WORKER
@@ -110,12 +110,13 @@ async fn ask(mut client: ControlClient<Channel>, command: &str, arguments: &[&st
         ("set-pool", [name, slots]) => {
             client.set_pool(proto::SetPoolRequest { name: (*name).into(), slots: slots.parse()? }).await?;
         }
-        ("trigger", [dag_id, run_key, conf @ ..]) if conf.len() < 2 => {
-            let conf_json = conf.concat();
+        ("trigger", [dag_id, run_key, rest @ ..]) if rest.len() < 3 => {
+            let conf_json = rest.first().copied().unwrap_or_default().to_owned();
+            let logical_at = rest.get(1).map(|at| at.parse::<jiff::Timestamp>()).transpose().context("LOGICAL_DATE")?;
             let request = proto::TriggerRequest {
                 dag_id: (*dag_id).into(),
                 run_key: (*run_key).into(),
-                logical_at: None,
+                logical_at: logical_at.map(|at| at.as_millisecond()),
                 conf_json,
             };
             let created = client.trigger(request).await?.into_inner().created;
@@ -126,8 +127,13 @@ async fn ask(mut client: ControlClient<Channel>, command: &str, arguments: &[&st
             client.pause_dag(request).await?;
         }
         ("status", [dag_id, run_key]) => {
-            let request = proto::GetRunRequest { dag_id: (*dag_id).into(), run_key: (*run_key).into() };
-            let run = client.get_run(request).await?.into_inner();
+            let request = proto::FindRunsRequest {
+                dag_id: (*dag_id).into(),
+                run_keys: vec![(*run_key).into()],
+                with_tasks: true,
+                ..Default::default()
+            };
+            let run = client.find_runs(request).await?.into_inner().runs.pop().context("no such run")?;
             println!("{}", run.state);
             for task in run.tasks {
                 println!("{}\t{}\t{}\t{}", task.task_id, task.map, task.state, task.try_number);

@@ -4,11 +4,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use ostro_core::graph::{Dag, Graph};
-use ostro_core::model::{Event, Outcome, PoolRow, RunState};
+use ostro_core::model::{Event, Outcome, PoolRow};
 use ostro_core::schedule::TIMES;
 use ostro_proto::control_server::Control;
 use ostro_proto::{self as proto, from_agent::Message};
-use ostro_store::{Store, StoreError, XCom};
+use ostro_store::{MOST_RUNS, RunFilter, Store, StoreError, XCom};
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::{Stream, StreamExt};
@@ -101,23 +101,36 @@ impl Control for Gateway {
         Ok(Response::new(proto::GetXComReply { items }))
     }
 
-    async fn get_run(&self, request: Request<proto::GetRunRequest>) -> Answer<proto::GetRunReply> {
-        let ask = request.into_inner();
-        let found = self.store.find_run(&ask.dag_id, &ask.run_key).await.map_err(hide)?;
-        let (id, state) = found.ok_or_else(|| Status::not_found("no such run"))?;
-        let state = match state {
-            RunState::Queued => "queued",
-            RunState::Running => "running",
-            RunState::Success => "success",
-            RunState::Failed => "failed",
-        };
-        let tasks = self.store.tasks_of(id).await.map_err(hide)?.into_iter().map(|task| proto::TaskStatus {
-            task_id: task.task_id,
-            map: task.key.map,
-            state: task.state,
-            try_number: task.try_number,
-        });
-        Ok(Response::new(proto::GetRunReply { state: state.into(), tasks: tasks.collect() }))
+    async fn find_runs(&self, request: Request<proto::FindRunsRequest>) -> Answer<proto::FindRunsReply> {
+        let proto::FindRunsRequest { dag_id, logical_at, run_keys, before, state, with_tasks } = request.into_inner();
+        if logical_at.is_empty() && run_keys.is_empty() && before.is_none() {
+            return Err(Status::invalid_argument("say which runs"));
+        }
+        if !logical_at.iter().chain(&before).all(|at| TIMES.contains(at)) {
+            return Err(Status::invalid_argument("a date is out of range"));
+        }
+        let filter = RunFilter { logical_at, run_keys, before, state };
+        let mut runs = Vec::new();
+        let found = self.store.find_runs(&dag_id, &filter).await.map_err(hide)?;
+        if found.len() >= MOST_RUNS {
+            return Err(Status::out_of_range("too many runs match"));
+        }
+        for row in found {
+            let tasks = if with_tasks { self.store.tasks_of(row.id).await.map_err(hide)? } else { Vec::new() };
+            let tasks = tasks.into_iter().map(|task| proto::TaskStatus {
+                task_id: task.task_id,
+                map: task.key.map,
+                state: task.state,
+                try_number: task.try_number,
+            });
+            runs.push(proto::FoundRun {
+                state: wire::run_state(row.state).into(),
+                finished_at: row.finished_at,
+                tasks: tasks.collect(),
+                run: Some(wire::to_run(row)),
+            });
+        }
+        Ok(Response::new(proto::FindRunsReply { runs }))
     }
 
     async fn put_dag(&self, request: Request<proto::PutDagRequest>) -> Answer<proto::Done> {

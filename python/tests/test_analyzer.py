@@ -63,6 +63,8 @@ CASES = {
     "DAG feature that is not built": ("unknown", "with DAG('a', fail_fast=True): pass"),
     "DAG feature switched off": ("unchanged", "with DAG('a', fail_fast=False, on_failure_callback=None): pass"),
     "task feature that is not built": ("unknown", "with DAG('a', default_args={'depends_on_past': True}): pass"),
+    "sensor for a task group": ("unknown", "from airflow.providers.standard.sensors.external_task import ExternalTaskSensor\n"
+                                "with DAG('a'): ExternalTaskSensor(task_id='b', external_task_group_id='c')"),
     "callback of tasks": ("unchanged", "with DAG('a', default_args={'on_failure_callback': print}): pass"),
     "mapped task group": (
         "unknown", "from airflow.sdk import task_group\n@task_group\ndef g(x): pass\nwith DAG('a'):\n g.expand(x=[1])"),

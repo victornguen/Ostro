@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use ostro_core::graph::Mode;
-use ostro_core::model::{self, Effect, Outcome, RunKind, TaskKey, WorkerId};
+use ostro_core::model::{self, Effect, Outcome, RunKind, RunRow, RunState, TaskKey, WorkerId};
 use ostro_proto::{self as proto, finished, to_agent::Message};
 use ostro_store::MAX_XCOM_BYTES;
 use tonic::Status;
@@ -33,18 +33,31 @@ fn to_start(start: model::Start) -> proto::Start {
         max_tries: start.max_tries,
         reschedules: start.reschedules,
         try_started_at: start.try_started_at,
-        run: Some(proto::Run {
-            dag_id: run.dag_id,
-            version: run.version,
-            run_key: run.run_key,
-            manual: run.kind == RunKind::Manual,
-            logical_at: run.logical_at,
-            interval_start: run.interval_start,
-            interval_end: run.interval_end,
-            run_after: run.run_after,
-            started_at: run.started_at.unwrap_or(run.created_at),
-            conf_json: run.conf.to_string(),
-        }),
+        run: Some(to_run(run)),
+    }
+}
+
+pub fn to_run(run: RunRow) -> proto::Run {
+    proto::Run {
+        dag_id: run.dag_id,
+        version: run.version,
+        run_key: run.run_key,
+        manual: run.kind == RunKind::Manual,
+        logical_at: run.logical_at,
+        interval_start: run.interval_start,
+        interval_end: run.interval_end,
+        run_after: run.run_after,
+        started_at: run.started_at.unwrap_or(run.created_at),
+        conf_json: run.conf.to_string(),
+    }
+}
+
+pub fn run_state(state: RunState) -> &'static str {
+    match state {
+        RunState::Queued => "queued",
+        RunState::Running => "running",
+        RunState::Success => "success",
+        RunState::Failed => "failed",
     }
 }
 

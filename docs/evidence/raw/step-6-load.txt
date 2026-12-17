@@ -1,0 +1,25 @@
+$ LOAD_RATE=1000 LOAD_SECONDS=60
+1176 runs of 1+50 tasks, 59976 tasks; asked for 1000/s, finished 1000/s
+ms from ready to started, as the core knows it: p50 14.0, p95 17.0, p99 18.0, max 45.0
+$ LOAD_RATE=2000 LOAD_SECONDS=60
+2352 runs of 1+50 tasks, 119952 tasks; asked for 2000/s, finished 2000/s
+ms from ready to started, as the core knows it: p50 6.0, p95 11.0, p99 20.0, max 34.0
+$ LOAD_RATE=4000 LOAD_SECONDS=30
+2352 runs of 1+50 tasks, 119952 tasks; asked for 4000/s, finished 3997/s
+ms from ready to started, as the core knows it: p50 12.0, p95 14.0, p99 15.0, max 22.0
+$ OSTRO_TEST_PYTHON=… LOAD_RATE=100 LOAD_SECONDS=60 LOAD_WIDTH=10 LOAD_AGENTS=1 LOAD_CAPACITY=32
+545 runs of 1+10 tasks, 5995 tasks; asked for 100/s, finished 99/s
+ms from ready to started, as the core knows it: p50 53.0, p95 64.0, p99 69.0, max 84.0
+ms from ready to the task's own clock: p50 51.5, p95 62.4, p99 67.0, max 80.9
+$ OSTRO_TEST_PYTHON=… LOAD_RATE=140 LOAD_SECONDS=60 LOAD_WIDTH=10 LOAD_AGENTS=1 LOAD_CAPACITY=32
+763 runs of 1+10 tasks, 8393 tasks; asked for 140/s, finished 138/s
+ms from ready to started, as the core knows it: p50 56.0, p95 67.0, p99 73.0, max 111.0
+ms from ready to the task's own clock: p50 58.0, p95 69.2, p99 74.9, max 111.0
+$ OSTRO_TEST_PYTHON=… LOAD_RATE=1000 LOAD_SECONDS=10 LOAD_WIDTH=10 LOAD_AGENTS=1 LOAD_CAPACITY=32
+909 runs of 1+10 tasks, 9999 tasks; asked for 1000/s, finished 179/s
+ms from ready to started, as the core knows it: p50 16421.0, p95 29686.0, p99 30419.0, max 30561.0
+ms from ready to the task's own clock: p50 16420.6, p95 29687.2, p99 30419.7, max 30561.6
+$ OSTRO_TEST_PYTHON=… LOAD_RATE=5 LOAD_SECONDS=30 LOAD_WIDTH=10 LOAD_AGENTS=1 LOAD_CAPACITY=16 LOAD_MODE=process
+13 runs of 1+10 tasks, 143 tasks; asked for 5/s, finished 5/s
+ms from ready to started, as the core knows it: p50 747.0, p95 786.0, p99 825.0, max 847.0
+ms from ready to the task's own clock: p50 746.9, p95 786.3, p99 825.3, max 847.2

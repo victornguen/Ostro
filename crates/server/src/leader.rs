@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use ostro_core::model::{Effect, Event, Ms, PoolRow};
 use ostro_core::{Config, Core, SCHEDULED};
-use ostro_store::{Batch, Lease, Store, StoreError};
+use ostro_store::{Batch, Lease, RunFilter, Store, StoreError};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep, sleep_until};
@@ -173,7 +173,8 @@ impl Leader<'_> {
             self.writing = None;
             self.deliver(written)?;
         }
-        Ok(self.store.find_run(dag_id, run_key).await?.is_some())
+        let filter = RunFilter { run_keys: vec![run_key.to_owned()], ..RunFilter::default() };
+        Ok(!self.store.find_runs(dag_id, &filter).await?.is_empty())
     }
 
     fn write(&mut self) {

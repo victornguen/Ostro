@@ -19,7 +19,8 @@ use axum::routing::any;
 use jiff::Timestamp;
 use ostro_proto::control_client::ControlClient;
 use ostro_proto::{
-    Empty, Failed, GetRunRequest, GetXComRequest, Reschedule, Skip, Start, Success, TriggerRequest, XCom, XComItem,
+    Empty, Failed, FindRunsRequest, FoundRun, GetXComRequest, Reschedule, Skip, Start, Success, TriggerRequest, XCom,
+    XComItem,
 };
 use ostro_proto::{MAX_MESSAGE_BYTES, finished::Outcome};
 use serde::{Deserialize, Serialize};
@@ -292,13 +293,28 @@ fn failed(status: &Status) -> Response {
     }
 }
 
-type Params = HashMap<String, String>;
+/// Parameters that are lists come once for every item.
+struct Params(Vec<(String, String)>);
+
+impl Params {
+    fn all(&self, name: &str) -> impl Iterator<Item = &String> {
+        self.0.iter().filter(move |(key, _)| key == name).map(|(_, value)| value)
+    }
+
+    fn get(&self, name: &str) -> Option<&String> {
+        self.all(name).next()
+    }
+
+    fn dates(&self, name: &str) -> Result<Vec<i64>, Response> {
+        self.all(name).map(|date| Ok(date.parse::<Timestamp>().map_err(invalid)?.as_millisecond())).collect()
+    }
+}
 
 async fn handle(
     State(facade): State<Arc<Facade>>,
     method: Method,
     Path(path): Path<String>,
-    Query(params): Query<Params>,
+    Query(params): Query<Vec<(String, String)>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -308,7 +324,7 @@ async fn handle(
         return refuse(StatusCode::UNAUTHORIZED, "unauthorized", "no such attempt runs here");
     };
     let result = match std::str::from_utf8(&body) {
-        Ok(body) => answer(&facade, &attempt, &method, path.trim_matches('/'), &params, body).await,
+        Ok(body) => answer(&facade, &attempt, &method, path.trim_matches('/'), &Params(params), body).await,
         Err(error) => Err(invalid(error)),
     };
     result.unwrap_or_else(|refusal| {
@@ -344,6 +360,10 @@ async fn answer(
         }
         ("PATCH", ["task-instances", _, "rendered-map-index"]) => Ok(no_content()),
         ("PATCH", ["task-instances", _, "skip-downstream"]) => skip_downstream(attempt, body),
+        // Nobody can deactivate an asset here. Their events are dropped, see `end`.
+        ("GET", ["task-instances", _, "validate-inlets-and-outlets"]) => {
+            Ok(reply(StatusCode::OK, r#"{"inactive_assets":[]}"#))
+        }
         ("GET", ["task-reschedules", _, "start_date"]) => {
             let first = attempt.start.try_started_at.filter(|_| attempt.start.reschedules > 0);
             Ok(reply(StatusCode::OK, json!(time(first)?).to_string()))
@@ -355,14 +375,57 @@ async fn answer(
             xcom(facade, attempt, method, source, key, params, body).await
         }
         ("POST", ["dag-runs", dag_id, run_key]) => trigger(facade, attempt, dag_id, run_key, body).await,
-        ("GET", ["dag-runs", dag_id, run_key, "state"]) => {
-            let ask = GetRunRequest { dag_id: (*dag_id).into(), run_key: (*run_key).into() };
-            let run = facade.ask(attempt, |mut server| {
-                let ask = ask.clone();
-                async move { server.get_run(ask).await }
-            });
-            let (run, _) = run.await.map_err(|status| failed(&status))?;
-            Ok(reply(StatusCode::OK, json!({"state": run.state}).to_string()))
+        ("GET", ["task-instances", _, "previous-successful-dagrun"]) => {
+            let run = attempt.start.run.as_ref().ok_or_else(|| invalid("the core sent no run"))?;
+            let mut found = Vec::new();
+            if run.logical_at.is_some() {
+                let (dag_id, before) = (run.dag_id.clone(), run.logical_at);
+                let ask = FindRunsRequest { dag_id, before, state: "success".into(), ..Default::default() };
+                found = find_runs(facade, attempt, ask).await?;
+            }
+            let all = found.pop().map_or_else(|| Ok(json!({})), |run| describe(&run))?;
+            let mut previous = json!({});
+            for field in ["data_interval_start", "data_interval_end", "start_date", "end_date"] {
+                previous[field] = all[field].clone();
+            }
+            Ok(reply(StatusCode::OK, previous.to_string()))
+        }
+        ("GET", ["task-instances", "count"]) => {
+            let states: Vec<&String> = params.all("states").collect();
+            let wanted = |state: Option<&str>| states.iter().any(|wanted| *wanted == state.unwrap_or("null"));
+            let found = find_tasks(facade, attempt, params).await?;
+            let count = found.iter().filter(|(_, _, state)| states.is_empty() || wanted(*state)).count();
+            Ok(reply(StatusCode::OK, count.to_string()))
+        }
+        ("GET", ["task-instances", "states"]) => {
+            let mut states = json!({});
+            for (run_key, task, state) in find_tasks(facade, attempt, params).await? {
+                states[run_key][task] = json!(state);
+            }
+            Ok(reply(StatusCode::OK, json!({"task_states": states}).to_string()))
+        }
+        ("GET", ["dag-runs", "count"]) => {
+            let states: Vec<&String> = params.all("states").collect();
+            let found = find_runs(facade, attempt, selected(params, false)?).await?;
+            let count = found.iter().filter(|run| states.is_empty() || states.contains(&&run.state)).count();
+            Ok(reply(StatusCode::OK, count.to_string()))
+        }
+        ("GET", ["dag-runs", "previous"]) => {
+            let ask = FindRunsRequest {
+                dag_id: params.get("dag_id").cloned().unwrap_or_default(),
+                before: params.dates("logical_date")?.pop(),
+                state: params.get("state").cloned().unwrap_or_default(),
+                ..Default::default()
+            };
+            let run = find_runs(facade, attempt, ask).await?.pop();
+            Ok(reply(StatusCode::OK, run.map(|run| describe(&run)).transpose()?.unwrap_or_default().to_string()))
+        }
+        ("GET", ["dag-runs", dag_id, run_key, rest @ ..]) if matches!(rest, [] | ["state"]) => {
+            let run_keys = vec![(*run_key).to_owned()];
+            let ask = FindRunsRequest { dag_id: (*dag_id).into(), run_keys, ..Default::default() };
+            let run = find_runs(facade, attempt, ask).await?.pop().ok_or_else(|| not_found("no such run"))?;
+            let answer = if rest.is_empty() { describe(&run)? } else { json!({"state": run.state}) };
+            Ok(reply(StatusCode::OK, answer.to_string()))
         }
         _ => Err(refuse(
             StatusCode::BAD_REQUEST,
@@ -370,6 +433,76 @@ async fn answer(
             &format!("Ostro does not support this call: {method} {path}"),
         )),
     }
+}
+
+async fn find_runs(facade: &Facade, attempt: &Attempt, ask: FindRunsRequest) -> Result<Vec<FoundRun>, Response> {
+    let found = facade.ask(attempt, |mut server| {
+        let ask = ask.clone();
+        async move { server.find_runs(ask).await }
+    });
+    Ok(found.await.map_err(|status| failed(&status))?.0.runs)
+}
+
+/// The runs that a query for counts or states is about.
+fn selected(params: &Params, with_tasks: bool) -> Result<FindRunsRequest, Response> {
+    Ok(FindRunsRequest {
+        dag_id: params.get("dag_id").cloned().unwrap_or_default(),
+        logical_at: params.dates("logical_dates")?,
+        run_keys: params.all("run_ids").cloned().collect(),
+        with_tasks,
+        ..Default::default()
+    })
+}
+
+/// Run key, name and state of tasks, as Airflow calls them. `None` is the state of a task that nothing has happened to.
+async fn find_tasks(
+    facade: &Facade,
+    attempt: &Attempt,
+    params: &Params,
+) -> Result<Vec<(String, String, Option<&'static str>)>, Response> {
+    if params.get("task_group_id").is_some() {
+        let message = "Ostro does not know task groups, only tasks (external_task_group_id)";
+        return Err(refuse(StatusCode::BAD_REQUEST, "not_implemented", message));
+    }
+    let map = params.get("map_index").map(|map| map.parse::<i32>().map_err(invalid)).transpose()?;
+    let ids: Vec<&String> = params.all("task_ids").collect();
+    let mut found = Vec::new();
+    for run in find_runs(facade, attempt, selected(params, true)?).await? {
+        let run_key = run.run.map(|run| run.run_key).unwrap_or_default();
+        for task in run.tasks {
+            let wanted = (ids.is_empty() || ids.contains(&&task.task_id)) && map.is_none_or(|map| map == task.map);
+            let state = match task.state.as_str() {
+                "expanded" => continue, // Airflow only has the instances
+                "waiting" => None,
+                "ready" => Some("scheduled"),
+                "sleeping" => Some("up_for_retry"), // or up_for_reschedule, the journal does not tell
+                "running" => Some("running"),
+                "success" => Some("success"),
+                "failed" => Some("failed"),
+                "skipped" => Some("skipped"),
+                "upstream_failed" => Some("upstream_failed"),
+                other => return Err(invalid(format!("unknown state {other}"))),
+            };
+            if wanted {
+                let name = if task.map < 0 { task.task_id } else { format!("{}_{}", task.task_id, task.map) };
+                found.push((run_key.clone(), name, state));
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// A run as Airflow's API shows it.
+fn describe(found: &FoundRun) -> Result<Value, Response> {
+    let run = found.run.as_ref().ok_or_else(|| invalid("the server sent no run"))?;
+    let conf: Value = serde_json::from_str(&run.conf_json).map_err(invalid)?;
+    Ok(json!({
+        "dag_id": run.dag_id, "run_id": run.run_key, "logical_date": time(run.logical_at)?,
+        "data_interval_start": time(run.interval_start)?, "data_interval_end": time(run.interval_end)?,
+        "run_after": time(Some(run.run_after))?, "start_date": time(Some(run.started_at))?,
+        "end_date": time(found.finished_at)?, "run_type": if run.manual { "manual" } else { "scheduled" },
+        "state": found.state, "conf": conf, "consumed_asset_events": [], "partition_key": null,
+    }))
 }
 
 fn time(ms: Option<i64>) -> Result<Option<String>, Response> {
@@ -403,19 +536,13 @@ fn enter(attempt: &Attempt, body: &str) -> Answer {
     }
     let start = &attempt.start;
     let run = start.run.as_ref().ok_or_else(|| invalid("the core sent no run"))?;
-    let conf: Value = serde_json::from_str(&run.conf_json).map_err(invalid)?;
+    let dag_run = describe(&FoundRun { run: Some(run.clone()), state: "running".into(), ..Default::default() })?;
     let mut progress = attempt.progress();
     progress.pid = Some(pid);
     let entered_at = progress.entered_at.get_or_insert(start_date).clone();
     let resume = progress.resume.as_ref().filter(|_| progress.phase == Phase::Task);
     let context = json!({
-        "dag_run": {
-            "dag_id": run.dag_id, "run_id": run.run_key, "logical_date": time(run.logical_at)?,
-            "data_interval_start": time(run.interval_start)?, "data_interval_end": time(run.interval_end)?,
-            "run_after": time(Some(run.run_after))?, "start_date": time(Some(run.started_at))?, "end_date": null,
-            "run_type": if run.manual { "manual" } else { "scheduled" }, "state": "running", "conf": conf,
-            "consumed_asset_events": [], "partition_key": null,
-        },
+        "dag_run": dag_run,
         "task_reschedule_count": start.reschedules,
         "max_tries": start.max_tries,
         "should_retry": start.try_number <= start.max_tries,

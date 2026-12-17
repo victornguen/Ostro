@@ -7,7 +7,7 @@ use std::time::Duration;
 use ostro_core::graph::{Dag, Graph};
 use ostro_core::model::*;
 use ostro_core::{Config, Core};
-use ostro_store::{Batch, Store, StoreError, XCom};
+use ostro_store::{Batch, RunFilter, Store, StoreError, XCom};
 use serde_json::json;
 
 const LEASE: Duration = Duration::from_secs(10);
@@ -192,5 +192,8 @@ async fn values_of_an_earlier_attempt_are_not_visible() {
         now += 1000;
         output = core.handle(Event::Tick, now);
     }
-    assert_eq!(store.find_run("d", "nothing").await.unwrap(), None);
+    assert_eq!(
+        store.find_runs("d", &RunFilter { run_keys: vec!["nothing".into()], ..RunFilter::default() }).await.unwrap(),
+        []
+    );
 }
