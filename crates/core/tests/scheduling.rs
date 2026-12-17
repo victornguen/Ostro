@@ -253,3 +253,14 @@ fn slot_numbers_cannot_overflow() {
     rig.finish("a", ok());
     assert_eq!(rig.started_tasks(), ["a", "b"]);
 }
+
+#[test]
+fn a_task_cannot_ask_for_a_time_that_does_not_exist() {
+    let mut rig = Rig::with(dag(json!([{"id": "a", "retries": 1}, {"id": "b"}, {"id": "c"}]), json!({})), 9);
+    rig.finish("a", Outcome::Failed { retry: true, delay_ms: Some(i64::MAX) });
+    rig.finish("b", Outcome::Reschedule { at: i64::MAX });
+    rig.finish("c", Outcome::Reschedule { at: i64::MIN });
+    let last = rig.now + 11 * 366 * 24 * HOUR;
+    let wakes: Vec<_> = rig.tasks.values().filter_map(|task| task.wake_at).collect();
+    assert!(wakes.iter().all(|at| (T0..last).contains(at)), "{wakes:?}");
+}

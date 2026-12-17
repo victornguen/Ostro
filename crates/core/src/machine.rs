@@ -58,6 +58,9 @@ pub struct Snapshot {
     queues: BTreeMap<(String, String), BTreeSet<Place>>,
 }
 
+/// Ten years. The delay comes from a task, so it may be anything.
+const LONGEST_SLEEP: Ms = 10 * 366 * 24 * 3_600_000;
+
 /// Run keys that start with this belong to the schedule: a manual run must not take one.
 pub const SCHEDULED: &str = "scheduled__";
 /// A DAG that finishes at once could otherwise catch up on years in one batch. The rest is due at the next tick.
@@ -736,14 +739,15 @@ impl Core {
                 }
                 Outcome::Skipped => TaskState::Skipped,
                 Outcome::Failed { retry: true, delay_ms } if row.try_number <= task.retries => {
-                    row.wake_at = Some(now + delay_ms.unwrap_or_else(|| retry_delay(task, row.try_number)).max(0));
+                    let delay = delay_ms.unwrap_or_else(|| retry_delay(task, row.try_number));
+                    row.wake_at = Some(now + delay.clamp(0, LONGEST_SLEEP));
                     row.try_number += 1;
                     row.reschedules = 0;
                     row.try_started_at = None;
                     TaskState::Sleeping
                 }
                 Outcome::Reschedule { at } => {
-                    row.wake_at = Some(at);
+                    row.wake_at = Some(at.clamp(now, now + LONGEST_SLEEP));
                     row.reschedules += 1;
                     TaskState::Sleeping
                 }

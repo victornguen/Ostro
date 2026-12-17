@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use ostro_proto::{Empty, Finished, Started, finished::Outcome};
 use prost::Message;
@@ -21,6 +22,13 @@ pub struct Spool {
     _lock: File,
 }
 
+/// Locked by every process that runs tasks, for as long as it lives. Invariant 9 rests on it: results and deaths of
+/// an earlier agent's tasks are only reported once nobody holds this lock.
+pub const PROCESSES: &str = "processes";
+/// Tasks normally die with their agent at once. At the worst the SDK stops them, after it has missed 3 answers to its
+/// heartbeats and waited 60 s for the task to clean up.
+const ORPHANS_END: Duration = Duration::from_secs(100);
+
 /// Enough for many restarts in a row without reaching the core.
 const PREDECESSORS: usize = 100;
 
@@ -33,11 +41,21 @@ impl Spool {
         }
         let lock = File::create(directory.join("lock"))?;
         lock.try_lock().map_err(|error| io::Error::other(format!("another agent uses this directory: {error}")))?;
+        let processes = File::create(directory.join(PROCESSES))?;
+        let waiting_since = Instant::now();
+        while processes.try_lock().is_err() {
+            if waiting_since.elapsed() > ORPHANS_END {
+                return Err(io::Error::other("processes of an earlier agent are still running: not safe to start"));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(processes);
         let names = directory.join("workers");
         let known = fs::read_to_string(&names).unwrap_or_default();
         let mut predecessors: Vec<String> = known.lines().map(str::to_owned).collect();
         predecessors.drain(..predecessors.len().saturating_sub(PREDECESSORS));
-        fs::write(&names, predecessors.iter().map(String::as_str).chain([worker, ""]).collect::<Vec<_>>().join("\n"))?;
+        let all: Vec<_> = predecessors.iter().map(String::as_str).chain([worker, ""]).collect();
+        write(&names, all.join("\n").as_bytes())?;
         let mut spool = Self { running, results, held: BTreeMap::new(), predecessors, _lock: lock };
         for path in whole_files(&spool.results)? {
             let result = Finished::decode(fs::read(path)?.as_slice()).map_err(io::Error::other)?;

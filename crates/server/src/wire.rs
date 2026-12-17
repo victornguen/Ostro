@@ -1,8 +1,12 @@
 //! Between the messages on the wire and the types of the core.
 
+use std::collections::BTreeSet;
+use std::ops::RangeInclusive;
+
 use ostro_core::graph::Mode;
 use ostro_core::model::{self, Effect, Outcome, RunKind, TaskKey, WorkerId};
 use ostro_proto::{self as proto, finished, to_agent::Message};
+use ostro_store::MAX_XCOM_BYTES;
 use tonic::Status;
 
 pub fn to_agent(effect: Effect) -> (WorkerId, proto::ToAgent) {
@@ -62,4 +66,73 @@ pub fn from_outcome(outcome: Option<finished::Outcome>) -> Result<Outcome, Statu
         finished::Outcome::Reschedule(reschedule) => Outcome::Reschedule { at: reschedule.at },
         finished::Outcome::Lost(_) => Outcome::Lost,
     })
+}
+
+// The checks below keep out what the journal would refuse. It refuses whole batches, so one such value would fail the
+// work of others, make the core step down, and do the same to the next one.
+
+/// The years 1 to 9998, which both the database and the calendar can handle.
+pub const TIMES: RangeInclusive<i64> = -62_135_596_800_000..=253_370_764_799_999;
+/// As in Airflow.
+const LONGEST_NAME: usize = 250;
+const LONGEST_XCOM_KEY: usize = 512;
+
+pub fn check_name(what: &str, name: &str) -> Result<(), Status> {
+    if name.is_empty() || name.len() > LONGEST_NAME || name.contains('\0') {
+        return Err(Status::invalid_argument(format!(
+            "{what}: must have 1 to {LONGEST_NAME} bytes and no zero character"
+        )));
+    }
+    Ok(())
+}
+
+pub fn check_json(what: &str, text: &str) -> Result<(), Status> {
+    if text.contains("\\u0000") {
+        return Err(Status::invalid_argument(format!("{what}: the journal cannot store the zero character")));
+    }
+    Ok(())
+}
+
+pub fn check_xcoms(xcoms: &[proto::XCom]) -> Result<(), Status> {
+    let mut keys = BTreeSet::new();
+    for proto::XCom { key, value } in xcoms {
+        let reason = if value.len() > MAX_XCOM_BYTES {
+            "is too large"
+        } else if key.is_empty() || key.len() > LONGEST_XCOM_KEY {
+            "has a key of the wrong length"
+        } else if key.contains('\0') || value.contains('\0') {
+            "contains a zero character"
+        } else if !keys.insert(key) {
+            "is there twice"
+        } else {
+            continue;
+        };
+        return Err(Status::invalid_argument(format!("XCom {key:?} {reason}")));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_the_journal_would_refuse_is_kept_out() {
+        let xcom = |key: &str, value: String| proto::XCom { key: key.into(), value };
+        assert!(check_xcoms(&[xcom("a", "1".into()), xcom("b", "x".repeat(MAX_XCOM_BYTES))]).is_ok());
+        for bad in [
+            vec![xcom("a", "1".into()), xcom("a", "2".into())],
+            vec![xcom("a", "x".repeat(MAX_XCOM_BYTES + 1))],
+            vec![xcom("", "1".into())],
+            vec![xcom(&"k".repeat(513), "1".into())],
+            vec![xcom("a\0", "1".into())],
+            vec![xcom("a", "\0".into())],
+        ] {
+            assert!(check_xcoms(&bad).is_err(), "{bad:?}");
+        }
+        assert!(check_name("run key", "manual__1").is_ok());
+        assert!(check_name("run key", "").is_err() && check_name("run key", "a\0").is_err());
+        assert!(check_json("conf", r#"{"a": "\u0001"}"#).is_ok());
+        assert!(check_json("conf", r#"{"a": "\u0000"}"#).is_err());
+    }
 }

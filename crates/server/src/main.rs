@@ -18,6 +18,7 @@ use tonic::transport::{Channel, Server};
 
 const USAGE: &str = "usage:
   ostro-server serve                          needs OSTRO_DATABASE_URL; OSTRO_LISTEN (127.0.0.1:7400), OSTRO_SHARD (0)
+                                              other addresses need OSTRO_NO_AUTH=yes: nobody is asked who they are
   ostro-server put-dag GRAPH_JSON_FILE VERSION
   ostro-server set-pool NAME SLOTS
   ostro-server trigger DAG_ID RUN_KEY [CONF_JSON]
@@ -41,6 +42,9 @@ async fn main() -> anyhow::Result<()> {
 async fn serve() -> anyhow::Result<()> {
     let url = std::env::var("OSTRO_DATABASE_URL").context("OSTRO_DATABASE_URL is not set")?;
     let listen: SocketAddr = setting("OSTRO_LISTEN", "127.0.0.1:7400").parse().context("OSTRO_LISTEN")?;
+    if !listen.ip().is_loopback() && setting("OSTRO_NO_AUTH", "") != "yes" {
+        bail!("there is no authentication yet, so {listen} needs OSTRO_NO_AUTH=yes");
+    }
     let shard: i16 = setting("OSTRO_SHARD", "0").parse().context("OSTRO_SHARD")?;
     let store = Store::connect(&url, shard, 8).await?;
     store.migrate().await?;

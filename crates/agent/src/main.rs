@@ -2,16 +2,21 @@
 
 mod agent;
 mod execute;
+mod facade;
+mod host;
 mod spool;
 
 use std::fs::OpenOptions;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
 
 use crate::agent::{Agent, Config, LONGEST_STOP_AFTER};
 use crate::execute::Executor;
+use crate::facade::Facade;
+use crate::host::{Host, Settings};
 use crate::spool::Spool;
 
 const USAGE: &str = "ostro-agent takes no arguments, only environment variables:
@@ -21,8 +26,13 @@ const USAGE: &str = "ostro-agent takes no arguments, only environment variables:
   OSTRO_CAPACITY        16                      how many tasks may run at once
   OSTRO_AGENT_DIR       required                results that are not delivered yet; one agent per directory
   OSTRO_STOP_AFTER_S    600                     stop tasks after this long without the control plane, at most 600
+  OSTRO_DAGS            required                directory with the DAG files
+  OSTRO_PYTHON          python3                 interpreter with the Task SDK and what the DAGs need
+  OSTRO_PRELOAD                                 modules to import once instead of in every task, separated by commas
   OSTRO_STUB_MS                                 only pretend to run tasks, each for this long
-  OSTRO_STUB_LOG                                file to which pretended starts and ends are appended";
+  OSTRO_STUB_LOG                                file to which pretended starts and ends are appended
+Tasks inherit the environment: connections and variables can come from AIRFLOW_CONN_* and AIRFLOW_VAR_*, or from any
+secrets backend that is configured with AIRFLOW__SECRETS__*.";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -44,13 +54,27 @@ async fn main() -> anyhow::Result<()> {
         capacity: u32::try_from(number("OSTRO_CAPACITY", 16)?)?,
         stop_after,
     };
-    let Ok(_) = std::env::var("OSTRO_STUB_MS") else { bail!("only the stub executor exists yet") };
-    let log = std::env::var("OSTRO_STUB_LOG").ok();
-    let log = log.map(|path| OpenOptions::new().create(true).append(true).open(path)).transpose()?;
     let spool = Spool::open(&directory, &config.name)?;
-    let executor = Executor::Stub { lasts: Duration::from_millis(number("OSTRO_STUB_MS", 0)?), log };
+    let mut host_died: Pin<Box<dyn Future<Output = anyhow::Error>>> = Box::pin(std::future::pending());
+    let executor = if std::env::var_os("OSTRO_STUB_MS").is_some() {
+        let log = std::env::var("OSTRO_STUB_LOG").ok();
+        let log = log.map(|path| OpenOptions::new().create(true).append(true).open(path)).transpose()?;
+        Executor::Stub { lasts: Duration::from_millis(number("OSTRO_STUB_MS", 0)?), log }
+    } else {
+        let preload = text("OSTRO_PRELOAD", "").split(',').map(str::trim).map(str::to_owned).collect::<Vec<_>>();
+        let settings = Settings {
+            python: text("OSTRO_PYTHON", "python3"),
+            dags: PathBuf::from(std::env::var("OSTRO_DAGS").context(USAGE)?),
+            preload: preload.into_iter().filter(|name| !name.is_empty()).collect(),
+        };
+        let logs = std::path::absolute(directory.join("logs"))?;
+        let (host, died) = Host::start(&settings, &directory).await?;
+        host_died = Box::pin(died);
+        Executor::Python { host, facade: Facade::start(&config.servers).await?, logs }
+    };
     tokio::select! {
         result = Agent::run(config, executor, spool) => result,
+        reason = host_died => Err(reason),
         result = tokio::signal::ctrl_c() => Ok(result?),
     }
 }

@@ -18,6 +18,9 @@ Status: accepted, 2026-12-17.
 - Times are `timestamptz` and rows travel as JSON. That is slower than binary arrays, but short. The load test shows
   whether it matters.
 
+- The journal refuses whole batches, so input is checked at the gateway: names, keys, JSON, times and sizes. A result that
+  cannot be stored counts as a failed attempt. Sending it back would only make the agent repeat it to every new core.
+
 ## An agent that restarts
 
 Attempts of an agent that died would keep their slots for 12 minutes. A restarted agent finds the results and markers of
@@ -28,7 +31,9 @@ calls `WorkerGone`. A watcher that does so when Kubernetes confirms the end of a
 ## Not built
 
 - **Authentication and TLS.** Anyone who reaches the port can act as an agent or administrator, and an agent can report on
-  attempts of others. The server listens on localhost unless told otherwise. Both are needed before any shared use.
+  attempts of others or declare another agent dead. The server refuses any address but localhost unless
+  `OSTRO_NO_AUTH=yes` is set. Both are needed before any shared use; the worker name must then come from the
+  authenticated identity.
 - **Outbox and history database.** Nothing reads an outbox yet, so there is none. Finished runs stay in `run`.
 - **XCom values over 64 KiB**, which need object storage. The agent must fail the task with a clear message.
 - A core that is shut down on purpose does not give its lease back, so a planned restart also takes about 10 s.

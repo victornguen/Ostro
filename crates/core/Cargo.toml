@@ -7,7 +7,7 @@ publish.workspace = true
 
 [dependencies]
 # Without `std` there is no `now()`: the core cannot read the time even by accident. Time zones are compiled in.
-jiff = { version = "1.1.1", default-features = false, features = ["alloc", "tzdb-bundle-always"] }
+jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

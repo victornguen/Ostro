@@ -7,9 +7,13 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+axum = { version = "0.8.9", default-features = false, features = ["http1", "query", "tokio"] }
+jiff = { workspace = true, features = ["serde"] }
 ostro-proto.workspace = true
 prost = "0.14.4"
-tokio.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+tokio = { workspace = true, features = ["io-util", "net", "process"] }
 tokio-stream.workspace = true
 tonic.workspace = true
 tracing.workspace = true

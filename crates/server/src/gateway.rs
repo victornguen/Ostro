@@ -4,15 +4,15 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use ostro_core::graph::{Dag, Graph};
-use ostro_core::model::{Event, PoolRow, RunState};
+use ostro_core::model::{Event, Outcome, PoolRow, RunState};
 use ostro_proto::control_server::Control;
 use ostro_proto::{self as proto, from_agent::Message};
-use ostro_store::{MAX_XCOM_BYTES, Store, StoreError, XCom};
+use ostro_store::{Store, StoreError, XCom};
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status, Streaming};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::hub::{Command, Hub};
 use crate::wire;
@@ -57,9 +57,7 @@ impl Control for Gateway {
             return Err(Status::invalid_argument("the first message must be Hello"));
         };
         let worker = hello.worker.clone();
-        if worker.is_empty() {
-            return Err(Status::invalid_argument("the worker needs a name"));
-        }
+        wire::check_name("worker", &worker)?;
         let (outbound, messages) = mpsc::channel(UNREAD);
         // Weak, so that the stream ends when the hub lets go of it.
         let failed = outbound.downgrade();
@@ -123,11 +121,11 @@ impl Control for Gateway {
 
     async fn put_dag(&self, request: Request<proto::PutDagRequest>) -> Answer<proto::Done> {
         let ask = request.into_inner();
-        if ask.version.is_empty() {
-            return Err(Status::invalid_argument("the version is missing"));
-        }
+        wire::check_name("version", &ask.version)?;
+        wire::check_json("graph", &ask.graph_json)?;
         let invalid = |reason: String| Status::invalid_argument(format!("invalid graph: {reason}"));
         let graph: Graph = serde_json::from_str(&ask.graph_json).map_err(|e| invalid(e.to_string()))?;
+        wire::check_name("DAG id", &graph.dag_id)?;
         let dag = Dag::new(graph, ask.version).map_err(|e| invalid(e.to_string()))?;
         self.tell(Event::PutDag(Arc::new(dag))).await
     }
@@ -139,13 +137,16 @@ impl Control for Gateway {
 
     async fn set_pool(&self, request: Request<proto::SetPoolRequest>) -> Answer<proto::Done> {
         let proto::SetPoolRequest { name, slots } = request.into_inner();
+        wire::check_name("pool", &name)?;
         self.tell(Event::PutPool(PoolRow { name, slots })).await
     }
 
     async fn trigger(&self, request: Request<proto::TriggerRequest>) -> Answer<proto::TriggerReply> {
         let proto::TriggerRequest { dag_id, run_key, logical_at, conf_json } = request.into_inner();
-        if run_key.is_empty() {
-            return Err(Status::invalid_argument("the run key is missing"));
+        wire::check_name("run key", &run_key)?;
+        wire::check_json("conf", &conf_json)?;
+        if logical_at.is_some_and(|at| !wire::TIMES.contains(&at)) {
+            return Err(Status::invalid_argument("the logical date is out of range"));
         }
         let conf = if conf_json.is_empty() { Ok(serde_json::json!({})) } else { serde_json::from_str(&conf_json) };
         let conf: serde_json::Value = conf.map_err(|e| Status::invalid_argument(format!("conf: {e}")))?;
@@ -175,13 +176,16 @@ fn command(worker: &str, message: Message) -> Result<Command, Status> {
         }
         Message::Finished(finished) => {
             let (key, attempt) = (wire::from_key(finished.key)?, finished.attempt);
-            // One value that the journal refuses would fail the whole batch, with the work of others in it.
-            if finished.xcoms.iter().any(|xcom| xcom.value.len() > MAX_XCOM_BYTES || xcom.value.contains('\0')) {
-                return Err(Status::invalid_argument("an XCom is too large or contains a zero byte"));
-            }
-            let xcoms = finished.xcoms.into_iter();
+            // Refusing the message would only make the agent send it again, for ever.
+            let (outcome, xcoms) = match wire::check_xcoms(&finished.xcoms) {
+                Ok(()) => (wire::from_outcome(finished.outcome)?, finished.xcoms),
+                Err(status) => {
+                    warn!(worker, attempt, "counted as failed: {}", status.message());
+                    (Outcome::Failed { retry: true, delay_ms: None }, Vec::new())
+                }
+            };
+            let xcoms = xcoms.into_iter();
             let xcoms = xcoms.map(|xcom| XCom { task: key, key: xcom.key, attempt, value: xcom.value }).collect();
-            let outcome = wire::from_outcome(finished.outcome)?;
             Command::Event { event: Event::Finished { worker, key, attempt, outcome }, xcoms, reply: None }
         }
     })
