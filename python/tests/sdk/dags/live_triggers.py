@@ -5,12 +5,12 @@ from airflow.triggers.base import BaseTrigger, TaskFailedEvent, TaskSkippedEvent
 
 
 class Behaves(BaseTrigger):
-    def __init__(self, behaviour):
+    def __init__(self, behaviour, padding=None):
         super().__init__()
         self.behaviour = behaviour
 
     def serialize(self):
-        return "live_triggers.Behaves", {"behaviour": self.behaviour}
+        return "live_triggers.Behaves", {"behaviour": self.behaviour, "padding": "x" * 200_000}
 
     async def run(self):
         await asyncio.sleep(0.1)

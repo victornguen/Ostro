@@ -1,7 +1,10 @@
 """The last resort of the agent: killing an attempt whose supervisor does not react."""
 
+import contextlib
 import gc
 import importlib.util
+import io
+import os
 import subprocess
 import sys
 import tempfile
@@ -9,6 +12,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SPEC = importlib.util.spec_from_file_location("launch", Path(__file__).parents[2] / "crates/agent/python/launch.py")
 launch = importlib.util.module_from_spec(SPEC)
@@ -47,6 +51,18 @@ class Launch(unittest.TestCase):
             while any(launch.alive(process) for process in others):
                 self.assertLess(time.monotonic(), deadline, "a process of the attempt survived")
                 time.sleep(0.02)
+
+    def test_a_failed_start_ends_one_attempt_and_not_the_host(self):
+        with tempfile.TemporaryDirectory() as directory:
+            host = launch.Host(str(Path(directory) / "lock"), [])
+            self.addCleanup(gc.unfreeze)
+            before = len(os.listdir("/dev/fd"))
+            with (mock.patch.object(host, "can_fork", lambda: False), mock.patch.object(launch, "say") as say,
+                  mock.patch.object(os, "posix_spawn", side_effect=OSError("out of processes")),
+                  contextlib.redirect_stderr(io.StringIO())):
+                host.obey({"attempt": 7, "fresh": False, "env": {}, "task": {}})
+            say.assert_called_once_with({"attempt": 7})
+            self.assertEqual(len(os.listdir("/dev/fd")), before)
 
     @unittest.skipUnless(sys.platform == "linux", "tasks are only forked on Linux")
     def test_no_fork_after_a_preloaded_module_started_a_thread(self):

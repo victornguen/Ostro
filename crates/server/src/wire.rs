@@ -1,7 +1,6 @@
 //! Between the messages on the wire and the types of the core.
 
 use std::collections::BTreeSet;
-use std::ops::RangeInclusive;
 
 use ostro_core::graph::Mode;
 use ostro_core::model::{self, Effect, Outcome, RunKind, TaskKey, WorkerId};
@@ -71,8 +70,6 @@ pub fn from_outcome(outcome: Option<finished::Outcome>) -> Result<Outcome, Statu
 // The checks below keep out what the journal would refuse. It refuses whole batches, so one such value would fail the
 // work of others, make the core step down, and do the same to the next one.
 
-/// The years 1 to 9998, which both the database and the calendar can handle.
-pub const TIMES: RangeInclusive<i64> = -62_135_596_800_000..=253_370_764_799_999;
 /// As in Airflow.
 const LONGEST_NAME: usize = 250;
 const LONGEST_XCOM_KEY: usize = 512;

@@ -35,6 +35,8 @@ use tracing::warn;
 const MAX_XCOM_BYTES: usize = 64 * 1024;
 /// All XComs of an attempt travel in one message.
 const MAX_XCOMS_BYTES: usize = MAX_MESSAGE_BYTES / 2;
+/// More than a graph can have.
+const MAX_SKIPS: usize = 1 << 16;
 /// Rendered templates can be long. They are read and dropped.
 const MAX_BODY_BYTES: usize = 64 << 20;
 const ASK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -482,7 +484,11 @@ fn skip_downstream(attempt: &Attempt, body: &str) -> Answer {
         tasks: Vec<Task>,
     }
     let Tasks { tasks } = serde_json::from_str(body).map_err(invalid)?;
-    attempt.progress().skip.extend(tasks.into_iter().map(|task| match task {
+    let mut progress = attempt.progress();
+    if progress.skip.len() + tasks.len() > MAX_SKIPS {
+        return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE, "too_large", "too many tasks to skip"));
+    }
+    progress.skip.extend(tasks.into_iter().map(|task| match task {
         Task::Plain(task_id) => Skip { task_id, map: -1 },
         Task::Mapped(task_id, map) => Skip { task_id, map },
     }));
@@ -531,8 +537,8 @@ async fn xcom(
             return Ok(reply(StatusCode::OK, r#"{"message":"XCom deleted"}"#));
         }
         serde_json::from_str::<&RawValue>(body).map_err(invalid)?;
-        let total: usize = progress.xcoms.values().map(String::len).sum();
-        if body.len() > MAX_XCOM_BYTES || total + body.len() > MAX_XCOMS_BYTES {
+        let total: usize = progress.xcoms.iter().map(|(key, value)| key.len() + value.len()).sum();
+        if body.len() > MAX_XCOM_BYTES || total + key.len() + body.len() > MAX_XCOMS_BYTES {
             let message = format!("XCom {key} has {} bytes: values over 64 KiB are not supported yet", body.len());
             return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE, "too_large", &message));
         }

@@ -2,12 +2,13 @@
 
 use std::fs::File;
 use std::io::Write;
-use std::path::PathBuf;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ostro_proto::{Empty, Start, Success, XCom, finished::Outcome};
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::sync::oneshot;
 use tracing::{error, warn};
 
@@ -70,6 +71,7 @@ impl Executor {
                     }
                 };
                 facade.close(&attempt);
+                drop(std::fs::remove_file(wait_file(logs, number))); // it may hold secrets
                 // A task that fails because it was stopped says nothing about the task.
                 let outcome = match outcome {
                     Outcome::Success(_) => outcome,
@@ -122,12 +124,21 @@ impl Process<'_> {
         }
         let run = start.run.as_ref();
         let (dag_id, run_key) = run.map_or(("", ""), |run| (&run.dag_id, &run.run_key));
-        let env = deferred.map(|deferred| {
-            json!({"OSTRO_WAIT": json!({
+        // In a file, because the environment has a size limit.
+        let wait = wait_file(self.logs, start.attempt);
+        let mut env = json!({});
+        if let Some(deferred) = deferred {
+            let spec = json!({
                 "dag_id": dag_id, "task_id": start.task_id, "classpath": deferred.classpath,
-                "trigger_kwargs": deferred.trigger_kwargs.as_ref().map(|kwargs| kwargs.get()), "trigger_timeout": deferred.trigger_timeout,
-            }).to_string()})
-        });
+                "trigger_kwargs": deferred.trigger_kwargs.as_ref().map(|kwargs| kwargs.get()),
+                "trigger_timeout": deferred.trigger_timeout,
+            });
+            if let Err(reason) = write_private(&wait, &spec.to_string()) {
+                error!(attempt = start.attempt, "cannot write {}: {reason}", wait.display());
+                return End::Done(Outcome::Lost(Empty {}));
+            }
+            env = json!({"OSTRO_WAIT": wait});
+        }
         let (bundle, file) = if deferred.is_some() { (WAIT_BUNDLE, WAIT_FILE) } else { (BUNDLE, start.file.as_str()) };
         let task = json!({
             "ti": {
@@ -139,7 +150,6 @@ impl Process<'_> {
             "bundle": bundle, "file": file, "token": attempt.token, "server": self.facade.url,
             "log": self.logs.join(format!("{}.log", start.attempt)),
         });
-        let env = env.unwrap_or_else(|| Value::Object(serde_json::Map::new()));
         if self.host.run(start.attempt, start.process, &env, &task).await.is_err() {
             return std::future::pending().await; // the host is dead, and so is this agent
         }
@@ -151,6 +161,15 @@ impl Process<'_> {
         drop(self.host.kill(start.attempt, attempt.pid()).await);
         End::Done(Outcome::Lost(Empty {}))
     }
+}
+
+fn wait_file(logs: &Path, attempt: i64) -> PathBuf {
+    logs.join(format!("{attempt}.wait"))
+}
+
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut options = File::options();
+    options.write(true).create(true).truncate(true).mode(0o600).open(path)?.write_all(text.as_bytes())
 }
 
 /// One line per event, in a single write, so a killed agent leaves no half lines.

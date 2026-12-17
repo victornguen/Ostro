@@ -2,9 +2,10 @@
 
 mod rig;
 
+use ostro_core::graph::{Dag, GraphError};
 use ostro_core::model::TaskState::*;
 use ostro_core::model::*;
-use ostro_core::schedule::Schedule;
+use ostro_core::schedule::{Schedule, TIMES};
 use rig::*;
 use serde_json::json;
 
@@ -263,4 +264,28 @@ fn a_task_cannot_ask_for_a_time_that_does_not_exist() {
     let last = rig.now + 11 * 366 * 24 * HOUR;
     let wakes: Vec<_> = rig.tasks.values().filter_map(|task| task.wake_at).collect();
     assert!(wakes.iter().all(|at| (T0..last).contains(at)), "{wakes:?}");
+}
+
+#[test]
+fn a_graph_cannot_leave_the_calendar_or_its_bundle() {
+    let with = |change: fn(&mut ostro_core::graph::Graph)| {
+        let mut graph = dag(json!([{"id": "a"}]), json!({})).graph.clone();
+        change(&mut graph);
+        Dag::new(graph, "1".into())
+    };
+    for file in ["", "/etc/passwd", "../d.py", "a/../../d.py"] {
+        let mut graph = dag(json!([{"id": "a"}]), json!({})).graph.clone();
+        graph.file = file.into();
+        assert!(matches!(Dag::new(graph, "1".into()), Err(GraphError::File(_))), "{file}");
+    }
+    assert!(with(|graph| graph.file = "team/d.py".into()).is_ok());
+    assert!(with(|graph| graph.start_ms = Some(i64::MIN)).is_err());
+    assert!(with(|graph| graph.end_ms = Some(i64::MAX)).is_err());
+    assert!(with(|graph| graph.schedule = Some(Schedule::Every { ms: i64::MAX, anchor: 0, interval: true })).is_err());
+    assert!(
+        with(|graph| graph.schedule = Some(Schedule::Every { ms: 1000, anchor: i64::MIN, interval: true })).is_err()
+    );
+    assert!(with(|graph| graph.schedule = Some(Schedule::Dates { at: vec![i64::MAX] })).is_err());
+    let yearly = Schedule::Cron { expression: "0 0 1 1 *".into(), tz: "UTC".into(), interval: false };
+    assert_eq!(yearly.after(*TIMES.end()), None, "dates end before the calendar does");
 }

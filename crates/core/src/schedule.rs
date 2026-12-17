@@ -2,6 +2,8 @@
 //! `airflow/timetables/_cron.py` in Apache Airflow 3.4.1 (Apache-2.0) and checked against answers recorded from
 //! it: `tests/fixtures/cron.json`.
 
+use std::ops::RangeInclusive;
+
 use jiff::civil::{Date, DateTime};
 use jiff::tz::{AmbiguousOffset, TimeZone};
 use jiff::{Timestamp, ToSpan};
@@ -9,6 +11,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::Ms;
 
+/// The years 1 to 9998, which both the database and the calendar can handle.
+pub const TIMES: RangeInclusive<Ms> = -62_135_596_800_000..=253_370_764_799_999;
+const LONGEST_INTERVAL: Ms = 10 * 366 * 24 * 3_600_000;
 /// No region shifts its clocks by more than this.
 const MAX_SHIFT_HOURS: i64 = 2;
 /// February 29 may be eight years away (1896 to 1904, 2096 to 2104). A cron without a tick in this time has none.
@@ -41,8 +46,12 @@ impl Schedule {
     pub fn validate(&self) -> Result<(), String> {
         match self {
             Self::Cron { expression, tz, .. } => parse(expression, tz).map(|_| ()),
-            Self::Every { ms, .. } if *ms < 1000 => Err("an interval must be at least one second".into()),
+            Self::Every { ms, .. } if !(1000..=LONGEST_INTERVAL).contains(ms) => {
+                Err("an interval must be between one second and ten years".into())
+            }
+            Self::Every { anchor, .. } if !TIMES.contains(anchor) => Err("the first date is out of range".into()),
             Self::Every { .. } => Ok(()),
+            Self::Dates { at } if !at.iter().all(|at| TIMES.contains(at)) => Err("a date is out of range".into()),
             Self::Dates { at } if at.is_sorted_by(|a, b| a < b) => Ok(()),
             Self::Dates { .. } => Err("dates must be in ascending order without repeats".into()),
         }
@@ -50,14 +59,15 @@ impl Schedule {
 
     /// The first due time strictly after `at`.
     pub fn after(&self, at: Ms) -> Option<Ms> {
-        match self {
+        let next = match self {
             Self::Cron { expression, tz, .. } => {
                 let (cron, tz) = parse(expression, tz).ok()?;
                 next(&cron, &tz, every_hour(expression), Timestamp::from_millisecond(at).ok()?)
             }
             Self::Every { ms, anchor, .. } => Some(anchor + ((at - anchor).div_euclid(*ms) + 1) * ms),
             Self::Dates { at: dates } => dates.iter().copied().find(|&date| date > at),
-        }
+        };
+        next.filter(|next| TIMES.contains(next))
     }
 
     /// The last due time at or before `at`.

@@ -96,7 +96,11 @@ class Host:
             if order["fresh"]:
                 # The supervisor can still be a fork: only the task's own process matters.
                 order["env"]["AIRFLOW__CORE__EXECUTE_TASKS_NEW_PYTHON_INTERPRETER"] = "True"
-            self.supervisors[start(order)] = order["attempt"]
+            try:
+                self.supervisors[start(order)] = order["attempt"]
+            except OSError:  # no memory or no process ids left: the other attempts go on
+                traceback.print_exc()
+                say({"attempt": order["attempt"]})
 
     def fork(self, order):
         if pid := os.fork():
@@ -118,12 +122,14 @@ class Host:
 
     def spawn(self, order):
         ours, theirs = os.pipe()
-        pid = os.posix_spawn(
-            sys.executable, [sys.executable, "-P", __file__], {**os.environ, **order["env"]},
-            file_actions=[(os.POSIX_SPAWN_DUP2, ours, 0), (os.POSIX_SPAWN_DUP2, 2, 1)],
-        )
-        os.close(ours)
         with contextlib.suppress(BrokenPipeError), open(theirs, "w") as stdin:
+            try:
+                pid = os.posix_spawn(
+                    sys.executable, [sys.executable, "-P", __file__], {**os.environ, **order["env"]},
+                    file_actions=[(os.POSIX_SPAWN_DUP2, ours, 0), (os.POSIX_SPAWN_DUP2, 2, 1)],
+                )
+            finally:
+                os.close(ours)
             json.dump(order["task"], stdin)
         return pid
 

@@ -6,10 +6,11 @@ import asyncio
 import json
 import os
 import traceback
+from pathlib import Path
 
 from airflow.sdk import DAG, BaseOperator
 
-SPEC = json.loads(os.environ["OSTRO_WAIT"])
+SPEC = json.loads(Path(os.environ["OSTRO_WAIT"]).read_text())
 
 
 class Wait(BaseOperator):

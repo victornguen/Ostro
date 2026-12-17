@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use ostro_core::graph::{Dag, Graph};
 use ostro_core::model::{Event, Outcome, PoolRow, RunState};
+use ostro_core::schedule::TIMES;
 use ostro_proto::control_server::Control;
 use ostro_proto::{self as proto, from_agent::Message};
 use ostro_store::{Store, StoreError, XCom};
@@ -145,7 +146,7 @@ impl Control for Gateway {
         let proto::TriggerRequest { dag_id, run_key, logical_at, conf_json } = request.into_inner();
         wire::check_name("run key", &run_key)?;
         wire::check_json("conf", &conf_json)?;
-        if logical_at.is_some_and(|at| !wire::TIMES.contains(&at)) {
+        if logical_at.is_some_and(|at| !TIMES.contains(&at)) {
             return Err(Status::invalid_argument("the logical date is out of range"));
         }
         let conf = if conf_json.is_empty() { Ok(serde_json::json!({})) } else { serde_json::from_str(&conf_json) };

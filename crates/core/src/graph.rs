@@ -1,10 +1,11 @@
 //! An immutable DAG version, as published by the compiler.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 
-use crate::schedule::Schedule;
+use crate::schedule::{Schedule, TIMES};
 use crate::trigger::TriggerRule;
 
 pub const FORMAT: u32 = 1;
@@ -93,6 +94,8 @@ pub enum GraphError {
     Cycle(String),
     #[error("`{0}` must be positive")]
     NotPositive(&'static str),
+    #[error("`{0}` is not a path inside the bundle")]
+    File(String),
     #[error("too many tasks")]
     TooLarge,
     #[error("task `{0}` is mapped over a task it does not wait for")]
@@ -121,6 +124,14 @@ impl Dag {
     pub fn new(graph: Graph, version: String) -> Result<Self, GraphError> {
         if graph.format != FORMAT {
             return Err(GraphError::Format(graph.format));
+        }
+        // Workers open this below the directory of their DAGs.
+        let normal = |part| matches!(part, Component::Normal(_));
+        if graph.file.is_empty() || !Path::new(&graph.file).components().all(normal) {
+            return Err(GraphError::File(graph.file));
+        }
+        if graph.start_ms.iter().chain(&graph.end_ms).any(|at| !TIMES.contains(at)) {
+            return Err(GraphError::Schedule("start or end is out of range".into()));
         }
         if graph.max_active_runs == 0 {
             return Err(GraphError::NotPositive("max_active_runs"));

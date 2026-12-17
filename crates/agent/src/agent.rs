@@ -6,15 +6,16 @@ use std::time::Duration;
 
 use anyhow::Context;
 use ostro_proto::control_client::ControlClient;
-use ostro_proto::{FromAgent, Gone, Heartbeat, Hello, Start, Started, ToAgent};
-use ostro_proto::{MAX_MESSAGE_BYTES, from_agent, to_agent};
+use ostro_proto::{Failed, FromAgent, Gone, Heartbeat, Hello, Start, Started, ToAgent};
+use ostro_proto::{MAX_MESSAGE_BYTES, finished::Outcome, from_agent, to_agent};
+use prost::Message as _;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep, timeout};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Streaming;
 use tonic::transport::Endpoint;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::execute::{Executor, Report};
 use crate::spool::{Spool, lost};
@@ -23,6 +24,8 @@ const HEARTBEAT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Duplicates of a start only arrive shortly after it.
 const REMEMBERED_STARTS: usize = 100_000;
+/// What a message adds to the result in it.
+const ENVELOPE_BYTES: usize = 1024;
 
 pub struct Config {
     pub servers: Vec<String>,
@@ -264,7 +267,15 @@ impl Agent {
     fn finish(&mut self, attempt: i64, report: Report) {
         if let Some(running) = self.running.remove(&attempt) {
             let Started { key, attempt } = running.started;
-            self.hand_in(ostro_proto::Finished { key, attempt, outcome: Some(report.outcome), xcoms: report.xcoms });
+            let mut result = ostro_proto::Finished { key, attempt, outcome: Some(report.outcome), xcoms: report.xcoms };
+            // The server would cut the connection, again and again, because the result stays on disk until it is
+            // accepted.
+            if result.encoded_len() > MAX_MESSAGE_BYTES - ENVELOPE_BYTES {
+                error!(attempt, "the result is too large to be sent: the attempt counts as failed");
+                result.outcome = Some(Outcome::Failed(Failed { retry: true, delay_ms: None }));
+                result.xcoms.clear();
+            }
+            self.hand_in(result);
         }
     }
 
