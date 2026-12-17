@@ -148,8 +148,13 @@ impl Leader<'_> {
                     Err(Status::invalid_argument(format!("run keys starting with {SCHEDULED} belong to the schedule")))
                 } else if !self.core.has_dag(&dag_id) {
                     Err(Status::not_found(format!("no DAG {dag_id}")))
-                } else if self.core.has_active_run(&dag_id, &run_key) || self.was_run(&dag_id, &run_key).await? {
+                } else if self.core.has_active_run(&dag_id, &run_key) || self.has(&dag_id, by_key(&run_key)).await? {
                     Ok(false)
+                } else if let Some(at) = logical_at
+                    && self.has(&dag_id, RunFilter { logical_at: vec![at], ..RunFilter::default() }).await?
+                {
+                    // As in Airflow. Sensors that wait for a run on a date count on finding one.
+                    Err(Status::already_exists(format!("{dag_id} has a run with this logical date already")))
                 } else {
                     self.apply(Event::Trigger { dag_id, run_key, logical_at, conf });
                     Ok(true)
@@ -161,10 +166,10 @@ impl Leader<'_> {
         Ok(())
     }
 
-    /// Only the journal knows finished runs, and only once everything before is written.
+    /// Whether there is such a run. Only the journal knows finished ones, and only once everything before is written.
     // ponytail: the core waits for about one commit per trigger. Look several up at once if triggers come in hundreds
     // per second.
-    async fn was_run(&mut self, dag_id: &str, run_key: &str) -> anyhow::Result<bool> {
+    async fn has(&mut self, dag_id: &str, filter: RunFilter) -> anyhow::Result<bool> {
         while self.writing.is_some() || self.pending.flush_at.is_some() {
             if self.writing.is_none() {
                 self.write();
@@ -173,7 +178,6 @@ impl Leader<'_> {
             self.writing = None;
             self.deliver(written)?;
         }
-        let filter = RunFilter { run_keys: vec![run_key.to_owned()], ..RunFilter::default() };
         Ok(!self.store.find_runs(dag_id, &filter).await?.is_empty())
     }
 
@@ -234,4 +238,8 @@ async fn upkeep(store: Store) {
             }
         }
     }
+}
+
+fn by_key(run_key: &str) -> RunFilter {
+    RunFilter { run_keys: vec![run_key.to_owned()], ..RunFilter::default() }
 }

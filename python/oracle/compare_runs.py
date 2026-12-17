@@ -2,8 +2,8 @@
 
     OSTRO_DATABASE_URL=postgres://… python -m oracle.compare_runs BINARIES OUT
 
-BINARIES is the directory with ostro-server and ostro-agent, OUT gets the results. The database must be empty. Run it where
-there is no internet: the examples download packages and call web services, which then fails here and there alike.
+BINARIES is the directory with ostro-server and ostro-agent, OUT gets the results. The database must be empty. Run it
+where there is no internet: the examples download packages and call web services, which then fails here and there alike.
 """
 
 import contextlib
@@ -18,7 +18,7 @@ import tempfile
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import airflow
@@ -37,11 +37,11 @@ STATES = "select task_id, region_index, state from task_instance where archived_
 PYTHON = Path(__file__).parents[1]
 
 
-def reference(bundle, template, dag, logical_date):
+def reference(bundle, template, dag):
     with tempfile.TemporaryDirectory() as home:
         shutil.copytree(template, home, dirs_exist_ok=True)
         env = {**os.environ, **airflow_settings(home, bundle)}
-        command = [sys.executable, "-P", "-m", "oracle.airflow_run", bundle, dag["file"], dag["dag_id"], logical_date]
+        command = [sys.executable, "-P", "-m", "oracle.airflow_run", bundle, dag["file"], dag["dag_id"], dag["date"]]
         try:
             done = subprocess.run(command, env=env, capture_output=True, text=True, timeout=LONGEST_RUN)
         except subprocess.TimeoutExpired:
@@ -94,13 +94,18 @@ def main():
     bundle = work / "bundle"
     for name, directory in EXAMPLES.items():
         shutil.copytree(Path(airflow.__file__).parent / directory, bundle / name)
-    logical_date = datetime.now(UTC).replace(microsecond=0).isoformat()
+    now = datetime.now(UTC).replace(microsecond=0)
 
     command = [sys.executable, "-m", "compiler", str(bundle), "--out", str(work / "graphs"), "--group", "default"]
     for name in ALLOW:
         command += ["--allow", name]
-    compiled = subprocess.run(command, cwd=PYTHON, stdout=subprocess.PIPE, stderr=open(out / "refused.txt", "w"), text=True)
+    with open(out / "refused.txt", "w") as refused:
+        compiled = subprocess.run(command, cwd=PYTHON, stdout=subprocess.PIPE, stderr=refused, text=True)
     dags = [json.loads(line) for line in compiled.stdout.splitlines()]
+    for number, dag in enumerate(dags):
+        # Some wait for or trigger others on their own date. In Airflow each is alone in its database, so let them be
+        # alone with their date here.
+        dag["date"] = (now - timedelta(minutes=number)).isoformat()
     print(len(dags), "DAGs compile", flush=True)
 
     template = work / "airflow"
@@ -108,8 +113,9 @@ def main():
     (template / "plugins").mkdir()
     (template / "plugins" / "examples.py").write_text(PLUGINS)
     for module in (["airflow", "db", "migrate"], ["oracle.airflow_run", str(bundle)]):
-        subprocess.run([sys.executable, "-m", *module], env={**os.environ, **airflow_settings(template, bundle)}, check=True,
-                       stdout=subprocess.DEVNULL, stderr=open(out / "airflow.log", "a"))
+        with open(out / "airflow.log", "a") as log:
+            subprocess.run([sys.executable, "-m", *module], env={**os.environ, **airflow_settings(template, bundle)},
+                           check=True, stdout=subprocess.DEVNULL, stderr=log)
     logs = {name: open(out / f"{name}.log", "w") for name in ("server", "agent")}
     server = subprocess.Popen([binaries / "ostro-server", "serve"], stderr=logs["server"])
     agent_env = {**os.environ, "OSTRO_DAGS": str(bundle), "OSTRO_PYTHON": sys.executable, "OSTRO_CAPACITY": "16",
@@ -117,10 +123,11 @@ def main():
     agent = subprocess.Popen([binaries / "ostro-agent"], env=agent_env, stderr=logs["agent"])
 
     def control(*arguments):
-        return subprocess.run([binaries / "ostro-server", *arguments], check=True, capture_output=True, text=True).stdout
+        command = [binaries / "ostro-server", *arguments]
+        return subprocess.run(command, check=True, capture_output=True, text=True).stdout
 
     def ours(dag):
-        control("trigger", dag["dag_id"], "compare", "", logical_date)
+        control("trigger", dag["dag_id"], "compare", "", dag["date"])
         deadline = time.monotonic() + LONGEST_RUN
         while True:
             state, *rows = control("status", dag["dag_id"], "compare").splitlines()
@@ -140,7 +147,7 @@ def main():
         with ThreadPoolExecutor(8) as pool:
             here = list(pool.map(ours, dags))
         with ThreadPoolExecutor(6) as pool:
-            there = list(pool.map(lambda dag: reference(str(bundle), template, dag, logical_date), dags))
+            there = list(pool.map(lambda dag: reference(str(bundle), template, dag), dags))
     finally:
         agent.terminate()
         server.terminate()

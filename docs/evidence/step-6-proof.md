@@ -5,7 +5,7 @@
 | Goal | Result |
 | --- | --- |
 | 50 real DAGs compile and run | **Not shown.** There is no access to them. 76 example DAGs of Airflow stand in |
-| 1,000 empty task starts/s, p95 below 500 ms | **Control plane: passed**, p95 17 ms. **With real Python tasks: not reached**, one machine starts up to 179/s |
+| 1,000 empty task starts/s, p95 below 500 ms | **Control plane: passed**, p95 17 ms. **With real Python tasks: not reached.** One machine starts 138/s with a p95 of 69 ms, and 179/s at most |
 
 ## The same DAGs in Airflow and in Ostro
 
@@ -15,21 +15,26 @@ state of the run and the final state of every task.
 
 | | DAGs |
 | --- | ---: |
-| Every state is the same (300 tasks; 8 of the runs fail, in both) | 61 |
-| Asks for something that is not built | 10 |
+| Every state is the same (303 tasks; 8 of the runs fail, in both) | 62 |
+| Asks for something that is not built | 9 |
 | Differs for another reason | 5 |
 
-Not built: assets and their events (5 DAGs), state stores of tasks (3), waiting for a task group of another DAG (1),
-human-in-the-loop (1). Such a task fails and its log says why. In three of these DAGs the states are equal, because the task
-fails in Airflow too, for its own reasons. They are not counted as the same.
+Not built: assets and their events (5 DAGs), state stores of tasks (3), human-in-the-loop (1). Such a task fails and its
+log says why. In three of these DAGs the states are equal, because the task fails in Airflow too, for its own reasons. They
+are not counted as the same.
+
+One of the 62, `example_external_task_marker_child`, says little: in both it waits for a run of another DAG that nobody
+started. With that run its next task would fail here, because it waits for a task group, which is not built.
 
 The other five:
 
 - `example_branch_operator`, `example_branch_python_operator_decorator`: their branches are chosen with `random`.
 - `example_params_ui_tutorial`: a required parameter is missing. Airflow refuses to create the run, here the task fails. The
   control plane does not check parameters when a run is triggered.
-- `example_sensors`, `example_external_task`: they wait for longer than the 240 s that each run gets. `dag.test()` runs one
-  task after the other and had not reached some tasks that were over here. No task ended differently in the two.
+- `example_external_task`: it triggers another DAG and waits for it. That succeeds here. `dag.test()` has no scheduler that
+  would run the other DAG, so there it waits until the 240 s that each run gets are over.
+- `example_sensors`: one sensor waits for an hour in both. `dag.test()` runs one task after the other and had not reached
+  eight tasks that were over here. No task that ended in both ended differently.
 
 There was no internet, so tasks that download something or call a web service fail in both.
 
@@ -45,6 +50,8 @@ Raw result: [step-6-comparison.txt](raw/step-6-comparison.txt).
 - Templates such as `prev_data_interval_end_success` and `ExternalTaskSensor` failed, because the agent could not ask for
   other runs. Built now, with a test.
 - A task with outlets failed at its start even when the compiler had been told to ignore asset events. Fixed.
+- Ostro accepted two runs of a DAG for the same logical date. Airflow does not, and `ExternalTaskSensor` waited for ever,
+  because it found two runs where it expects one. A second one is now refused, with a test.
 - The first version of the comparison counted three DAGs as the same that failed for different reasons.
 
 ## Load

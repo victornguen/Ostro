@@ -197,3 +197,34 @@ async fn inv2_inv7_inv8_no_task_is_lost_when_the_active_core_is_killed() {
 async fn inv4_inv9_tasks_of_a_killed_agent_run_again_but_never_twice_at_once() {
     scenario("agent_kills", 1, kills(10).max(10)).await;
 }
+
+#[tokio::test]
+async fn inv5_a_key_has_one_run_and_so_has_a_date() {
+    let Some(cluster) = Cluster::start("one_run", 1, &[("OSTRO_STUB_MS", "0")]).await else { return };
+    let addresses = cluster.addresses();
+    put_dag(&addresses).await;
+    let trigger = async |run_key: &str, logical_at: Option<i64>| {
+        let request =
+            TriggerRequest { dag_id: "d".into(), run_key: run_key.into(), logical_at, conf_json: String::new() };
+        ask(&addresses, |mut client| {
+            let request = request.clone();
+            async move {
+                match client.trigger(request).await {
+                    Err(status) if status.code() == tonic::Code::AlreadyExists => Ok("date taken"),
+                    answer => answer.map(|answer| if answer.into_inner().created { "created" } else { "exists" }),
+                }
+            }
+        })
+        .await
+    };
+    assert_eq!(trigger("a", Some(1000)).await, "created");
+    assert_eq!(trigger("a", Some(1000)).await, "exists");
+    assert_eq!(trigger("b", Some(1000)).await, "date taken");
+    while cluster.count("select count(*) from run where state = 'success'").await < 1 {
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(trigger("b", Some(1000)).await, "date taken"); // only the journal knows the run now
+    assert_eq!(trigger("b", Some(2000)).await, "created");
+    assert_eq!(trigger("c", None).await, "created");
+    assert_eq!(trigger("d", None).await, "created"); // runs without a date do not exclude each other
+}

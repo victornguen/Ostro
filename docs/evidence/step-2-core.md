@@ -21,6 +21,8 @@ $ cargo run --release -p ostro-sim -- 1000000
 }
 ```
 
+Repeated after the last change of the core, with commit `b8e2815`: the same counts in 313.2 s, and all mutants below caught.
+
 Faults: crashes and freezes of the active core (also between commit and answer), lost, late, repeated and reordered
 messages, crashed agents with and without their disk, deaths that are confirmed, late or never confirmed, and broken
 connections for up to 20 minutes. After the faults stop, every run has to finish.

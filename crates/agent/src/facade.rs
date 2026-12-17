@@ -235,7 +235,9 @@ impl Facade {
                     match ask(server.clone()).await {
                         Ok(answer) => return Ok((answer.into_inner(), doubtful)),
                         Err(status) => match status.code() {
-                            Code::NotFound | Code::InvalidArgument | Code::OutOfRange => return Err(status),
+                            Code::NotFound | Code::AlreadyExists | Code::InvalidArgument | Code::OutOfRange => {
+                                return Err(status);
+                            }
                             _ => doubtful |= was_heard(&status),
                         },
                     }
@@ -288,6 +290,7 @@ fn no_content() -> Response {
 fn failed(status: &Status) -> Response {
     match status.code() {
         Code::NotFound => not_found(status.message()),
+        Code::AlreadyExists => refuse(StatusCode::CONFLICT, "already_exists", status.message()),
         Code::Cancelled => refuse(StatusCode::CONFLICT, "not_running", status.message()),
         _ => invalid(status.message()),
     }

@@ -1,3 +1,4 @@
+76 DAGs compile
 same      asset_alias_example_alias_producer success success 
 same      asset_s3_bucket_producer success success 
 same      asset_alias_example_alias_producer_with_no_taskflow success success 
@@ -70,26 +71,25 @@ same      example_branch_datetime_operator_2 success success
 same      example_branch_datetime_operator_3 success success 
 same      example_weekday_branch_operator success success 
 different example_branch_operator failed failed 
-           branch_a[-1] skipped success
            branch_b[-1] success skipped
+           branch_d[-1] skipped success
            ext_py_c[-1] skipped success
            ext_py_d[-1] success skipped
-           follow_a[-1] skipped success
            follow_b[-1] success skipped
+           follow_d[-1] skipped success
 different example_branch_python_operator_decorator failed failed 
-           branch_b[-1] skipped success
            branch_c[-1] success skipped
-           ext_py_a[-1] success skipped
-           ext_py_c[-1] skipped success
-           follow_b[-1] skipped success
+           branch_d[-1] skipped success
+           ext_py_b[-1] skipped success
+           ext_py_d[-1] success skipped
            follow_c[-1] success skipped
+           follow_d[-1] skipped success
 same      child_dag success success 
-not built example_external_task_marker_child running failed Ostro does not know task groups, only tasks (external_task_group_id)
-           child_task1[-1] not ended success
-           child_task2[-1] not ended failed
-           child_task3[-1] not ended upstream_failed
+same      example_external_task_marker_child running running 
 same      example_external_task_marker_parent success success 
-different example_external_task running running 
+different example_external_task running success 
+           end[-1] not ended success
+           parent_task_sensor[-1] not ended success
            trigger_child_task[-1] not ended success
 not built example_hitl_request_input running failed Ostro does not support this call: POST hitlDetails/…
            refund[-1] not ended failed
@@ -100,11 +100,15 @@ same      example_python_decorator failed failed
 same      example_python_operator failed failed 
 same      example_sensor_decorator success success 
 different example_sensors running running 
+           Sensor_fails_after_3_seconds[-1] not ended skipped
+           Sensor_succeeds[-1] not ended success
            print_date_in_bash[-1] not ended upstream_failed
+           success_sensor_python[-1] not ended success
+           timeout_after_second_date_in_the_future[-1] not ended skipped
            wait_for_file[-1] not ended failed
            wait_for_file_async[-1] not ended upstream_failed
-           week_day_sensor_failing_on_timeout[-1] not ended skipped
+           wait_some_seconds[-1] not ended success
 same      example_short_circuit_decorator success success 
 same      example_short_circuit_operator success success 
 same      example_trigger_controller_dag success success 
-{'same': 61, 'not built': 10, 'different': 5}
+{'same': 62, 'not built': 9, 'different': 5}

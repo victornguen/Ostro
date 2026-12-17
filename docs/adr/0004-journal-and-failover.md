@@ -21,6 +21,11 @@ Status: accepted, 2026-12-17.
 - The journal refuses whole batches, so input is checked at the gateway: names, keys, JSON, times and sizes. A result that
   cannot be stored counts as a failed attempt. Sending it back would only make the agent repeat it to every new core.
 
+- A trigger for a logical date that has a run already is refused, as in Airflow: `ExternalTaskSensor` expects exactly one
+  run for a date and would wait for ever with two. The leader asks the journal before it creates the run. The journal has no
+  constraint for it, because a violation would stop the core instead of one request. **Gap:** if somebody triggers a run by
+  hand for a date that the schedule reaches later, both are created, where Airflow would skip the scheduled one.
+
 ## An agent that restarts
 
 Attempts of an agent that died would keep their slots for 12 minutes. A restarted agent finds the results and markers of
