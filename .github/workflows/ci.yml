@@ -47,6 +47,7 @@ jobs:
         run: |
           ! cargo tree -p ostro-core -e normal --prefix none --locked | grep -E '^(tokio|sqlx|tonic|hyper|reqwest|mio|socket2)'
       - run: cargo test --workspace --locked
+      - run: cargo run --release --locked -p ostro-sim -- 20000
 
   licences:
     runs-on: ubuntu-latest

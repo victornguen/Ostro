@@ -1,4 +1,15 @@
-//! Pure scheduling state machine: no I/O, no async, no clock.
+//! Pure scheduling state machine: `(state, event, now) -> (changes, effects)`.
+//!
+//! No I/O, no async, no clock. The caller commits `changes` to the journal first and only then carries out
+//! `effects`. Rebuilding a [`Core`] from the committed rows gives the same state back.
 
-/// Working name of the project. Rename it here and in the crate prefix.
+pub mod graph;
+mod machine;
+pub mod model;
+pub mod schedule;
+pub mod trigger;
+
+pub use machine::{Config, Core, RestoreError, Rows, Snapshot};
+
+/// Working name of the project. Rename it here, in the crate prefix and in the proto package.
 pub const PROJECT: &str = "ostro";
