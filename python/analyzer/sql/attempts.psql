@@ -1,0 +1,8 @@
+-- Included by the other files. Airflow 3.0-3.3 moves earlier attempts to task_instance_history;
+-- 3.4 keeps every attempt in task_instance. Sets :attempts to whichever this database has.
+SELECT to_regclass('task_instance_history') IS NOT NULL AS has_history \gset
+\if :has_history
+\set attempts '(SELECT scheduled_dttm, queued_dttm, start_date FROM task_instance UNION ALL SELECT scheduled_dttm, queued_dttm, start_date FROM task_instance_history)'
+\else
+\set attempts '(SELECT scheduled_dttm, queued_dttm, start_date FROM task_instance)'
+\endif

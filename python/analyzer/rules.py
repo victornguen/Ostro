@@ -1,0 +1,105 @@
+"""What the analyzer knows about Airflow. Data only: no DAG, team or company names."""
+
+# Importing these reaches the metadata database or the Airflow server: rewritten by hand.
+MANUAL_MODULES = {
+    "airflow.settings": "direct access to the Airflow metadata database",
+    "airflow.utils.session": "direct access to the Airflow metadata database",
+    "airflow.utils.db": "direct access to the Airflow metadata database",
+    "airflow.models.dagbag": "loads DAGs through Airflow internals",
+    "airflow.models.serialized_dag": "reads Airflow internal tables",
+    "airflow.models.taskinstance": "reads Airflow internal tables",
+    "airflow.models.dagrun": "reads Airflow internal tables",
+    "airflow.models.log": "reads Airflow internal tables",
+    "airflow.models.pool": "reads Airflow internal tables",
+    "airflow.plugins_manager": "custom plugin",
+    "airflow.policies": "cluster policy",
+    "airflow.www": "Airflow UI internals",
+    "airflow.jobs": "Airflow scheduler internals",
+    "airflow.api": "Airflow server internals",
+    "airflow.api_fastapi": "Airflow server internals",
+    "airflow.executors": "Airflow scheduler internals",
+    "airflow.serialization": "Airflow scheduler internals",
+    "airflow.operators.subdag": "SubDagOperator does not exist in Airflow 3",
+}
+MANUAL_NAMES = {
+    f"airflow.models.{name}": "reads Airflow internal tables"
+    for name in ("DagBag", "DagRun", "TaskInstance", "DagModel", "Pool", "Log", "Session", "SlaMiss", "XCom")
+}
+
+# Airflow features no design decision covers yet: never reported as unchanged.
+UNCOVERED = {
+    "airflow.sdk.LoopDecision": "task loops",
+    "airflow.sdk.DeadlineAlert": "deadline alerts",
+    "airflow.sdk.DeadlineReference": "deadline alerts",
+    "airflow.sdk.PartitionedAssetTimetable": "partitioned assets",
+    "airflow.sdk.CronPartitionTimetable": "partitioned assets",
+    "airflow.sdk.AssetWatcher": "asset watchers",
+    "airflow.providers.standard.operators.hitl": "human-in-the-loop tasks",
+}
+
+# Modules whose import is known to work through the Task SDK.
+KNOWN_MODULES = (
+    "airflow.sdk", "airflow.providers", "airflow.decorators", "airflow.operators", "airflow.sensors",
+    "airflow.hooks", "airflow.models.dag", "airflow.models.baseoperator", "airflow.models.param",
+    "airflow.models.variable", "airflow.models.connection", "airflow.models.xcom_arg",
+    "airflow.utils.task_group", "airflow.utils.trigger_rule", "airflow.utils.edgemodifier",
+    "airflow.utils.weekday", "airflow.utils.timezone", "airflow.utils.state", "airflow.utils.types",
+    "airflow.utils.dates", "airflow.utils.helpers", "airflow.utils.email", "airflow.timetables",
+    "airflow.datasets", "airflow.assets", "airflow.exceptions", "airflow.configuration",
+    "airflow.macros", "airflow.triggers", "airflow.task", "airflow.notifications", "airflow.io",
+)
+KNOWN_NAMES = {
+    "airflow.DAG", "airflow.Dataset", "airflow.Asset", "airflow.XComArg",
+    "airflow.models.DAG", "airflow.models.BaseOperator", "airflow.models.Variable",
+    "airflow.models.Connection", "airflow.models.Param", "airflow.models.BaseOperatorLink",
+}
+
+DAG_CLASSES = {"airflow.DAG", "airflow.sdk.DAG", "airflow.models.DAG", "airflow.models.dag.DAG",
+               "airflow.sdk.definitions.dag.DAG"}
+DAG_DECORATORS = {"airflow.sdk.dag", "airflow.decorators.dag", "airflow.sdk.definitions.dag.dag"}
+TASK_DECORATORS = {"airflow.sdk.task", "airflow.decorators.task"}
+OTHER_DECORATORS = {"airflow.sdk.setup", "airflow.sdk.teardown",
+                    "airflow.decorators.setup", "airflow.decorators.teardown"}
+GROUP_DECORATORS = {"airflow.sdk.task_group", "airflow.decorators.task_group"}
+OPERATOR_BASES = ("airflow.sdk.BaseOperator", "airflow.sdk.BaseSensorOperator", "airflow.models.BaseOperator",
+                  "airflow.models.baseoperator.BaseOperator", "airflow.sdk.bases.operator.BaseOperator",
+                  "airflow.sdk.bases.sensor.BaseSensorOperator", "airflow.sensors.base.BaseSensorOperator")
+
+TRIGGER_RULES = {
+    "all_success", "all_failed", "all_done", "all_done_min_one_success", "all_done_setup_success",
+    "all_skipped", "one_success", "one_failed", "one_done", "none_failed",
+    "none_failed_min_one_success", "none_skipped", "always",
+}
+CALLBACKS = ("on_success_callback", "on_failure_callback", "on_retry_callback", "on_execute_callback",
+             "on_skipped_callback", "sla_miss_callback", "deadline")
+
+# Calls that make the graph depend on something outside the file when they run at parse time.
+# A trailing "." means "anything below this prefix".
+INPUT_CALLS = {
+    "airflow.sdk.Variable.": "Airflow Variable", "airflow.models.Variable.": "Airflow Variable",
+    "airflow.models.variable.Variable.": "Airflow Variable",
+    "airflow.sdk.Connection.": "Airflow Connection", "airflow.models.Connection.": "Airflow Connection",
+    "airflow.sdk.BaseHook.": "Airflow Connection", "airflow.hooks.base.BaseHook.": "Airflow Connection",
+    "open": "file", "os.environ": "environment variable", "os.getenv": "environment variable",
+    "os.listdir": "directory listing", "os.scandir": "directory listing", "os.walk": "directory listing",
+    "glob.": "directory listing", "requests.": "HTTP request", "httpx.": "HTTP request",
+    "urllib.request.": "HTTP request", "sqlalchemy.": "database query", "psycopg2.": "database query",
+    "psycopg.": "database query", "pymysql.": "database query", "boto3.": "cloud API",
+    "datetime.datetime.now": "current time", "datetime.datetime.utcnow": "current time",
+    "datetime.datetime.today": "current time", "datetime.date.today": "current time",
+    "time.time": "current time", "pendulum.now": "current time", "pendulum.today": "current time",
+    "airflow.utils.dates.days_ago": "current time", "airflow.utils.timezone.utcnow": "current time",
+    "random.": "random value", "uuid.uuid1": "random value", "uuid.uuid4": "random value",
+    "subprocess.": "external command", "os.system": "external command", "os.popen": "external command",
+}
+# Method names that read data whatever object they are called on (hooks, pathlib).
+INPUT_METHODS = {
+    "get_records": "database query", "get_first": "database query", "get_pandas_df": "database query",
+    "get_df": "database query", "get_conn": "database query", "read_text": "file", "read_bytes": "file",
+    "iterdir": "directory listing", "rglob": "directory listing",
+}
+DYNAMIC_CODE = {"exec", "eval", "compile", "__import__", "importlib.import_module", "setattr"}
+
+# Third-party calls at parse time that do no I/O and cannot change the graph by themselves.
+PURE_PREFIXES = ("pendulum.", "dateutil.", "croniter.", "kubernetes.client.", "jinja2.", "attr.", "attrs.",
+                 "pydantic.", "typing_extensions.", "packaging.", "pytz.", "cron_descriptor.")

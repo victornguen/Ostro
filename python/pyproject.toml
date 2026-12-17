@@ -1,0 +1,11 @@
+[project]
+name = "ostro-python"
+version = "0.0.0"
+description = "DAG analyzer and compiler"
+requires-python = ">=3.12,<3.13"
+# The single place where Airflow is pinned. Provisional: the production version is not known yet,
+# see docs/adr/0002-task-sdk.md. Changing it means recording the SDK fixtures again.
+dependencies = ["apache-airflow-task-sdk==1.4.1", "apache-airflow-core==3.4.1"]
+
+[tool.uv]
+package = false

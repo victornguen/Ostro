@@ -1,0 +1,20 @@
+# Licence policy: see docs/adr/0001-licences.md. Adding a licence needs the owner's approval.
+[graph]
+all-features = true
+
+[licenses]
+allow = [
+  "Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "PostgreSQL",
+  "Unicode-3.0", # unicode-ident, icu_*: needed by every derive macro and by sqlx
+  "Zlib",        # foldhash: needed by sqlx
+]
+private = { ignore = true }
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

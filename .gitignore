@@ -1,0 +1,8 @@
+target/
+.venv/
+__pycache__/
+*.log
+.DS_Store
+.env
+.env.*
+.idea/
