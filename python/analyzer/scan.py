@@ -13,6 +13,7 @@ UNRESOLVED = object()
 CHAIN = {"partial", "expand", "expand_kwargs", "override", "as_setup", "as_teardown"}
 SEVERITY = ("unchanged", "needs_inputs", "unknown", "manual")  # weakest first
 MAX_CALL_DEPTH = 25
+MAX_CALLS = 2000  # per file: nested helpers can otherwise expand exponentially
 
 
 @dataclass(frozen=True)
@@ -142,7 +143,7 @@ class Scan:
         self.entry = self.module
         self.dags, self.stack, self.named = [], [], {}
         self.file_reasons, self.orphans = set(), []
-        self.env, self.calls, self.seen_modules = {}, [], set()
+        self.env, self.calls, self.seen_modules, self.entered = {}, [], set(), 0
         self._module_body(self.module)
         self._settle()
 
@@ -598,8 +599,11 @@ class Scan:
 
     def _enter(self, module, function, call):
         """Follow a call into a function of the scanned tree, binding constant arguments."""
-        if any(active is function for active in self.calls) or len(self.calls) >= MAX_CALL_DEPTH:
-            return
+        if any(active is function for active in self.calls):
+            return self.reason("unknown", f"{function.name} calls itself", call)
+        if len(self.calls) >= MAX_CALL_DEPTH or self.entered >= MAX_CALLS:
+            return self.reason("unknown", "too many nested calls to follow", call)
+        self.entered += 1
         names = [a.arg for a in function.args.posonlyargs + function.args.args]
         names = names[1:] if names[:1] == ["self"] else names
         env = {a.arg: UNRESOLVED for a in ast.walk(function.args) if isinstance(a, ast.arg)}
@@ -617,6 +621,7 @@ class Scan:
         self.body(function.body)
         self.calls.pop()
         self.env, self.module = saved
+        return None
 
 
 def scan_tree(root):

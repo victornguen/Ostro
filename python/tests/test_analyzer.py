@@ -56,6 +56,9 @@ CASES = {
     "star import": ("unknown", "from company import *\nwith DAG('a'): pass"),
     "star arguments": ("unknown", "import company\nwith DAG('a', **company.ARGS): pass"),
     "unlisted airflow module": ("unknown", "import airflow.something_new\nwith DAG('a'): pass"),
+    "recursion": ("unknown", "def f(n): f(n)\nwith DAG('a'):\n f(1)"),
+    "exponential helpers": ("unknown", "def f0(): pass\n" + "".join(
+        f"def f{n}():\n f{n - 1}()\n f{n - 1}()\n" for n in range(1, 24)) + "with DAG('a'):\n f23()"),
     "task loop": ("unknown", "@dag\ndef a():\n @task\n def t(): ...\n t.loop(max_iterations=3)\na()"),
 }
 

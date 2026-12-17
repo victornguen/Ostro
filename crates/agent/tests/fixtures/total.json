@@ -1,0 +1,164 @@
+[
+ {
+  "request": {
+   "method": "PATCH",
+   "path": "/execution/task-instances/TI/run",
+   "query": [],
+   "body": {
+    "state": "running",
+    "hostname": "worker",
+    "unixname": "user",
+    "pid": 1,
+    "start_date": "2026-01-01T00:00:01Z"
+   },
+   "api_version": "2026-12-01"
+  },
+  "response": {
+   "status": 200,
+   "headers": {},
+   "body": {
+    "dag_run": {
+     "dag_id": "probe",
+     "run_id": "manual__1",
+     "logical_date": "2026-01-01T00:00:00Z",
+     "data_interval_start": "2026-01-01T00:00:00Z",
+     "data_interval_end": "2026-01-01T00:00:00Z",
+     "run_after": "2026-01-01T00:00:00Z",
+     "start_date": "2026-01-01T00:00:00Z",
+     "end_date": null,
+     "run_type": "manual",
+     "state": "running",
+     "conf": {},
+     "consumed_asset_events": [],
+     "partition_key": null
+    },
+    "max_tries": 0,
+    "should_retry": false,
+    "xcom_keys_to_clear": []
+   }
+  }
+ },
+ {
+  "request": {
+   "method": "PUT",
+   "path": "/execution/task-instances/TI/heartbeat",
+   "query": [],
+   "body": {
+    "hostname": "worker",
+    "pid": 1
+   },
+   "api_version": "2026-12-01"
+  },
+  "response": {
+   "status": 204,
+   "headers": {},
+   "body": null
+  }
+ },
+ {
+  "request": {
+   "method": "PUT",
+   "path": "/execution/task-instances/TI/rtif",
+   "query": [],
+   "body": {
+    "templates_dict": null,
+    "op_args": [
+     "LazyXComSequence(<unevaluated length>)"
+    ],
+    "op_kwargs": {}
+   },
+   "api_version": "2026-12-01"
+  },
+  "response": {
+   "status": 201,
+   "headers": {},
+   "body": {
+    "message": "Rendered task instance fields successfully set"
+   }
+  }
+ },
+ {
+  "request": {
+   "method": "HEAD",
+   "path": "/execution/xcoms/probe/manual__1/each/return_value",
+   "query": [],
+   "body": null,
+   "api_version": "2026-12-01"
+  },
+  "response": {
+   "status": 200,
+   "headers": {
+    "content-range": "map_indexes 2"
+   },
+   "body": null
+  }
+ },
+ {
+  "request": {
+   "method": "GET",
+   "path": "/execution/xcoms/probe/manual__1/each/return_value/item/0",
+   "query": [],
+   "body": null,
+   "api_version": "2026-12-01"
+  },
+  "response": {
+   "status": 200,
+   "headers": {},
+   "body": "aa"
+  }
+ },
+ {
+  "request": {
+   "method": "GET",
+   "path": "/execution/xcoms/probe/manual__1/each/return_value/item/1",
+   "query": [],
+   "body": null,
+   "api_version": "2026-12-01"
+  },
+  "response": {
+   "status": 200,
+   "headers": {},
+   "body": "bb"
+  }
+ },
+ {
+  "request": {
+   "method": "GET",
+   "path": "/execution/xcoms/probe/manual__1/each/return_value/item/2",
+   "query": [],
+   "body": null,
+   "api_version": "2026-12-01"
+  },
+  "response": {
+   "status": 404,
+   "headers": {},
+   "body": {
+    "detail": {
+     "reason": "not_found",
+     "message": "not found"
+    }
+   }
+  }
+ },
+ {
+  "request": {
+   "method": "PATCH",
+   "path": "/execution/task-instances/TI/state",
+   "query": [],
+   "body": {
+    "state": "success",
+    "end_date": "2026-01-01T00:00:02Z",
+    "task_outlets": [],
+    "outlet_events": [],
+    "rendered_map_index": null,
+    "loop_decision": null
+   },
+   "api_version": "2026-12-01"
+  },
+  "response": {
+   "status": 204,
+   "headers": {},
+   "body": null
+  }
+ }
+]
