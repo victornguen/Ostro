@@ -1,0 +1,5 @@
+# Invariant 1: user Python never runs in the control plane, so it starts no processes at all.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+disallowed-types = ["std::process::Command", { path = "tokio::process::Command", allow-invalid = true }]

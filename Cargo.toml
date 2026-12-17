@@ -10,9 +10,17 @@ publish = false
 
 [workspace.dependencies]
 ostro-core = { path = "crates/core" }
+ostro-proto = { path = "crates/proto" }
+ostro-store = { path = "crates/store" }
+anyhow = "1.0.104"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = "2.0.21"
+tonic = { version = "0.14.11", default-features = false, features = ["codegen", "router", "transport"] }
+tokio = { version = "1.52.3", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-stream = "0.1.18"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "env-filter"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

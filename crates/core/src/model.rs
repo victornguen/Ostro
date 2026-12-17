@@ -49,6 +49,7 @@ impl TaskState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskRow {
+    #[serde(flatten)]
     pub key: TaskKey,
     pub state: TaskState,
     /// Attempts the author pays for, starting at 1.

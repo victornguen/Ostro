@@ -1,0 +1,195 @@
+//! Turns requests into commands for the core and answers reads from the journal.
+
+use std::pin::Pin;
+use std::sync::Arc;
+
+use ostro_core::graph::{Dag, Graph};
+use ostro_core::model::{Event, PoolRow, RunState};
+use ostro_proto::control_server::Control;
+use ostro_proto::{self as proto, from_agent::Message};
+use ostro_store::{MAX_XCOM_BYTES, Store, StoreError, XCom};
+use tokio::sync::{mpsc, oneshot};
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::{Stream, StreamExt};
+use tonic::{Request, Response, Status, Streaming};
+use tracing::{error, info};
+
+use crate::hub::{Command, Hub};
+use crate::wire;
+
+/// Messages an agent may leave unread before it is cut off.
+const UNREAD: usize = 10_000;
+
+pub struct Gateway {
+    pub store: Store,
+    pub hub: Arc<Hub>,
+}
+
+type Answer<T> = Result<Response<T>, Status>;
+
+impl Gateway {
+    /// Returns once the core has committed the change.
+    async fn ask(
+        &self,
+        command: impl FnOnce(oneshot::Sender<Result<bool, Status>>) -> Command,
+    ) -> Result<bool, Status> {
+        let (reply, answer) = oneshot::channel();
+        let stepped_down = |_| Status::unavailable("the core stepped down; the change may or may not be stored");
+        self.hub.leader()?.send(command(reply)).await.map_err(|_| stepped_down(()))?;
+        answer.await.map_err(|_| stepped_down(()))?
+    }
+
+    async fn tell(&self, event: Event) -> Answer<proto::Done> {
+        self.ask(|reply| Command::Event { event, xcoms: Vec::new(), reply: Some(reply) }).await?;
+        Ok(Response::new(proto::Done {}))
+    }
+}
+
+#[tonic::async_trait]
+impl Control for Gateway {
+    type AttachStream = Pin<Box<dyn Stream<Item = Result<proto::ToAgent, Status>> + Send>>;
+
+    async fn attach(&self, request: Request<Streaming<proto::FromAgent>>) -> Answer<Self::AttachStream> {
+        let core = self.hub.leader()?;
+        let mut inbound = request.into_inner();
+        let first = inbound.message().await?.and_then(|first| first.message);
+        let Some(Message::Hello(hello)) = first else {
+            return Err(Status::invalid_argument("the first message must be Hello"));
+        };
+        let worker = hello.worker.clone();
+        if worker.is_empty() {
+            return Err(Status::invalid_argument("the worker needs a name"));
+        }
+        let (outbound, messages) = mpsc::channel(UNREAD);
+        // Weak, so that the stream ends when the hub lets go of it.
+        let failed = outbound.downgrade();
+        let session = self.hub.open(&worker, outbound);
+        info!(worker, "connected");
+        let hub = self.hub.clone();
+        tokio::spawn(async move {
+            let mut message = Some(Message::Hello(hello));
+            while let Some(current) = message {
+                let command = match command(&worker, current) {
+                    Ok(command) => command,
+                    Err(status) => {
+                        if let Some(outbound) = failed.upgrade() {
+                            drop(outbound.send(Err(status)).await);
+                        }
+                        break;
+                    }
+                };
+                if core.send(command).await.is_err() {
+                    break; // this node is no longer the active one
+                }
+                // A broken stream and one that ended mean the same: the worker may still be running tasks.
+                message = match inbound.next().await {
+                    Some(Ok(next)) => next.message,
+                    Some(Err(_)) | None => None,
+                };
+            }
+            if hub.close(&worker, session) {
+                info!(worker, "connection lost");
+                drop(core.send(Event::WorkerCut { worker }.into()).await);
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(messages))))
+    }
+
+    async fn get_x_com(&self, request: Request<proto::GetXComRequest>) -> Answer<proto::GetXComReply> {
+        let ask = request.into_inner();
+        let found = self.store.xcoms(&ask.dag_id, &ask.run_key, &ask.task_id, &ask.key, ask.map).await.map_err(hide)?;
+        let items = found.into_iter().map(|(map, value)| proto::XComItem { map, value }).collect();
+        Ok(Response::new(proto::GetXComReply { items }))
+    }
+
+    async fn get_run(&self, request: Request<proto::GetRunRequest>) -> Answer<proto::GetRunReply> {
+        let ask = request.into_inner();
+        let found = self.store.find_run(&ask.dag_id, &ask.run_key).await.map_err(hide)?;
+        let (id, state) = found.ok_or_else(|| Status::not_found("no such run"))?;
+        let state = match state {
+            RunState::Queued => "queued",
+            RunState::Running => "running",
+            RunState::Success => "success",
+            RunState::Failed => "failed",
+        };
+        let tasks = self.store.tasks_of(id).await.map_err(hide)?.into_iter().map(|task| proto::TaskStatus {
+            task_id: task.task_id,
+            map: task.key.map,
+            state: task.state,
+            try_number: task.try_number,
+        });
+        Ok(Response::new(proto::GetRunReply { state: state.into(), tasks: tasks.collect() }))
+    }
+
+    async fn put_dag(&self, request: Request<proto::PutDagRequest>) -> Answer<proto::Done> {
+        let ask = request.into_inner();
+        if ask.version.is_empty() {
+            return Err(Status::invalid_argument("the version is missing"));
+        }
+        let invalid = |reason: String| Status::invalid_argument(format!("invalid graph: {reason}"));
+        let graph: Graph = serde_json::from_str(&ask.graph_json).map_err(|e| invalid(e.to_string()))?;
+        let dag = Dag::new(graph, ask.version).map_err(|e| invalid(e.to_string()))?;
+        self.tell(Event::PutDag(Arc::new(dag))).await
+    }
+
+    async fn pause_dag(&self, request: Request<proto::PauseDagRequest>) -> Answer<proto::Done> {
+        let proto::PauseDagRequest { dag_id, paused } = request.into_inner();
+        self.tell(Event::PauseDag { dag_id, paused }).await
+    }
+
+    async fn set_pool(&self, request: Request<proto::SetPoolRequest>) -> Answer<proto::Done> {
+        let proto::SetPoolRequest { name, slots } = request.into_inner();
+        self.tell(Event::PutPool(PoolRow { name, slots })).await
+    }
+
+    async fn trigger(&self, request: Request<proto::TriggerRequest>) -> Answer<proto::TriggerReply> {
+        let proto::TriggerRequest { dag_id, run_key, logical_at, conf_json } = request.into_inner();
+        if run_key.is_empty() {
+            return Err(Status::invalid_argument("the run key is missing"));
+        }
+        let conf = if conf_json.is_empty() { Ok(serde_json::json!({})) } else { serde_json::from_str(&conf_json) };
+        let conf: serde_json::Value = conf.map_err(|e| Status::invalid_argument(format!("conf: {e}")))?;
+        if !conf.is_object() {
+            return Err(Status::invalid_argument("conf must be a JSON object"));
+        }
+        let created = self.ask(|reply| Command::Trigger { dag_id, run_key, logical_at, conf, reply }).await?;
+        Ok(Response::new(proto::TriggerReply { created }))
+    }
+
+    async fn worker_gone(&self, request: Request<proto::WorkerGoneRequest>) -> Answer<proto::Done> {
+        self.tell(Event::WorkerGone { worker: request.into_inner().worker }).await
+    }
+}
+
+fn command(worker: &str, message: Message) -> Result<Command, Status> {
+    let worker = worker.to_owned();
+    Ok(match message {
+        Message::Hello(hello) => {
+            let proto::Hello { group, capacity, seq, known, .. } = hello;
+            Event::WorkerUp { worker, group, capacity, seq, known }.into()
+        }
+        Message::Heartbeat(heartbeat) => Event::Heartbeat { worker, seq: heartbeat.seq }.into(),
+        Message::Gone(gone) => Event::WorkerGone { worker: gone.worker }.into(),
+        Message::Started(started) => {
+            Event::Started { key: wire::from_key(started.key)?, attempt: started.attempt }.into()
+        }
+        Message::Finished(finished) => {
+            let (key, attempt) = (wire::from_key(finished.key)?, finished.attempt);
+            // One value that the journal refuses would fail the whole batch, with the work of others in it.
+            if finished.xcoms.iter().any(|xcom| xcom.value.len() > MAX_XCOM_BYTES || xcom.value.contains('\0')) {
+                return Err(Status::invalid_argument("an XCom is too large or contains a zero byte"));
+            }
+            let xcoms = finished.xcoms.into_iter();
+            let xcoms = xcoms.map(|xcom| XCom { task: key, key: xcom.key, attempt, value: xcom.value }).collect();
+            let outcome = wire::from_outcome(finished.outcome)?;
+            Command::Event { event: Event::Finished { worker, key, attempt, outcome }, xcoms, reply: None }
+        }
+    })
+}
+
+/// Details of a database error stay in the log.
+#[expect(clippy::needless_pass_by_value)]
+fn hide(reason: StoreError) -> Status {
+    error!("{reason}");
+    Status::unavailable("the journal cannot be read")
+}

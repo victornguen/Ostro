@@ -1,0 +1,34 @@
+# 0004. One statement per batch, fenced by the lease
+
+Status: accepted, 2026-12-17.
+
+## Decision
+
+- A batch is **one SQL statement** (`crates/store/src/commit.sql`). Every part reads from a CTE that selects the lease row
+  with the core's epoch `for share`. If another core has taken over, that CTE is empty and nothing is written. One
+  statement is one transaction and one round trip.
+- A takeover updates the same row, so it waits for a batch that is being written and then reads a complete journal.
+- A failed or doubtful commit is never repeated. The core steps down and the next one rebuilds its state from the
+  journal, which shows whether the batch was stored.
+- Messages that follow from a batch leave only from `Leader::deliver`, after the commit. Batches without changes, such as
+  answers to heartbeats, leave only while the lease is valid by the node's own monotonic clock.
+- All cores take the time from the database at the takeover and then count with a monotonic clock. Clocks of different
+  nodes cannot disagree, and a clock correction cannot end leases early.
+- The lease is renewed every 3 s, lasts 10 s, and standbys ask for it every second.
+- Times are `timestamptz` and rows travel as JSON. That is slower than binary arrays, but short. The load test shows
+  whether it matters.
+
+## An agent that restarts
+
+Attempts of an agent that died would keep their slots for 12 minutes. A restarted agent finds the results and markers of
+its predecessor in its directory, hands them in, and then confirms that the predecessor is gone. A file lock makes sure
+that the directory has one user. A new agent elsewhere cannot know this: then the 12 minutes apply, unless something
+calls `WorkerGone`. A watcher that does so when Kubernetes confirms the end of a pod is not built.
+
+## Not built
+
+- **Authentication and TLS.** Anyone who reaches the port can act as an agent or administrator, and an agent can report on
+  attempts of others. The server listens on localhost unless told otherwise. Both are needed before any shared use.
+- **Outbox and history database.** Nothing reads an outbox yet, so there is none. Finished runs stay in `run`.
+- **XCom values over 64 KiB**, which need object storage. The agent must fail the task with a clear message.
+- A core that is shut down on purpose does not give its lease back, so a planned restart also takes about 10 s.

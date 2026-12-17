@@ -10,6 +10,7 @@ Design decisions are recorded in `docs/adr`; measured results in `docs/evidence`
 | Path | Holds |
 | --- | --- |
 | `crates/core` | pure state machine `(state, event, now) -> (changes, effects)`; no I/O, no async, no clock |
+| `crates/proto` | gRPC protocol between the control plane, agents and clients |
 | `crates/store` | Postgres schema, batched fenced writes, recovery |
 | `crates/server` | gateway and core in one binary, lease handling |
 | `crates/agent` | process launch, heartbeats, Execution API facade, result spool |

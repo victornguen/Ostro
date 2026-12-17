@@ -226,3 +226,30 @@ fn no_run_starts_while_a_dag_is_paused() {
     rig.send(Event::PauseDag { dag_id: "d".into(), paused: false });
     assert_eq!(rig.runs.len(), before + 1, "only the latest missed run");
 }
+
+#[test]
+fn a_manual_run_cannot_take_the_key_of_a_scheduled_one() {
+    let mut rig = Rig::with(dag(json!([{"id": "a"}]), json!({})), 9);
+    rig.trigger("scheduled__2026-01-01T01:00:00+00:00");
+    assert_eq!(rig.runs.len(), 1);
+    assert_eq!(rig.output.created, None);
+}
+
+#[test]
+fn catching_up_on_years_does_not_block_the_core() {
+    let schedule = Schedule::Every { ms: MINUTE, anchor: T0, interval: false };
+    let mut rig = Rig::new();
+    rig.now = T0 + 3000 * MINUTE;
+    rig.send(Event::PutDag(dag(json!([]), json!({"schedule": schedule, "catchup": true}))));
+    assert_eq!(rig.runs.len(), 1000);
+    rig.wait_until(rig.now);
+    assert_eq!(rig.runs.len(), 3001, "the rest follows in the next batches");
+}
+
+#[test]
+fn slot_numbers_cannot_overflow() {
+    let mut rig = Rig::with(dag(json!([{"id": "a"}, {"id": "b", "pool_slots": u32::MAX}]), json!({})), u32::MAX);
+    assert_eq!(rig.started_tasks(), ["a"]);
+    rig.finish("a", ok());
+    assert_eq!(rig.started_tasks(), ["a", "b"]);
+}

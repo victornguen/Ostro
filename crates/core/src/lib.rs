@@ -9,7 +9,7 @@ pub mod model;
 pub mod schedule;
 pub mod trigger;
 
-pub use machine::{Config, Core, RestoreError, Rows, Snapshot};
+pub use machine::{Config, Core, RestoreError, Rows, SCHEDULED, Snapshot};
 
 /// Working name of the project. Rename it here, in the crate prefix and in the proto package.
 pub const PROJECT: &str = "ostro";

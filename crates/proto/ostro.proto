@@ -1,0 +1,211 @@
+syntax = "proto3";
+
+package ostro.v1;
+
+// Times are milliseconds since the Unix epoch.
+service Control {
+  // An agent keeps one such stream open. Standbys refuse it with UNAVAILABLE: try the next address.
+  rpc Attach(stream FromAgent) returns (stream ToAgent);
+  // Any node answers.
+  rpc GetXCom(GetXComRequest) returns (GetXComReply);
+  rpc GetRun(GetRunRequest) returns (GetRunReply);
+  // Only the active core answers these. They return after the change is committed.
+  rpc PutDag(PutDagRequest) returns (Done);
+  rpc PauseDag(PauseDagRequest) returns (Done);
+  rpc SetPool(SetPoolRequest) returns (Done);
+  rpc Trigger(TriggerRequest) returns (TriggerReply);
+  // Confirms that a worker and all its processes are gone, so its tasks can start elsewhere at once.
+  rpc WorkerGone(WorkerGoneRequest) returns (Done);
+}
+
+message Done {}
+
+message TaskKey {
+  int64 run = 1;
+  uint32 task = 2;
+  int32 map = 3;
+}
+
+message FromAgent {
+  oneof message {
+    Hello hello = 1;
+    Heartbeat heartbeat = 2;
+    Started started = 3;
+    Finished finished = 4;
+    Gone gone = 5;
+  }
+}
+
+// An earlier agent in the same directory is dead, and so is everything it ran. Sent after the results it left.
+message Gone { string worker = 1; }
+
+// First message of a stream, and again whenever the core asks for it.
+message Hello {
+  // Unique for each start of the agent process.
+  string worker = 1;
+  string group = 2;
+  uint32 capacity = 3;
+  uint64 seq = 4;
+  // Attempts that run here or whose result is still held here.
+  repeated int64 known = 5;
+}
+
+message Heartbeat { uint64 seq = 1; }
+
+message Started {
+  TaskKey key = 1;
+  int64 attempt = 2;
+}
+
+// Repeated until the core answers with Accepted or Rejected.
+message Finished {
+  TaskKey key = 1;
+  int64 attempt = 2;
+  oneof outcome {
+    Success success = 3;
+    Empty skipped = 4;
+    Failed failed = 5;
+    Reschedule reschedule = 6;
+    // The agent stopped the task or could not run it. Its process is gone.
+    Empty lost = 7;
+  }
+  // Stored together with the result, or not at all.
+  repeated XCom xcoms = 8;
+}
+
+message Empty {}
+
+message Success {
+  // Length of the returned list or dict, for tasks mapped over it.
+  optional uint32 length = 1;
+  // Downstream tasks a branch decided against.
+  repeated Skip skip = 2;
+}
+
+message Skip {
+  string task_id = 1;
+  int32 map = 2;
+}
+
+message Failed {
+  bool retry = 1;
+  optional int64 delay_ms = 2;
+}
+
+message Reschedule { int64 at = 1; }
+
+message XCom {
+  string key = 1;
+  // JSON, at most 64 KiB.
+  string value = 2;
+}
+
+message ToAgent {
+  oneof message {
+    Start start = 1;
+    Stop stop = 2;
+    Answer accepted = 3;
+    Answer rejected = 4;
+    Heard heard = 5;
+    Empty reconnect = 6;
+  }
+}
+
+// May arrive twice: an attempt is started once.
+message Start {
+  TaskKey key = 1;
+  int64 attempt = 2;
+  // The last heartbeat the core had seen. The stop deadline counts from the moment it was sent.
+  uint64 heard = 3;
+  string task_id = 4;
+  // Path inside the bundle.
+  string file = 5;
+  // Needs a fresh interpreter instead of a fork.
+  bool process = 6;
+  uint32 try_number = 7;
+  uint32 max_tries = 8;
+  uint32 reschedules = 9;
+  optional int64 try_started_at = 10;
+  Run run = 11;
+}
+
+message Run {
+  string dag_id = 1;
+  string version = 2;
+  string run_key = 3;
+  bool manual = 4;
+  optional int64 logical_at = 5;
+  optional int64 interval_start = 6;
+  optional int64 interval_end = 7;
+  int64 run_after = 8;
+  int64 started_at = 9;
+  string conf_json = 10;
+}
+
+message Stop { int64 attempt = 1; }
+message Answer { int64 attempt = 1; }
+message Heard { uint64 seq = 1; }
+
+message GetXComRequest {
+  string dag_id = 1;
+  string run_key = 2;
+  string task_id = 3;
+  string key = 4;
+  // All instances when absent.
+  optional int32 map = 5;
+}
+
+message GetXComReply { repeated XComItem items = 1; }
+
+message XComItem {
+  int32 map = 1;
+  string value = 2;
+}
+
+message GetRunRequest {
+  string dag_id = 1;
+  string run_key = 2;
+}
+
+message GetRunReply {
+  string state = 1;
+  repeated TaskStatus tasks = 2;
+}
+
+message TaskStatus {
+  string task_id = 1;
+  int32 map = 2;
+  string state = 3;
+  uint32 try_number = 4;
+}
+
+message PutDagRequest {
+  // As the compiler wrote it.
+  string graph_json = 1;
+  string version = 2;
+}
+
+message PauseDagRequest {
+  string dag_id = 1;
+  bool paused = 2;
+}
+
+message SetPoolRequest {
+  string name = 1;
+  uint32 slots = 2;
+}
+
+message TriggerRequest {
+  string dag_id = 1;
+  string run_key = 2;
+  optional int64 logical_at = 3;
+  // A JSON object, or empty.
+  string conf_json = 4;
+}
+
+message TriggerReply {
+  // False when the run existed already.
+  bool created = 1;
+}
+
+message WorkerGoneRequest { string worker = 1; }

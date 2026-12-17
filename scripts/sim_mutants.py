@@ -23,7 +23,7 @@ MUTANTS = [
     ("the lease is shorter than the agent's deadline", CORE, "lease_ms: 12 * 60_000", "lease_ms: 60_000"),
     ("the agent accepts a start that was long on its way", WORLD, "self.now >= sent + STOP_AFTER", "self.now > sent + 1000 * STOP_AFTER"),
     ("a core without the lease confirms heartbeats", WORLD, "now < active.renewed_at + LEASE", "true"),
-    ("a pool takes one task too many", CORE, "pool.used + task.pool_slots <= pool.slots?", "pool.used <= pool.slots?"),
+    ("a pool takes one task too many", CORE, "task.pool_slots <= free", "free > 0 || task.pool_slots <= 1"),
     ("max_active_tasks is off by one", CORE, "(run.dag.graph.max_active_tasks as usize)", "(run.dag.graph.max_active_tasks as usize + 1)"),
     ("a restored worker is never asked to reconnect", CORE, "        self.out.effects.push(Effect::Reconnect { worker });\n", ""),
 ]

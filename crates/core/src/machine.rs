@@ -58,6 +58,11 @@ pub struct Snapshot {
     queues: BTreeMap<(String, String), BTreeSet<Place>>,
 }
 
+/// Run keys that start with this belong to the schedule: a manual run must not take one.
+pub const SCHEDULED: &str = "scheduled__";
+/// A DAG that finishes at once could otherwise catch up on years in one batch. The rest is due at the next tick.
+const MAX_TIMERS_PER_EVENT: usize = 1000;
+
 /// Highest priority first, then the longest waiting.
 type Place = (Reverse<i64>, Ms, TaskKey);
 
@@ -261,7 +266,7 @@ impl Core {
     pub fn handle(&mut self, event: Event, now: Ms) -> Output {
         match event {
             Event::PutDag(dag) => self.put_dag(dag, now),
-            Event::PauseDag { dag_id, paused } => self.pause_dag(&dag_id, paused, now),
+            Event::PauseDag { dag_id, paused } => self.pause_dag(&dag_id, paused),
             Event::PutPool(row) => {
                 self.pools.entry(row.name.clone()).or_default().slots = Some(row.slots);
                 self.out.changes.push(Change::Pool(row));
@@ -280,7 +285,7 @@ impl Core {
             Event::Finished { worker, key, attempt, outcome } => self.finished(worker, key, attempt, outcome, now),
         }
         self.run_timers(now);
-        self.dispatch(now);
+        self.dispatch();
         std::mem::take(&mut self.out)
     }
 
@@ -321,7 +326,7 @@ impl Core {
         self.arm(&dag_id);
     }
 
-    fn pause_dag(&mut self, dag_id: &str, paused: bool, _now: Ms) {
+    fn pause_dag(&mut self, dag_id: &str, paused: bool) {
         self.disarm(dag_id);
         if let Some(entry) = self.dags.get_mut(dag_id) {
             entry.row.paused = paused;
@@ -369,7 +374,7 @@ impl Core {
                 id: 0,
                 dag_id: dag_id.to_owned(),
                 version: entry.row.version.clone(),
-                run_key: format!("scheduled__{}", iso(due)),
+                run_key: format!("{SCHEDULED}{}", iso(due)),
                 kind: RunKind::Scheduled,
                 state: RunState::Queued,
                 logical_at: Some(slot.logical),
@@ -387,7 +392,7 @@ impl Core {
     }
 
     fn trigger(&mut self, dag_id: &str, run_key: String, logical_at: Option<Ms>, conf: serde_json::Value, now: Ms) {
-        if self.has_active_run(dag_id, &run_key) {
+        if run_key.starts_with(SCHEDULED) || self.has_active_run(dag_id, &run_key) {
             return;
         }
         let Some(entry) = self.dags.get(dag_id) else { return };
@@ -638,13 +643,13 @@ impl Core {
     /// Gives ready tasks to workers. Only the first task of each queue is looked at: if it does not fit, nothing
     /// behind it may overtake, so a task that needs many slots cannot starve.
     // ponytail: scans every non-empty (pool, group) queue per start; index them by first place if there are hundreds.
-    fn dispatch(&mut self, now: Ms) {
+    fn dispatch(&mut self) {
         loop {
             let fits = |((pool, group), places): (&(String, String), &BTreeSet<Place>)| {
                 let place = *places.first()?;
                 let task = self.runs.get(&place.2.run)?.dag.task(place.2.task);
                 let pool = self.pools.get(pool)?;
-                let room = pool.used + task.pool_slots <= pool.slots?;
+                let room = pool.slots?.checked_sub(pool.used).is_some_and(|free| task.pool_slots <= free);
                 let worker = &self.idle.get(group)?.last()?.1;
                 room.then(|| (place, worker.clone()))
             };
@@ -657,7 +662,6 @@ impl Core {
                 row.started_at = None;
             });
             self.send_start(place.2, &worker);
-            debug_assert!(self.row(place.2).is_some_and(|row| row.ready_at.is_some_and(|at| at <= now)));
         }
     }
 
@@ -861,7 +865,8 @@ impl Core {
     }
 
     fn run_timers(&mut self, now: Ms) {
-        while let Some((at, timer)) = self.timers.first().cloned() {
+        for _ in 0..MAX_TIMERS_PER_EVENT {
+            let Some((at, timer)) = self.timers.first().cloned() else { return };
             if at > now {
                 return;
             }
