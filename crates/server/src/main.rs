@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use ostro_proto::control_client::ControlClient;
 use ostro_core::graph::Dag;
+use ostro_proto::control_client::ControlClient;
 use ostro_proto::control_server::ControlServer;
 use ostro_proto::{self as proto, MAX_MESSAGE_BYTES};
 use ostro_store::Store;
