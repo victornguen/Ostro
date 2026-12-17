@@ -5,7 +5,7 @@ mod rig;
 use ostro_core::graph::{Dag, GraphError};
 use ostro_core::model::TaskState::*;
 use ostro_core::model::*;
-use ostro_core::schedule::{Schedule, TIMES};
+use ostro_core::schedule::{Planned, Schedule, Slot, TIMES};
 use rig::*;
 use serde_json::json;
 
@@ -266,6 +266,27 @@ fn a_task_cannot_ask_for_a_time_that_does_not_exist() {
     assert!(wakes.iter().all(|at| (T0..last).contains(at)), "{wakes:?}");
 }
 
+fn planned(at: Ms) -> Planned {
+    Planned { at, logical: at - HOUR, interval_start: at - HOUR, interval_end: at }
+}
+
+#[test]
+fn a_custom_timetable_decides_what_its_runs_cover() {
+    let runs = vec![planned(T0 + HOUR), planned(T0 + 5 * HOUR)];
+    let schedule = Schedule::Dates { runs: runs.clone() };
+    assert_eq!(schedule.after(T0 + HOUR), Some(T0 + 5 * HOUR));
+    assert_eq!(schedule.after(T0 + 5 * HOUR), None);
+    let covers = Slot { logical: T0 + 4 * HOUR, interval_start: T0 + 4 * HOUR, interval_end: T0 + 5 * HOUR };
+    assert_eq!(schedule.slot(T0 + 5 * HOUR), covers);
+    assert!(Schedule::Dates { runs: runs.into_iter().rev().collect() }.validate().is_err());
+
+    let mut rig = Rig::new();
+    rig.now = T0 + 6 * HOUR;
+    rig.send(Event::PutDag(dag(json!([{"id": "a"}]), json!({"schedule": schedule, "catchup": true}))));
+    let logical: Vec<_> = rig.runs.values().map(|run| run.logical_at).collect();
+    assert_eq!(logical, [Some(T0), Some(T0 + 4 * HOUR)], "the first one starts right at the start date");
+}
+
 #[test]
 fn a_graph_cannot_leave_the_calendar_or_its_bundle() {
     let with = |change: fn(&mut ostro_core::graph::Graph)| {
@@ -285,7 +306,7 @@ fn a_graph_cannot_leave_the_calendar_or_its_bundle() {
     assert!(
         with(|graph| graph.schedule = Some(Schedule::Every { ms: 1000, anchor: i64::MIN, interval: true })).is_err()
     );
-    assert!(with(|graph| graph.schedule = Some(Schedule::Dates { at: vec![i64::MAX] })).is_err());
+    assert!(with(|graph| graph.schedule = Some(Schedule::Dates { runs: vec![planned(i64::MAX)] })).is_err());
     let yearly = Schedule::Cron { expression: "0 0 1 1 *".into(), tz: "UTC".into(), interval: false };
     assert_eq!(yearly.after(*TIMES.end()), None, "dates end before the calendar does");
 }

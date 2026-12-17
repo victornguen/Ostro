@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use ostro_proto::control_client::ControlClient;
-use ostro_proto::{Failed, FromAgent, Gone, Heartbeat, Hello, Start, Started, ToAgent};
+use ostro_proto::{Failed, Finished, FromAgent, Gone, Heartbeat, Hello, Start, Started, ToAgent};
 use ostro_proto::{MAX_MESSAGE_BYTES, finished::Outcome, from_agent, to_agent};
 use prost::Message as _;
 use tokio::sync::{mpsc, oneshot};
@@ -267,22 +267,25 @@ impl Agent {
     fn finish(&mut self, attempt: i64, report: Report) {
         if let Some(running) = self.running.remove(&attempt) {
             let Started { key, attempt } = running.started;
-            let mut result = ostro_proto::Finished { key, attempt, outcome: Some(report.outcome), xcoms: report.xcoms };
-            // The server would cut the connection, again and again, because the result stays on disk until it is
-            // accepted.
-            if result.encoded_len() > MAX_MESSAGE_BYTES - ENVELOPE_BYTES {
-                error!(attempt, "the result is too large to be sent: the attempt counts as failed");
-                result.outcome = Some(Outcome::Failed(Failed { retry: true, delay_ms: None }));
-                result.xcoms.clear();
-            }
-            self.hand_in(result);
+            let result = Finished { key, attempt, outcome: Some(report.outcome), xcoms: report.xcoms };
+            self.hand_in(sendable(result));
         }
     }
 
-    fn hand_in(&mut self, result: ostro_proto::Finished) {
+    fn hand_in(&mut self, result: Finished) {
         self.spool.finish(result.clone());
         self.say(from_agent::Message::Finished(result));
     }
+}
+
+/// The server cuts the connection when a message is too large. The result stays on disk until it is accepted, so that
+/// would happen again and again.
+fn sendable(result: Finished) -> Finished {
+    if result.encoded_len() <= MAX_MESSAGE_BYTES - ENVELOPE_BYTES {
+        return result;
+    }
+    error!(attempt = result.attempt, "the result is too large to be sent: the attempt counts as failed");
+    Finished { outcome: Some(Outcome::Failed(Failed { retry: true, delay_ms: None })), xcoms: Vec::new(), ..result }
 }
 
 async fn next(inbound: &mut Option<Streaming<ToAgent>>) -> Option<ToAgent> {
@@ -292,5 +295,22 @@ async fn next(inbound: &mut Option<Streaming<ToAgent>>) -> Option<ToAgent> {
             None
         }),
         None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_result_that_cannot_be_sent_becomes_a_failure() {
+        let with = |bytes| {
+            let xcoms = vec![ostro_proto::XCom { key: "k".into(), value: "x".repeat(bytes) }];
+            sendable(Finished { key: None, attempt: 7, outcome: Some(Outcome::Skipped(ostro_proto::Empty {})), xcoms })
+        };
+        assert!(matches!(with(1000).outcome, Some(Outcome::Skipped(_))));
+        let replaced = with(MAX_MESSAGE_BYTES);
+        assert!(matches!(replaced.outcome, Some(Outcome::Failed(Failed { retry: true, .. }))));
+        assert!(replaced.xcoms.is_empty() && replaced.attempt == 7);
     }
 }

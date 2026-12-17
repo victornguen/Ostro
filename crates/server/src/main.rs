@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use ostro_proto::control_client::ControlClient;
+use ostro_core::graph::Dag;
 use ostro_proto::control_server::ControlServer;
 use ostro_proto::{self as proto, MAX_MESSAGE_BYTES};
 use ostro_store::Store;
@@ -19,13 +20,14 @@ use tonic::transport::{Channel, Server};
 const USAGE: &str = "usage:
   ostro-server serve                          needs OSTRO_DATABASE_URL; OSTRO_LISTEN (127.0.0.1:7400), OSTRO_SHARD (0)
                                               other addresses need OSTRO_NO_AUTH=yes: nobody is asked who they are
+  ostro-server check-dag GRAPH_JSON_FILE ...   needs no server
   ostro-server put-dag GRAPH_JSON_FILE VERSION
   ostro-server set-pool NAME SLOTS
   ostro-server trigger DAG_ID RUN_KEY [CONF_JSON]
   ostro-server pause DAG_ID | unpause DAG_ID
   ostro-server status DAG_ID RUN_KEY
   ostro-server worker-gone WORKER
-All but `serve` talk to the nodes in OSTRO_SERVERS (http://127.0.0.1:7400), separated by commas.";
+The others talk to the nodes in OSTRO_SERVERS (http://127.0.0.1:7400), separated by commas.";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -34,9 +36,16 @@ async fn main() -> anyhow::Result<()> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["serve"] => serve().await,
+        ["check-dag", files @ ..] => files.iter().try_for_each(|file| check(file).with_context(|| (*file).to_owned())),
         [command, rest @ ..] => control(command, rest).await,
         [] => bail!(USAGE),
     }
+}
+
+/// What the server checks when a DAG is published.
+fn check(file: &str) -> anyhow::Result<()> {
+    Dag::new(serde_json::from_str(&std::fs::read_to_string(file)?)?, "unpublished".into())?;
+    Ok(())
 }
 
 async fn serve() -> anyhow::Result<()> {

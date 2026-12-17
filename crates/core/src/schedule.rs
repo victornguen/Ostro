@@ -30,8 +30,17 @@ pub enum Schedule {
     },
     /// Every `ms` milliseconds, counted from `anchor`.
     Every { ms: i64, anchor: Ms, interval: bool },
-    /// Dates computed in advance from a custom timetable.
-    Dates { at: Vec<Ms> },
+    /// Runs computed in advance from a custom timetable.
+    Dates { runs: Vec<Planned> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Planned {
+    pub at: Ms,
+    pub logical: Ms,
+    pub interval_start: Ms,
+    pub interval_end: Ms,
 }
 
 /// One scheduled run.
@@ -51,8 +60,16 @@ impl Schedule {
             }
             Self::Every { anchor, .. } if !TIMES.contains(anchor) => Err("the first date is out of range".into()),
             Self::Every { .. } => Ok(()),
-            Self::Dates { at } if !at.iter().all(|at| TIMES.contains(at)) => Err("a date is out of range".into()),
-            Self::Dates { at } if at.is_sorted_by(|a, b| a < b) => Ok(()),
+            Self::Dates { runs }
+                if !runs
+                    .iter()
+                    .flat_map(|run| [run.at, run.logical, run.interval_start, run.interval_end])
+                    .all(|at| TIMES.contains(&at)) =>
+            {
+                Err("a date is out of range".into())
+            }
+            // `logical` too: two runs of a DAG never share one.
+            Self::Dates { runs } if runs.is_sorted_by(|a, b| a.at < b.at && a.logical < b.logical) => Ok(()),
             Self::Dates { .. } => Err("dates must be in ascending order without repeats".into()),
         }
     }
@@ -65,7 +82,7 @@ impl Schedule {
                 next(&cron, &tz, every_hour(expression), Timestamp::from_millisecond(at).ok()?)
             }
             Self::Every { ms, anchor, .. } => Some(anchor + ((at - anchor).div_euclid(*ms) + 1) * ms),
-            Self::Dates { at: dates } => dates.iter().copied().find(|&date| date > at),
+            Self::Dates { runs } => runs.iter().map(|run| run.at).find(|&date| date > at),
         };
         next.filter(|next| TIMES.contains(next))
     }
@@ -78,12 +95,17 @@ impl Schedule {
                 previous(&cron, &tz, every_hour(expression), Timestamp::from_millisecond(at + 1).ok()?)
             }
             Self::Every { ms, anchor, .. } => Some(anchor + (at - anchor).div_euclid(*ms) * ms),
-            Self::Dates { at: dates } => dates.iter().copied().rfind(|&date| date <= at),
+            Self::Dates { runs } => runs.iter().map(|run| run.at).rfind(|&date| date <= at),
         }
     }
 
     /// What a run that became due at `due` covers.
     pub fn slot(&self, due: Ms) -> Slot {
+        if let Self::Dates { runs } = self
+            && let Some(run) = runs.iter().find(|run| run.at == due)
+        {
+            return Slot { logical: run.logical, interval_start: run.interval_start, interval_end: run.interval_end };
+        }
         let interval = matches!(self, Self::Cron { interval: true, .. } | Self::Every { interval: true, .. });
         let start = if interval { self.at_or_before(due - 1).unwrap_or(due) } else { due };
         Slot { logical: start, interval_start: start, interval_end: due }

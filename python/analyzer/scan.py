@@ -401,6 +401,7 @@ class Scan:
         if "default_args" in keywords and self.dict_entries(keywords["default_args"]) is None:
             self.reason("unknown", "default_args cannot be read statically", node)
         self._callbacks(keywords, dag.features)
+        self._unbuilt(rules.UNBUILT_DAG_ARGUMENTS, keywords, node)
         for value in [*(call.args if call else []), *keywords.values()]:
             self.expression(value)
         self.stack.pop()
@@ -414,6 +415,8 @@ class Scan:
         value = self.const(node)
         if value is None or isinstance(value, str):
             kinds["none" if value is None else value if value.startswith("@") else "cron"] += 1
+            if value == "@continuous":
+                self.reason("unknown", "uses the @continuous schedule, which the prototype does not have", dag_node)
             return
         target = node.func if isinstance(node, ast.Call) else node
         name = self.qualify(target) or ""
@@ -423,6 +426,7 @@ class Scan:
             kinds[name.rpartition(".")[2]] += 1
         elif self._is_asset(node):
             kinds["assets"] += 1
+            self.reason("unknown", "its schedule depends on assets, which the prototype does not have", dag_node)
         elif (found := self.definition(name)) and self._inherits(found, "Timetable"):
             kinds["custom timetable"] += 1
         else:
@@ -504,6 +508,8 @@ class Scan:
         if kind:
             self._task(node, name, kind, keywords, mapped)
         else:
+            if mapped:
+                self.reason("unknown", "uses a mapped task group, which the prototype does not have", node)
             self._plain_call(node, target, name, keywords)
         for argument in arguments:
             self.expression(argument.value if isinstance(argument, ast.Starred) else argument)
@@ -546,12 +552,20 @@ class Scan:
             if not known:
                 self.reason("unknown", f"{key} cannot be determined statically", node)
         self._callbacks(keywords, features)
+        self._unbuilt(rules.UNBUILT_TASK_ARGUMENTS, keywords, node)
 
     def _callbacks(self, keywords, features):
         for key in rules.CALLBACKS:
-            value = keywords.get(key)
-            if value is not None and not (isinstance(value, ast.Constant) and value.value is None):
+            if self._is_set(keywords.get(key)):
                 features["callbacks"][key] += 1
+
+    def _is_set(self, value):
+        return value is not None and not (isinstance(value, ast.Constant) and not value.value)
+
+    def _unbuilt(self, arguments, keywords, node):
+        for key in arguments:
+            if self._is_set(keywords.get(key)):
+                self.reason("unknown", f"uses {key}, which the prototype does not have", node)
 
     def _plain_call(self, node, target, name, keywords):
         if isinstance(target, ast.Attribute) and target.attr == "loop" and keywords.keys() & {"max_iterations", "until"}:

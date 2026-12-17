@@ -37,3 +37,5 @@ calls `WorkerGone`. A watcher that does so when Kubernetes confirms the end of a
 - **Outbox and history database.** Nothing reads an outbox yet, so there is none. Finished runs stay in `run`.
 - **XCom values over 64 KiB**, which need object storage. The agent must fail the task with a clear message.
 - A core that is shut down on purpose does not give its lease back, so a planned restart also takes about 10 s.
+- A graph is checked again when the journal is read. A check that is made stricter later would keep the core from
+  starting if a published DAG fails it, so such a change needs a migration. No journal is older than the checks so far.

@@ -59,6 +59,13 @@ CASES = {
     "recursion": ("unknown", "def f(n): f(n)\nwith DAG('a'):\n f(1)"),
     "exponential helpers": ("unknown", "def f0(): pass\n" + "".join(
         f"def f{n}():\n f{n - 1}()\n f{n - 1}()\n" for n in range(1, 24)) + "with DAG('a'):\n f23()"),
+    "asset schedule": ("unknown", "with DAG('a', schedule=[Asset('s3://a')]): pass"),
+    "DAG feature that is not built": ("unknown", "with DAG('a', fail_fast=True): pass"),
+    "DAG feature switched off": ("unchanged", "with DAG('a', fail_fast=False, on_failure_callback=None): pass"),
+    "task feature that is not built": ("unknown", "with DAG('a', default_args={'depends_on_past': True}): pass"),
+    "callback of tasks": ("unchanged", "with DAG('a', default_args={'on_failure_callback': print}): pass"),
+    "mapped task group": (
+        "unknown", "from airflow.sdk import task_group\n@task_group\ndef g(x): pass\nwith DAG('a'):\n g.expand(x=[1])"),
     "task loop": ("unknown", "@dag\ndef a():\n @task\n def t(): ...\n t.loop(max_iterations=3)\na()"),
 }
 
@@ -110,7 +117,7 @@ class Features(unittest.TestCase):
                 one.override(trigger_rule="none_failed")(1)
                 BashOperator.partial(task_id="b").expand(bash_command=["true"])
         """)
-        self.assertEqual(dag["classification"], "unchanged", dag["reasons"])
+        self.assertEqual([r["message"].split(",")[0] for r in dag["reasons"]], ["its schedule depends on assets"])
         self.assertEqual(dag["operators"], {"@task": 2, "BashOperator": 1, "TimeDeltaSensor": 1})
         self.assertEqual(dag["trigger_rules"], {"all_done": 1, "none_failed": 1})
         self.assertEqual(dag["pools"], {"crm": 1, "slow": 1})

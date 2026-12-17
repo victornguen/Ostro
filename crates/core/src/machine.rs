@@ -1006,7 +1006,7 @@ fn first_run(dag: &Dag, now: Ms) -> Option<Ms> {
     let schedule = dag.graph.schedule.as_ref()?;
     let start = dag.graph.start_ms.unwrap_or(now);
     let mut first = schedule.after(start - 1)?;
-    if schedule.slot(first).logical < first {
+    if schedule.slot(first).logical < start {
         first = schedule.after(first)?; // the first whole interval after the start date
     }
     if !dag.graph.catchup {

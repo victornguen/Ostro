@@ -37,6 +37,12 @@ UNCOVERED = {
     "airflow.providers.standard.operators.hitl": "human-in-the-loop tasks",
 }
 
+# Arguments for features that the prototype does not have. The compiler refuses them as well, see compiler/extract.py.
+UNBUILT_DAG_ARGUMENTS = ("dagrun_timeout", "fail_fast", "deadline", "max_consecutive_failed_dag_runs",
+                         "is_paused_upon_creation", "on_success_callback", "on_failure_callback")
+UNBUILT_TASK_ARGUMENTS = ("depends_on_past", "wait_for_downstream", "max_active_tis_per_dag",
+                          "max_active_tis_per_dagrun", "outlets", "executor_config", "run_as_user")
+
 # Modules whose import is known to work through the Task SDK.
 KNOWN_MODULES = (
     "airflow.sdk", "airflow.providers", "airflow.decorators", "airflow.operators", "airflow.sensors",

@@ -16,14 +16,15 @@ Design decisions are recorded in `docs/adr`; measured results in `docs/evidence`
 | `crates/agent` | process launch, heartbeats, Execution API facade, result spool |
 | `crates/sim` | deterministic simulator: controlled time, network and crashes |
 | `python/analyzer` | read-only static DAG analyzer (standard library only) |
-| `python/compiler` | DAG file -> graph JSON |
+| `python/compiler` | DAG file -> graph JSON, imported in a sandbox |
 
 ## Start and verify
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked          # store and server suites need TEST_DATABASE_URL
+cargo test --workspace --locked          # store and server suites need TEST_DATABASE_URL, and the one with the
+                                         # real Task SDK OSTRO_TEST_PYTHON=$PWD/python/.venv/bin/python
 cargo deny check
 cd python && uv sync --locked && uv run python -m unittest discover -s tests
 uv run --project python python scripts/check_licenses.py

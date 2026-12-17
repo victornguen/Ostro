@@ -10,7 +10,9 @@ from pathlib import Path
 
 from airflow.sdk import DAG, BaseOperator
 
-SPEC = json.loads(Path(os.environ["OSTRO_WAIT"]).read_text())
+FILE = Path(os.environ["OSTRO_WAIT"])
+SPEC = json.loads(FILE.read_text())
+FILE.unlink()  # it may hold secrets, and nobody reads it again
 
 
 class Wait(BaseOperator):
