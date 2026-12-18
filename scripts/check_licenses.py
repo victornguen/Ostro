@@ -7,6 +7,7 @@ import re
 import sys
 from collections.abc import Iterable
 from importlib.metadata import Distribution, PackageMetadata, distributions
+from typing import NamedTuple
 
 # Adding a licence needs the owner's approval: docs/adr/0001-licences.md.
 ALLOWED = {
@@ -42,6 +43,13 @@ ALIASES = {
 CHOSEN = {"text-unidecode": "Artistic"}
 # Longest licence text shown for a rejected package.
 SHOWN_LENGTH = 80
+# Shown for a distribution whose metadata has no name. It is rejected, since it cannot be checked.
+NO_NAME = "<no name>"
+
+
+class Package(NamedTuple):
+    name: str | None
+    licence: str
 
 
 def allowed(expression: str) -> bool:
@@ -78,17 +86,24 @@ def normalise(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-def licences_by_package(installed: Iterable[Distribution]) -> dict[str, str]:
-    packages = {normalise(dist.metadata["Name"]): licence(dist.metadata) for dist in installed}
-    packages |= {name: text for name, text in CHOSEN.items() if name in packages}
-    return packages
+def licences_by_package(installed: Iterable[Distribution]) -> list[Package]:
+    """Every installed distribution, also those that share a name: one in the user site can hide
+    behind another in the environment, and both are importable."""
+    packages = []
+    for dist in installed:
+        raw_name: str | None = dist.metadata["Name"]
+        name = normalise(raw_name) if raw_name else None
+        text = CHOSEN[name] if name in CHOSEN else licence(dist.metadata)
+        packages.append(Package(name, text))
+    return sorted(packages, key=lambda package: (package.name or "", package.licence))
 
 
 def main() -> int:
     packages = licences_by_package(distributions())
-    rejected = {name: text for name, text in sorted(packages.items()) if not allowed(text)}
-    for name, text in rejected.items():
-        print(f"{name}: {text[:SHOWN_LENGTH] or 'no licence metadata'}", file=sys.stderr)
+    rejected = [p for p in packages if p.name is None or not allowed(p.licence)]
+    for package in rejected:
+        shown = package.licence[:SHOWN_LENGTH] or "no licence metadata"
+        print(f"{package.name or NO_NAME}: {shown}", file=sys.stderr)
     print(f"{len(packages)} packages checked, {len(rejected)} rejected")
     return 1 if rejected else 0
 

@@ -9,6 +9,7 @@ which then fails here and there alike.
 """
 
 import argparse
+import ast
 import contextlib
 import enum
 import json
@@ -25,7 +26,7 @@ from collections.abc import Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import NotRequired, TypedDict
+from typing import NamedTuple, NotRequired, TypedDict
 
 import airflow
 
@@ -70,14 +71,25 @@ ENDED_STATES = {"success", "failed", "skipped", "upstream_failed"}
 ENDED_RUN_STATES = {"success", "failed"}
 # The `python/` directory: where `compiler` and `oracle` are importable from.
 PYTHON_DIR = Path(__file__).parents[1]
-# The agent logs the refusal of a feature as a Python dict repr with the DAG's JSON line around it.
-# A line that does not parse as JSON is skipped, and its DAG then shows as "different".
-NOT_BUILT_LINE = re.compile(r"'message': '([^']+)', 'reason': 'not_implemented'")
+# The agent answers a call it does not build with
+# {"detail": {"reason": "not_implemented", "message": ...}}.
+# The Task SDK raises that in the task and logs the failure as one JSON line: the DAG's id in
+# "dag_id", and in "error_detail" the exceptions, where "exc_value" is this prefix followed by the
+# repr of {"status_code": ..., "message": ..., "detail": <the agent's answer>}.
+NOT_BUILT_REASON = "not_implemented"
+API_ERROR_PREFIX = "API_SERVER_ERROR: "
+# The compiler exits with 1 when it refused some DAGs and with 0 when it refused none; a crash also
+# gives 1, and a wrong command line gives 2.
+COMPILER_EXIT_CODES = (0, 1)
 # Ids of runs and tasks differ every time and would make the same message look different.
 GENERATED_ID = re.compile(r"/[0-9a-f]{8}-[0-9a-f-]{27}")
 # Task lines of the report are indented to sit under the verdict column.
 VERDICT_WIDTH = 9
 TASK_INDENT = " " * 10
+
+
+class CompilerError(Exception):
+    """The compiler did not work, as opposed to refusing some DAGs."""
 
 
 class Verdict(enum.StrEnum):
@@ -127,24 +139,65 @@ def airflow_settings(home: Path, bundle: Path | str) -> dict[str, str]:
     }
 
 
-def parse_not_built(lines: Iterable[str]) -> dict[str | None, str]:
-    """DAG id -> why, for every log line in which the agent refused something that is not built."""
-    unbuilt: dict[str | None, str] = {}
+class NotBuilt(NamedTuple):
+    reasons: dict[str, str]  # DAG id -> why
+    unreadable: int  # log lines that mention the refusal but give no DAG id or no message
+
+
+def json_object(line: str) -> dict[str, object] | None:
+    try:
+        record = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def refusal_message(exc_value: object) -> str | None:
+    """The agent's message, if this exception text is its refusal of a call it does not build."""
+    if not isinstance(exc_value, str) or not exc_value.startswith(API_ERROR_PREFIX):
+        return None
+    with contextlib.suppress(ValueError, SyntaxError, LookupError, TypeError):
+        error = ast.literal_eval(exc_value.removeprefix(API_ERROR_PREFIX))
+        answer = error["detail"]["detail"]
+        if answer["reason"] == NOT_BUILT_REASON:
+            return str(answer["message"])
+    return None
+
+
+def refusal_in(record: dict[str, object]) -> str | None:
+    errors = record.get("error_detail")
+    for error in errors if isinstance(errors, list) else []:
+        if isinstance(error, dict) and (message := refusal_message(error.get("exc_value"))):
+            return message
+    return None
+
+
+def parse_not_built(lines: Iterable[str]) -> NotBuilt:
+    """Why each DAG was refused. A line that mentions the refusal but is not the line described at
+    `API_ERROR_PREFIX` is counted, not dropped: its DAG would otherwise show as "different" with
+    nothing said."""
+    reasons: dict[str, str] = {}
+    unreadable = 0
     for line in lines:
-        if reason := NOT_BUILT_LINE.search(line):
-            with contextlib.suppress(json.JSONDecodeError):
-                unbuilt[json.loads(line).get("dag_id")] = GENERATED_ID.sub("/…", reason[1])
-    return unbuilt
+        if NOT_BUILT_REASON not in line:
+            continue
+        record = json_object(line) or {}
+        dag_id, message = record.get("dag_id"), refusal_in(record)
+        if isinstance(dag_id, str) and message is not None:
+            reasons[dag_id] = GENERATED_ID.sub("/…", message)
+        else:
+            unreadable += 1
+    return NotBuilt(reasons, unreadable)
 
 
-def read_not_built(agent_logs: Path) -> dict[str | None, str]:
+def read_not_built(agent_logs: Path) -> NotBuilt:
     lines: list[str] = []
     for log in agent_logs.glob("*.log"):
         lines += log.read_text(errors="replace").splitlines()
     return parse_not_built(lines)
 
 
-def decide_verdict(result: RunResult, unbuilt: Mapping[str | None, str]) -> Verdict:
+def decide_verdict(result: RunResult, unbuilt: Mapping[str, str]) -> Verdict:
     """A DAG that asked for something that is not built does not count as the same, even if it
     failed in Airflow too."""
     if result["dag_id"] in unbuilt:
@@ -155,9 +208,7 @@ def decide_verdict(result: RunResult, unbuilt: Mapping[str | None, str]) -> Verd
     return Verdict.DIFFERENT
 
 
-def describe_result(
-    result: RunResult, verdict: Verdict, unbuilt: Mapping[str | None, str]
-) -> list[str]:
+def describe_result(result: RunResult, verdict: Verdict, unbuilt: Mapping[str, str]) -> list[str]:
     """The lines to print for one DAG: the verdict, then each task on which the systems disagree."""
     theirs, mine = result["airflow"], result["ostro"]
     dag_id = result["dag_id"]
@@ -171,12 +222,17 @@ def describe_result(
 
 
 def report(out: Path) -> None:
-    unbuilt = read_not_built(out / "agent" / "logs")
+    not_built = read_not_built(out / "agent" / "logs")
     verdicts: Counter[str] = Counter()
     for result in json.loads((out / "runs.json").read_text(encoding="utf-8")):
-        verdict = decide_verdict(result, unbuilt)
+        verdict = decide_verdict(result, not_built.reasons)
         verdicts[verdict.value] += 1
-        print("\n".join(describe_result(result, verdict, unbuilt)))
+        print("\n".join(describe_result(result, verdict, not_built.reasons)))
+    if not_built.unreadable:
+        print(
+            f"unreadable log lines that mention {NOT_BUILT_REASON}: {not_built.unreadable} "
+            "(their DAGs may show as different)"
+        )
     print(dict(verdicts))
 
 
@@ -234,8 +290,6 @@ def compile_dags(bundle: Path, work: Path, out: Path) -> list[CompiledDag]:
     for name in ALLOW:
         command += ["--allow", name]
     with (out / "refused.txt").open("w", encoding="utf-8") as refused:
-        # Known gap: the exit code is not looked at, so a compiler crash reads
-        # as "0 DAGs compile".
         compiled = subprocess.run(
             command,
             cwd=PYTHON_DIR,
@@ -244,7 +298,18 @@ def compile_dags(bundle: Path, work: Path, out: Path) -> list[CompiledDag]:
             text=True,
             check=False,
         )
-    return [json.loads(line) for line in compiled.stdout.splitlines()]
+    if compiled.returncode not in COMPILER_EXIT_CODES:
+        raise CompilerError(
+            f"the compiler failed with exit code {compiled.returncode}: {refused.name}"
+        )
+    dags: list[CompiledDag] = [json.loads(line) for line in compiled.stdout.splitlines()]
+    if not dags:
+        # A crash exits with 1, like a run in which DAGs were refused, so what is left is to
+        # look for the DAGs themselves.
+        raise CompilerError(
+            f"the compiler wrote no DAG (exit code {compiled.returncode}): {refused.name}"
+        )
+    return dags
 
 
 def stagger_dates(dags: list[CompiledDag], now: datetime) -> None:
@@ -383,6 +448,8 @@ def main() -> None:
         ]
         (out / "runs.json").write_text(json.dumps(results, indent=1), encoding="utf-8")
         report(out)
+    except CompilerError as error:
+        sys.exit(str(error))
     finally:
         shutil.rmtree(work, ignore_errors=True)
 

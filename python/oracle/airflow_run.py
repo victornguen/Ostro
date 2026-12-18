@@ -11,13 +11,22 @@ AIRFLOW_HOME must hold a migrated SQLite database.
 import json
 import os
 import sys
+from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 
 BUNDLE_NAME = "dags-folder"
 
 
-def main() -> None:
+def missing_dag_message(dag_id: str, file: str, import_errors: Mapping[str, str]) -> str:
+    if not import_errors:
+        return f"no DAG {dag_id!r} in {file}, and the file imported without errors"
+    lines = [f"no DAG {dag_id!r} in {file}"]
+    lines += [f"{path}: {error}" for path, error in import_errors.items()]
+    return "\n".join(lines)
+
+
+def main() -> int:
     bundle, *which = sys.argv[1:]
     output = os.dup(1)
     os.dup2(2, 1)  # only the answer goes to stdout, whatever DAGs and Airflow print
@@ -30,14 +39,19 @@ def main() -> None:
     if not which:
         DagBundlesManager().sync_bundles_to_db()  # type: ignore[no-untyped-call]  # Airflow does not type it
         sync_bag_to_db(bag, BUNDLE_NAME, None)
-        return
+        return 0
     _, dag_id, logical_date = which
+    if dag_id not in bag.dags:
+        # stdout is the answer and stays empty; the caller keeps the end of stderr.
+        print(missing_dag_message(dag_id, file, bag.import_errors), file=sys.stderr)
+        return 1
     logical = datetime.fromisoformat(logical_date)
     # The bag types its DAGs as maybe serialized, which cannot run; files parsed here are SDK DAGs.
     run = bag.dags[dag_id].test(logical_date=logical)  # type: ignore[union-attr]
     states = {f"{ti.task_id}[{ti.map_index}]": str(ti.state) for ti in run.get_task_instances()}
     os.write(output, json.dumps({"state": str(run.state), "tasks": states}).encode())
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

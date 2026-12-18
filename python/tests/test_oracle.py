@@ -3,11 +3,14 @@
 import contextlib
 import io
 import json
+import subprocess
 import tempfile
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest import mock
 
+from oracle import airflow_run, compare_runs
 from oracle.compare_runs import (
     CompiledDag,
     Verdict,
@@ -31,11 +34,33 @@ def result(dag_id, theirs, mine):
     return {"dag_id": dag_id, "file": f"{dag_id}.py", "airflow": theirs, "ostro": mine}
 
 
+def detail(message):
+    """The body the agent answers with when something is not built."""
+    return {"message": message, "reason": "not_implemented"}
+
+
 def refusal(dag_id, message):
-    """What the agent logs: a JSON line whose text holds the refusal as a Python dict."""
-    return json.dumps(
-        {"dag_id": dag_id, "event": f"{{'message': '{message}', 'reason': 'not_implemented'}}"}
-    )
+    """The log line of a task that failed on such an answer, as the Task SDK writes it."""
+    error = {
+        "status_code": 400,
+        "message": "Server returned error",
+        "detail": {"detail": detail(message)},
+    }
+    exception = {"exc_type": "AirflowRuntimeError", "exc_value": f"API_SERVER_ERROR: {error!r}"}
+    return json.dumps({"dag_id": dag_id, "event": "Task failed", "error_detail": [exception]})
+
+
+# Recorded from a task of the real Task SDK 1.4.1 under the agent; the stack frames are cut.
+RECORDED_REFUSAL = (
+    '{"timestamp":"2026-12-18T05:49:43.239925Z","level":"error",'
+    '"event":"Task failed with exception","ti_id":"00000001-0000-000d-8000-000000000000",'
+    '"dag_id":"live","try_number":1,"map_index":-1,"task_id":"unsupported","run_id":"manual__1",'
+    '"logger":"task","filename":"task_runner.py","lineno":1752,'
+    '"error_detail":[{"exc_type":"AirflowRuntimeError","exc_value":"API_SERVER_ERROR: '
+    "{'status_code': 400, 'message': 'Server returned error', 'detail': {'detail': {'message': "
+    "'Ostro does not support this call: PUT variables/region', 'reason': 'not_implemented'}}}\","
+    '"exc_notes":[],"syntax_error":null,"is_cause":false,"frames":[]}]}'
+)
 
 
 class Final(unittest.TestCase):
@@ -67,23 +92,48 @@ class ParseStatus(unittest.TestCase):
 class ParseNotBuilt(unittest.TestCase):
     def test_reason_is_kept_with_generated_ids_masked(self):
         line = refusal("d1", "unsupported at /12345678-1234-1234-1234-123456789abc")
-        self.assertEqual(parse_not_built([line]), {"d1": "unsupported at /…"})
+        found = parse_not_built([line])
+        self.assertEqual(found.reasons, {"d1": "unsupported at /…"})
+        self.assertEqual(found.unreadable, 0)
 
-    def test_lines_without_a_refusal_are_skipped(self):
-        self.assertEqual(parse_not_built(['{"dag_id": "d1", "event": "started"}', ""]), {})
+    def test_lines_without_a_refusal_are_ignored(self):
+        found = parse_not_built(['{"dag_id": "d1", "event": "started"}', "", "not json at all"])
+        self.assertEqual((found.reasons, found.unreadable), ({}, 0))
 
-    def test_a_refusal_that_is_not_json_is_skipped(self):
-        # Known gap, pinned until it is fixed: the DAG then shows as "different", not "not built".
-        line = "{'message': 'no way', 'reason': 'not_implemented'}"
-        self.assertEqual(parse_not_built([line]), {})
+    def test_a_message_with_an_apostrophe_is_found(self):
+        # Python writes such a repr with double quotes.
+        found = parse_not_built([refusal("d1", "it's not built")])
+        self.assertEqual(found.reasons, {"d1": "it's not built"})
 
-    def test_a_message_with_an_apostrophe_is_not_found(self):
-        # Known gap, pinned until it is fixed: the pattern stops at the first apostrophe.
-        self.assertEqual(parse_not_built([refusal("d1", "it's not built")]), {})
+    def test_a_message_with_braces_and_both_quotes_is_found(self):
+        found = parse_not_built([refusal("d1", """use {x} or "y" or 'z'""")])
+        self.assertEqual(found.reasons, {"d1": """use {x} or "y" or 'z'"""})
 
-    def test_a_refusal_without_a_dag_is_filed_under_none(self):
-        line = json.dumps({"event": "{'message': 'm', 'reason': 'not_implemented'}"})
-        self.assertEqual(parse_not_built([line]), {None: "m"})
+    def test_the_recorded_line_is_read(self):
+        found = parse_not_built([RECORDED_REFUSAL])
+        self.assertEqual(
+            found.reasons, {"live": "Ostro does not support this call: PUT variables/region"}
+        )
+        self.assertEqual(found.unreadable, 0)
+
+    def test_another_error_of_the_server_is_not_a_refusal(self):
+        line = refusal("d1", "m").replace("not_implemented", "not_found")
+        found = parse_not_built([line])
+        self.assertEqual((found.reasons, found.unreadable), ({}, 0))
+
+    def test_a_refusal_in_a_line_that_is_not_json_is_counted(self):
+        found = parse_not_built(["oops " + repr(detail("no way"))])
+        self.assertEqual((found.reasons, found.unreadable), ({}, 1))
+
+    def test_a_refusal_without_a_dag_is_counted(self):
+        line = json.dumps({"event": repr(detail("m"))})
+        found = parse_not_built([line])
+        self.assertEqual((found.reasons, found.unreadable), ({}, 1))
+
+    def test_a_mention_without_a_readable_detail_is_counted(self):
+        line = json.dumps({"dag_id": "d1", "event": "reason not_implemented, details lost"})
+        found = parse_not_built([line])
+        self.assertEqual((found.reasons, found.unreadable), ({}, 1))
 
 
 class Verdicts(unittest.TestCase):
@@ -169,6 +219,75 @@ class Report(unittest.TestCase):
                 "{'same': 1, 'different': 1, 'not built': 1}",
             ],
         )
+
+
+class ReportUnreadable(unittest.TestCase):
+    def test_says_how_many_refusals_could_not_be_read(self):
+        run = states("success", a="success")
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            (out / "agent" / "logs").mkdir(parents=True)
+            (out / "agent" / "logs" / "w.log").write_text("x " + repr(detail("m")) + "\n")
+            (out / "runs.json").write_text(json.dumps([result("d1", run, run)]))
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed):
+                report(out)
+        self.assertEqual(
+            printed.getvalue().splitlines(),
+            [
+                "same      d1 success success ",
+                "unreadable log lines that mention not_implemented: 1 "
+                "(their DAGs may show as different)",
+                "{'same': 1}",
+            ],
+        )
+
+
+class CompileDags(unittest.TestCase):
+    def compile(self, completed):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            with mock.patch.object(compare_runs.subprocess, "run", return_value=completed):
+                return compare_runs.compile_dags(out, out, out)
+
+    def completed(self, code, stdout):
+        return subprocess.CompletedProcess([], code, stdout=stdout)
+
+    LINE = json.dumps({"dag_id": "a", "version": "v", "graph": "g", "file": "a.py"})
+
+    def test_refused_dags_are_normal(self):
+        dags = self.compile(self.completed(1, self.LINE + "\n"))
+        self.assertEqual([dag["dag_id"] for dag in dags], ["a"])
+
+    def test_all_compiled(self):
+        self.assertEqual(len(self.compile(self.completed(0, self.LINE + "\n"))), 1)
+
+    def test_a_usage_error_stops_the_comparison(self):
+        with self.assertRaisesRegex(compare_runs.CompilerError, "exit code 2"):
+            self.compile(self.completed(2, self.LINE + "\n"))
+
+    def test_no_dag_at_all_stops_the_comparison(self):
+        # A crash exits with 1 as well, the same as "some DAGs were refused".
+        with self.assertRaisesRegex(compare_runs.CompilerError, "no DAG"):
+            self.compile(self.completed(1, ""))
+
+    def test_the_real_compiler_on_a_bundle_without_dags_stops_the_comparison(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            (work / "out").mkdir()
+            with self.assertRaises(compare_runs.CompilerError):
+                compare_runs.compile_dags(work / "bundle", work, work / "out")
+
+
+class MissingDag(unittest.TestCase):
+    def test_names_the_dag_and_shows_the_import_errors(self):
+        errors = {"b/f.py": "Traceback\nValueError"}
+        message = airflow_run.missing_dag_message("d", "b/f.py", errors)
+        self.assertEqual(message, "no DAG 'd' in b/f.py\nb/f.py: Traceback\nValueError")
+
+    def test_without_import_errors_the_file_just_has_no_such_dag(self):
+        message = airflow_run.missing_dag_message("d", "b/f.py", {})
+        self.assertEqual(message, "no DAG 'd' in b/f.py, and the file imported without errors")
 
 
 class Dates(unittest.TestCase):

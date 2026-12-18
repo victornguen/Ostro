@@ -2,7 +2,10 @@
 
 import importlib.util
 import io
+import subprocess
 import sys
+import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from email.message import Message
@@ -94,33 +97,32 @@ class LicencesByPackage(unittest.TestCase):
         found = check_licenses.licences_by_package(
             [package("Foo_Bar.baz", License_Expression="MIT")]
         )
-        self.assertEqual(found, {"foo-bar-baz": "MIT"})
+        self.assertEqual(found, [("foo-bar-baz", "MIT")])
 
-    def test_a_chosen_licence_is_added_for_an_installed_package(self):
+    def test_a_chosen_licence_replaces_the_one_of_an_installed_package(self):
         found = check_licenses.licences_by_package([package("text-unidecode", License="GPL")])
-        self.assertEqual(found, {"text-unidecode": "Artistic"})
+        self.assertEqual(found, [("text-unidecode", "Artistic")])
 
     def test_a_chosen_licence_is_not_added_for_a_missing_package(self):
-        self.assertEqual(check_licenses.licences_by_package([]), {})
+        self.assertEqual(check_licenses.licences_by_package([]), [])
 
-    def test_a_duplicate_hides_the_first(self):
-        # Known gap, pinned until it is fixed: the last distribution of a name wins, so a rejected
-        # one in the user site can be hidden by an allowed one in the venv.
+    def test_a_duplicate_is_checked_as_well(self):
         found = check_licenses.licences_by_package(
             [
                 package("dup", License_Expression="GPL-2.0"),
                 package("dup", License_Expression="MIT"),
             ]
         )
-        self.assertEqual(found, {"dup": "MIT"})
+        self.assertEqual(found, [("dup", "GPL-2.0"), ("dup", "MIT")])
 
-    def test_a_distribution_without_a_name_fails(self):
-        # Known gap, pinned until it is fixed: the name is assumed to exist.
-        with self.assertRaises(TypeError):
-            check_licenses.licences_by_package([SimpleNamespace(metadata=metadata())])
+    def test_a_distribution_without_a_name_is_kept(self):
+        found = check_licenses.licences_by_package(
+            [SimpleNamespace(metadata=metadata(License_Expression="MIT"))]
+        )
+        self.assertEqual(found, [(None, "MIT")])
 
 
-class Main(unittest.TestCase):
+class CheckLicensesMain(unittest.TestCase):
     def run_main(self, installed):
         out, err = io.StringIO(), io.StringIO()
         with (
@@ -142,6 +144,19 @@ class Main(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(out, "2 packages checked, 1 rejected\n")
         self.assertEqual(err, "b: GPL-2.0\n")
+
+    def test_a_rejected_duplicate_is_not_hidden_by_an_allowed_one(self):
+        code, out, err = self.run_main(
+            [package("a", License_Expression="GPL-2.0"), package("a", License_Expression="MIT")]
+        )
+        self.assertEqual((code, out, err), (1, "2 packages checked, 1 rejected\n", "a: GPL-2.0\n"))
+
+    def test_a_distribution_without_a_name_is_rejected(self):
+        nameless = SimpleNamespace(metadata=metadata(License_Expression="MIT"))
+        code, out, err = self.run_main([nameless])
+        self.assertEqual(
+            (code, out, err), (1, "1 packages checked, 1 rejected\n", "<no name>: MIT\n")
+        )
 
     def test_a_package_without_licence_metadata_is_said_so(self):
         code, _, err = self.run_main([package("a")])
@@ -175,17 +190,25 @@ class MutantApply(unittest.TestCase):
                 mutant.apply((ROOT / mutant.file).read_text())
 
 
+def finished(returncode, stderr=""):
+    return subprocess.CompletedProcess([], returncode, stdout="", stderr=stderr)
+
+
 class Outcome(unittest.TestCase):
     PANIC = (
         "thread 'main' panicked at crates/sim/src/lib.rs:10:5:\n"
         "assertion failed: pool limit: 3 > 2\n"
     )
+    MUTANT = sim_mutants.Mutant("breaks it", "f.rs", "a", "b")
+
+    def outcome(self, run):
+        return sim_mutants.outcome(self.MUTANT, run)
 
     def test_a_clean_run_means_the_mutant_survived(self):
-        self.assertEqual(sim_mutants.outcome(0, ""), "SURVIVED")
+        self.assertEqual(self.outcome(finished(0)), "SURVIVED")
 
     def test_a_panic_names_its_reason(self):
-        self.assertEqual(sim_mutants.outcome(101, self.PANIC), "caught by pool limit")
+        self.assertEqual(self.outcome(finished(101, self.PANIC)), "caught by pool limit")
 
     def test_reasons_are_sorted_and_unique(self):
         stderr = (
@@ -193,10 +216,89 @@ class Outcome(unittest.TestCase):
         )
         self.assertEqual(sim_mutants.panic_reasons(stderr), ["a reason", "b reason"])
 
-    def test_any_failure_counts_as_caught(self):
-        # Known gap, pinned until it is fixed: a failure that is not a panic reads as caught, with
-        # an empty reason.
-        self.assertEqual(sim_mutants.outcome(137, "Killed"), "caught by ")
+    def test_a_failure_without_a_panic_is_an_error_of_the_run(self):
+        message = r"(?s)breaks it.*exit code 137.*Killed"
+        with self.assertRaisesRegex(sim_mutants.MutantError, message):
+            self.outcome(finished(137, "Killed"))
+
+    def test_a_mutant_that_does_not_compile_is_an_error_of_the_run(self):
+        with self.assertRaisesRegex(sim_mutants.MutantError, "does not compile: breaks it"):
+            self.outcome(finished(101, "error: could not compile `ostro-core`\n" + self.PANIC))
+
+
+class RunCommand(unittest.TestCase):
+    def test_the_output_and_the_code_come_back(self):
+        run = sim_mutants.run_command(["sh", "-c", "echo out; echo err >&2; exit 3"], Path(), 30)
+        self.assertEqual((run.returncode, run.stdout, run.stderr), (3, "out\n", "err\n"))
+
+    def test_a_command_that_is_too_slow_is_stopped_with_its_children(self):
+        started = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            sim_mutants.run_command(["sh", "-c", "sleep 30 & wait"], Path(), 0.5)
+        self.assertLess(time.monotonic() - started, 10)
+
+
+class TryMutant(unittest.TestCase):
+    def test_a_timeout_is_an_error_of_the_run_and_the_source_is_restored(self):
+        mutant = sim_mutants.Mutant("loops for ever", "f.rs", "a", "b")
+        with tempfile.TemporaryDirectory() as directory:
+            copy = Path(directory)
+            (copy / "f.rs").write_text("a")
+            timeout = subprocess.TimeoutExpired("cargo", 1)
+            with (
+                mock.patch.object(sim_mutants, "run_command", side_effect=timeout),
+                self.assertRaisesRegex(sim_mutants.MutantError, "loops for ever: no answer after"),
+            ):
+                sim_mutants.try_mutant(mutant, copy, "10")
+            self.assertEqual((copy / "f.rs").read_text(), "a")
+
+    def test_the_timeout_leaves_room_for_a_build_and_the_default_seeds(self):
+        # A release build of the copy takes a few minutes, 100,000 simulations about half a minute.
+        self.assertGreaterEqual(sim_mutants.MUTANT_TIMEOUT, 15 * 60)
+
+
+class CopySources(unittest.TestCase):
+    def git(self, root, *arguments):
+        subprocess.run(["git", *arguments], cwd=root, check=True, capture_output=True)
+
+    def test_a_tracked_file_that_was_deleted_is_not_copied(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, copy = Path(directory, "repo"), Path(directory, "copy")
+            (root / "crates").mkdir(parents=True)
+            (root / "crates" / "kept.rs").write_text("kept")
+            (root / "crates" / "deleted.rs").write_text("deleted")
+            (root / "docs.md").write_text("not rust")
+            self.git(root, "init", "-q")
+            self.git(root, "add", ".")
+            (root / "crates" / "deleted.rs").unlink()
+            (root / "crates" / "new.rs").write_text("untracked")
+            with mock.patch.object(sim_mutants, "ROOT", root):
+                sim_mutants.copy_sources(copy)
+            self.assertEqual(
+                sorted(path.name for path in copy.rglob("*") if path.is_file()),
+                ["kept.rs", "new.rs"],
+            )
+
+
+class SimMutantsMain(unittest.TestCase):
+    def main(self, **patches):
+        err = io.StringIO()
+        with (
+            mock.patch.object(sim_mutants, "run_all", **patches),
+            mock.patch.object(sys, "argv", ["sim_mutants.py"]),
+            redirect_stderr(err),
+        ):
+            return sim_mutants.main(), err.getvalue()
+
+    def test_all_caught(self):
+        self.assertEqual(self.main(return_value=0), (0, ""))
+
+    def test_a_survivor_gives_a_failure(self):
+        self.assertEqual(self.main(return_value=2), (1, "2 mutants survived\n"))
+
+    def test_an_error_of_the_run_gives_a_failure_with_the_message(self):
+        code, err = self.main(side_effect=sim_mutants.MutantError("it broke"))
+        self.assertEqual((code, err), (1, "it broke\n"))
 
 
 if __name__ == "__main__":
