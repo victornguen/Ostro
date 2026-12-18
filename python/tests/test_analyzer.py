@@ -625,5 +625,47 @@ class AirflowExamples(unittest.TestCase):
             self.assertEqual(found.get(key), verdict, key)
 
 
+class Limits(unittest.TestCase):
+    """A DAG file may hold anything: none of it may take long, use much memory or lose the file."""
+
+    def messages(self, dag):
+        return [reason["message"] for reason in dag["reasons"]]
+
+    def test_a_huge_field_width_leaves_the_id_unknown(self):
+        dag = one("N = 7\nwith DAG(f'a_{N:>5000}'): pass")
+        self.assertEqual(dag["classification"], "unknown")
+
+    def test_a_long_computed_string_leaves_the_id_unknown(self):
+        doubled = "".join(f"C{n} = C{n - 1} + C{n - 1}\n" for n in range(1, 12))
+        dag = one(f"C0 = 'abcdefghij'\n{doubled}with DAG(C11): pass")
+        self.assertEqual(dag["classification"], "unknown")
+
+    def test_a_constant_is_read_once_however_often_it_is_used(self):
+        # Read again at every use, 40 doublings would be 2**40 reads.
+        doubled = "".join(f"C{n} = C{n - 1} + C{n - 1}\n" for n in range(1, 41))
+        dag = one(f"C0 = ''\n{doubled}with DAG('a' + C40): pass")
+        self.assertEqual(dag["dag_id"], "a")
+
+    def test_a_constant_defined_through_itself_is_unknown(self):
+        dag = one("A = B\nB = A\nwith DAG(A): pass")
+        self.assertEqual(dag["classification"], "unknown")
+
+    def test_a_lambda_that_calls_itself_is_reported(self):
+        dag = one("f = lambda: f()\nwith DAG('a'):\n f()")
+        self.assertIn("a lambda calls itself", self.messages(dag))
+
+    def test_lambdas_count_as_followed_calls(self):
+        # 2**12 calls, more than the analyzer follows in one file.
+        doubled = "".join(f"f{n} = lambda: (f{n - 1}(), f{n - 1}())\n" for n in range(1, 13))
+        dag = one(f"f0 = lambda: 1\n{doubled}with DAG('a'):\n f12()")
+        self.assertIn("too many nested calls to follow", self.messages(dag))
+
+
+class Constants(unittest.TestCase):
+    def test_a_constant_is_read_where_its_module_defines_it(self):
+        dag = one("X = 'a'\nY = X + 'b'\ndef f(X):\n with DAG(Y): pass\nf('z')")
+        self.assertEqual(dag["dag_id"], "ab")
+
+
 if __name__ == "__main__":
     unittest.main()

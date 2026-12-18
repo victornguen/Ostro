@@ -149,7 +149,7 @@ class Walker:
         self.named_dags: dict[str | None, Dag] = {}
         self.file_reasons: set[Reason] = set()
         self.orphans: list[Orphan] = []
-        self.call_stack: list[FunctionNode] = []  # helpers being followed
+        self.call_stack: list[FunctionNode | ast.Lambda] = []  # helpers and lambdas being followed
         self.calls_followed = 0
         self.seen_modules: set[Path] = set()
 
@@ -324,8 +324,23 @@ class Walker:
 
     def _run_lambda(self, node: ast.Lambda) -> None:
         """Walk the body of a lambda that is called while the file is parsed."""
+        if not self._may_follow(node, "a lambda", node.lineno):
+            return
+        self.call_stack.append(node)
         with self.in_scope(self.scope.bind(parameter_names(node))):
             self.expression(node.body)
+        self.call_stack.pop()
+
+    def _may_follow(self, callee: FunctionNode | ast.Lambda, name: str, line: int) -> bool:
+        """Counts one more followed call, or says why it is not followed."""
+        if any(active is callee for active in self.call_stack):
+            self.reason(Severity.UNKNOWN, f"{name} calls itself", line)
+            return False
+        if len(self.call_stack) >= MAX_CALL_DEPTH or self.calls_followed >= MAX_CALLS:
+            self.reason(Severity.UNKNOWN, "too many nested calls to follow", line)
+            return False
+        self.calls_followed += 1
+        return True
 
     def _generators(self, node: Comprehension, generators: list[ast.comprehension]) -> None:
         """Walk a comprehension; each generator's targets are unknown from its conditions on."""
@@ -495,13 +510,8 @@ class Walker:
         `receiver` is the class or instance a method is called on; the first parameter of the
         method holds it, except for a static method and for an instance method called on a class.
         """
-        if any(active is function for active in self.call_stack):
-            self.reason(Severity.UNKNOWN, f"{function.name} calls itself", call.lineno)
+        if not self._may_follow(function, function.name, call.lineno):
             return
-        if len(self.call_stack) >= MAX_CALL_DEPTH or self.calls_followed >= MAX_CALLS:
-            self.reason(Severity.UNKNOWN, "too many nested calls to follow", call.lineno)
-            return
-        self.calls_followed += 1
         first = _first_parameter(function, receiver)
         receivers = {positional_names(function)[0]: first} if first else {}
         own = self._module_scope(module)

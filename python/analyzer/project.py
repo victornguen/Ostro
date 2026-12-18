@@ -102,6 +102,8 @@ class Module:
             str, DefinitionNode
         ] = {}  # at any depth; the last definition of a name wins
         self.constants: dict[str, ast.expr] = {}
+        # What `resolve.Scope.const` found each constant to be, so that it is read once.
+        self.constant_values: dict[str, object] = {}
         for statement in tree.body:
             for node in self._runtime_nodes(statement):
                 self._collect(node)

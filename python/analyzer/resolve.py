@@ -3,14 +3,19 @@
 import ast
 import builtins
 import enum
+import re
 from collections.abc import Hashable, Iterable
 from dataclasses import dataclass, field, replace
 from types import EllipsisType
-from typing import NamedTuple, Self, TypeGuard
+from typing import NamedTuple, Self, TypeGuard, cast
 
 from . import rules
 from .project import Definition, Located, Method, Module, Project, dotted
 
+# A DAG file may hold anything, and the text computed from it must stay small. An id in Airflow has
+# at most 250 characters, so nothing longer is worth knowing.
+LONGEST = 1000  # characters of a string put together with `+`
+WIDE_FIELD = re.compile(r"\d{4,}")  # a width or precision in a format spec of 1000 or more
 LOCAL_PREFIX = "<local>."  # marks a qualified name that is defined in the file being read
 MAX_INHERITANCE_DEPTH = 10  # a class chain longer than this is not followed; it also stops cycles
 
@@ -177,7 +182,7 @@ class Scope:
             case ast.Name() if node.id in self.env:
                 result = self.env[node.id]
             case ast.Name() if node.id in self.module.constants:
-                result = self.const(self.module.constants[node.id])
+                result = self._module_constant(node.id)
             case ast.Name():
                 result = self._imported_constant(node.id)
             case ast.Attribute():
@@ -194,6 +199,15 @@ class Scope:
                 result = UNRESOLVED
         return result
 
+    def _module_constant(self, name: str) -> Const:
+        """The value of a name the module assigns once, read where the module defines it."""
+        values = self.module.constant_values
+        if name not in values:
+            values[name] = UNRESOLVED  # for a constant that is defined through itself
+            at_module_level = replace(self, env={}, receivers={})
+            values[name] = at_module_level.const(self.module.constants[name])
+        return cast("Const", values[name])
+
     def _formatted(self, part: ast.expr) -> Const:
         """The text of one piece of an f-string, with its conversion and format spec applied."""
         if not isinstance(part, ast.FormattedValue):
@@ -203,15 +217,17 @@ class Scope:
         # A tuple reads as a list here, so it would be formatted wrongly.
         if value is UNRESOLVED or isinstance(value, list) or not isinstance(spec, str):
             return UNRESOLVED
+        if WIDE_FIELD.search(spec):
+            return UNRESOLVED
         converters = {ord("s"): str, ord("r"): repr, ord("a"): ascii}
         try:
             return format(converters.get(part.conversion, lambda text: text)(value), spec)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return UNRESOLVED
 
     @staticmethod
     def _concatenate(left: Const, right: Const) -> Const:
-        if isinstance(left, str) and isinstance(right, str):
+        if isinstance(left, str) and isinstance(right, str) and len(left) + len(right) <= LONGEST:
             return left + right
         return UNRESOLVED
 
