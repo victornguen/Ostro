@@ -94,16 +94,20 @@ impl Rig {
         self.output = output;
     }
 
-    pub fn rebuild(&self, epoch: i64) -> Core {
+    /// What a new core reads from the journal.
+    pub fn rows(&self) -> Rows {
         let open = |run: &RunId| !self.runs[run].state.is_final();
-        let rows = Rows {
+        Rows {
             versions: self.versions.values().cloned().collect(),
             dags: self.dags.values().cloned().collect(),
             pools: self.pools.values().cloned().collect(),
             runs: self.runs.values().filter(|run| open(&run.id)).cloned().collect(),
             tasks: self.tasks.values().filter(|task| open(&task.key.run)).cloned().collect(),
-        };
-        Core::restore(epoch, Config::default(), rows, self.now).unwrap()
+        }
+    }
+
+    pub fn rebuild(&self, epoch: i64) -> Core {
+        Core::restore(epoch, Config::default(), self.rows(), self.now).unwrap()
     }
 
     pub fn fail_over(&mut self) {
@@ -152,6 +156,10 @@ impl Rig {
 
     pub fn started_tasks(&self) -> Vec<&str> {
         self.started.iter().map(|start| start.task_id.as_str()).collect()
+    }
+
+    pub fn dag_row(&self, dag_id: &str) -> &DagRow {
+        &self.dags[dag_id]
     }
 
     pub fn run_state(&self) -> RunState {

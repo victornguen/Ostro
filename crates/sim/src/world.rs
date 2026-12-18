@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use ostro_core::Core;
 use ostro_core::graph::{Dag, FORMAT, Graph, Length, Mode, Task};
-use ostro_core::model::{AttemptId, Change, Effect, Event, Ms, Outcome, PoolRow, RunKind, Start, TaskKey};
+use ostro_core::model::{AttemptId, Change, Effect, Event, Ms, Outcome, PoolRow, RunId, RunKind, Start, TaskKey};
 use ostro_core::schedule::Schedule;
 use ostro_core::trigger::TriggerRule;
 
@@ -21,6 +21,8 @@ const STOP_AFTER: Ms = 10 * MINUTE;
 const LEASE: Ms = 10 * SECOND;
 const RENEW: Ms = 3 * SECOND;
 const BATCH: Ms = 10;
+/// The version without a schedule that every DAG gets when the faults stop.
+const LAST: &str = "last";
 
 /// What may go wrong, in percent or as an upper bound.
 #[derive(Debug, Clone)]
@@ -81,6 +83,8 @@ pub struct Stats {
     pub late_starts_refused: usize,
     pub rejected_results: usize,
     pub lost_attempts: usize,
+    /// A hash of the final journal, so that two runs of one seed can be compared; over many seeds, their XOR.
+    pub journal: u64,
 }
 
 impl Stats {
@@ -95,6 +99,7 @@ impl Stats {
         self.late_starts_refused += other.late_starts_refused;
         self.rejected_results += other.rejected_results;
         self.lost_attempts += other.lost_attempts;
+        self.journal ^= other.journal;
     }
 }
 
@@ -111,7 +116,13 @@ enum Up {
 enum Act {
     /// A core's timer or its batch window.
     Flush(usize),
-    Committed(usize, u64, bool),
+    /// The database has received a batch. If its sender died meanwhile, `made_it` says whether it landed.
+    Committed {
+        node: usize,
+        life: u64,
+        batch: Batch,
+        made_it: bool,
+    },
     Renew(usize),
     NodeUp(usize),
     ToCore {
@@ -157,14 +168,21 @@ struct Node {
     active: Option<Active>,
 }
 
+#[derive(Debug, Clone)]
+struct Batch {
+    epoch: i64,
+    changes: Vec<Change>,
+    effects: Vec<Effect>,
+}
+
 struct Active {
     core: Core,
     epoch: i64,
     renewed_at: Ms,
     changes: Vec<Change>,
     effects: Vec<Effect>,
-    /// Being written: invisible to everyone until the commit is confirmed.
-    writing: Option<(Vec<Change>, Vec<Effect>)>,
+    /// A batch is being written: what follows waits until the commit is confirmed.
+    writing: bool,
 }
 
 struct Agent {
@@ -246,7 +264,7 @@ impl World {
             self.now = at;
             let act = self.pending.remove(&ticket).expect("every ticket has an act");
             self.act(act);
-            if self.calm && self.db.all_paused() && self.db.idle() && self.everything_delivered() {
+            if self.calm && self.db.all_ended(LAST) && self.db.idle() && self.everything_delivered() {
                 break;
             }
         }
@@ -254,6 +272,7 @@ impl World {
         self.stats.runs = self.db.runs.len();
         self.stats.takeovers = self.db.epoch;
         self.stats.lost_attempts = self.db.tasks.values().map(|row| row.losses as usize).sum();
+        self.stats.journal = self.db.fingerprint();
         self.stats
     }
 
@@ -263,15 +282,22 @@ impl World {
     }
 
     fn everything_delivered(&self) -> bool {
-        self.nodes.iter().filter_map(|n| n.active.as_ref()).all(|a| a.changes.is_empty() && a.writing.is_none())
+        self.nodes.iter().filter_map(|n| n.active.as_ref()).all(|a| a.changes.is_empty() && !a.writing)
     }
 
     /// Invariant 5, the other half: with catchup no scheduled run is missing either.
     fn check_schedules(&self) {
-        for dag in self.dags.iter().filter(|dag| dag.graph.catchup) {
-            let schedule = dag.graph.schedule.as_ref().expect("simulated DAGs have schedules");
-            let runs = self.db.runs.values().filter(|r| r.dag_id == dag.graph.dag_id && r.kind == RunKind::Scheduled);
-            let mut due: Vec<Ms> = runs.map(|run| run.run_after).collect();
+        // By the version of the runs: the last version of each DAG has no schedule.
+        let mut due: BTreeMap<&str, (RunId, Vec<Ms>)> = BTreeMap::new();
+        for run in self.db.runs.values().filter(|run| run.kind == RunKind::Scheduled) {
+            due.entry(&run.dag_id).or_insert((run.id, Vec::new())).1.push(run.run_after);
+        }
+        for (run, due) in due.values_mut() {
+            let dag = self.db.dag(*run);
+            if !dag.graph.catchup {
+                continue;
+            }
+            let schedule = dag.graph.schedule.as_ref().expect("scheduled runs have a schedule");
             due.sort_unstable();
             for pair in due.windows(2) {
                 assert_eq!(schedule.after(pair[0]), Some(pair[1]), "invariant 5: a scheduled run is missing");
@@ -288,9 +314,10 @@ impl World {
     fn act(&mut self, act: Act) {
         match act {
             Act::Flush(node) => self.flush(node),
-            Act::Committed(node, life, applied) => self.committed(node, life, applied),
+            Act::Committed { node, life, batch, made_it } => self.committed(node, life, batch, made_it),
             Act::Renew(node) => self.renew(node),
             Act::NodeUp(node) => {
+                assert!(self.nodes[node].active.is_none(), "a crashed core came back with its memory");
                 self.nodes[node].up = true;
             }
             Act::ToCore { node, agent, life, up } => self.core_receives(node, agent, life, up),
@@ -310,15 +337,19 @@ impl World {
                 self.broadcast(Event::WorkerGone { worker });
             }
             Act::Fault => self.fault(),
+            // Pausing would not do: a paused DAG leaves its runs unfinished. Without a schedule they finish.
             Act::Calm => {
-                self.calm = true;
-                if self.db.all_paused() {
+                if !self.calm {
+                    self.calm = true;
+                    self.dags = self.dags.iter().map(unscheduled).collect();
+                }
+                if self.db.all_ended(LAST) {
                     return;
                 }
                 self.after(SECOND, Act::Calm); // a failover may lose the request, as it may lose any other
                 if (0..self.nodes.len()).any(|node| self.leads(node)) {
-                    for dag_id in self.dags.iter().map(|dag| dag.graph.dag_id.clone()).collect::<Vec<_>>() {
-                        self.broadcast(Event::PauseDag { dag_id, paused: true });
+                    for dag in self.dags.clone() {
+                        self.broadcast(Event::PutDag(dag));
                     }
                 }
             }
@@ -341,6 +372,7 @@ impl World {
     }
 
     fn feed(&mut self, node: usize, event: Event) {
+        assert!(self.nodes[node].up, "a crashed core was given an event");
         let Some(active) = &mut self.nodes[node].active else { return };
         let was_idle = active.changes.is_empty() && active.effects.is_empty();
         let output = active.core.handle(event, self.now);
@@ -364,39 +396,41 @@ impl World {
         let survives = self.rng.chance(50);
         let life = self.nodes[node].life;
         let Some(active) = &mut self.nodes[node].active else { return };
-        if active.writing.is_some() || (active.changes.is_empty() && active.effects.is_empty()) {
+        if active.writing || (active.changes.is_empty() && active.effects.is_empty()) {
             return;
         }
-        active.writing = Some((std::mem::take(&mut active.changes), std::mem::take(&mut active.effects)));
-        self.after(writing_takes, Act::Committed(node, life, survives));
+        active.writing = true;
+        let batch = Batch {
+            epoch: active.epoch,
+            changes: std::mem::take(&mut active.changes),
+            effects: std::mem::take(&mut active.effects),
+        };
+        self.after(writing_takes, Act::Committed { node, life, batch, made_it: survives });
     }
 
-    /// The database has received a batch. If its sender died meanwhile, the batch may or may not have made it.
-    fn committed(&mut self, node: usize, life: u64, made_it: bool) {
-        if self.nodes[node].life != life {
-            return;
-        }
-        let stalled = self.nodes[node].stalled_until > self.now;
-        let dead = !self.nodes[node].up;
+    fn committed(&mut self, node: usize, life: u64, batch: Batch, made_it: bool) {
         let now = self.now;
-        let Some(active) = &mut self.nodes[node].active else { return };
-        if stalled && !dead {
-            let wait = self.nodes[node].stalled_until - now;
-            return self.after(wait, Act::Committed(node, life, made_it));
-        }
-        let Some((changes, effects)) = active.writing.take() else { return };
-        if dead && !made_it {
-            self.nodes[node].active = None;
+        let sender = &mut self.nodes[node];
+        let Some(active) = sender.active.as_mut().filter(|_| sender.life == life) else {
+            // The sender died with everything it knew. Whether its last batch landed is up to the database.
+            if made_it && !batch.changes.is_empty() {
+                let valid = self.db.commit(batch.epoch, &batch.changes);
+                self.stats.commits += usize::from(valid);
+                self.stats.refused_commits += usize::from(!valid);
+            }
             return;
+        };
+        if sender.stalled_until > now {
+            let wait = sender.stalled_until - now;
+            return self.after(wait, Act::Committed { node, life, batch, made_it });
         }
+        active.writing = false;
+        let Batch { epoch, changes, effects } = batch;
         // Without changes there is nothing to commit, but the lease must still be valid by the node's own clock.
-        let epoch = active.epoch;
         let valid = if changes.is_empty() { now < active.renewed_at + LEASE } else { self.db.commit(epoch, &changes) };
         self.stats.commits += usize::from(valid);
         if !valid {
             self.stats.refused_commits += 1;
-        }
-        if dead || !valid {
             self.nodes[node].active = None; // a fenced core forgets everything and starts over as a standby
             return;
         }
@@ -455,7 +489,7 @@ impl World {
                     renewed_at: now,
                     changes: Vec::new(),
                     effects: Vec::new(),
-                    writing: None,
+                    writing: false,
                 };
                 self.nodes[node].active = Some(active);
                 self.nodes[node].life += 1;
@@ -613,11 +647,8 @@ impl World {
         let running = || self.agents.iter().filter(|a| a.alive).flat_map(|a| a.running.iter());
         let copies = running().filter(|(_, key)| **key == start.key).count();
         assert_eq!(copies, 1, "invariant 9: {:?} runs {copies} times at once", start.key);
-        let row = self.db.tasks.get(&start.key);
-        let known = row.is_some_and(|row| {
-            row.attempt >= Some(start.attempt) || row.accepted >= Some(start.attempt) || row.losses > 0
-        });
-        assert!(known, "invariant 2: attempt {} started before it was committed", start.attempt);
+        let committed = self.db.dispatched.contains(&(start.key, start.attempt));
+        assert!(committed, "invariant 2: attempt {} started before it was committed", start.attempt);
         let dag = self.db.dag(start.key.run);
         let together = running().filter(|(_, key)| key.run == start.key.run).count();
         assert!(together <= dag.graph.max_active_tasks as usize, "max_active_tasks: {together} run in {:?}", start.key);
@@ -677,6 +708,8 @@ impl World {
         self.after(next, Act::Fault);
         let agent = self.rng.range(0, self.agents.len() as i64 - 1) as usize;
         let leader = (0..self.nodes.len()).find(|&n| self.leads(n));
+        // No pauses: a paused DAG idles its pools, and with them the chance that a broken slot count shows. The
+        // core's tests pause and fail over.
         match self.rng.range(0, 9) {
             0..=2 => {
                 if let Some(node) = leader {
@@ -705,15 +738,12 @@ impl World {
         }
     }
 
+    /// Everything in memory is gone at once. A batch that is being written is settled in `committed`.
     fn kill_node(&mut self, node: usize, down: Ms) {
         self.nodes[node].up = false;
+        self.nodes[node].active = None;
+        self.nodes[node].life += 1;
         self.after(down, Act::NodeUp(node));
-        // A batch that is being written is settled in `committed`. Everything else is gone at once.
-        let writing = self.nodes[node].active.as_ref().is_some_and(|active| active.writing.is_some());
-        if !writing {
-            self.nodes[node].active = None;
-            self.nodes[node].life += 1;
-        }
     }
 
     fn crash_agent(&mut self, agent: usize) {
@@ -769,6 +799,11 @@ impl Agent {
     }
 }
 
+fn unscheduled(dag: &Arc<Dag>) -> Arc<Dag> {
+    let graph = Graph { schedule: None, ..dag.graph.clone() };
+    Arc::new(Dag::new(graph, LAST.into()).expect("only the schedule differs"))
+}
+
 fn worker_id(agent: usize, life: u64) -> String {
     format!("{agent}.{life}")
 }
@@ -799,7 +834,13 @@ fn random_dag(rng: &mut Rng, number: i64) -> Arc<Dag> {
         Task {
             id: name(n),
             after,
-            trigger_rule: if rng.chance(50) { TriggerRule::AllSuccess } else { *rng.pick(&RULES) },
+            trigger_rule: match if rng.chance(50) { TriggerRule::AllSuccess } else { *rng.pick(&RULES) } {
+                // Airflow refuses `always` on a task mapped over another task's result.
+                TriggerRule::Always if expand.iter().flatten().any(|length| matches!(length, Length::Task(_))) => {
+                    TriggerRule::AllDone
+                }
+                rule => rule,
+            },
             pool: if small { "small".into() } else { "big".into() },
             pool_slots: if small { 1 } else { rng.range(1, 3) as u32 },
             priority: rng.range(1, 3),

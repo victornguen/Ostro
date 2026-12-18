@@ -6,6 +6,7 @@ use ostro_core::graph::{Dag, GraphError};
 use ostro_core::model::TaskState::*;
 use ostro_core::model::*;
 use ostro_core::schedule::{Planned, Schedule, Slot, TIMES};
+use ostro_core::{Config, Core};
 use rig::*;
 use serde_json::json;
 
@@ -309,4 +310,167 @@ fn a_graph_cannot_leave_the_calendar_or_its_bundle() {
     assert!(with(|graph| graph.schedule = Some(Schedule::Dates { runs: vec![planned(i64::MAX)] })).is_err());
     let yearly = Schedule::Cron { expression: "0 0 1 1 *".into(), tz: "UTC".into(), interval: false };
     assert_eq!(yearly.after(*TIMES.end()), None, "dates end before the calendar does");
+}
+
+#[test]
+fn a_graph_of_65536_tasks_is_refused() {
+    let mut graph = dag(json!([{"id": "a"}]), json!({})).graph.clone();
+    let task = graph.tasks[0].clone();
+    graph.tasks = (0..=u16::MAX).map(|n| ostro_core::graph::Task { id: format!("t{n}"), ..task.clone() }).collect();
+    assert!(matches!(Dag::new(graph, "1".into()), Err(GraphError::TooLarge)), "task positions are u16");
+}
+
+#[test]
+fn a_new_schedule_keeps_to_the_start_and_end_dates() {
+    let hourly = Schedule::Every { ms: HOUR, anchor: T0, interval: false };
+    let half_hourly = Schedule::Every { ms: 30 * MINUTE, anchor: T0, interval: false };
+    let later = T0 + 10 * HOUR;
+    for (first, second) in [(&hourly, &half_hourly), (&hourly, &hourly)] {
+        let mut rig = Rig::new();
+        rig.send(Event::PutDag(dag(json!([{"id": "a"}]), json!({"schedule": first}))));
+        rig.send(Event::PutDag(dag(json!([{"id": "a"}]), json!({"schedule": second, "start_ms": later}))));
+        rig.wait_until(later - 1);
+        let created: Vec<_> = rig.runs.values().map(|run| run.run_after).collect();
+        assert_eq!(created, [T0], "{second:?}: nothing new before the start date");
+        rig.wait_until(later);
+        assert_eq!(rig.runs.values().last().unwrap().logical_at, Some(later));
+    }
+    let mut rig = Rig::new();
+    rig.now = T0 + 5 * MINUTE;
+    rig.send(Event::PutDag(dag(json!([{"id": "a"}]), json!({"schedule": hourly}))));
+    rig.send(Event::PutDag(dag(json!([{"id": "a"}]), json!({"schedule": half_hourly, "end_ms": T0 + 10 * MINUTE}))));
+    assert_eq!(rig.dag_row("d").next_run_at, None, "no run is due after the end date");
+}
+
+#[test]
+fn a_journal_without_the_time_a_state_needs_is_refused() {
+    let tasks = json!([{"id": "a", "retries": 1, "retry_delay_ms": 60_000}, {"id": "b"}, {"id": "c"}]);
+    let mut rig = Rig::with(dag(tasks, json!({})), 1);
+    rig.finish("a", failed());
+    for state in [Ready, Sleeping] {
+        let mut rows = rig.rows();
+        let row = rows.tasks.iter_mut().find(|row| row.state == state).unwrap();
+        (row.ready_at, row.wake_at) = (None, None);
+        assert!(Core::restore(2, Config::default(), rows, rig.now).is_err(), "a {state:?} row without its time");
+    }
+}
+
+// The mapped-task answers below were recorded from Airflow 3.4.1 with `dag.test()` and, where a test needs a
+// moment that `dag.test()` cannot stop at, with one call of the scheduler's `DagRun.update_state`. A mapped task
+// whose trigger rule fires before the length it is mapped over is known fails as upstream_failed
+// (`TaskInstance.expand_mapped_task`, "Cannot expand ...; missing upstream values"); it is not checked again.
+
+#[test]
+fn always_over_a_tasks_result_is_refused_as_airflow_refuses_it() {
+    // Airflow: "Task-generated mapping within a task using 'expand' is not allowed with trigger rule 'always'".
+    let mut graph = dag(json!([{"id": "list"}, {"id": "each", "after": ["list"]}]), json!({})).graph.clone();
+    graph.tasks[1].trigger_rule = ostro_core::trigger::TriggerRule::Always;
+    graph.tasks[1].expand = Some(vec![ostro_core::graph::Length::Task("list".into())]);
+    assert!(matches!(Dag::new(graph.clone(), "1".into()), Err(GraphError::Always(_))));
+    graph.tasks[1].expand = Some(vec![ostro_core::graph::Length::Literal(2)]);
+    assert!(Dag::new(graph, "1".into()).is_ok(), "a literal length is known when the run starts");
+}
+
+#[test]
+fn one_success_before_the_list_exists_fails_upstream_as_in_airflow() {
+    // Airflow, `start >> list`, `other` a root, `each` one_success mapped over `list`: other succeeds first, then
+    // each[-1] is upstream_failed whether list then succeeds, fails or is skipped.
+    let tasks = json!([{"id": "start"}, {"id": "other"}, {"id": "list", "after": ["start"]},
+                       {"id": "each", "after": ["list", "other"], "trigger_rule": "one_success", "expand": [{"task": "list"}]}]);
+    for outcome in [Outcome::Success { length: Some(3), skip: vec![] }, failed(), Outcome::Skipped] {
+        let mut rig = Rig::with(dag(tasks.clone(), json!({})), 9);
+        rig.finish("other", ok());
+        rig.finish("start", ok());
+        rig.finish("list", outcome);
+        assert_eq!(rig.states()[3], (3, -1, UpstreamFailed));
+        assert_eq!(rig.run_state(), RunState::Failed);
+    }
+}
+
+#[test]
+fn a_task_mapped_over_a_mapped_task_waits_for_all_of_its_instances() {
+    // Airflow, `first` mapped over [1, 2, 3], `second` mapped over first's results:
+    //   all succeed                          -> second[0..3] success, run success
+    //   first[1] fails, second all_done      -> second[0..2] success, run success
+    //   first[1] skipped, second all_done    -> second[0..2] success, run success
+    //   first[1] fails, second all_success   -> second[-1] upstream_failed, run failed
+    // Not reproduced: when first[1] succeeds but returns None, Airflow pushes no value and makes only second[0..2].
+    // The core counts successful instances, because agents do not report whether a mapped instance returned a value.
+    let tasks = |rule: &str| {
+        json!([{"id": "first", "expand": [{"literal": 3}]},
+               {"id": "second", "after": ["first"], "trigger_rule": rule, "expand": [{"task": "first"}]}])
+    };
+    for (rule, middle, instances, run) in [
+        ("all_success", ok(), 3, RunState::Success),
+        ("all_done", Outcome::Failed { retry: false, delay_ms: None }, 2, RunState::Success),
+        ("all_done", Outcome::Skipped, 2, RunState::Success),
+    ] {
+        let mut rig = Rig::with(dag(tasks(rule), json!({})), 9);
+        for (map, outcome) in [(0, ok()), (1, middle.clone()), (2, ok())] {
+            rig.finish_mapped("first", map, outcome);
+        }
+        for map in 0..instances {
+            rig.finish_mapped("second", map, ok());
+        }
+        let second: Vec<_> = rig.states().into_iter().filter(|(task, ..)| *task == 1).collect();
+        assert_eq!(second.len(), instances as usize + 1, "{rule} {middle:?}: {second:?}");
+        assert_eq!(rig.run_state(), run, "{rule} {middle:?}");
+    }
+    let mut rig = Rig::with(dag(tasks("all_success"), json!({})), 9);
+    rig.finish_mapped("first", 1, Outcome::Failed { retry: false, delay_ms: None });
+    rig.finish_mapped("first", 0, ok());
+    rig.finish_mapped("first", 2, ok());
+    assert!(rig.states().contains(&(1, -1, UpstreamFailed)));
+    assert_eq!(rig.run_state(), RunState::Failed);
+}
+
+#[test]
+fn one_success_over_a_mapped_task_that_is_not_finished_fails_upstream_as_in_airflow() {
+    // Airflow, `first` mapped over [1, 2, 3], `second` one_success mapped over first's results, first[0] success and
+    // first[1], first[2] still running: one scheduling decision makes second[-1] upstream_failed.
+    // Airflow, the same with `start >> first` and a root `other >> second`: other succeeds while first is not
+    // expanded yet, and second[-1] ends upstream_failed although every instance of first succeeds later.
+    let tasks = json!([{"id": "first", "expand": [{"literal": 3}]},
+                       {"id": "second", "after": ["first"], "trigger_rule": "one_success", "expand": [{"task": "first"}]}]);
+    let mut rig = Rig::with(dag(tasks, json!({})), 9);
+    rig.finish_mapped("first", 0, ok());
+    assert!(rig.states().contains(&(1, -1, UpstreamFailed)), "{:?}", rig.states());
+    assert_eq!(rig.started_tasks(), ["first", "first", "first"]);
+
+    let tasks = json!([{"id": "start"}, {"id": "other"},
+                       {"id": "first", "after": ["start"], "expand": [{"literal": 3}]},
+                       {"id": "second", "after": ["first", "other"], "trigger_rule": "one_success", "expand": [{"task": "first"}]}]);
+    let mut rig = Rig::with(dag(tasks, json!({})), 9);
+    rig.finish("other", ok());
+    assert!(rig.states().contains(&(3, -1, UpstreamFailed)), "{:?}", rig.states());
+}
+
+#[test]
+fn a_paused_dag_starts_nothing_new_and_lets_running_tasks_finish() {
+    // As Airflow 3.4.1's scheduler does: DagRun.get_queued_dag_runs_to_set_running and
+    // SchedulerJobRunner._executable_task_instances_to_queued skip paused DAGs.
+    let mut rig = Rig::with(dag(json!([{"id": "a"}, {"id": "b", "after": ["a"]}]), json!({})), 9);
+    rig.send(Event::PauseDag { dag_id: "d".into(), paused: true });
+    rig.finish("a", ok());
+    assert!(rig.output.accepted.is_some(), "a task that was running finishes");
+    rig.trigger("two");
+    assert_eq!(rig.started_tasks(), ["a"], "b of the running run and the new run wait");
+    let states: Vec<_> = rig.runs.values().map(|run| run.state).collect();
+    assert_eq!(states, [RunState::Running, RunState::Queued]);
+    rig.send(Event::PauseDag { dag_id: "d".into(), paused: false });
+    assert_eq!(rig.started_tasks(), ["a", "b", "a"]);
+}
+
+#[test]
+fn a_paused_dag_does_not_hold_up_another_dag_in_the_same_pool() {
+    let mut rig = Rig::new();
+    rig.send(Event::PutPool(PoolRow { name: "p".into(), slots: 1 }));
+    rig.send(Event::PutDag(dag(json!([{"id": "a"}, {"id": "b", "after": ["a"], "priority": 9}]), json!({}))));
+    rig.send(Event::PutDag(dag(json!([{"id": "other"}]), json!({"dag_id": "e"}))));
+    rig.worker("w", 9);
+    rig.trigger("one");
+    rig.send(Event::PauseDag { dag_id: "d".into(), paused: true });
+    rig.finish("a", ok());
+    rig.send(Event::Trigger { dag_id: "e".into(), run_key: "one".into(), logical_at: None, conf: json!({}) });
+    assert_eq!(rig.started_tasks(), ["a", "other"]);
 }

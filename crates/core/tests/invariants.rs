@@ -119,6 +119,7 @@ enum Step {
     Finish(prop::sample::Index, Outcome),
     Started(prop::sample::Index),
     Slots(u32),
+    Pause(bool),
     FailOver,
 }
 
@@ -145,6 +146,7 @@ fn step() -> impl Strategy<Value = Step> {
         8 => (any::<prop::sample::Index>(), outcome()).prop_map(|(n, outcome)| Step::Finish(n, outcome)),
         2 => any::<prop::sample::Index>().prop_map(Step::Started),
         1 => (0u32..4).prop_map(Step::Slots),
+        1 => any::<bool>().prop_map(Step::Pause),
         1 => Just(Step::FailOver),
     ]
 }
@@ -191,6 +193,7 @@ proptest! {
                     most_slots = most_slots.max(slots);
                     rig.send(Event::PutPool(PoolRow { name: "p".into(), slots }));
                 }
+                Step::Pause(paused) => rig.send(Event::PauseDag { dag_id: "d".into(), paused }),
                 Step::FailOver => rig.fail_over(),
             }
             prop_assert_eq!(rig.core.snapshot(), rig.rebuild(99).snapshot());

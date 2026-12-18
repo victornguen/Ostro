@@ -55,7 +55,15 @@ class Mutant:
 
 
 MUTANTS = [
-    Mutant("effects of a refused commit are sent", WORLD, "if dead || !valid {", "if dead {"),
+    Mutant(
+        "effects of a refused commit are sent",
+        WORLD,
+        "            self.stats.refused_commits += 1;\n"
+        "            self.nodes[node].active = None;"
+        " // a fenced core forgets everything and starts over as a standby\n"
+        "            return;\n",
+        "            self.stats.refused_commits += 1;\n",
+    ),
     Mutant("the journal ignores the epoch", DB, "if epoch != self.epoch {", "if false {"),
     Mutant(
         "a stale attempt may finish a task",

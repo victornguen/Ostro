@@ -12,6 +12,7 @@ use crate::model::{
     AttemptId, Change, DagRow, Effect, Event, Ms, Outcome, Output, PoolRow, RunId, RunKind, RunRow, RunState, Start,
     TaskKey, TaskRow, TaskState, WorkerId,
 };
+use crate::schedule::Schedule;
 use crate::trigger::{Upstream, Verdict};
 
 #[derive(Debug, Clone, Copy)]
@@ -46,15 +47,23 @@ pub struct Rows {
 #[error("journal is inconsistent: {0}")]
 pub struct RestoreError(String);
 
-/// The durable part of the state, for comparing a live core with a rebuilt one.
+#[derive(Debug, thiserror::Error)]
+#[error("this lease epoch has issued all its ids")]
+pub struct IdsExhausted;
+
+/// The durable part of the state and every index derived from it, for comparing a live core with a rebuilt one.
+/// Worker timers are left out: a rebuilt core gives every worker a fresh lease.
 #[derive(Debug, PartialEq)]
 pub struct Snapshot {
-    dags: BTreeMap<String, DagRow>,
+    dags: BTreeMap<String, (DagRow, BTreeSet<RunId>, BTreeSet<RunId>)>,
     pools: BTreeMap<String, (Option<u32>, u32)>,
     runs: BTreeMap<RunId, RunRow>,
+    /// Unfinished, busy and running tasks of each run.
+    counts: BTreeMap<RunId, [usize; 3]>,
+    lanes: BTreeMap<(RunId, String), Lane>,
     tasks: BTreeMap<TaskKey, TaskRow>,
     live: BTreeMap<AttemptId, (WorkerId, TaskKey)>,
-    sleeping: BTreeSet<(Ms, TaskKey)>,
+    timers: BTreeSet<(Ms, Timer)>,
     queues: BTreeMap<(String, String), BTreeSet<Place>>,
 }
 
@@ -107,7 +116,7 @@ struct Run {
 
 /// A run with room for n more tasks offers its n best ready tasks to each pool's queue and holds back the others. So
 /// a full pool never keeps the run's tasks in another pool waiting, and whatever is best may always go first.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq)]
 struct Lane {
     offered: BTreeSet<Place>,
     held: BTreeSet<Place>,
@@ -134,7 +143,8 @@ impl Worker {
 pub struct Core {
     config: Config,
     epoch: i64,
-    issued: i64,
+    /// Ids are `epoch << 32 | issued`: once this is spent, the next one would repeat an id of another epoch.
+    issued: u32,
     dags: BTreeMap<String, DagEntry>,
     pools: BTreeMap<String, Pool>,
     runs: BTreeMap<RunId, Run>,
@@ -193,6 +203,14 @@ impl Core {
             if usize::from(row.key.task) >= run.dag.graph.tasks.len() {
                 return Err(RestoreError(format!("{:?} is not in its graph", row.key)));
             }
+            let timed = match row.state {
+                TaskState::Ready => row.ready_at.is_some(),
+                TaskState::Sleeping => row.wake_at.is_some(),
+                _ => true,
+            };
+            if !timed {
+                return Err(RestoreError(format!("{:?} is {:?} without its time", row.key, row.state)));
+            }
             if row.state == TaskState::Running {
                 let (Some(worker), Some(_)) = (&row.worker, row.attempt) else {
                     return Err(RestoreError(format!("{:?} runs nowhere", row.key)));
@@ -222,7 +240,11 @@ impl Core {
         let tasks = self.runs.values().flat_map(|run| run.tasks.values());
         Snapshot {
             queues: self.queues.clone(),
-            dags: self.dags.iter().map(|(id, entry)| (id.clone(), entry.row.clone())).collect(),
+            dags: self
+                .dags
+                .iter()
+                .map(|(id, entry)| (id.clone(), (entry.row.clone(), entry.queued.clone(), entry.running.clone())))
+                .collect(),
             pools: self
                 .pools
                 .iter()
@@ -230,18 +252,26 @@ impl Core {
                 .map(|(name, pool)| (name.clone(), (pool.slots, pool.used)))
                 .collect(),
             runs: self.runs.iter().map(|(&id, run)| (id, run.row.clone())).collect(),
+            counts: self.runs.iter().map(|(&id, run)| (id, [run.unfinished, run.busy, run.running])).collect(),
+            lanes: self
+                .runs
+                .iter()
+                .flat_map(|(&id, run)| run.lanes.iter().map(move |(pool, lane)| ((id, pool.clone()), lane.clone())))
+                .collect(),
             tasks: tasks.map(|row| (row.key, row.clone())).collect(),
             live: self
                 .workers
                 .iter()
                 .flat_map(|(id, worker)| worker.running.iter().map(|(&attempt, &key)| (attempt, (id.clone(), key))))
                 .collect(),
-            sleeping: self
-                .timers
-                .iter()
-                .filter_map(|(at, timer)| if let Timer::Task(key) = timer { Some((*at, *key)) } else { None })
-                .collect(),
+            timers: self.timers.iter().filter(|(_, timer)| !matches!(timer, Timer::Worker(_))).cloned().collect(),
         }
+    }
+
+    /// Fails once this epoch has issued all its ids. The core then creates no runs and starts no tasks, and the
+    /// caller has to give up the lease: the next epoch starts over.
+    pub fn ids_left(&self) -> Result<(), IdsExhausted> {
+        if self.issued == u32::MAX { Err(IdsExhausted) } else { Ok(()) }
     }
 
     /// When [`Event::Tick`] has something to do next.
@@ -269,7 +299,7 @@ impl Core {
     pub fn handle(&mut self, event: Event, now: Ms) -> Output {
         match event {
             Event::PutDag(dag) => self.put_dag(dag, now),
-            Event::PauseDag { dag_id, paused } => self.pause_dag(&dag_id, paused),
+            Event::PauseDag { dag_id, paused } => self.pause_dag(&dag_id, paused, now),
             Event::PutPool(row) => {
                 self.pools.entry(row.name.clone()).or_default().slots = Some(row.slots);
                 self.out.changes.push(Change::Pool(row));
@@ -300,11 +330,23 @@ impl Core {
         if known.is_some_and(|entry| entry.row.version == dag.version) {
             return;
         }
-        // Changing the schedule of a known DAG starts from now; it never recreates runs of the past.
+        // Changing the schedule of a known DAG starts from now; it never recreates runs of the past. New start and end
+        // dates apply to the runs that are not created yet.
         let next_run_at = match known {
-            Some(entry) if entry.dag.graph.schedule == dag.graph.schedule => entry.row.next_run_at,
-            Some(_) => dag.graph.schedule.as_ref().and_then(|schedule| schedule.after(now)),
             None => first_run(&dag, now),
+            Some(entry) => {
+                let schedule = dag.graph.schedule.as_ref();
+                let next = if entry.dag.graph.schedule == dag.graph.schedule {
+                    entry.row.next_run_at
+                } else {
+                    schedule.and_then(|schedule| schedule.after(now))
+                };
+                let first = match (schedule, dag.graph.start_ms) {
+                    (Some(schedule), Some(start)) => first_after(schedule, start),
+                    _ => next,
+                };
+                next.zip(first).map(|(next, first)| next.max(first)).filter(|&at| before_end(&dag, at))
+            }
         };
         let row = DagRow {
             dag_id: dag_id.clone(),
@@ -329,12 +371,17 @@ impl Core {
         self.arm(&dag_id);
     }
 
-    fn pause_dag(&mut self, dag_id: &str, paused: bool) {
+    /// As in Airflow: a paused DAG gets no new runs and starts no queued run and no task. What runs goes on, and
+    /// its results are taken as usual.
+    fn pause_dag(&mut self, dag_id: &str, paused: bool, now: Ms) {
         self.disarm(dag_id);
-        if let Some(entry) = self.dags.get_mut(dag_id) {
-            entry.row.paused = paused;
-            self.out.changes.push(Change::Dag(entry.row.clone()));
+        let Some(entry) = self.dags.get_mut(dag_id) else { return };
+        entry.row.paused = paused;
+        self.out.changes.push(Change::Dag(entry.row.clone()));
+        for run in entry.running.clone() {
+            self.balance(run);
         }
+        self.promote(dag_id, now);
         self.arm(dag_id);
     }
 
@@ -363,6 +410,7 @@ impl Core {
             return;
         }
         self.disarm(dag_id);
+        let Some(id) = self.issue() else { return self.arm(dag_id) };
         let Some(entry) = self.dags.get_mut(dag_id) else { return };
         let (Some(schedule), Some(planned)) = (&entry.dag.graph.schedule, entry.row.next_run_at) else { return };
         // Without catchup only the latest missed run is made up for.
@@ -374,7 +422,7 @@ impl Core {
         self.out.changes.push(Change::Dag(entry.row.clone()));
         if entry.dag.graph.end_ms.is_none_or(|end| due <= end) {
             let row = RunRow {
-                id: 0,
+                id,
                 dag_id: dag_id.to_owned(),
                 version: entry.row.version.clone(),
                 run_key: format!("{SCHEDULED}{}", iso(due)),
@@ -399,10 +447,12 @@ impl Core {
             return;
         }
         let Some(entry) = self.dags.get(dag_id) else { return };
+        let version = entry.row.version.clone();
+        let Some(id) = self.issue() else { return };
         let row = RunRow {
-            id: 0,
+            id,
             dag_id: dag_id.to_owned(),
-            version: entry.row.version.clone(),
+            version,
             run_key,
             kind: RunKind::Manual,
             state: RunState::Queued,
@@ -421,8 +471,7 @@ impl Core {
     }
 
     /// The caller re-arms the DAG's timer: creating a run may reach `max_active_runs`.
-    fn create_run(&mut self, mut row: RunRow, now: Ms) {
-        row.id = self.issue();
+    fn create_run(&mut self, row: RunRow, now: Ms) {
         let dag_id = row.dag_id.clone();
         let Some(entry) = self.dags.get_mut(&dag_id) else { return };
         entry.queued.insert(row.id);
@@ -435,7 +484,7 @@ impl Core {
     /// Starts queued runs while the DAG is below its limit.
     fn promote(&mut self, dag_id: &str, now: Ms) {
         while let Some(entry) = self.dags.get_mut(dag_id) {
-            if entry.running.len() >= entry.dag.graph.max_active_runs as usize {
+            if entry.row.paused || entry.running.len() >= entry.dag.graph.max_active_runs as usize {
                 return;
             }
             let Some(id) = entry.queued.pop_first() else { return };
@@ -620,7 +669,9 @@ impl Core {
     /// Restores what [`Lane`] promises after tasks became ready, started or finished.
     fn balance(&mut self, run_id: RunId) {
         let Some(run) = self.runs.get_mut(&run_id) else { return };
-        let room = (run.dag.graph.max_active_tasks as usize).saturating_sub(run.running);
+        // A paused DAG offers nothing, so its tasks cannot stand in front of others in a queue either.
+        let paused = self.dags.get(&run.row.dag_id).is_some_and(|entry| entry.row.paused);
+        let room = if paused { 0 } else { (run.dag.graph.max_active_tasks as usize).saturating_sub(run.running) };
         for (pool, lane) in &mut run.lanes {
             let queue = || (pool.clone(), run.dag.graph.worker_group.clone());
             while lane.offered.len() > room || lane.held.first() < lane.offered.last() && !lane.held.is_empty() {
@@ -657,7 +708,12 @@ impl Core {
                 room.then(|| (place, worker.clone()))
             };
             let Some((place, worker)) = self.queues.iter().filter_map(fits).min() else { return };
-            let attempt = self.issue();
+            // Starting a task removes its place from the queues. A place that no ready row has would be picked again
+            // and again: the indexes disagree with the rows, and a task left waiting is better than a hang.
+            if self.row(place.2).is_none_or(|row| row.state != TaskState::Ready || row.ready_at != Some(place.1)) {
+                return;
+            }
+            let Some(attempt) = self.issue() else { return };
             self.update(place.2, |row| {
                 row.state = TaskState::Running;
                 row.attempt = Some(attempt);
@@ -887,9 +943,9 @@ impl Core {
         }
     }
 
-    fn issue(&mut self) -> i64 {
-        self.issued += 1;
-        (self.epoch << 32) | self.issued
+    fn issue(&mut self) -> Option<i64> {
+        self.issued = self.issued.checked_add(1)?;
+        Some((self.epoch << 32) | i64::from(self.issued))
     }
 }
 
@@ -977,12 +1033,17 @@ impl Run {
         }
     }
 
-    /// None for an ordinary task. For a mapped one its instance count, or None when that cannot be known.
+    /// None for an ordinary task. For a mapped one its instance count, or None when that cannot be known. Like
+    /// Airflow, this does not wait for a source that is not finished: a trigger rule that fires before then fails.
     fn instances(&self, task: u16) -> Option<Option<u32>> {
         let lengths = self.dag.lengths[usize::from(task)].as_ref()?;
         let length = |source: &Result<u32, u16>| match *source {
             Ok(literal) => Some(literal),
             Err(task) if self.dag.lengths[usize::from(task)].is_some() => {
+                // Before expansion the only row is the unfinished placeholder.
+                if self.rows(task).any(|row| !row.state.is_final()) {
+                    return None;
+                }
                 u32::try_from(self.rows(task).filter(|row| row.state == TaskState::Success).count()).ok()
             }
             Err(task) => self.tasks.get(&(task, -1))?.length,
@@ -1004,15 +1065,21 @@ fn unqueue(queues: &mut Queues, queue: (String, String), place: &Place) {
 
 fn first_run(dag: &Dag, now: Ms) -> Option<Ms> {
     let schedule = dag.graph.schedule.as_ref()?;
-    let start = dag.graph.start_ms.unwrap_or(now);
-    let mut first = schedule.after(start - 1)?;
-    if schedule.slot(first).logical < start {
-        first = schedule.after(first)?; // the first whole interval after the start date
-    }
+    let mut first = first_after(schedule, dag.graph.start_ms.unwrap_or(now))?;
     if !dag.graph.catchup {
         first = first.max(schedule.at_or_before(now).unwrap_or(first));
     }
-    Some(first).filter(|&at| dag.graph.end_ms.is_none_or(|end| at <= end))
+    Some(first).filter(|&at| before_end(dag, at))
+}
+
+/// The first run whose interval begins at or after `start`.
+fn first_after(schedule: &Schedule, start: Ms) -> Option<Ms> {
+    let first = schedule.after(start - 1)?;
+    if schedule.slot(first).logical < start { schedule.after(first) } else { Some(first) }
+}
+
+fn before_end(dag: &Dag, at: Ms) -> bool {
+    dag.graph.end_ms.is_none_or(|end| at <= end)
 }
 
 fn retry_delay(task: &crate::graph::Task, try_number: u32) -> i64 {
@@ -1029,4 +1096,73 @@ fn iso(at: Ms) -> String {
         ms => format!(".{ms:03}000"),
     };
     format!("{}{fraction}+00:00", whole.trim_end_matches('Z'))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    const T0: Ms = 1_767_225_600_000;
+
+    /// Tasks `a` and `b` after it, pool `p` with room, and a worker with room.
+    fn core() -> Core {
+        let task = |id: &str, after: &[&str]| {
+            json!({"id": id, "after": after, "pool": "p", "pool_slots": 1, "priority": 1, "retries": 0,
+                   "retry_delay_ms": 0, "retry_backoff": 1.0, "max_retry_delay_ms": null})
+        };
+        let graph = json!({"format": 1, "dag_id": "d", "file": "d.py", "worker_group": "default", "schedule": null,
+                           "catchup": false, "start_ms": T0, "end_ms": null, "max_active_runs": 16,
+                           "max_active_tasks": 16, "tasks": [task("a", &[]), task("b", &["a"])]});
+        let dag = Dag::new(serde_json::from_value(graph).unwrap(), "1".into()).unwrap();
+        let mut core = Core::restore(2, Config::default(), Rows::default(), T0).unwrap();
+        core.handle(Event::PutPool(PoolRow { name: "p".into(), slots: 100 }), T0);
+        core.handle(Event::PutDag(Arc::new(dag)), T0);
+        core
+    }
+
+    fn trigger(core: &mut Core) -> Output {
+        let event = Event::Trigger { dag_id: "d".into(), run_key: "one".into(), logical_at: None, conf: json!({}) };
+        core.handle(event, T0)
+    }
+
+    fn worker_up(core: &mut Core) -> Output {
+        let up = Event::WorkerUp { worker: "w".into(), group: "default".into(), capacity: 100, seq: 1, known: vec![] };
+        core.handle(up, T0)
+    }
+
+    #[test]
+    fn an_epoch_never_issues_an_id_of_the_next_one() {
+        let mut core = core();
+        worker_up(&mut core);
+        core.issued = u32::MAX - 1;
+        let output = trigger(&mut core);
+        let ids = output.changes.iter().flat_map(|change| match change {
+            Change::Run(row) => vec![row.id],
+            Change::Task(row) => [row.key.run].into_iter().chain(row.attempt).collect(),
+            _ => vec![],
+        });
+        for id in ids {
+            assert_eq!(id >> 32, 2, "id {id:#x} belongs to another epoch");
+        }
+        assert!(core.ids_left().is_err(), "the server must give up the lease");
+        assert!(!output.effects.iter().any(|effect| matches!(effect, Effect::Start { .. })), "{:?}", output.effects);
+    }
+
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "a regression must fail the test, not hang the suite")]
+    fn dispatch_ends_even_if_a_queue_holds_a_place_that_no_ready_row_has() {
+        let mut core = core();
+        trigger(&mut core);
+        let run = *core.runs.keys().next().unwrap();
+        // b is Waiting, so nothing ever removes this place: the indexes disagree with the rows.
+        let stale = (Reverse(1), 0, TaskKey { run, task: 1, map: -1 });
+        core.queues.entry(("p".into(), "default".into())).or_default().insert(stale);
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(worker_up(&mut core)));
+        let output = finished.recv_timeout(std::time::Duration::from_secs(10)).expect("dispatch returned");
+        let b = |effect: &&Effect| matches!(effect, Effect::Start { start, .. } if start.key.task == 1);
+        assert!(!output.effects.iter().any(|effect| b(&effect)), "a waiting task was started: {:?}", output.effects);
+    }
 }

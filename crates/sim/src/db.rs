@@ -1,6 +1,7 @@
 //! The journal as the store keeps it: rows, a fenced commit, a unique run key. Checks every committed batch.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use ostro_core::graph::Dag;
@@ -19,6 +20,8 @@ pub struct Db {
     unfinished: BTreeSet<RunId>,
     run_keys: BTreeSet<(String, String)>,
     pub accepted: BTreeSet<AttemptId>,
+    /// Every attempt that a committed batch put into Running, even if a later change in the batch replaced it.
+    pub dispatched: BTreeSet<(TaskKey, AttemptId)>,
 }
 
 impl Db {
@@ -52,6 +55,9 @@ impl Db {
                     self.runs.insert(row.id, row.clone());
                 }
                 Change::Task(row) => {
+                    if let (TaskState::Running, Some(attempt)) = (row.state, row.attempt) {
+                        self.dispatched.insert((row.key, attempt));
+                    }
                     tasks.insert(row.key, row);
                 }
             }
@@ -78,8 +84,17 @@ impl Db {
         true
     }
 
-    pub fn all_paused(&self) -> bool {
-        !self.dags.is_empty() && self.dags.values().all(|dag| dag.paused)
+    /// Equal for two runs of the same seed.
+    pub fn fingerprint(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        format!("{:?}{:?}{:?}{:?}", self.dags, self.runs, self.tasks, self.dispatched).hash(&mut hasher);
+        hasher.finish()
+    }
+
+    /// Every DAG is on this version and expects no further scheduled run.
+    pub fn all_ended(&self, version: &str) -> bool {
+        let ended = |dag: &DagRow| dag.version == version && dag.next_run_at.is_none();
+        !self.dags.is_empty() && self.dags.values().all(ended)
     }
 
     pub fn idle(&self) -> bool {

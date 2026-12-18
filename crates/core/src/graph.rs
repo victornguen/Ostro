@@ -102,6 +102,9 @@ pub enum GraphError {
     ExpandOrder(String),
     #[error("{0}")]
     Schedule(String),
+    /// As in Airflow, which refuses the DAG file.
+    #[error("task `{0}` is mapped over a task's result, which trigger rule `always` does not allow")]
+    Always(String),
 }
 
 /// A validated graph with dependencies resolved to positions in `graph.tasks`.
@@ -142,6 +145,8 @@ impl Dag {
         if let Some(schedule) = &graph.schedule {
             schedule.validate().map_err(GraphError::Schedule)?;
         }
+        // Positions are u16, and runs count their tasks in one as well.
+        u16::try_from(graph.tasks.len()).map_err(|_| GraphError::TooLarge)?;
         let mut index = BTreeMap::new();
         for (position, task) in graph.tasks.iter().enumerate() {
             let position = u16::try_from(position).map_err(|_| GraphError::TooLarge)?;
@@ -179,6 +184,9 @@ impl Dag {
                         let source = find(task, other)?;
                         if !after[position].contains(&source) {
                             return Err(GraphError::ExpandOrder(task.id.clone()));
+                        }
+                        if task.trigger_rule == TriggerRule::Always {
+                            return Err(GraphError::Always(task.id.clone()));
                         }
                         Err(source)
                     }
