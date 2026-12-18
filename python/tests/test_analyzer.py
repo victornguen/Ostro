@@ -640,6 +640,12 @@ class Limits(unittest.TestCase):
         dag = one(f"C0 = 'abcdefghij'\n{doubled}with DAG(C11): pass")
         self.assertEqual(dag["classification"], "unknown")
 
+    def test_a_long_string_from_f_strings_leaves_the_id_unknown(self):
+        # 20 doublings of ten characters are 10 MB; a few more would use all memory.
+        doubled = "".join(f"C{n} = f'{{C{n - 1}}}{{C{n - 1}}}'\n" for n in range(1, 21))
+        dag = one(f"C0 = 'abcdefghij'\n{doubled}with DAG(C20): pass")
+        self.assertEqual(dag["classification"], "unknown")
+
     def test_a_constant_is_read_once_however_often_it_is_used(self):
         # Read again at every use, 40 doublings would be 2**40 reads.
         doubled = "".join(f"C{n} = C{n - 1} + C{n - 1}\n" for n in range(1, 41))

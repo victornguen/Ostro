@@ -14,7 +14,7 @@ from .project import Definition, Located, Method, Module, Project, dotted
 
 # A DAG file may hold anything, and the text computed from it must stay small. An id in Airflow has
 # at most 250 characters, so nothing longer is worth knowing.
-LONGEST = 1000  # characters of a string put together with `+`
+LONGEST = 1000  # characters of a string put together with `+` or in an f-string
 WIDE_FIELD = re.compile(r"\d{4,}")  # a width or precision in a format spec of 1000 or more
 LOCAL_PREFIX = "<local>."  # marks a qualified name that is defined in the file being read
 MAX_INHERITANCE_DEPTH = 10  # a class chain longer than this is not followed; it also stops cycles
@@ -193,6 +193,9 @@ class Scope:
             case ast.JoinedStr():
                 parts = [self._formatted(part) for part in node.values]
                 result = UNRESOLVED if _any_unresolved(parts) else "".join(map(str, parts))
+                # A longer text is not kept, or it could double from one constant to the next.
+                if isinstance(result, str) and len(result) > LONGEST:
+                    result = UNRESOLVED
             case ast.BinOp(op=ast.Add()):
                 result = self._concatenate(self.const(node.left), self.const(node.right))
             case _:
