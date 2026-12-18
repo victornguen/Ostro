@@ -1,1 +1,1 @@
-agent_kills: 1 core kills, 100 agent kills in 411s; 6803 runs, 68030 tasks, 70616 executions, 2716 attempts lost with their agent, at most 100 of 100 slots used; ms from kill to the first commit of the next core: [9095]
+agent_kills: 1 core kills, 100 agent kills in 411s; 6830 runs, 68300 tasks, 70920 executions, 2744 attempts lost with their agent, 0 tasks lost twice, at most 100 of 100 slots used; ms from kill to the first commit of the next core: [9571]
