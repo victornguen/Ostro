@@ -1,6 +1,6 @@
 # Step 6: proof
 
-**Result: partly shown.** Measured on 2026-12-17.
+**Result: partly shown.** The comparison was run on 2026-12-18 with commit `ee40adf`, the load on 2026-12-17.
 
 | Goal | Result |
 | --- | --- |
@@ -15,19 +15,28 @@ state of the run and the final state of every task.
 
 | | DAGs |
 | --- | ---: |
-| Every state is the same (303 tasks; 8 of the runs fail, in both) | 62 |
+| Every state is the same (300 tasks; 8 of the runs fail, in both) | 59 |
 | Asks for something that is not built | 9 |
-| Differs for another reason | 5 |
+| Differs for another reason | 8 |
 
 Not built: assets and their events (5 DAGs), state stores of tasks (3), human-in-the-loop (1). Such a task fails and its
-log says why. In three of these DAGs the states are equal, because the task fails in Airflow too, for its own reasons. They
+log says why. In two of these DAGs the states are equal, because the task fails in Airflow too, for its own reasons. They
 are not counted as the same.
 
-One of the 62, `example_external_task_marker_child`, says little: in both it waits for a run of another DAG that nobody
+One of the 59, `example_external_task_marker_child`, says little: in both it waits for a run of another DAG that nobody
 started. With that run its next task would fail here, because it waits for a task group, which is not built.
 
-The other five:
+The other eight:
 
+- `asset_with_extra_by_context`, `asset_with_extra_by_yield`, `asset_with_extra_from_classic_operator`: they succeed here
+  and fail in Airflow. Their file gives the address `s3://output/1.txt` the name `test-asset`; another example uses the
+  same address without a name. Airflow marks an asset as active only if no active one has its name or its address
+  (`activate_assets_if_possible`), so the one it stores first wins, and it fails every task that names the other. On
+  macOS the unnamed asset is stored first: it had id 17 and the only active row, `test-asset` had id 31. The run of
+  2026-12-17 was made on Linux, and there it was the other way round: these three succeeded in Airflow and were among 62
+  that were the same, and `read_asset_event` of the other file failed there. The order on Linux was not looked at again.
+  The comparison scripts as they were on 2026-12-17 give today's result on macOS too, so the change is not theirs. The
+  control plane here has no assets, so it does not make this check.
 - `example_branch_operator`, `example_branch_python_operator_decorator`: their branches are chosen with `random`.
 - `example_params_ui_tutorial`: a required parameter is missing. Airflow refuses to create the run, here the task fails. The
   control plane does not check parameters when a run is triggered.
@@ -36,12 +45,19 @@ The other five:
 - `example_sensors`: one sensor waits for an hour in both. `dag.test()` runs one task after the other and had not reached
   eight tasks that were over here. No task that ended in both ended differently.
 
-There was no internet, so tasks that download something or call a web service fail in both.
+This run was made on macOS (Apple M4 Pro, macOS 27.2). Package downloads and web clients were sent to a proxy address
+where nothing listens, so tasks that download something or call a web service fail in both. The run of 2026-12-17 was
+made in a Linux container on a network without a way out.
 
 ```sh
 cd python
+export HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9
+export NO_PROXY=localhost,127.0.0.1 PIP_INDEX_URL=http://127.0.0.1:9/simple
 OSTRO_DATABASE_URL=postgres://… python -m oracle.compare_runs ../target/release OUT
 ```
+
+Against the run of 2026-12-17, which was made before the agent, the journal and the compiler were changed: the final
+state of the run here is the same for all 76 DAGs. Airflow's differs for the four asset DAGs above.
 
 Raw result: [step-6-comparison.txt](raw/step-6-comparison.txt).
 

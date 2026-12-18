@@ -21,13 +21,17 @@ same      example_dynamic_task_mapping success success
 same      example_task_mapping_second_order success success 
 same      example_dynamic_task_mapping_with_no_taskflow_operators success success 
 same      example_failed_dag failed failed 
-not built read_asset_event failed failed Ostro does not support this call: GET asset-events/by-asset
+not built read_asset_event success failed Ostro does not support this call: GET asset-events/by-asset
+           read_asset_event[-1] success failed
 not built read_asset_event_from_classic failed failed Ostro does not support this call: GET asset-events/by-asset
 same      latest_only_with_trigger success success 
 same      example_nested_branch_dag success success 
-same      asset_with_extra_by_context success success 
-same      asset_with_extra_by_yield success success 
-same      asset_with_extra_from_classic_operator success success 
+different asset_with_extra_by_context failed success 
+           asset_with_extra_by_context[-1] failed success
+different asset_with_extra_by_yield failed success 
+           asset_with_extra_by_yield[-1] failed success
+different asset_with_extra_from_classic_operator failed success 
+           asset_with_extra_from_classic_operator[-1] failed success
 same      example_params_trigger_ui success success 
 different example_params_ui_tutorial no answer failed 
            show_params[-1] None failed
@@ -71,19 +75,19 @@ same      example_branch_datetime_operator_2 success success
 same      example_branch_datetime_operator_3 success success 
 same      example_weekday_branch_operator success success 
 different example_branch_operator failed failed 
-           branch_b[-1] success skipped
-           branch_d[-1] skipped success
+           branch_a[-1] skipped success
+           branch_d[-1] success skipped
+           ext_py_a[-1] success skipped
            ext_py_c[-1] skipped success
-           ext_py_d[-1] success skipped
-           follow_b[-1] success skipped
-           follow_d[-1] skipped success
+           follow_a[-1] skipped success
+           follow_d[-1] success skipped
 different example_branch_python_operator_decorator failed failed 
-           branch_c[-1] success skipped
-           branch_d[-1] skipped success
-           ext_py_b[-1] skipped success
-           ext_py_d[-1] success skipped
-           follow_c[-1] success skipped
-           follow_d[-1] skipped success
+           branch_b[-1] skipped success
+           branch_d[-1] success skipped
+           ext_py_c[-1] success skipped
+           ext_py_d[-1] skipped success
+           follow_b[-1] skipped success
+           follow_d[-1] success skipped
 same      child_dag success success 
 same      example_external_task_marker_child running running 
 same      example_external_task_marker_parent success success 
@@ -102,13 +106,18 @@ same      example_sensor_decorator success success
 different example_sensors running running 
            Sensor_fails_after_3_seconds[-1] not ended skipped
            Sensor_succeeds[-1] not ended success
+           create_file_after_3_seconds[-1] not ended success
+           failure_timeout_sensor_python[-1] not ended skipped
+           fire_immediately[-1] not ended success
+           fire_immediately_async[-1] not ended success
            print_date_in_bash[-1] not ended upstream_failed
            success_sensor_python[-1] not ended success
            timeout_after_second_date_in_the_future[-1] not ended skipped
            wait_for_file[-1] not ended failed
            wait_for_file_async[-1] not ended upstream_failed
-           wait_some_seconds[-1] not ended success
+           wait_some_seconds_async[-1] not ended success
+           week_day_sensor_failing_on_timeout[-1] not ended skipped
 same      example_short_circuit_decorator success success 
 same      example_short_circuit_operator success success 
 same      example_trigger_controller_dag success success 
-{'same': 62, 'not built': 9, 'different': 5}
+{'same': 59, 'not built': 9, 'different': 8}
