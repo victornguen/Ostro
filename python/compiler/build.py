@@ -1,5 +1,6 @@
 """Turns DAG files into graphs that the control plane can run without Python."""
 
+import contextlib
 import hashlib
 import json
 import os
@@ -8,11 +9,19 @@ import signal
 import subprocess
 import sys
 import tempfile
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from importlib.metadata import version
+from datetime import datetime
+from importlib import metadata
 from pathlib import Path
+from typing import cast
+
+from .extract import Answer, ChildRequest, DagAnswer, Graph, Request
 
 EXTRACT = Path(__file__).with_name("extract.py")
+# Seconds that one import of a DAG file may take.
+DEFAULT_TIMEOUT = 60
+# Characters of the child's log that go into a message: the end, where a traceback is.
 LONGEST_LOG = 4000
 
 
@@ -20,52 +29,56 @@ LONGEST_LOG = 4000
 class Dag:
     dag_id: str
     version: str = ""
-    graph: dict = field(default_factory=dict)
-    problems: list = field(default_factory=list)
-    warnings: list = field(default_factory=list)
+    graph: Graph | None = None
+    problems: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
 
 
 @dataclass
 class Result:
     file: str
-    problems: list = field(default_factory=list)  # with any of these there is no DAG
-    dags: list = field(default_factory=list)
+    problems: list[str] = field(default_factory=list)  # with any of these there is no DAG
+    dags: list[Dag] = field(default_factory=list)
 
 
-def canonical(value):
+class ImportFailedError(Exception):
+    """The import gave no answer. The message says why."""
+
+
+def canonical(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def difference(one, other, path="graph"):
+def difference(one: object, other: object, path: str = "graph") -> str | None:
     """Where two graphs differ first."""
     if isinstance(one, dict) and isinstance(other, dict) and one.keys() == other.keys():
-        return next(
-            (found for key in one if (found := difference(one[key], other[key], f"{path}.{key}"))),
-            None,
-        )
+        for key in one:
+            if found := difference(one[key], other[key], f"{path}.{key}"):
+                return found
+        return None
     if isinstance(one, list) and isinstance(other, list) and len(one) == len(other):
-        pairs = enumerate(zip(one, other, strict=True))
-        return next(
-            (found for i, pair in pairs if (found := difference(*pair, f"{path}[{i}]"))), None
-        )
+        for index, (left, right) in enumerate(zip(one, other, strict=True)):
+            if found := difference(left, right, f"{path}[{index}]"):
+                return found
+        return None
     return None if one == other else path
 
 
-def start(request, env, directory):
-    """Starts an import of the DAG file without network, without this process's environment and with a home directory of
-    its own. It does run as the same user: what that user may read and write, the DAG file can."""
-    directory.mkdir()
+def sandboxed_command() -> list[str]:
+    """Runs `extract.py` without network. On Linux the child cuts itself off, see `isolate()`."""
+    # -P keeps the directory of the script off sys.path.
     command = [sys.executable, "-P", str(EXTRACT)]
     if sys.platform == "darwin":
-        command = [
-            "/usr/bin/sandbox-exec",
-            "-p",
-            "(version 1)(allow default)(deny network*)",
-            *command,
-        ]
-    elif sys.platform != "linux":
+        profile = "(version 1)(allow default)(deny network*)"
+        return ["/usr/bin/sandbox-exec", "-p", profile, *command]
+    if sys.platform != "linux":
         raise SystemExit(f"there is no sandbox for {sys.platform}")
-    clean = {
+    return command
+
+
+def clean_environment(directory: Path, bundle: str) -> dict[str, str]:
+    """All that the child gets of an environment: nothing of the one of this process."""
+    return {
         "PATH": os.defpath,
         "HOME": str(directory),
         "TMPDIR": str(directory),
@@ -75,115 +88,164 @@ def start(request, env, directory):
         "PYTHONHASHSEED": "0",
         "PYTHONDONTWRITEBYTECODE": "1",
         # As on a worker, see `crates/agent/src/host.rs`.
-        "PYTHONPATH": request["bundle"],
+        "PYTHONPATH": bundle,
         "AIRFLOW__CORE__LOAD_EXAMPLES": "False",
         "AIRFLOW__DATABASE__SQL_ALCHEMY_CONN": "sqlite:////nonexistent/airflow.db",
     }
-    request = {**request, "answer": str(directory / "answer.json")}
-    with open(directory / "log", "wb") as log, open(directory / "request.json", "w+") as stdin:
-        json.dump(request, stdin)
+
+
+def start_import(
+    request: Request, env: Mapping[str, str], directory: Path
+) -> subprocess.Popen[bytes]:
+    """Starts an import of the DAG file without network, without this process's environment and with
+    a home directory of its own. It does run as the same user: what that user may read and write,
+    the DAG file can."""
+    directory.mkdir()
+    command = sandboxed_command()
+    child_request: ChildRequest = {**request, "answer": str(directory / "answer.json")}
+    with (
+        (directory / "log").open("wb") as log,
+        (directory / "request.json").open("w+") as stdin,
+    ):
+        json.dump(child_request, stdin)
         stdin.seek(0)
         return subprocess.Popen(
             command,
             stdin=stdin,
             stdout=log,
             stderr=log,
-            env={**clean, **env},
+            env={**clean_environment(directory, request["bundle"]), **env},
             cwd=directory,
             start_new_session=True,
         )
 
 
-def finish(process, directory, timeout):
-    """The answer, or text that says what went wrong."""
+def kill_group(process: subprocess.Popen[bytes]) -> None:
+    """Also what the DAG file may have started."""
+    # macOS says PermissionError about a group of zombies.
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(process.pid, signal.SIGKILL)
+    process.wait()
+
+
+def run_import(request: Request, env: Mapping[str, str], directory: Path, timeout: float) -> Answer:
+    """What the child says about the DAG file. Raises `ImportFailedError` when it says nothing."""
+    process = start_import(request, env, directory)
     try:
         code = process.wait(timeout)
-    except subprocess.TimeoutExpired:
-        return f"the import takes longer than {timeout} s"
+    except subprocess.TimeoutExpired as error:
+        raise ImportFailedError(f"the import takes longer than {timeout} s") from error
     finally:
-        # Also what the DAG file may have started.
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except (
-            ProcessLookupError,
-            PermissionError,
-        ):  # macOS says the latter about a group of zombies
-            pass
-        process.wait()
+        kill_group(process)
     if code:
         log = (directory / "log").read_text(errors="replace").strip()
-        return f"the import ended with code {code}: {log[-LONGEST_LOG:]}"
-    answer = directory / "answer.json"
-    return (
-        json.loads(answer.read_text()) if answer.exists() else "the import ended without an answer"
+        raise ImportFailedError(f"the import ended with code {code}: {log[-LONGEST_LOG:]}")
+    answer_file = directory / "answer.json"
+    if not answer_file.exists():
+        raise ImportFailedError("the import ended without an answer")
+    answer = json.loads(answer_file.read_text())
+    # The shape of the answer is not checked, except that a text is taken for the reason of a
+    # failure.
+    if isinstance(answer, str):
+        raise ImportFailedError(answer)
+    return cast("Answer", answer)
+
+
+def dag_ids(answer: Answer) -> list[str]:
+    return [dag["dag_id"] for dag in answer["dags"]]
+
+
+def check_answers(first: Answer, second: Answer) -> list[str]:
+    """What is wrong with the imports as a whole, before any DAG is looked at. Empty if all is
+    well."""
+    problems: list[str] = []
+    if first["undeclared"]:
+        problems.append(
+            "reads something while it is imported that is not declared as an input: "
+            + ", ".join(first["undeclared"])
+        )
+    problems += first["errors"]
+    if problems:
+        return problems
+    if dag_ids(first) != dag_ids(second):
+        return [
+            "two imports gave different DAGs: something in the file is random or depends on the"
+            " time"
+        ]
+    if not first["dags"]:
+        return [
+            "no DAG found: Airflow sees those that are assigned to a name of the module or used as"
+            " `with DAG(...)`"
+        ]
+    return []
+
+
+def build_dag(
+    entry: DagAnswer, other: DagAnswer, sources: Mapping[str, str], allow: Sequence[str]
+) -> Dag:
+    """The DAG of the first import, checked against the second one."""
+    if "unsupported" in entry:
+        return Dag(entry["dag_id"], problems=[f"not supported: {entry['unsupported']}"])
+    problems: list[str] = []
+    warnings: list[str] = []
+    if place := difference(entry["graph"], other.get("graph")):
+        problems.append(
+            f"two imports gave different values for {place}: it is random or depends on the time"
+        )
+    for gap in entry["gaps"]:
+        if gap["name"] in allow:
+            warnings.append(gap["what"])
+        else:
+            problems.append(f"not supported: {gap['what']} (accept with --allow {gap['name']})")
+    content = {
+        "graph": entry["graph"],
+        "sources": sources,
+        "sdk": metadata.version("apache-airflow-task-sdk"),
+    }
+    return Dag(
+        entry["dag_id"],
+        version=hashlib.sha256(canonical(content).encode()).hexdigest(),
+        graph=entry["graph"],
+        problems=problems,
+        warnings=warnings,
     )
 
 
-def compile_file(bundle, file, now, *, group=None, variables=None, env=None, allow=(), timeout=60):
-    """`now` is an input: only timetables written by users depend on it. `variables` are the Airflow Variables that the
-    file reads while it is imported; None says that one does not exist."""
-    result = Result(file)
-    request = {
-        "bundle": str(Path(bundle).resolve()),
+def compile_file(  # noqa: PLR0913 - the options are the command line's, one to one
+    bundle: Path,
+    file: str,
+    now: datetime,
+    *,
+    group: str | None = None,
+    variables: Mapping[str, str | None] | None = None,
+    env: Mapping[str, str] | None = None,
+    allow: Sequence[str] = (),
+    timeout: float = DEFAULT_TIMEOUT,
+) -> Result:
+    """`now` is an input: only timetables written by users depend on it. `variables` are the Airflow
+    Variables that the file reads while it is imported; None says that one does not exist."""
+    request: Request = {
+        "bundle": str(bundle.resolve()),
         "file": file,
         "now": now.isoformat(),
         "group": group,
-        "variables": variables or {},
+        "variables": dict(variables or {}),
     }
     root = Path(tempfile.mkdtemp(prefix="ostro-compile-")).resolve()
     try:
-        answers = []
-        # Twice, because a graph that changes from one import to the next is not what the workers will see. Not at the
-        # same time: the two would read the clock in the same millisecond.
-        for directory in (root / "first", root / "second"):
-            answers.append(finish(start(request, env or {}, directory), directory, timeout))
-            if isinstance(answers[-1], str):
-                result.problems.append(answers[-1])
-                return result
+        # Twice, because a graph that changes from one import to the next is not what the workers
+        # will see. Not at the same time: the two would read the clock in the same millisecond.
+        first = run_import(request, env or {}, root / "first", timeout)
+        second = run_import(request, env or {}, root / "second", timeout)
+    except ImportFailedError as failure:
+        return Result(file, problems=[str(failure)])
     finally:
         shutil.rmtree(root, ignore_errors=True)
-    answer, again = answers
-    if answer["undeclared"]:
-        result.problems.append(
-            "reads something while it is imported that is not declared as an input: "
-            + ", ".join(answer["undeclared"])
-        )
-    result.problems += answer["errors"]
-    if not result.problems and [dag["dag_id"] for dag in answer["dags"]] != [
-        dag["dag_id"] for dag in again["dags"]
-    ]:
-        result.problems.append(
-            "two imports gave different DAGs: something in the file is random or depends on the time"
-        )
-    if not result.problems and not answer["dags"]:
-        result.problems.append(
-            "no DAG found: Airflow sees those that are assigned to a name of the module or used as"
-            " `with DAG(...)`"
-        )
-    if result.problems:
-        return result
-    for entry, other in zip(answer["dags"], again["dags"], strict=True):
-        dag = Dag(entry["dag_id"])
-        result.dags.append(dag)
-        if "unsupported" in entry:
-            dag.problems.append(f"not supported: {entry['unsupported']}")
-            continue
-        if place := difference(entry["graph"], other.get("graph")):
-            dag.problems.append(
-                f"two imports gave different values for {place}: it is random or depends on the time"
-            )
-        for gap in entry["gaps"]:
-            if gap["name"] in allow:
-                dag.warnings.append(gap["what"])
-            else:
-                dag.problems.append(
-                    f"not supported: {gap['what']} (accept with --allow {gap['name']})"
-                )
-        dag.graph = entry["graph"]
-        content = {
-            "graph": dag.graph,
-            "sources": answer["sources"],
-            "sdk": version("apache-airflow-task-sdk"),
-        }
-        dag.version = hashlib.sha256(canonical(content).encode()).hexdigest()
-    return result
+    problems = check_answers(first, second)
+    if problems:
+        return Result(file, problems=problems)
+    dags = [
+        build_dag(entry, other, first["sources"], allow)
+        for entry, other in zip(first["dags"], second["dags"], strict=True)
+    ]
+    return Result(file, dags=dags)

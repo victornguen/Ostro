@@ -18,3 +18,5 @@ max-complexity = 10
 [lint.per-file-ignores]
 # Tests are read as examples: no annotations, and literal expected values.
 "python/tests/**" = ["ANN", "PLR2004"]
+# The compiler's child imports Airflow and the DAG file only after `isolate()` has cut the network.
+"python/compiler/extract.py" = ["PLC0415"]

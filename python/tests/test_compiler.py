@@ -1,4 +1,5 @@
-"""The compiler imports DAG files, so these tests need the Task SDK and a system where a sandbox is possible."""
+"""The compiler imports DAG files, so these tests need the Task SDK and a system where a sandbox is
+possible."""
 
 import os
 import tempfile
@@ -7,48 +8,56 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
-from compiler.build import compile_file
+from compiler.build import Dag, Result, compile_file
 
 NOW = datetime(2026, 1, 10, tzinfo=UTC)
 HEADER = """
 from datetime import datetime, timedelta
-from airflow.sdk import DAG, Asset, BaseOperator, Connection, Variable, setup, task, task_group, teardown
+from airflow.sdk import (
+    DAG, Asset, BaseOperator, Connection, Variable, setup, task, task_group, teardown
+)
 START = datetime(2026, 1, 1)
 """
 
 
 class Compiler(unittest.TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.bundle = Path(directory.name)
 
-    def compile(self, source, file="d.py", **options):
+    def compile(self, source: str, file: str = "d.py", **options: Any) -> Result:
         (self.bundle / file).write_text(HEADER + textwrap.dedent(source))
         return compile_file(self.bundle, file, NOW, **options)
 
-    def dag(self, source, **options):
+    def dag(self, source: str, **options: Any) -> Dag:
         result = self.compile(source, **options)
         self.assertEqual(result.problems, [])
         self.assertEqual(result.dags[0].problems, [])
         return result.dags[0]
 
-    def problems(self, source, **options):
+    def problems(self, source: str, **options: Any) -> str:
+        """Every problem that the compiler found in the file, one to a line."""
         result = self.compile(source, **options)
-        return "\n".join(
-            result.problems + [problem for dag in result.dags for problem in dag.problems]
-        )
+        problems = list(result.problems)
+        for dag in result.dags:
+            problems += dag.problems
+        return "\n".join(problems)
 
     def test_a_graph_has_what_the_scheduler_needs(self):
         dag = self.dag("""
             def callback(context): pass
             with DAG("d", schedule="@daily", start_date=START, catchup=True, max_active_runs=2,
-                     default_args={"retries": 2, "pool": "crm", "queue": "big", "on_failure_callback": callback}):
-                a = BaseOperator(task_id="a", priority_weight=3, retry_delay=timedelta(seconds=1.5), pool_slots=2,
-                                 retry_exponential_backoff=True, max_retry_delay=timedelta(minutes=1))
-                b = BaseOperator(task_id="b", trigger_rule="all_done", priority_weight=10, weight_rule="absolute",
+                     default_args={"retries": 2, "pool": "crm", "queue": "big",
+                                   "on_failure_callback": callback}):
+                a = BaseOperator(task_id="a", priority_weight=3, retry_delay=timedelta(seconds=1.5),
+                                 pool_slots=2, retry_exponential_backoff=True,
+                                 max_retry_delay=timedelta(minutes=1))
+                b = BaseOperator(task_id="b", trigger_rule="all_done", priority_weight=10,
+                                 weight_rule="absolute",
                                  executor_config={"ostro": {"mode": "process"}})
                 @task
                 def items(): return [1, 2]
@@ -120,7 +129,8 @@ class Compiler(unittest.TestCase):
         graph = self.dag("""
             with DAG("d", schedule=None):
                 create = BaseOperator(task_id="create").as_setup()
-                delete = BaseOperator(task_id="delete").as_teardown(setups=create, on_failure_fail_dagrun=True)
+                delete = BaseOperator(task_id="delete").as_teardown(
+                    setups=create, on_failure_fail_dagrun=True)
                 work = [BaseOperator(task_id=f"work_{n}") for n in range(3)]
                 create >> work[0] >> work[1] >> work[2] >> delete
         """).graph
@@ -155,11 +165,12 @@ class Compiler(unittest.TestCase):
         (self.bundle / "unrelated.py").write_text("VALUE = 2")
         with mock.patch.dict(os.environ, {"SOMETHING": "else", "PYTHONHASHSEED": "7"}):
             self.assertEqual(versions(), first)
-        with tempfile.TemporaryDirectory() as other:
-            self.bundle, original = Path(other), self.bundle
+        with (
+            tempfile.TemporaryDirectory() as other,
+            mock.patch.object(self, "bundle", Path(other)),
+        ):
             (self.bundle / "helper.py").write_text("VALUE = 1")
             self.assertEqual(versions(), first, "the place of the bundle does not matter")
-            self.bundle = original
         self.assertEqual(sorted(versions(more="d e")), ["a", "b", "c", "d", "e"])
         (self.bundle / "helper.py").write_text("VALUE = 2")
         self.assertTrue(
@@ -230,7 +241,8 @@ class Compiler(unittest.TestCase):
             from airflow.timetables.base import DagRunInfo, DataInterval, Timetable
             from pendulum import duration
             class EveryThirdDay(Timetable):
-                def infer_manual_data_interval(self, *, run_after): return DataInterval.exact(run_after)
+                def infer_manual_data_interval(self, *, run_after):
+                    return DataInterval.exact(run_after)
                 def next_dagrun_info(self, *, last_automated_data_interval, restriction):
                     last = last_automated_data_interval
                     start = last.end if last else restriction.earliest
@@ -292,11 +304,13 @@ class Compiler(unittest.TestCase):
                 "asset-events",
             ),
             (
-                'with DAG("d", schedule=None): BaseOperator(task_id="a", executor_config={"KubernetesExecutor": {}})',
+                'with DAG("d", schedule=None):'
+                ' BaseOperator(task_id="a", executor_config={"KubernetesExecutor": {}})',
                 "executor-config",
             ),
             (
-                'with DAG("d", schedule=None): BaseOperator(task_id="a"); BaseOperator(task_id="b", queue="q")',
+                'with DAG("d", schedule=None):'
+                ' BaseOperator(task_id="a"); BaseOperator(task_id="b", queue="q")',
                 "different queues",
             ),
             (
@@ -320,10 +334,13 @@ class Compiler(unittest.TestCase):
                 "zipped",
             ),
         ]
+
+        def refusals(index: int, source: str) -> str:
+            return self.problems(source, file=f"case{index}.py")
+
+        sources = [source for source, _ in cases]
         with ThreadPoolExecutor() as pool:
-            found = pool.map(
-                lambda case: self.problems(case[1][0], file=f"case{case[0]}.py"), enumerate(cases)
-            )
+            found = list(pool.map(refusals, range(len(cases)), sources))
         for (source, expected), problems in zip(cases, found, strict=True):
             with self.subTest(source):
                 self.assertIn(expected, problems)
