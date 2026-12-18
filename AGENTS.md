@@ -27,7 +27,8 @@ cargo test --workspace --locked          # store and server suites need TEST_DAT
                                          # real Task SDK OSTRO_TEST_PYTHON=$PWD/python/.venv/bin/python
 cargo deny check
 (cd python && uv sync --locked && uv run python -m unittest discover -s tests)
-uv run --project python ruff format --check .
+uv run --project python ruff format --check . && uv run --project python ruff check .
+(cd python && uv run mypy)               # strict; the files it covers are listed in python/pyproject.toml
 uv run --project python python scripts/check_licenses.py
 ```
 

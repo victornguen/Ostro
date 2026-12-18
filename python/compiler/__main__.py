@@ -16,7 +16,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TypedDict
 
-from .build import DEFAULT_TIMEOUT, Dag, Result, canonical, compile_file
+from .build import DEFAULT_TIMEOUT, NO_DAG_FOUND, Dag, Result, canonical, compile_file
+from .extract import GapName
 
 
 class Inputs(TypedDict, total=False):
@@ -56,7 +57,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--inputs", type=Path, help='JSON: {"variables": {"name": "value or null"}, "env": {}}'
     )
     parser.add_argument(
-        "--allow", action="append", default=[], metavar="NAME", help="accept a missing feature"
+        "--allow",
+        action="append",
+        default=[],
+        choices=[gap.value for gap in GapName],
+        metavar="NAME",
+        help="accept a missing feature",
     )
     parser.add_argument(
         "--now",
@@ -118,6 +124,7 @@ def main() -> None:
     if now.tzinfo is None:
         parser.error("--now needs a time zone")
     inputs = read_inputs(parser, args.inputs)
+    discovered = not args.files
     files: list[str] = args.files or find_dag_files(args.bundle)
     args.out.mkdir(parents=True, exist_ok=True)
 
@@ -137,6 +144,10 @@ def main() -> None:
     defined_in: dict[str, str] = {}  # dag_id -> the first file that defines it
     with ThreadPoolExecutor(args.jobs) as pool:
         for result in pool.map(compile_one, files):
+            # Airflow imports a file that its safe mode picks as well, finds no DAG and says
+            # nothing. A file named on the command line is meant to hold one.
+            if discovered and result.problems == [NO_DAG_FOUND]:
+                continue
             failed |= report(result, args.out, defined_in)
     sys.exit(failed)
 

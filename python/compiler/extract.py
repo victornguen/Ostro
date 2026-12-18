@@ -23,7 +23,7 @@ import sys
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, cast, final
+from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast, final
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence, Sized
@@ -42,7 +42,7 @@ if TYPE_CHECKING:
     )
     from airflow.sdk.execution_time.comms import ErrorResponse, VariableResult
     from airflow.sdk.types import Operator
-    from airflow.timetables.base import DagRunInfo, DataInterval, Timetable
+    from airflow.timetables.base import DataInterval, Timetable
 
 # Version of the graph's shape, as `FORMAT` in `crates/core/src/graph.rs`.
 FORMAT = 1
@@ -58,6 +58,8 @@ PROBE_ADDRESSES = ((socket.AF_INET, "192.0.2.1"), (socket.AF_INET6, "2001:db8::1
 # The key of `executor_config` that is meant for this orchestrator. Other executors ignore it.
 SETTINGS_KEY = "ostro"
 DEFAULT_MODE = "warm"
+# As `Mode` in `crates/core/src/graph.rs`.
+MODES = ("process", "warm")
 DEFAULT_WORKER_GROUP = "default"
 # Airflow has several timetables that wait for assets or partitions and no base class in common, and
 # plugins add their own, even as subclasses of a cron timetable. What they share is the words in
@@ -115,7 +117,7 @@ class Gap(TypedDict):
 
 class Run(TypedDict):
     at: int
-    logical: int | None
+    logical: int
     interval_start: int
     interval_end: int
 
@@ -310,7 +312,12 @@ def describe_schedule(
     table = dag.timetable
     cron_kinds = (interval.CronDataIntervalTimetable, trigger.CronTriggerTimetable)
     delta_kinds = (interval.DeltaDataIntervalTimetable, trigger.DeltaTriggerTimetable)
-    if isinstance(table, cron_kinds) and PARTITION_WORD not in type(table).__name__:
+    if isinstance(table, cron_kinds):
+        # A subclass of a partitioned timetable keeps the word in a base class only.
+        if any(PARTITION_WORD in base.__name__ for base in type(table).__mro__):
+            raise UnsupportedError(
+                f"schedules that depend on assets or partitions ({type(table).__name__})"
+            )
         return cron_schedule(table, start)
     if isinstance(table, delta_kinds):
         return delta_schedule(table, start)
@@ -411,12 +418,20 @@ def planned_runs(
     # without catch-up.
     limits = TimeRestriction(earliest, latest, catchup=True)
     runs: list[Run] = []
+    future_runs = 0
     last = None
-    while runs_after(runs, now_ms) < PLANNED_RUNS:
+    while future_runs < PLANNED_RUNS:
         info = core.next_dagrun_info(last_automated_data_interval=last, restriction=limits)
         if info is None:
             break
-        runs.append(planned_run(info))
+        # The logical date is the start of the data interval, and the control plane needs both.
+        if info.data_interval is None:
+            raise UnsupportedError(
+                f"{name} plans a run without a data interval, so without a logical date"
+            )
+        run = planned_run(info.run_after, info.data_interval)
+        runs.append(run)
+        future_runs += run["at"] > now_ms
         if len(runs) > 1 and runs[-1]["at"] <= runs[-2]["at"]:
             raise UnsupportedError(f"{name} does not move forward in time")
         if len(runs) > MOST_PAST_RUNS + PLANNED_RUNS:
@@ -427,16 +442,10 @@ def planned_runs(
     return runs
 
 
-def runs_after(runs: Sequence[Run], now_ms: int) -> int:
-    return sum(run["at"] > now_ms for run in runs)
-
-
-def planned_run(info: DagRunInfo) -> Run:
-    # Not checked: a timetable that gives no data interval fails the import here.
-    data_interval = cast("DataInterval", info.data_interval)
+def planned_run(run_after: datetime, data_interval: DataInterval) -> Run:
     return {
-        "at": epoch_ms(info.run_after),
-        "logical": optional_epoch_ms(info.logical_date),
+        "at": epoch_ms(run_after),
+        "logical": epoch_ms(data_interval.start),
         "interval_start": epoch_ms(data_interval.start),
         "interval_end": epoch_ms(data_interval.end),
     }
@@ -486,6 +495,7 @@ def effective_priority(operator: Operator) -> int:
     """The priority weight with the weights of the tasks the strategy adds up."""
     from airflow.task.priority_strategy import (
         _AbsolutePriorityWeightStrategy,
+        _DownstreamPriorityWeightStrategy,
         _UpstreamPriorityWeightStrategy,
         validate_and_load_priority_weight_strategy,
     )
@@ -499,6 +509,9 @@ def effective_priority(operator: Operator) -> int:
         raise UnsupportedError(f"priority weight strategies of plugins ({reason})") from reason
     if rule is _AbsolutePriorityWeightStrategy:
         return operator.priority_weight
+    # A plugin's strategy is asked for each task instance while the DAG runs.
+    if rule not in (_UpstreamPriorityWeightStrategy, _DownstreamPriorityWeightStrategy):
+        raise UnsupportedError(f"priority weight strategies of plugins ({rule.__name__})")
     relatives = operator.get_flat_relative_ids(upstream=rule is _UpstreamPriorityWeightStrategy)
     siblings = sibling_tasks(operator)
     return operator.priority_weight + sum(siblings[task].priority_weight for task in relatives)
@@ -514,10 +527,23 @@ def sibling_tasks(operator: Operator) -> dict[str, Operator]:
     return cast("DAG", operator.dag).task_dict
 
 
-def ostro_settings(operator: Operator) -> dict[str, Any]:
-    """What the author set for this orchestrator. Others ignore it."""
-    settings: dict[str, Any] = (operator.executor_config or {}).get(SETTINGS_KEY, {})
-    return settings
+def task_mode(operator: Operator) -> str:
+    """How a worker starts the task, from what the author set for this orchestrator. Airflow passes
+    `executor_config` to the executor as it is, so this part is checked here and nowhere else."""
+    name = operator.task_id
+    where = f"executor_config[{SETTINGS_KEY!r}]"
+    settings = (operator.executor_config or {}).get(SETTINGS_KEY, {})
+    if not isinstance(settings, dict):
+        raise UnsupportedError(f"{name}: {where} is not a dict")
+    unknown = settings.keys() - {"mode"}
+    if unknown:
+        raise UnsupportedError(
+            f"{name}: unknown settings under {where}: {', '.join(sorted(unknown))}"
+        )
+    mode = settings.get("mode", DEFAULT_MODE)
+    if mode not in MODES:
+        raise UnsupportedError(f"{name}: mode {mode!r} is not one of: {', '.join(MODES)}")
+    return str(mode)
 
 
 def max_retry_delay_ms(operator: Operator) -> int | None:
@@ -543,7 +569,7 @@ def describe_task(operator: Operator) -> Task:
         "retry_delay_ms": duration_ms(operator.retry_delay),
         "retry_backoff": retry_backoff_factor(operator.retry_exponential_backoff),
         "max_retry_delay_ms": max_retry_delay_ms(operator),
-        "mode": ostro_settings(operator).get("mode", DEFAULT_MODE),
+        "mode": task_mode(operator),
     }
     if isinstance(operator, MappedOperator):
         task["expand"] = expand_lengths(operator)

@@ -4,6 +4,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -14,15 +15,27 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from importlib import metadata
 from pathlib import Path
-from typing import cast
+from typing import TypeGuard
 
-from .extract import Answer, ChildRequest, DagAnswer, Graph, Request
+from .extract import Answer, ChildRequest, DagAnswer, DescribedDag, Gap, Graph, RefusedDag, Request
 
 EXTRACT = Path(__file__).with_name("extract.py")
 # Seconds that one import of a DAG file may take.
 DEFAULT_TIMEOUT = 60
 # Characters of the child's log that go into a message: the end, where a traceback is.
 LONGEST_LOG = 4000
+# Hash seeds of the two imports. Workers run with a random one, so a graph that depends on the
+# order of a set must differ between the imports. Two fixed seeds keep the check repeatable; the
+# order of a small set can still agree under both by chance.
+FIRST_SEED = "0"
+SECOND_SEED = "1"
+# Airflow's rule for a key such as a dag_id (`KEY_REGEX` and `validate_key` in the Task SDK). A
+# dag_id is also a file name in `__main__.publish`.
+DAG_ID = re.compile(r"[\w.-]{1,250}")
+NO_DAG_FOUND = (
+    "no DAG found: Airflow sees those that are assigned to a name of the module or used as"
+    " `with DAG(...)`"
+)
 
 
 @dataclass
@@ -65,7 +78,23 @@ def difference(one: object, other: object, path: str = "graph") -> str | None:
 
 
 def sandboxed_command() -> list[str]:
-    """Runs `extract.py` without network. On Linux the child cuts itself off, see `isolate()`."""
+    """Runs `extract.py` without network. On Linux the child cuts itself off, see `isolate()`.
+
+    What it stops: on macOS `sandbox-exec` denies every network operation, connections to Unix
+    sockets included; on Linux a new network namespace has only a loopback of its own, which is
+    down, so no connection by address leaves the process. Together with `clean_environment` and
+    `start_import` the child gets no environment, home or working directory of this process.
+
+    What it does not stop:
+    - The child runs as the same user: it can read and write all that user's files, and can write
+      its own answer (see `is_answer`).
+    - On Linux, Unix sockets addressed by a path, such as `/var/run/docker.sock` or Postgres's
+      socket: a network namespace only separates abstract ones.
+    - Without a PID namespace (no platform here has one), a process that the DAG file starts in a
+      new session (`setsid`) leaves the process group and outlives `kill_group`.
+    - Reading the file system, and using CPU and memory until the timeout.
+    Where that matters, run the compiler in a container or under a tool such as bwrap.
+    """
     # -P keeps the directory of the script off sys.path.
     command = [sys.executable, "-P", str(EXTRACT)]
     if sys.platform == "darwin":
@@ -76,8 +105,16 @@ def sandboxed_command() -> list[str]:
     return command
 
 
-def clean_environment(directory: Path, bundle: str) -> dict[str, str]:
-    """All that the child gets of an environment: nothing of the one of this process."""
+def clean_environment(directory: Path) -> dict[str, str]:
+    """All that the child gets of an environment: nothing of the one of this process.
+
+    The bundle is not on `PYTHONPATH`: that would put it ahead of the standard library before
+    `isolate()`, so a bundle file named `json.py` would run before the sandbox is up. Airflow's
+    `BundleDagBag` appends the bundle to `sys.path` when the DAG file is imported, after
+    `isolate()`, so nothing of the bundle runs before it, and a bundle module never shadows one of
+    the standard library or of the installed packages. The worker puts the bundle first instead,
+    see `crates/agent/src/host.rs`.
+    """
     return {
         "PATH": os.defpath,
         "HOME": str(directory),
@@ -85,17 +122,14 @@ def clean_environment(directory: Path, bundle: str) -> dict[str, str]:
         "AIRFLOW_HOME": str(directory / "airflow"),
         "LANG": "C.UTF-8",
         "TZ": "UTC",
-        "PYTHONHASHSEED": "0",
         "PYTHONDONTWRITEBYTECODE": "1",
-        # As on a worker, see `crates/agent/src/host.rs`.
-        "PYTHONPATH": bundle,
         "AIRFLOW__CORE__LOAD_EXAMPLES": "False",
         "AIRFLOW__DATABASE__SQL_ALCHEMY_CONN": "sqlite:////nonexistent/airflow.db",
     }
 
 
 def start_import(
-    request: Request, env: Mapping[str, str], directory: Path
+    request: Request, env: Mapping[str, str], directory: Path, seed: str
 ) -> subprocess.Popen[bytes]:
     """Starts an import of the DAG file without network, without this process's environment and with
     a home directory of its own. It does run as the same user: what that user may read and write,
@@ -114,7 +148,8 @@ def start_import(
             stdin=stdin,
             stdout=log,
             stderr=log,
-            env={**clean_environment(directory, request["bundle"]), **env},
+            # The seed last: the inputs must not make the two imports alike.
+            env={**clean_environment(directory), **env, "PYTHONHASHSEED": seed},
             cwd=directory,
             start_new_session=True,
         )
@@ -128,9 +163,11 @@ def kill_group(process: subprocess.Popen[bytes]) -> None:
     process.wait()
 
 
-def run_import(request: Request, env: Mapping[str, str], directory: Path, timeout: float) -> Answer:
+def run_import(
+    request: Request, env: Mapping[str, str], directory: Path, timeout: float, seed: str
+) -> Answer:
     """What the child says about the DAG file. Raises `ImportFailedError` when it says nothing."""
-    process = start_import(request, env, directory)
+    process = start_import(request, env, directory, seed)
     try:
         code = process.wait(timeout)
     except subprocess.TimeoutExpired as error:
@@ -143,12 +180,64 @@ def run_import(request: Request, env: Mapping[str, str], directory: Path, timeou
     answer_file = directory / "answer.json"
     if not answer_file.exists():
         raise ImportFailedError("the import ended without an answer")
-    answer = json.loads(answer_file.read_text())
-    # The shape of the answer is not checked, except that a text is taken for the reason of a
-    # failure.
-    if isinstance(answer, str):
-        raise ImportFailedError(answer)
-    return cast("Answer", answer)
+    try:
+        answer = json.loads(answer_file.read_text())
+    except ValueError:
+        answer = None
+    if not is_answer(answer):
+        raise ImportFailedError("the import gave no valid answer")
+    return answer
+
+
+def is_strings(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def is_gap(gap: object) -> bool:
+    return (
+        isinstance(gap, dict)
+        and gap.keys() == Gap.__required_keys__
+        and all(isinstance(text, str) for text in gap.values())
+    )
+
+
+def is_dag_answer(entry: object) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    dag_id = entry.get("dag_id")
+    if not isinstance(dag_id, str) or not DAG_ID.fullmatch(dag_id):
+        return False
+    if entry.keys() == RefusedDag.__required_keys__:
+        return isinstance(entry["unsupported"], str)
+    return (
+        entry.keys() == DescribedDag.__required_keys__
+        and isinstance(entry["graph"], dict)
+        and isinstance(entry["gaps"], list)
+        and all(is_gap(gap) for gap in entry["gaps"])
+    )
+
+
+def is_answer(answer: object) -> TypeGuard[Answer]:
+    """Whether the answer has the shape of `Answer`, so that a DAG file that writes the answer file
+    itself and exits gets a problem instead of breaking the whole batch, and cannot leave out the
+    undeclared inputs or the gaps.
+
+    This is not a proof that `extract.py` wrote it: the child runs the DAG file as the same user,
+    so a DAG file can still write a well-formed answer of its own, with any graph and no gaps, and
+    exit. The graph itself is checked no further than being an object: the control plane checks it
+    when the DAG is published.
+    """
+    if not isinstance(answer, dict) or answer.keys() != Answer.__required_keys__:
+        return False
+    sources = answer["sources"]
+    return (
+        is_strings(answer["errors"])
+        and is_strings(answer["undeclared"])
+        and isinstance(answer["dags"], list)
+        and all(is_dag_answer(entry) for entry in answer["dags"])
+        and isinstance(sources, dict)
+        and is_strings([*sources.keys(), *sources.values()])
+    )
 
 
 def dag_ids(answer: Answer) -> list[str]:
@@ -173,10 +262,7 @@ def check_answers(first: Answer, second: Answer) -> list[str]:
             " time"
         ]
     if not first["dags"]:
-        return [
-            "no DAG found: Airflow sees those that are assigned to a name of the module or used as"
-            " `with DAG(...)`"
-        ]
+        return [NO_DAG_FOUND]
     return []
 
 
@@ -235,8 +321,8 @@ def compile_file(  # noqa: PLR0913 - the options are the command line's, one to 
     try:
         # Twice, because a graph that changes from one import to the next is not what the workers
         # will see. Not at the same time: the two would read the clock in the same millisecond.
-        first = run_import(request, env or {}, root / "first", timeout)
-        second = run_import(request, env or {}, root / "second", timeout)
+        first = run_import(request, env or {}, root / "first", timeout, FIRST_SEED)
+        second = run_import(request, env or {}, root / "second", timeout, SECOND_SEED)
     except ImportFailedError as failure:
         return Result(file, problems=[str(failure)])
     finally:

@@ -1,26 +1,57 @@
 """The compiler imports DAG files, so these tests need the Task SDK and a system where a sandbox is
 possible."""
 
+import contextlib
+import json
 import os
+import signal
+import socket
+import subprocess
+import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
+import compiler
+from airflow.timetables.base import DagRunInfo, DataInterval, Timetable
+from compiler import extract
 from compiler.build import Dag, Result, compile_file
 
 NOW = datetime(2026, 1, 10, tzinfo=UTC)
 HEADER = """
 from datetime import datetime, timedelta
 from airflow.sdk import (
-    DAG, Asset, BaseOperator, Connection, Variable, setup, task, task_group, teardown
+    DAG, Asset, BaseOperator, Connection, Variable, chain, setup, task, task_group, teardown
 )
 START = datetime(2026, 1, 1)
 """
+# Seconds for an import in these tests: more than the default, as the machine may be busy.
+TIMEOUT = 180
+# For the test that waits for the timeout: long enough for the DAG file to start its processes.
+STRAY_TIMEOUT = 40
+
+
+def gone(pid: int, wait: float = 10) -> bool:
+    """Whether the process has ended within `wait` seconds. Its new parent reaps it."""
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def kill(pid: int) -> None:
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGKILL)
 
 
 class Compiler(unittest.TestCase):
@@ -31,6 +62,7 @@ class Compiler(unittest.TestCase):
 
     def compile(self, source: str, file: str = "d.py", **options: Any) -> Result:
         (self.bundle / file).write_text(HEADER + textwrap.dedent(source))
+        options.setdefault("timeout", TIMEOUT)
         return compile_file(self.bundle, file, NOW, **options)
 
     def dag(self, source: str, **options: Any) -> Dag:
@@ -193,23 +225,160 @@ class Compiler(unittest.TestCase):
         self.assertEqual(self.dag(source, variables={"new": None, "old": "z"}).dag_id, "xz")
 
     def test_the_sandbox_has_no_network_and_no_secrets(self):
-        with mock.patch.dict(
-            os.environ, {"SECRET": "abc", "AIRFLOW_VAR_SECRET": "abc", "AIRFLOW_HOME": "/home/me"}
+        # A listener that this process can reach, so "no" means the sandbox stopped it.
+        with (
+            socket.create_server(("127.0.0.1", 0)) as listener,
+            mock.patch.dict(
+                os.environ,
+                {"SECRET": "abc", "AIRFLOW_VAR_SECRET": "abc", "AIRFLOW_HOME": "/home/me"},
+            ),
         ):
-            dag = self.dag("""
+            port = listener.getsockname()[1]
+            socket.create_connection(("127.0.0.1", port), 1).close()
+            dag = self.dag(f"""
                 import os, socket
                 found = [name for name in ("SECRET", "AIRFLOW_VAR_SECRET") if name in os.environ]
-                with socket.socket() as listener:
-                    reachable = []
-                    for address in ("192.0.2.1", 53), ("127.0.0.1", 22):
-                        try:
-                            socket.create_connection(address, 1).close()
-                            reachable.append("yes")
-                        except OSError as error:
-                            reachable.append("timeout" if isinstance(error, TimeoutError) else "no")
-                with DAG("-".join(["found", *found, *reachable]), schedule=None): pass
+                own = os.path.join(os.environ["HOME"], "airflow")
+                home = "own" if os.environ["AIRFLOW_HOME"] == own else "theirs"
+                reachable = []
+                for address in ("192.0.2.1", 53), ("127.0.0.1", {port}):
+                    try:
+                        socket.create_connection(address, 1).close()
+                        reachable.append("yes")
+                    except OSError as error:
+                        reachable.append("timeout" if isinstance(error, TimeoutError) else "no")
+                with DAG("-".join(["found", *found, home, *reachable]), schedule=None): pass
             """)
-        self.assertEqual(dag.dag_id, "found-no-no")
+        self.assertEqual(dag.dag_id, "found-own-no-no")
+
+    def test_what_the_sandbox_does_not_stop(self):
+        """Pins down the limits written in `sandboxed_command`: if this fails, correct those."""
+        path = self.bundle / "s"
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(path))
+            listener.listen()
+            dag = self.dag(f"""
+                import socket
+                try:
+                    with socket.socket(socket.AF_UNIX) as probe:
+                        probe.connect({str(path)!r})
+                    unix = "yes"
+                except OSError:
+                    unix = "no"
+                dag = DAG("unix-" + unix, schedule=None)
+            """)
+        # sandbox-exec denies Unix sockets as network; a network namespace does not.
+        self.assertEqual(dag.dag_id, "unix-no" if sys.platform == "darwin" else "unix-yes")
+
+    def test_what_the_file_starts_is_killed_after_a_timeout_unless_it_leaves_the_group(self):
+        pids = self.bundle / "pids"
+        problems = self.problems(
+            f"""
+            import subprocess, time
+            stray = subprocess.Popen(["sleep", "600"])
+            escaped = subprocess.Popen(["sleep", "600"], start_new_session=True)
+            with open({str(pids)!r}, "w") as out:
+                out.write(f"{{stray.pid}} {{escaped.pid}}")
+            while True:
+                try:
+                    time.sleep(600)
+                except BaseException:  # Airflow's own import timeout of 30 s
+                    pass
+            """,
+            timeout=STRAY_TIMEOUT,
+        )
+        # On a busy machine the timeout can come before the DAG file has started anything.
+        self.assertTrue(pids.exists(), problems)
+        stray, escaped = map(int, pids.read_text().split())
+        self.addCleanup(kill, escaped)
+        self.assertIn(f"longer than {STRAY_TIMEOUT} s", problems)
+        self.assertTrue(gone(stray), "the process group is killed")
+        # The limit written in `sandboxed_command`: a new session leaves the group.
+        self.assertFalse(gone(escaped, 1))
+
+    def test_a_bundle_module_never_replaces_the_standard_library(self):
+        # `sitecustomize` would run when the interpreter starts, the others at extract.py's imports,
+        # both before the sandbox is up on Linux.
+        for name in ("json", "socket", "hashlib", "sitecustomize"):
+            (self.bundle / f"{name}.py").write_text("open(__file__ + '.ran', 'w').close()\n")
+        (self.bundle / "helper.py").write_text("VALUE = 'helper'")
+        result = self.compile("""
+            import json, helper
+            dag = DAG(helper.VALUE + json.dumps(1), schedule=None)
+        """)
+        self.assertEqual(sorted(path.name for path in self.bundle.glob("*.ran")), [])
+        self.assertEqual(result.problems, [])
+        self.assertEqual([dag.dag_id for dag in result.dags], ["helper1"])
+
+    def test_an_answer_that_the_dag_file_writes_itself_is_refused(self):
+        answers = [
+            {},
+            "all is well",
+            {"errors": [], "undeclared": [], "dags": [{"dag_id": "d"}], "sources": {}},
+            {"errors": [], "dags": [], "sources": {}},
+            {
+                "errors": [],
+                "undeclared": [],
+                "dags": [{"dag_id": "../d", "unsupported": "x"}],
+                "sources": {},
+            },
+        ]
+        texts = [json.dumps(answer) for answer in answers] + ["{"]
+        for text in texts:
+            with self.subTest(text):
+                source = f"""
+                    import os
+                    with open(os.path.join(os.environ["HOME"], "answer.json"), "w") as out:
+                        out.write({text!r})
+                    os._exit(0)
+                """
+                self.assertIn("the import gave no valid answer", self.problems(source))
+
+    def test_an_order_that_depends_on_the_hash_seed_is_an_error(self):
+        source = """
+            with DAG("d", schedule=None):
+                chain(*[BaseOperator(task_id=name) for name in {"a", "b", "c", "d", "e", "f"}])
+        """
+        self.assertIn("two imports gave different values for graph.tasks", self.problems(source))
+
+    def test_planning_runs_takes_time_in_proportion_to_their_number(self):
+        class Daily(Timetable):
+            def infer_manual_data_interval(self, *, run_after):
+                return DataInterval.exact(run_after)
+
+            def next_dagrun_info(self, *, last_automated_data_interval, restriction):
+                last = last_automated_data_interval
+                start = last.end if last else restriction.earliest
+                return DagRunInfo.interval(start, start + timedelta(days=1))
+
+        def seconds(past_runs: int) -> float:
+            """The shortest of three, as other work on the machine only ever adds time."""
+            took = []
+            for _ in range(3):
+                began = time.perf_counter()
+                runs = extract.planned_runs(
+                    Daily(), NOW - timedelta(days=past_runs), None, extract.epoch_ms(NOW)
+                )
+                took.append(time.perf_counter() - began)
+            self.assertEqual(len(runs), past_runs + extract.PLANNED_RUNS)
+            return min(took)
+
+        few, many = seconds(1000), seconds(extract.MOST_PAST_RUNS)
+        # Ten times the runs: about ten times the time when linear, a hundred when quadratic.
+        self.assertLess(many / few, 30)
+
+    def test_cron_without_catch_up_and_upstream_priority(self):
+        graph = self.dag("""
+            with DAG("d", schedule="@daily", start_date=START, catchup=False):
+                a = BaseOperator(task_id="a", priority_weight=2)
+                b = BaseOperator(task_id="b", priority_weight=3, weight_rule="upstream")
+                c = BaseOperator(task_id="c", priority_weight=5)
+                a >> b >> c
+        """).graph
+        self.assertFalse(graph["catchup"])
+        self.assertEqual(graph["schedule"]["kind"], "cron")
+        priorities = {task["id"]: task["priority"] for task in graph["tasks"]}
+        self.assertEqual(priorities, {"a": 2 + 3 + 5, "b": 3 + 2, "c": 5})
 
     def test_what_changes_between_imports_is_an_error(self):
         self.assertIn(
@@ -333,6 +502,58 @@ class Compiler(unittest.TestCase):
              """,
                 "zipped",
             ),
+            (
+                "from dateutil.relativedelta import relativedelta\n"
+                'dag = DAG("d", schedule=relativedelta(months=1), start_date=START)',
+                "a relative delta",
+            ),
+            (
+                "from airflow.sdk import DeltaTriggerTimetable\n"
+                'dag = DAG("d", start_date=START,'
+                " schedule=DeltaTriggerTimetable(timedelta(1), interval=timedelta(hours=1)))",
+                "a delta trigger with a data interval of its own",
+            ),
+            (
+                'with DAG("d", schedule=None):'
+                ' BaseOperator(task_id="a", executor_config={"ostro": {"mode": "fork"}})',
+                "a: mode 'fork' is not one of: process, warm",
+            ),
+            (
+                'with DAG("d", schedule=None):'
+                ' BaseOperator(task_id="a", executor_config={"ostro": {"mood": "warm"}})',
+                "a: unknown settings under executor_config['ostro']: mood",
+            ),
+            (
+                """
+             from airflow import plugins_manager
+             from airflow._shared.module_loading import qualname
+             from airflow.task.priority_strategy import PriorityWeightStrategy
+             class Mine(PriorityWeightStrategy):
+                 def get_weight(self, ti): return 1
+             # As if a plugin had registered it.
+             plugins_manager.get_priority_weight_strategy_plugins = lambda: {qualname(Mine): Mine}
+             with DAG("d", schedule=None): BaseOperator(task_id="a", weight_rule=Mine())
+             """,
+                "priority weight strategies of plugins (Mine)",
+            ),
+            (
+                """
+             from airflow.timetables.base import DagRunInfo, DataInterval, Timetable
+             class Untimed(Timetable):
+                 def infer_manual_data_interval(self, *, run_after):
+                     return DataInterval.exact(run_after)
+                 def next_dagrun_info(self, *, last_automated_data_interval, restriction):
+                     return DagRunInfo(run_after=restriction.earliest, data_interval=None)
+             dag = DAG("d", schedule=Untimed(), start_date=START)
+             """,
+                "Untimed plans a run without a data interval, so without a logical date",
+            ),
+            (
+                "from airflow.sdk.definitions.timetables.trigger import CronPartitionTimetable\n"
+                "class Daily(CronPartitionTimetable): pass\n"
+                'dag = DAG("d", schedule=Daily("0 0 * * *", timezone="UTC"), start_date=START)',
+                "schedules that depend on assets or partitions (Daily)",
+            ),
         ]
 
         def refusals(index: int, source: str) -> str:
@@ -346,6 +567,75 @@ class Compiler(unittest.TestCase):
                 self.assertIn(expected, problems)
         dag = self.dag('dag = DAG("d", schedule=None, fail_fast=True)', allow=["fail-fast"])
         self.assertEqual(len(dag.warnings), 1)
+
+
+class CommandLine(unittest.TestCase):
+    """`python -m compiler` as a whole."""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.bundle = Path(directory.name) / "bundle"
+        self.out = Path(directory.name) / "out"
+        self.bundle.mkdir()
+
+    def run_compiler(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "compiler",
+                str(self.bundle),
+                "--out",
+                str(self.out),
+                "--timeout",
+                str(TIMEOUT),
+                *arguments,
+            ],
+            capture_output=True,
+            text=True,
+            cwd=Path(compiler.__file__).parent.parent,
+            check=False,
+        )
+
+    def write(self, file: str, source: str) -> None:
+        (self.bundle / file).write_text(textwrap.dedent(source))
+
+    def test_discovery_duplicates_and_the_exit_code(self):
+        self.write("one.py", HEADER + 'dag = DAG("same", schedule=None)')
+        self.write("two.py", HEADER + 'dag = DAG("same", schedule=None)')
+        # Mentions Airflow and DAGs, so Airflow imports it as well, finds no DAG and says nothing.
+        self.write("helper.py", '"""Helpers for our Airflow DAGs."""\nVALUE = 1\n')
+        self.write("plain.py", "1 / 0\n")
+        done = self.run_compiler()
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertEqual(done.stderr, "two.py: same: one.py defines this DAG as well\n")
+        published = [json.loads(line) for line in done.stdout.splitlines()]
+        where = [(line["dag_id"], line["file"]) for line in published]
+        self.assertEqual(where, [("same", "one.py")])
+        self.assertTrue(Path(published[0]["graph"]).is_file())
+
+        (self.bundle / "two.py").unlink()
+        done = self.run_compiler()
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        done = self.run_compiler("helper.py")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("helper.py: no DAG found", done.stderr)
+
+    def test_wrong_options_are_refused(self):
+        inputs = self.bundle / "inputs.json"
+        inputs.write_text('{"connections": {}}')
+        cases = [
+            (["--now", "2026-01-01T00:00:00"], "--now needs a time zone"),
+            (["--inputs", str(inputs)], "unknown inputs: connections"),
+            (["--allow", "fail_fast"], "invalid choice: 'fail_fast' (choose from deadline,"),
+        ]
+        for arguments, expected in cases:
+            with self.subTest(arguments):
+                done = self.run_compiler(*arguments)
+                self.assertEqual(done.returncode, 2)
+                self.assertIn(expected, done.stderr)
+                self.assertFalse(self.out.exists() and any(self.out.iterdir()))
 
 
 if __name__ == "__main__":
