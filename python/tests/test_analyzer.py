@@ -1,3 +1,4 @@
+import importlib.util
 import os
 import shutil
 import subprocess
@@ -18,7 +19,7 @@ def analyze(**files):
     with tempfile.TemporaryDirectory() as root:
         for name, source in files.items():
             Path(root, f"{name}.py").write_text(textwrap.dedent(source))
-        return report(Path(root))
+        return report(Path(root)).to_json()
 
 
 def one(body, **files):
@@ -82,11 +83,13 @@ CASES = {
     ),
     "computed trigger rule": (
         "unknown",
-        "import company\nwith DAG('a'):\n BashOperator(task_id='x', bash_command='', trigger_rule=company.RULE)",
+        "import company\nwith DAG('a'):\n"
+        " BashOperator(task_id='x', bash_command='', trigger_rule=company.RULE)",
     ),
     "computed pool": (
         "unknown",
-        "import company\nwith DAG('a'):\n BashOperator(task_id='x', bash_command='', pool=company.POOL)",
+        "import company\nwith DAG('a'):\n"
+        " BashOperator(task_id='x', bash_command='', pool=company.POOL)",
     ),
     "third-party factory": ("unknown", "import company\nwith DAG('a'):\n company.add_tasks()"),
     "third-party operator": (
@@ -125,7 +128,8 @@ CASES = {
     ),
     "mapped task group": (
         "unknown",
-        "from airflow.sdk import task_group\n@task_group\ndef g(x): pass\nwith DAG('a'):\n g.expand(x=[1])",
+        "from airflow.sdk import task_group\n@task_group\ndef g(x): pass\n"
+        "with DAG('a'):\n g.expand(x=[1])",
     ),
     "task loop": (
         "unknown",
@@ -216,6 +220,7 @@ class BaselineSql(unittest.TestCase):
             ["psql", os.environ["TEST_DATABASE_URL"], "-XqAt", "-v", "ON_ERROR_STOP=1", *args],
             capture_output=True,
             text=True,
+            check=False,
             env={**os.environ, "PGOPTIONS": f"-c search_path={self.schema}"},
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -251,14 +256,12 @@ class BaselineSql(unittest.TestCase):
 class AirflowExamples(unittest.TestCase):
     def test_every_example_is_classified(self):
         try:
-            import importlib.util
-
             spec = importlib.util.find_spec("airflow.example_dags")
         except ImportError:
             spec = None
         if spec is None:
             self.skipTest("Airflow is not installed")
-        data = report(Path(next(iter(spec.submodule_search_locations))))
+        data = report(Path(next(iter(spec.submodule_search_locations)))).to_json()
         self.assertGreater(data["totals"]["dags"], 80)
         loops = [d for d in data["dags"] if d["file"] == "example_task_loops.py"]
         self.assertTrue(loops and all(d["classification"] == "unknown" for d in loops))

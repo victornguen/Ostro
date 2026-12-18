@@ -48,7 +48,8 @@ UNCOVERED = {
     "airflow.providers.standard.sensors.asset": "asset sensors",
 }
 
-# Arguments for features that the prototype does not have. The compiler refuses them as well, see compiler/extract.py.
+# Arguments for features that the prototype does not have.
+# The compiler refuses them as well, see compiler/extract.py.
 UNBUILT_DAG_ARGUMENTS = (
     "dagrun_timeout",
     "fail_fast",
@@ -117,6 +118,9 @@ KNOWN_NAMES = {
     "airflow.models.BaseOperatorLink",
 }
 
+# DAG arguments that Airflow 3 removed.
+REMOVED_DAG_ARGUMENTS = ("schedule_interval", "timetable")
+
 DAG_CLASSES = {
     "airflow.DAG",
     "airflow.sdk.DAG",
@@ -133,6 +137,8 @@ OTHER_DECORATORS = {
     "airflow.decorators.teardown",
 }
 GROUP_DECORATORS = {"airflow.sdk.task_group", "airflow.decorators.task_group"}
+# A class whose name ends like this is an operator or a sensor.
+OPERATOR_SUFFIXES = ("Operator", "Sensor", "OperatorAsync", "SensorAsync")
 OPERATOR_BASES = (
     "airflow.sdk.BaseOperator",
     "airflow.sdk.BaseSensorOperator",
@@ -141,6 +147,22 @@ OPERATOR_BASES = (
     "airflow.sdk.bases.operator.BaseOperator",
     "airflow.sdk.bases.sensor.BaseSensorOperator",
     "airflow.sensors.base.BaseSensorOperator",
+)
+
+# Calls on a task or operator that wrap it without creating another one: `Operator.partial(...)`,
+# `task.override(...)`. The two that map over inputs make it a mapped task.
+CHAIN_METHODS = frozenset(
+    {"partial", "expand", "expand_kwargs", "override", "as_setup", "as_teardown"}
+)
+MAPPING_METHODS = frozenset({"expand", "expand_kwargs"})
+# Arguments that turn `task.loop(...)` into a task loop.
+TASK_LOOP_ARGUMENTS = frozenset({"max_iterations", "until"})
+
+# Schedules that are a plain interval, not a timetable.
+TIMEDELTA_PREFIXES = ("datetime.timedelta", "dateutil.relativedelta", "pendulum.duration")
+# Classes whose call builds an asset or an asset expression (`Model` subclasses `Asset`).
+ASSET_CLASSES = frozenset(
+    {"Asset", "Dataset", "AssetAlias", "DatasetAlias", "AssetAll", "AssetAny", "Model"}
 )
 
 TRIGGER_RULES = {
