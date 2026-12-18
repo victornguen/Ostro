@@ -82,6 +82,14 @@ pub enum Length {
     Task(String),
 }
 
+/// A [`Length`] resolved to a position in `graph.tasks`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LengthSource {
+    Literal(u32),
+    /// The task at this position returned the list.
+    Task(u16),
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum GraphError {
     #[error("graph format {0} is not supported")]
@@ -115,7 +123,7 @@ pub struct Dag {
     pub(crate) after: Vec<Vec<u16>>,
     pub(crate) setups: Vec<Vec<u16>>,
     pub(crate) scope: Vec<Vec<u16>>,
-    pub(crate) lengths: Vec<Option<Vec<Result<u32, u16>>>>,
+    pub(crate) lengths: Vec<Option<Vec<LengthSource>>>,
     /// Tasks to look at again when this one finishes.
     pub(crate) next: Vec<Vec<u16>>,
     /// Whether the task decides the state of the run.
@@ -179,7 +187,7 @@ impl Dag {
             let mut resolved = Vec::new();
             for length in expand {
                 resolved.push(match length {
-                    Length::Literal(n) => Ok(*n),
+                    Length::Literal(n) => LengthSource::Literal(*n),
                     Length::Task(other) => {
                         let source = find(task, other)?;
                         if !after[position].contains(&source) {
@@ -188,7 +196,7 @@ impl Dag {
                         if task.trigger_rule == TriggerRule::Always {
                             return Err(GraphError::Always(task.id.clone()));
                         }
-                        Err(source)
+                        LengthSource::Task(source)
                     }
                 });
             }

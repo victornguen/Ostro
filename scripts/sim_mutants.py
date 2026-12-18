@@ -31,7 +31,11 @@ SURVIVED = "SURVIVED"
 SHOWN_STDERR = 2000
 # The reason a simulation panicked with: the line after "panicked at", up to its first colon.
 PANIC_REASON = re.compile(r"panicked at [^\n]+\n(?:assertion[^:\n]+: )?([^:\n]+)")
-CORE = "crates/core/src/machine.rs"
+CORE = "crates/core/src/machine/mod.rs"
+ATTEMPTS = "crates/core/src/machine/attempts.rs"
+DAGS = "crates/core/src/machine/dags.rs"
+QUEUES = "crates/core/src/machine/queues.rs"
+WORKERS = "crates/core/src/machine/workers.rs"
 DB = "crates/sim/src/db.rs"
 WORLD = "crates/sim/src/world.rs"
 
@@ -67,20 +71,20 @@ MUTANTS = [
     Mutant("the journal ignores the epoch", DB, "if epoch != self.epoch {", "if false {"),
     Mutant(
         "a stale attempt may finish a task",
-        CORE,
+        ATTEMPTS,
         "row.is_none_or(|row| row.attempt != Some(attempt))",
         "row.is_none()",
     ),
     Mutant(
         "the next scheduled date is not saved",
-        CORE,
+        DAGS,
         ".is_none_or(|end| next <= end));\n"
         "        self.out.changes.push(Change::Dag(entry.row.clone()));",
         ".is_none_or(|end| next <= end));",
     ),
     Mutant(
         "a lost worker is not recorded",
-        CORE,
+        ATTEMPTS,
         "            row.losses += 1;\n",
         "            row.losses += 1;\n            return;\n",
     ),
@@ -110,19 +114,19 @@ MUTANTS = [
     ),
     Mutant(
         "a pool takes one task too many",
-        CORE,
+        QUEUES,
         "task.pool_slots <= free",
         "free > 0 || task.pool_slots <= 1",
     ),
     Mutant(
         "max_active_tasks is off by one",
-        CORE,
+        QUEUES,
         "(run.dag.graph.max_active_tasks as usize)",
         "(run.dag.graph.max_active_tasks as usize + 1)",
     ),
     Mutant(
         "a restored worker is never asked to reconnect",
-        CORE,
+        WORKERS,
         "        self.out.effects.push(Effect::Reconnect { worker });\n",
         "",
     ),

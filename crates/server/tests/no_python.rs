@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::disallowed_types)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// The control plane has no way to run user code: it embeds no interpreter and starts no processes.
@@ -17,12 +17,27 @@ fn inv1_the_control_plane_cannot_run_python() {
     }
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     for name in ["core", "store", "server"] {
-        for file in std::fs::read_dir(crates.join(name).join("src")).unwrap() {
-            let path = file.unwrap().path();
+        let files = sources(&crates.join(name).join("src"));
+        assert!(!files.is_empty(), "{name} has no sources");
+        for path in files {
             let source = std::fs::read_to_string(&path).unwrap();
             for call in ["process::Command", "Command::new", "libc::", "exec("] {
                 assert!(!source.contains(call), "{} uses {call}", path.display());
             }
         }
     }
+}
+
+/// Every file below `dir`, at any depth.
+fn sources(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(sources(&path));
+        } else {
+            found.push(path);
+        }
+    }
+    found
 }
