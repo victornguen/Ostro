@@ -15,7 +15,6 @@ from .classify import (
     classify_call,
     classify_schedule,
     import_verdict,
-    init_method,
     is_airflow,
     is_configured,
     is_from_unanalyzed_package,
@@ -41,12 +40,13 @@ from .project import (
     Project,
     decorator_target,
     dotted,
-    is_main_guard,
-    is_type_checking,
+    has_decorator,
+    import_time_value,
     names_in,
     names_stored,
+    parameter_names,
 )
-from .resolve import UNRESOLVED, Const, Keywords, Scope, Unresolved
+from .resolve import UNRESOLVED, Const, Keywords, Receiver, Scope, Unresolved
 
 MAX_CALL_DEPTH = 25  # nested helper calls followed before the walk gives up
 MAX_CALLS = 2000  # per file: nested helpers can otherwise expand exponentially
@@ -68,35 +68,70 @@ def scan_file(project: Project, path: Path) -> FileResult:
     return Walker(project, path).run()
 
 
-def bind_arguments(caller: Scope, function: FunctionNode, call: ast.Call) -> dict[str, Const]:
+def positional_names(function: FunctionNode) -> list[str]:
+    return [arg.arg for arg in function.args.posonlyargs + function.args.args]
+
+
+def bind_arguments(
+    caller: Scope, own: Scope, function: FunctionNode, call: ast.Call, *, skip_first: bool
+) -> dict[str, Const]:
     """The parameters of `function` as they are when `call` runs it.
 
-    Defaults and arguments are read in the caller's scope. Every name assigned inside the function
-    is unknown: the walk does not track assignments, and a stale module constant of the same name
-    must not be taken for its value.
+    Arguments are read in the caller's scope, defaults in `own`, the scope of the module that
+    defines the function. Every name assigned inside the function is unknown: the walk does not
+    track assignments, and a stale module constant of the same name must not be taken for its
+    value. The first parameter of a bound method (`self`, `cls`) comes from the receiver, not from
+    the arguments: `skip_first` leaves it out.
     """
-    arguments = function.args
-    positional = [arg.arg for arg in arguments.posonlyargs + arguments.args]
-    if positional[:1] == ["self"]:
-        positional = positional[1:]
-    bound: dict[str, Const] = {
-        arg.arg: UNRESOLVED for arg in ast.walk(arguments) if isinstance(arg, ast.arg)
-    }
-    defaults = arguments.defaults
-    # `self=...` as the first parameter leaves more defaults than names, so the lengths can differ.
-    for name, default in zip(positional[len(positional) - len(defaults) :], defaults, strict=False):
-        bound[name] = caller.const(default)
-    for arg, keyword_default in zip(arguments.kwonlyargs, arguments.kw_defaults, strict=True):
-        if keyword_default:
-            bound[arg.arg] = caller.const(keyword_default)
-    if not any(isinstance(arg, ast.Starred) for arg in call.args):
-        for name, value in zip(positional, call.args, strict=False):
-            bound[name] = caller.const(value)
-    for keyword in call.keywords:
-        if keyword.arg:
-            bound[keyword.arg] = caller.const(keyword.value)
+    bound: dict[str, Const] = dict.fromkeys(parameter_names(function), UNRESOLVED)
+    bound.update(_defaults(own, function))
+    bound.update(_given(caller, function, call, skip_first))
     bound.update(dict.fromkeys(names_stored(function), UNRESOLVED))
     return bound
+
+
+def _defaults(own: Scope, function: FunctionNode) -> dict[str, Const]:
+    arguments = function.args
+    positional = positional_names(function)
+    defaults = arguments.defaults
+    values = {
+        name: own.const(default)
+        for name, default in zip(
+            positional[len(positional) - len(defaults) :], defaults, strict=True
+        )
+    }
+    for arg, default in zip(arguments.kwonlyargs, arguments.kw_defaults, strict=True):
+        if default:
+            values[arg.arg] = own.const(default)
+    return values
+
+
+def _given(
+    caller: Scope, function: FunctionNode, call: ast.Call, skip_first: bool
+) -> dict[str, Const]:
+    """The parameters the call gives a value. A `*` or an unreadable `**` may give any other."""
+    parameters = parameter_names(function)
+    positional = positional_names(function)[1:] if skip_first else positional_names(function)
+    star = next((i for i, arg in enumerate(call.args) if isinstance(arg, ast.Starred)), None)
+    plain = call.args if star is None else call.args[:star]
+    values = {name: caller.const(value) for name, value in zip(positional, plain, strict=False)}
+    keywords = caller.keyword_arguments(call)
+    for name, value in keywords.by_name.items():
+        if name in parameters:
+            values[str(name)] = caller.const(value)
+    unknown = positional[len(plain) :] if star is not None else []
+    for name in [*unknown, *(parameters if keywords.unreadable else [])]:
+        values.setdefault(name, UNRESOLVED)
+    return values
+
+
+def _first_parameter(function: FunctionNode, receiver: Receiver | None) -> Receiver | None:
+    """What the first parameter of a method holds when called on `receiver`; None when unbound."""
+    if receiver is None or has_decorator(function, "staticmethod"):
+        return None
+    if has_decorator(function, "classmethod"):
+        return Receiver(receiver.cls, instance=False)
+    return receiver if receiver.instance else None
 
 
 class Walker:
@@ -201,11 +236,9 @@ class Walker:
     def statement(self, node: ast.stmt) -> None:
         match node:
             case ast.FunctionDef() | ast.AsyncFunctionDef():
-                self._function_def(node)
-            case ast.If() if is_type_checking(node.test):
-                self.body(node.orelse)
-            case ast.If() if is_main_guard(node.test):
-                pass
+                pass  # a function runs where it is called, not where it is defined
+            case ast.If() if (taken := import_time_value(node.test)) is not None:
+                self.body(node.body if taken else node.orelse)
             case ast.With() | ast.AsyncWith():
                 self._with(node)
             case ast.For() | ast.AsyncFor():
@@ -264,27 +297,17 @@ class Walker:
             return self._dag_call(context)
         return self.named_dags.get(dotted(context))
 
-    def _function_def(self, node: FunctionNode) -> None:
-        """A function is not run where it is defined, except a `@dag` function: it holds a DAG."""
-        for decorator in node.decorator_list:
-            call = decorator if isinstance(decorator, ast.Call) else None
-            if self.scope.qualify(decorator_target(decorator)) in rules.DAG_DECORATORS:
-                dag = self._new_dag(node.lineno, call, default_id=node.name)
-                parameters = [arg.arg for arg in node.args.args + node.args.kwonlyargs]
-                self._within(dag, node.body, parameters)
-
-    def _within(self, dag: Dag, statements: list[ast.stmt], parameters: list[str]) -> None:
-        self.dag_stack.append(dag)
-        with self.in_scope(self.scope.bind(parameters)):
-            self.body(statements)
-        self.dag_stack.pop()
-
     # --- expressions
 
     def expression(self, node: ast.expr) -> None:
-        if isinstance(node, ast.Lambda | ast.Constant):
-            return  # a lambda body is assumed not to run while the file is parsed
-        if isinstance(node, ast.Call):
+        if isinstance(node, ast.Constant):
+            return
+        if isinstance(node, ast.Lambda):
+            # The defaults are evaluated here. The body runs when the lambda is called: see
+            # `_run_lambda`.
+            for default in [*node.args.defaults, *filter(None, node.args.kw_defaults)]:
+                self.expression(default)
+        elif isinstance(node, ast.Call):
             self.call(node)
         elif isinstance(node, COMPREHENSIONS):
             self._generators(node, node.generators)
@@ -298,6 +321,11 @@ class Walker:
             for child in ast.iter_child_nodes(node):
                 if isinstance(child, ast.expr):
                     self.expression(child)
+
+    def _run_lambda(self, node: ast.Lambda) -> None:
+        """Walk the body of a lambda that is called while the file is parsed."""
+        with self.in_scope(self.scope.bind(parameter_names(node))):
+            self.expression(node.body)
 
     def _generators(self, node: Comprehension, generators: list[ast.comprehension]) -> None:
         """Walk a comprehension; each generator's targets are unknown from its conditions on."""
@@ -328,8 +356,23 @@ class Walker:
                 message = "uses a mapped task group, which the prototype does not have"
                 self.reason(Severity.UNKNOWN, message, node.lineno)
             self._plain_call(node, callee, name)
+        runs_lambdas = kind is None and self._may_run_lambdas(callee, name)
         for argument in [*node.args, *callee.keywords.values()]:
-            self.expression(argument.value if isinstance(argument, ast.Starred) else argument)
+            value = argument.value if isinstance(argument, ast.Starred) else argument
+            self.expression(value)
+            lambda_argument = self.scope.lambda_of(value)
+            if runs_lambdas and lambda_argument is not None:
+                self._run_lambda(lambda_argument)
+
+    def _may_run_lambdas(self, callee: Callee, name: str | None) -> bool:
+        """Whether the call may run the lambdas it is given while the file is parsed.
+
+        Airflow only keeps them for the task, and a helper of the tree is walked where it uses them.
+        """
+        target = callee.target
+        if (name or "").startswith("airflow.") or self.scope.definition(name) is not None:
+            return False
+        return not (isinstance(target, ast.Attribute) and self.scope.called_method(target))
 
     def _peel(self, node: ast.Call) -> Callee:
         """Look through `Operator.partial(...).expand(...)` and `task.override(...)(...)`."""
@@ -364,6 +407,16 @@ class Walker:
             self.expression(target)
             if not (self.scope.qualify(target.func) or "").startswith("airflow."):
                 self.reason(Severity.UNKNOWN, "calls the result of another call", node.lineno)
+        elif isinstance(target, ast.Lambda | ast.Name) and (
+            lambda_ := self.scope.lambda_of(target)
+        ):
+            if lambda_ is target:
+                self.expression(target)
+            self._run_lambda(lambda_)
+        elif isinstance(target, ast.Attribute) and (called := self.scope.called_method(target)):
+            self.expression(target.value)
+            method, receiver = called
+            self._enter(method.module, method.node, node, receiver)
         elif name is None:
             # Only the method name or the called name is known. The receiver is walked here, not
             # in a helper: that way a long chain of calls does not hit the recursion limit sooner.
@@ -383,7 +436,7 @@ class Walker:
             self.reason(Severity.NEEDS_INPUTS, message, node.lineno)
 
     def _named_call(self, node: ast.Call, name: str) -> None:
-        verdict = classify_call(name)
+        verdict = classify_call(name, len(node.args) + len(node.keywords))
         if verdict is not None:
             self.reason(verdict.severity, verdict.message, node.lineno)
             return
@@ -398,17 +451,50 @@ class Walker:
         """Walk into a function or class of the scanned tree that the call runs."""
         module, definition = found
         if isinstance(definition, ast.ClassDef):
-            init = init_method(definition)
-            if init is not None:
-                self._enter(module, init, node)
+            self._construct(found, node)
             return
-        decorators = [decorator_target(decorator) for decorator in definition.decorator_list]
-        if any(self.scope.qualify(target) in rules.DAG_DECORATORS for target in decorators):
-            return  # the DAG was recorded where it is defined
+        own = self._module_scope(module)
+        decorator = next(
+            (
+                decorator
+                for decorator in definition.decorator_list
+                if own.qualify(decorator_target(decorator)) in rules.DAG_DECORATORS
+            ),
+            None,
+        )
+        if decorator is None:
+            self._enter(module, definition, node)
+            return
+        # Calling a `@dag` function builds the DAG; its arguments are read where it is defined.
+        with self.in_scope(own):
+            call = decorator if isinstance(decorator, ast.Call) else None
+            dag = self._new_dag(definition.lineno, call, default_id=definition.name)
+        self.dag_stack.append(dag)
         self._enter(module, definition, node)
+        self.dag_stack.pop()
 
-    def _enter(self, module: Module, function: FunctionNode, call: ast.Call) -> None:
-        """Follow a call into a function of the scanned tree, binding constant arguments."""
+    def _module_scope(self, module: Module) -> Scope:
+        """A scope that reads only `module`'s own names, without the variables of the caller."""
+        return Scope(self.scope.project, module, {})
+
+    def _construct(self, cls: Definition, call: ast.Call) -> None:
+        """`Class(...)` runs the `__init__` the class has or inherits."""
+        init = self.scope.method(cls, "__init__")
+        if init is not None:
+            self._enter(init.module, init.node, call, Receiver(cls, instance=True))
+
+    def _enter(
+        self,
+        module: Module,
+        function: FunctionNode,
+        call: ast.Call,
+        receiver: Receiver | None = None,
+    ) -> None:
+        """Follow a call into a function of the scanned tree, binding constant arguments.
+
+        `receiver` is the class or instance a method is called on; the first parameter of the
+        method holds it, except for a static method and for an instance method called on a class.
+        """
         if any(active is function for active in self.call_stack):
             self.reason(Severity.UNKNOWN, f"{function.name} calls itself", call.lineno)
             return
@@ -416,7 +502,11 @@ class Walker:
             self.reason(Severity.UNKNOWN, "too many nested calls to follow", call.lineno)
             return
         self.calls_followed += 1
-        inside = Scope(self.scope.project, module, bind_arguments(self.scope, function, call))
+        first = _first_parameter(function, receiver)
+        receivers = {positional_names(function)[0]: first} if first else {}
+        own = self._module_scope(module)
+        env = bind_arguments(self.scope, own, function, call, skip_first=first is not None)
+        inside = Scope(own.project, module, env, receivers)
         self.call_stack.append(function)
         with self.in_scope(inside):
             self.body(function.body)
@@ -448,9 +538,7 @@ class Walker:
             message = f"{kind.label} comes from code that was not analyzed"
             self.reason(Severity.UNKNOWN, message, node.lineno)
         elif found is not None and isinstance(found.node, ast.ClassDef):
-            init = init_method(found.node)
-            if init is not None:
-                self._enter(found.module, init, node)
+            self._construct(found, node)
 
     def _owner_dag(self, keywords: Keywords) -> Dag | None:
         """The DAG a task belongs to: the one given as `dag=`, else the one being defined."""
@@ -473,12 +561,13 @@ class Walker:
 
     def _callbacks(self, keywords: Keywords, features: Features) -> None:
         for key in rules.CALLBACKS:
-            if is_configured(keywords.get(key)):
+            if is_configured(self.scope, keywords.get(key)):
                 features[Feature.CALLBACKS][key] += 1
 
     def _unbuilt(self, arguments: tuple[str, ...], keywords: Keywords, line: int) -> None:
         for key in arguments:
-            if is_configured(keywords.get(key)):
+            limit = key in rules.LIMIT_ARGUMENTS
+            if is_configured(self.scope, keywords.get(key), zero_is_a_limit=limit):
                 message = f"uses {key}, which the prototype does not have"
                 self.reason(Severity.UNKNOWN, message, line)
 

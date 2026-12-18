@@ -1,7 +1,9 @@
 import importlib.util
+import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -43,6 +45,12 @@ CASES = {
         "with DAG('a'):\n for n in range(3):\n  BashOperator(task_id=f'x{n}', bash_command='true')",
     ),
     "helper never called": ("unchanged", "def f(): return Variable.get('k')\nwith DAG('a'): pass"),
+    "lambda stored": ("unchanged", "f = lambda: Variable.get('k')\nwith DAG('a'): pass"),
+    "lambda kept by a task": (
+        "unchanged",
+        "with DAG('a'):\n BashOperator(task_id='x', bash_command='true',\n"
+        "  on_failure_callback=lambda c: Variable.get('k'))",
+    ),
     "main guard": (
         "unchanged",
         "with DAG('a') as d: pass\nif __name__ == '__main__': print(Variable.get('k'))",
@@ -64,6 +72,56 @@ CASES = {
     "current time": (
         "needs_inputs",
         "from datetime import datetime\nwith DAG('a', start_date=datetime.now()): pass",
+    ),
+    "variable through a static method": (
+        "needs_inputs",
+        "class F:\n @staticmethod\n def rows(): return Variable.get('k')\n"
+        "with DAG('a'):\n F.rows()",
+    ),
+    "variable through an instance": (
+        "needs_inputs",
+        "class F:\n def rows(self): return Variable.get('k')\nf = F()\nwith DAG('a'):\n f.rows()",
+    ),
+    "variable through a new instance": (
+        "needs_inputs",
+        "class F:\n def rows(self): return Variable.get('k')\nwith DAG('a'):\n F().rows()",
+    ),
+    "variable through self": (
+        "needs_inputs",
+        "class F:\n def rows(self): return Variable.get('k')\n def run(self): self.rows()\n"
+        "with DAG('a'):\n F().run()",
+    ),
+    "variable through an inherited method": (
+        "needs_inputs",
+        "class A:\n @staticmethod\n def rows(): return Variable.get('k')\nclass B(A): pass\n"
+        "with DAG('a'):\n B.rows()",
+    ),
+    "variable through an override": (
+        "needs_inputs",
+        "class A:\n def build(self): self.hook()\n def hook(self): pass\n"
+        "class B(A):\n def hook(self): Variable.get('k')\n"
+        "with DAG('a'):\n B().build()",
+    ),
+    "variable through cls": (
+        "needs_inputs",
+        "class F:\n @classmethod\n def make(cls): cls.rows()\n @classmethod\n"
+        " def rows(cls): return Variable.get('k')\nwith DAG('a'):\n F.make()",
+    ),
+    "variable through a constructor": (
+        "needs_inputs",
+        "class A:\n def __init__(self): Variable.get('k')\nclass B(A): pass\nwith DAG('a'):\n B()",
+    ),
+    "lambda run by sorted": (
+        "needs_inputs",
+        "sorted([1], key=lambda v: Variable.get('k'))\nwith DAG('a'): pass",
+    ),
+    "lambda called at once": (
+        "needs_inputs",
+        "with DAG('a'):\n (lambda: Variable.get('k'))()",
+    ),
+    "lambda default": (
+        "needs_inputs",
+        "f = lambda x=Variable.get('k'): x\nwith DAG('a'): pass",
     ),
     # manual
     "metadata database": (
@@ -173,8 +231,300 @@ class Classification(unittest.TestCase):
             Path(root, "evil.py").write_text(
                 f"open({str(marker)!r}, 'w')\nfrom airflow.sdk import DAG\nDAG('a')\n"
             )
-            report(Path(root))
+            data = report(Path(root)).to_json()
             self.assertFalse(marker.exists())
+            self.assertEqual([d["classification"] for d in data["dags"]], ["needs_inputs"])
+
+    def test_an_imported_module_is_never_executed_either(self):
+        with tempfile.TemporaryDirectory() as root:
+            marker = Path(root, "executed")
+            Path(root, "helper.py").write_text(f"open({str(marker)!r}, 'w')\n")
+            Path(root, "main.py").write_text(
+                "import helper\nfrom airflow.sdk import DAG\nDAG('a')\n"
+            )
+            data = report(Path(root)).to_json()
+            self.assertFalse(marker.exists())
+            self.assertEqual([d["classification"] for d in data["dags"]], ["needs_inputs"])
+
+
+class Methods(unittest.TestCase):
+    def test_arguments_of_a_class_method_are_bound_without_cls(self):
+        dag = one(
+            "class F:\n @classmethod\n def add(cls, pool):\n"
+            "  BashOperator(task_id='x', bash_command='', pool=pool)\n"
+            "with DAG('a'):\n F.add('p')"
+        )
+        self.assertEqual(dag["pools"], {"p": 1})
+
+    def test_first_parameter_of_a_plain_function_is_an_argument_even_when_named_self(self):
+        dag = one(
+            "def build(self, pool='s'):\n BashOperator(task_id='x', bash_command='', pool=pool)\n"
+            "with DAG('a'):\n build(1)"
+        )
+        self.assertEqual(dag["pools"], {"s": 1})
+
+    def test_dag_built_in_a_method_is_found(self):
+        data = analyze(
+            main=HEAD
+            + "class F:\n @staticmethod\n def make():\n  with DAG('inner'): pass\nF.make()"
+        )
+        self.assertEqual([d["dag_id"] for d in data["dags"]], ["inner"])
+
+    def test_method_of_an_imported_class_is_followed(self):
+        dag = one(
+            "from lib import F\nwith DAG('a'):\n F.rows()",
+            lib="from airflow.sdk import Variable\nclass F:\n @staticmethod\n"
+            " def rows(): return Variable.get('k')\n",
+        )
+        self.assertEqual(dag["classification"], "needs_inputs")
+
+
+class DagFunctions(unittest.TestCase):
+    DAG_FUNCTION = "@dag\ndef a():\n BashOperator(task_id='x', bash_command='true')\n"
+
+    def dag_ids(self, body):
+        return [d["dag_id"] for d in analyze(main=HEAD + body)["dags"]]
+
+    def test_a_dag_function_that_is_never_called_is_not_a_dag(self):
+        self.assertEqual(self.dag_ids(self.DAG_FUNCTION), [])
+
+    def test_a_dag_function_that_is_called_is_a_dag(self):
+        self.assertEqual(self.dag_ids(self.DAG_FUNCTION + "a()"), ["a"])
+
+    def test_a_dag_function_called_by_a_helper_is_a_dag_once_the_helper_runs(self):
+        helper = self.DAG_FUNCTION + "def go():\n a()\n"
+        self.assertEqual(self.dag_ids(helper), [])
+        self.assertEqual(self.dag_ids(helper + "go()"), ["a"])
+
+    def test_the_call_gives_the_parameters_of_the_dag_function(self):
+        dag = one(
+            "@dag\ndef a(p):\n BashOperator(task_id='x', bash_command='true', pool=p)\na(p='y')"
+        )
+        self.assertEqual(dag["pools"], {"y": 1})
+
+
+class MainGuard(unittest.TestCase):
+    def test_else_of_the_guard_runs_on_import(self):
+        dag = one("if __name__ == '__main__':\n pass\nelse:\n with DAG('a'): Variable.get('k')")
+        self.assertEqual(dag["classification"], "needs_inputs")
+
+    def test_a_negated_guard_runs_on_import(self):
+        dag = one("if __name__ != '__main__':\n with DAG('a'): Variable.get('k')")
+        self.assertEqual(dag["classification"], "needs_inputs")
+
+    def test_else_of_a_negated_guard_does_not_run(self):
+        data = analyze(main=HEAD + "if __name__ != '__main__':\n pass\nelse:\n with DAG('a'): pass")
+        self.assertEqual(data["dags"], [])
+
+    def test_the_operands_may_be_swapped(self):
+        data = analyze(main=HEAD + "if '__main__' == __name__:\n with DAG('a'): pass")
+        self.assertEqual(data["dags"], [])
+
+    def test_imports_under_the_guard_are_not_imports_of_the_file(self):
+        dag = one(
+            "if __name__ == '__main__':\n from airflow.utils.db import resetdb\nwith DAG('a'): pass"
+        )
+        self.assertEqual(dag["classification"], "unchanged")
+
+    def test_other_tests_of_the_name_may_go_either_way(self):
+        data = analyze(main=HEAD + "if __name__ in ('x',):\n with DAG('a'): pass")
+        self.assertEqual([d["dag_id"] for d in data["dags"]], ["a"])
+
+
+class FormattedValues(unittest.TestCase):
+    def dag(self, setup, dag_id):
+        return one(f"{setup}\nwith DAG({dag_id}): pass")
+
+    def test_a_format_spec_is_applied(self):
+        self.assertEqual(self.dag("N = 7", "f'a_{N:03d}'")["dag_id"], "a_007")
+
+    def test_a_conversion_is_applied(self):
+        self.assertEqual(self.dag("N = 'x'", "f'a_{N!s}{N!r}'")["dag_id"], "a_x'x'")
+
+    def test_a_spec_with_a_field_of_its_own_is_applied(self):
+        self.assertEqual(self.dag("N = 7\nW = 3", "f'a_{N:0{W}d}'")["dag_id"], "a_007")
+
+    def test_a_spec_that_cannot_be_applied_leaves_the_id_unknown(self):
+        for setup, dag_id in (
+            ("N = 7\nW = int('3')", "f'a_{N:{W}d}'"),
+            ("N = 7", "f'a_{N:q}'"),
+            ("N = 'x'", "f'a_{N:d}'"),
+        ):
+            with self.subTest(dag_id):
+                self.assertEqual(self.dag(setup, dag_id)["classification"], "unknown")
+
+    def test_a_tuple_is_not_formatted_like_a_list(self):
+        self.assertEqual(self.dag("N = (1, 2)", "f'a_{N}'")["classification"], "unknown")
+
+
+class TriggerRules(unittest.TestCase):
+    def dag(self, imports, rule):
+        body = f"{imports}\nwith DAG('a'):\n BashOperator(task_id='x', bash_command='', {rule})"
+        return one(body)
+
+    def test_the_enum_of_airflow_is_read_under_each_of_its_names(self):
+        for imports in (
+            "from airflow.sdk import TriggerRule",
+            "from airflow.utils.trigger_rule import TriggerRule",
+            "from airflow.task.trigger_rule import TriggerRule",
+        ):
+            for rule in ("TriggerRule.ALL_DONE", "TriggerRule.ALL_DONE.value"):
+                with self.subTest(imports=imports, rule=rule):
+                    dag = self.dag(imports, f"trigger_rule={rule}")
+                    self.assertEqual(dag["trigger_rules"], {"all_done": 1})
+                    self.assertEqual(dag["classification"], "unchanged")
+
+    def test_a_class_of_that_name_from_elsewhere_is_not_the_enum_of_airflow(self):
+        dag = self.dag("from company import TriggerRule", "trigger_rule=TriggerRule.ALL_DONE")
+        self.assertEqual(dag["classification"], "unknown")
+
+
+class UnbuiltArguments(unittest.TestCase):
+    """Arguments for features the prototype does not have: a value that leaves one off is no use."""
+
+    def task(self, argument, before=""):
+        body = f"{before}\nwith DAG('a'):\n BashOperator(task_id='x', bash_command='', {argument})"
+        return one(body)["classification"]
+
+    def test_values_that_leave_the_feature_off_are_not_a_use_of_it(self):
+        for argument, before in (
+            ("outlets=[]", ""),
+            ("outlets=()", ""),
+            ("executor_config={}", ""),
+            ("depends_on_past=False", ""),
+            ("wait_for_downstream=0", ""),
+            ("run_as_user=None", ""),
+            ("depends_on_past=OFF", "OFF = False"),
+            ("max_active_tis_per_dag=None", ""),
+        ):
+            with self.subTest(argument):
+                self.assertEqual(self.task(argument, before), "unchanged")
+
+    def test_values_that_turn_the_feature_on_or_are_not_known_are_a_use_of_it(self):
+        for argument, before in (
+            ("depends_on_past=True", ""),
+            ("outlets=[Asset('x')]", ""),
+            ("executor_config={'k': 1}", ""),
+            ("run_as_user='u'", ""),
+            ("depends_on_past=flag", "flag = int('1')"),
+        ):
+            with self.subTest(argument):
+                self.assertEqual(self.task(argument, before), "unknown")
+
+    def test_zero_is_a_limit_not_the_absence_of_one(self):
+        for argument in ("max_active_tis_per_dag=0", "max_active_tis_per_dagrun=0"):
+            with self.subTest(argument):
+                self.assertEqual(self.task(argument), "unknown")
+
+    def test_a_removed_argument_is_a_use_whatever_its_value(self):
+        dag = one("with DAG('a', schedule_interval=None): pass")
+        self.assertEqual(dag["classification"], "manual")
+
+
+class ComputedDagIds(unittest.TestCase):
+    def test_a_dag_named_unknown_is_not_taken_for_one_whose_id_is_computed(self):
+        data = analyze(
+            main=HEAD + "import company\nwith DAG('unknown'): pass\nwith DAG(company.name()): pass"
+        )
+        by_line = {d["defined_at"]: d["dag_id"] for d in data["dags"]}
+        self.assertEqual(by_line["main.py:4"], "unknown")
+        self.assertNotEqual(by_line["main.py:5"], "unknown")
+
+    def test_every_dag_whose_id_is_computed_is_listed(self):
+        data = analyze(
+            main=HEAD + "import company\nwith DAG(company.a()): pass\nwith DAG(company.b()): pass"
+        )
+        self.assertEqual([d["defined_at"] for d in data["dags"]], ["main.py:4", "main.py:5"])
+        self.assertEqual(data["totals"]["dags"], 2)
+
+
+class SameLine(unittest.TestCase):
+    def test_the_doubt_named_for_a_file_does_not_depend_on_the_hash_seed(self):
+        source = HEAD + "import company\ncompany.b(); company.a()\n"
+        expected = "line 4: calls company.a from a package that was not analyzed"
+        for seed in range(1, 9):
+            with self.subTest(seed=seed), tempfile.TemporaryDirectory() as root:
+                Path(root, "main.py").write_text(source)
+                out = Path(root, "out.json")
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "analyzer",
+                        root,
+                        "--json",
+                        str(out),
+                        "--summary",
+                        "/dev/null",
+                    ],
+                    cwd=Path(__file__).parents[1],
+                    env={**os.environ, "PYTHONHASHSEED": str(seed)},
+                    capture_output=True,
+                    check=True,
+                )
+                self.assertEqual(json.loads(out.read_text())["other_files"][0]["why"], expected)
+
+
+class Arguments(unittest.TestCase):
+    HELPER = "def f(p='a'):\n BashOperator(task_id='x', bash_command='', pool=p)\n"
+
+    def pools(self, call):
+        return one(f"{self.HELPER}with DAG('a'):\n {call}")["pools"]
+
+    def test_defaults_are_read_where_the_function_is_defined(self):
+        dag = one(
+            "from lib import f\nPOOL = 'b'\nwith DAG('a'):\n f()",
+            lib="from airflow.providers.standard.operators.bash import BashOperator\n"
+            "POOL = 'a'\ndef f(p=POOL):\n BashOperator(task_id='x', bash_command='', pool=p)\n",
+        )
+        self.assertEqual(dag["pools"], {"a": 1})
+
+    def test_arguments_from_a_dict_literal_are_bound(self):
+        self.assertEqual(self.pools("f(**{'p': 'b'})"), {"b": 1})
+
+    def test_arguments_from_an_unreadable_dict_are_not_known(self):
+        self.assertEqual(self.pools("f(**dict(zip(['p'], ['b'])))"), {"unknown": 1})
+
+    def test_arguments_from_a_star_are_not_known(self):
+        self.assertEqual(self.pools("f(*['b'])"), {"unknown": 1})
+
+    def test_arguments_given_by_name_stay_known_next_to_a_star_star(self):
+        self.assertEqual(self.pools("f('b', **dict(zip([], [])))"), {"b": 1})
+
+
+class CurrentTime(unittest.TestCase):
+    def verdict(self, call):
+        return one(f"import time\nwith DAG('a'): {call}")["classification"]
+
+    def test_every_read_of_the_clock_needs_inputs(self):
+        for call in (
+            "time.time()",
+            "time.time_ns()",
+            "time.monotonic()",
+            "time.monotonic_ns()",
+            "time.perf_counter()",
+            "time.process_time()",
+            "time.clock_gettime(0)",
+            "time.localtime()",
+            "time.gmtime()",
+            "time.ctime()",
+            "time.asctime()",
+            "time.strftime('%Y')",
+        ):
+            with self.subTest(call):
+                self.assertEqual(self.verdict(call), "needs_inputs")
+
+    def test_a_given_time_is_not_a_read_of_the_clock(self):
+        for call in (
+            "time.localtime(0)",
+            "time.gmtime(0)",
+            "time.ctime(0)",
+            "time.strftime('%Y', time.gmtime(0))",
+            "time.mktime(time.gmtime(0))",
+            "time.sleep(0)",
+        ):
+            with self.subTest(call):
+                self.assertEqual(self.verdict(call), "unchanged")
 
 
 class Features(unittest.TestCase):
@@ -265,6 +615,14 @@ class AirflowExamples(unittest.TestCase):
         self.assertGreater(data["totals"]["dags"], 80)
         loops = [d for d in data["dags"] if d["file"] == "example_task_loops.py"]
         self.assertTrue(loops and all(d["classification"] == "unknown" for d in loops))
+        found = {(d["file"], d["dag_id"]): d["classification"] for d in data["dags"]}
+        for key, verdict in {
+            ("example_branch_labels.py", "example_branch_labels"): "unchanged",
+            ("example_complex.py", "example_complex"): "unchanged",
+            ("example_asset_alias.py", "asset_s3_bucket_producer"): "unknown",
+            ("example_asset_alias.py", "asset_s3_bucket_consumer"): "unknown",
+        }.items():
+            self.assertEqual(found.get(key), verdict, key)
 
 
 if __name__ == "__main__":

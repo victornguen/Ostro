@@ -38,18 +38,39 @@ def decorator_target(decorator: ast.expr) -> ast.expr:
     return decorator.func if isinstance(decorator, ast.Call) else decorator
 
 
-def is_type_checking(test: ast.expr) -> bool:
-    """`if TYPE_CHECKING:` never runs, so Airflow does not need what it imports."""
-    return (dotted(test) or "").split(".")[-1] == "TYPE_CHECKING"
+def parameter_names(function: FunctionNode | ast.Lambda) -> list[str]:
+    """Every parameter, including `*args`, `**kwargs` and those of lambdas in the defaults."""
+    return [arg.arg for arg in ast.walk(function.args) if isinstance(arg, ast.arg)]
 
 
-def is_main_guard(test: ast.expr) -> bool:
-    """`if __name__ == "__main__":` does not run when Airflow imports the file.
+def has_decorator(function: FunctionNode, name: str) -> bool:
+    return any(dotted(decorator_target(decorator)) == name for decorator in function.decorator_list)
 
-    Any comparison with `__name__` on the left counts: `!=` and the `else` branch are not told
-    apart from `==`.
+
+def import_time_value(test: ast.expr) -> bool | None:
+    """What an `if` test is when Airflow imports the file, or None when that is not known.
+
+    `TYPE_CHECKING` is false. The file is not the main script: `__name__ == "__main__"` is false
+    and `__name__ != "__main__"` is true.
     """
-    return isinstance(test, ast.Compare) and dotted(test.left) == "__name__"
+    if (dotted(test) or "").split(".")[-1] == "TYPE_CHECKING":
+        return False
+    if (
+        isinstance(test, ast.Compare)
+        and len(test.ops) == 1
+        and isinstance(test.ops[0], ast.Eq | ast.NotEq)
+        and _is_main_check(test.left, test.comparators[0])
+    ):
+        return isinstance(test.ops[0], ast.NotEq)
+    return None
+
+
+def _is_main_check(left: ast.expr, right: ast.expr) -> bool:
+    """Whether the two sides of a comparison are `__name__` and the string "__main__"."""
+    return any(
+        dotted(name) == "__name__" and isinstance(main, ast.Constant) and main.value == "__main__"
+        for name, main in ((left, right), (right, left))
+    )
 
 
 def simple_assignment(node: ast.stmt) -> tuple[ast.expr, ast.expr] | None:
@@ -87,9 +108,9 @@ class Module:
         self._collect_constants()
 
     def _runtime_nodes(self, node: ast.AST) -> Iterator[ast.AST]:
-        """The node and everything below it that runs; `if TYPE_CHECKING:` bodies are left out."""
-        if isinstance(node, ast.If) and is_type_checking(node.test):
-            for statement in node.orelse:
+        """The node and everything below it that runs when the file is imported."""
+        if isinstance(node, ast.If) and (taken := import_time_value(node.test)) is not None:
+            for statement in node.body if taken else node.orelse:
                 yield from self._runtime_nodes(statement)
             return
         yield node
@@ -145,6 +166,13 @@ class Definition(NamedTuple):
 
     module: Module
     node: DefinitionNode
+
+
+class Method(NamedTuple):
+    """A function in the body of a class, with the module of that class."""
+
+    module: Module
+    node: FunctionNode
 
 
 class Located(NamedTuple):

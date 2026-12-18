@@ -32,7 +32,7 @@ def _file_without_dags(file: str, path: Path, result: FileResult) -> OtherFile:
     """`unknown` when the file looks like it defines DAGs and something in it could not be read."""
     doubts = sorted(
         (reason for reason in result.file_reasons if reason.severity is Severity.UNKNOWN),
-        key=lambda reason: reason.line,
+        key=lambda reason: (reason.line, reason.message),  # the set has no order of its own
     )
     if doubts and looks_like_dag_file(path.read_bytes()):
         return OtherFile(file, FileStatus.UNKNOWN, f"line {doubts[0].line}: {doubts[0].message}")

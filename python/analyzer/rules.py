@@ -59,6 +59,8 @@ UNBUILT_DAG_ARGUMENTS = (
     "on_success_callback",
     "on_failure_callback",
 )
+# Of these, only None means no limit: the compiler tests them with `is not None`, so 0 is a limit.
+LIMIT_ARGUMENTS = ("max_active_tis_per_dag", "max_active_tis_per_dagrun")
 UNBUILT_TASK_ARGUMENTS = (
     "depends_on_past",
     "wait_for_downstream",
@@ -165,6 +167,13 @@ ASSET_CLASSES = frozenset(
     {"Asset", "Dataset", "AssetAlias", "DatasetAlias", "AssetAll", "AssetAny", "Model"}
 )
 
+# The enum that gives the rules a name, under every name Airflow 3 lets it be imported by.
+TRIGGER_RULE_CLASSES = {
+    "airflow.sdk.TriggerRule",
+    "airflow.task.trigger_rule.TriggerRule",
+    "airflow.utils.trigger_rule.TriggerRule",
+    "airflow.providers.common.compat.sdk.TriggerRule",
+}
 TRIGGER_RULES = {
     "all_success",
     "all_failed",
@@ -220,6 +229,17 @@ INPUT_CALLS = {
     "datetime.datetime.today": "current time",
     "datetime.date.today": "current time",
     "time.time": "current time",
+    "time.time_ns": "current time",
+    "time.monotonic": "current time",
+    "time.monotonic_ns": "current time",
+    "time.perf_counter": "current time",
+    "time.perf_counter_ns": "current time",
+    "time.process_time": "current time",
+    "time.process_time_ns": "current time",
+    "time.thread_time": "current time",
+    "time.thread_time_ns": "current time",
+    "time.clock_gettime": "current time",
+    "time.clock_gettime_ns": "current time",
     "pendulum.now": "current time",
     "pendulum.today": "current time",
     "airflow.utils.dates.days_ago": "current time",
@@ -230,6 +250,15 @@ INPUT_CALLS = {
     "subprocess.": "external command",
     "os.system": "external command",
     "os.popen": "external command",
+}
+# Functions that read the clock unless they are given the time to use: name -> number of arguments
+# that give it.
+CLOCK_UNLESS_GIVEN = {
+    "time.localtime": 1,
+    "time.gmtime": 1,
+    "time.ctime": 1,
+    "time.asctime": 1,
+    "time.strftime": 2,
 }
 # Method names that read data whatever object they are called on (hooks, pathlib).
 INPUT_METHODS = {

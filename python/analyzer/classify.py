@@ -9,9 +9,7 @@ from typing import NamedTuple
 from . import rules
 from .model import Severity, TaskKind, Verdict
 from .project import Definition, FunctionNode, decorator_target
-from .resolve import LOCAL_PREFIX, Scope
-
-MAX_INHERITANCE_DEPTH = 10  # a class chain longer than this is not followed; it also stops cycles
+from .resolve import LOCAL_PREFIX, MAX_INHERITANCE_DEPTH, UNRESOLVED, Scope
 
 
 def is_within(name: str, parent: str) -> bool:
@@ -53,9 +51,11 @@ def _is_known_airflow(name: str) -> bool:
     )
 
 
-def classify_call(name: str) -> Verdict | None:
-    """What calling `name` while the file is parsed means, or None when the rules say nothing."""
+def classify_call(name: str, arguments: int) -> Verdict | None:
+    """What calling `name` with `arguments` arguments at parse time means, or None for nothing."""
     source = matches(name, rules.INPUT_CALLS)
+    if source is None and arguments < rules.CLOCK_UNLESS_GIVEN.get(name, 0):
+        source = "current time"
     if source:
         return Verdict(Severity.NEEDS_INPUTS, f"reads {source} ({name}) while the file is parsed")
     if name in rules.DYNAMIC_CODE:
@@ -79,14 +79,6 @@ def is_from_unanalyzed_package(name: str) -> bool:
         or name.startswith(rules.PURE_PREFIXES)
     )
     return not harmless
-
-
-def init_method(definition: ast.ClassDef) -> ast.FunctionDef | None:
-    """The first `__init__` in a class body."""
-    for node in definition.body:
-        if isinstance(node, ast.FunctionDef) and node.name == "__init__":
-            return node
-    return None
 
 
 def inherits(scope: Scope, definition: Definition, suffix: str, depth: int = 0) -> bool:
@@ -210,6 +202,16 @@ def is_asset_schedule(scope: Scope, node: ast.expr) -> bool:
     )
 
 
-def is_configured(value: ast.expr | None) -> bool:
-    """Whether an argument was given something other than a falsy literal (None, False, 0, "")."""
-    return value is not None and not (isinstance(value, ast.Constant) and not value.value)
+def is_configured(scope: Scope, value: ast.expr | None, *, zero_is_a_limit: bool = False) -> bool:
+    """Whether an argument was given something other than the value that leaves its feature off.
+
+    That is None or another falsy value (False, 0, "", an empty list or dict), read through
+    constant names too. For a limit, only None leaves it off: 0 is a limit.
+    """
+    if value is None:
+        return False
+    known = scope.const(value)
+    if known is UNRESOLVED:
+        entries = scope.dict_entries(value)
+        return entries is None or bool(entries)
+    return known is not None if zero_is_a_limit else bool(known)

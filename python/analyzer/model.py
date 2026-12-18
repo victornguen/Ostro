@@ -54,8 +54,9 @@ class Reason:
     line: int
 
 
-# Stands in for a dag_id that cannot be computed. A DAG really named "unknown" looks the same.
-UNKNOWN_DAG_ID = "unknown"
+# Stands in for a dag_id that cannot be computed. Airflow accepts only letters, digits, dashes, dots
+# and underscores in an id, so no DAG can have this one.
+UNKNOWN_DAG_ID = "(computed)"
 
 
 @dataclass

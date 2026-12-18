@@ -4,14 +4,15 @@ import ast
 import builtins
 import enum
 from collections.abc import Hashable, Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from types import EllipsisType
-from typing import NamedTuple, Self
+from typing import NamedTuple, Self, TypeGuard
 
 from . import rules
-from .project import Definition, Located, Module, Project, dotted
+from .project import Definition, Located, Method, Module, Project, dotted
 
 LOCAL_PREFIX = "<local>."  # marks a qualified name that is defined in the file being read
+MAX_INHERITANCE_DEPTH = 10  # a class chain longer than this is not followed; it also stops cycles
 
 
 class Unresolved(enum.Enum):
@@ -37,6 +38,17 @@ def _any_unresolved(values: Iterable[Const]) -> bool:
     return any(value is UNRESOLVED for value in values)
 
 
+def _is_class(found: Definition | None) -> TypeGuard[Definition]:
+    return found is not None and isinstance(found.node, ast.ClassDef)
+
+
+class Receiver(NamedTuple):
+    """A class of the tree that a method is called on: the class itself or one of its instances."""
+
+    cls: Definition
+    instance: bool
+
+
 @dataclass(frozen=True)
 class Scope:
     """Where names are looked up: the module being read, and the variables of the calls followed.
@@ -48,6 +60,8 @@ class Scope:
     module: Module
     # Variables shadow the module's names; UNRESOLVED when the value is not known.
     env: dict[str, Const]
+    # The first parameter of a followed method (`self`, `cls`) shadows the module's names too.
+    receivers: dict[str, Receiver] = field(default_factory=dict)
 
     def in_module(self, module: Module) -> Self:
         """Read `module`'s names while the variables of the followed call still shadow them."""
@@ -55,7 +69,11 @@ class Scope:
 
     def bind(self, names: Iterable[str]) -> Self:
         """The variables `names` bound to values that are not known."""
-        return replace(self, env={**self.env, **dict.fromkeys(names, UNRESOLVED)})
+        names = list(names)
+        receivers = {name: found for name, found in self.receivers.items() if name not in names}
+        return replace(
+            self, env={**self.env, **dict.fromkeys(names, UNRESOLVED)}, receivers=receivers
+        )
 
     def qualify(self, node: ast.expr) -> str | None:
         """The full name a reference stands for, such as `airflow.sdk.Variable.get` or `print`."""
@@ -70,6 +88,38 @@ class Scope:
         if head in self.module.imports:
             return ".".join(filter(None, (self.module.imports[head], rest)))
         return name if hasattr(builtins, head) else None
+
+    def receiver(self, node: ast.expr) -> Receiver | None:
+        """The class of the tree that `node` is or holds an instance of: `F`, `F()`, `f`, `self`."""
+        if isinstance(node, ast.Name):
+            if node.id in self.receivers:
+                return self.receivers[node.id]
+            if node.id in self.env:
+                return None
+            value = self.module.constants.get(node.id)
+            if isinstance(value, ast.Call):
+                return self._receiver_of(value)
+        if isinstance(node, ast.Call):
+            return self._receiver_of(node)
+        cls = self.definition(self.qualify(node))
+        return Receiver(cls, instance=False) if _is_class(cls) else None
+
+    def _receiver_of(self, call: ast.Call) -> Receiver | None:
+        """The instance that `F(...)` makes, when `F` is a class of the tree."""
+        cls = self.definition(self.qualify(call.func))
+        return Receiver(cls, instance=True) if _is_class(cls) else None
+
+    def called_method(self, target: ast.Attribute) -> tuple[Method, Receiver] | None:
+        """The method of a class of the tree that `receiver.name(...)` runs, and what it runs on."""
+        receiver = self.receiver(target.value)
+        method = self.method(receiver.cls, target.attr) if receiver is not None else None
+        return (method, receiver) if method is not None and receiver is not None else None
+
+    def lambda_of(self, node: ast.expr) -> ast.Lambda | None:
+        """The lambda that `node` is, or that the name `node` was assigned."""
+        if isinstance(node, ast.Name) and node.id not in self.env:
+            node = self.module.constants.get(node.id, node)
+        return node if isinstance(node, ast.Lambda) else None
 
     def locate(self, name: str, importer: Module | None = None) -> Located | None:
         try:
@@ -93,6 +143,22 @@ class Scope:
             return Definition(module, node)
         if name in module.imports and module is not self.module:
             return self._reexported(module, name)
+        return None
+
+    def method(self, cls: Definition, name: str, depth: int = 0) -> Method | None:
+        """`name` as a method of a class of the tree: in its body, else in its bases."""
+        if not isinstance(cls.node, ast.ClassDef) or depth > MAX_INHERITANCE_DEPTH:
+            return None
+        for node in reversed(cls.node.body):  # the last definition of a name is the one that counts
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == name:
+                return Method(cls.module, node)
+        in_class_module = self.in_module(cls.module)
+        for base in cls.node.bases:
+            parent = in_class_module.definition(in_class_module.qualify(base))
+            if parent is not None and parent.node is not cls.node:
+                found = in_class_module.method(parent, name, depth + 1)
+                if found is not None:
+                    return found
         return None
 
     def _reexported(self, module: Module, name: str) -> Definition | None:
@@ -120,16 +186,28 @@ class Scope:
                 items = [self.const(item) for item in node.elts]
                 result = UNRESOLVED if _any_unresolved(items) else items
             case ast.JoinedStr():
-                parts = [
-                    self.const(part.value if isinstance(part, ast.FormattedValue) else part)
-                    for part in node.values
-                ]
+                parts = [self._formatted(part) for part in node.values]
                 result = UNRESOLVED if _any_unresolved(parts) else "".join(map(str, parts))
             case ast.BinOp(op=ast.Add()):
                 result = self._concatenate(self.const(node.left), self.const(node.right))
             case _:
                 result = UNRESOLVED
         return result
+
+    def _formatted(self, part: ast.expr) -> Const:
+        """The text of one piece of an f-string, with its conversion and format spec applied."""
+        if not isinstance(part, ast.FormattedValue):
+            return self.const(part)
+        value = self.const(part.value)
+        spec = self.const(part.format_spec) if part.format_spec else ""
+        # A tuple reads as a list here, so it would be formatted wrongly.
+        if value is UNRESOLVED or isinstance(value, list) or not isinstance(spec, str):
+            return UNRESOLVED
+        converters = {ord("s"): str, ord("r"): repr, ord("a"): ascii}
+        try:
+            return format(converters.get(part.conversion, lambda text: text)(value), spec)
+        except (TypeError, ValueError):
+            return UNRESOLVED
 
     @staticmethod
     def _concatenate(left: Const, right: Const) -> Const:
@@ -148,10 +226,10 @@ class Scope:
         return value.value if isinstance(value, ast.Constant) else UNRESOLVED
 
     def _trigger_rule(self, node: ast.Attribute) -> Const:
-        """`TriggerRule.ALL_DONE` is "all_done"."""
-        name = self.qualify(node) or ""
-        rule = name.rpartition("TriggerRule.")[2].lower()
-        if "TriggerRule." in name and rule in rules.TRIGGER_RULES:
+        """`TriggerRule.ALL_DONE`, with or without `.value`, is "all_done"."""
+        owner, _, member = (self.qualify(node) or "").removesuffix(".value").rpartition(".")
+        rule = member.lower()
+        if owner in rules.TRIGGER_RULE_CLASSES and rule in rules.TRIGGER_RULES:
             return rule
         return UNRESOLVED
 
