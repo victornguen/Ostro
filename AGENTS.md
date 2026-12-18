@@ -26,7 +26,8 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked          # store and server suites need TEST_DATABASE_URL, and the one with the
                                          # real Task SDK OSTRO_TEST_PYTHON=$PWD/python/.venv/bin/python
 cargo deny check
-cd python && uv sync --locked && uv run python -m unittest discover -s tests
+(cd python && uv sync --locked && uv run python -m unittest discover -s tests)
+uv run --project python ruff format --check .
 uv run --project python python scripts/check_licenses.py
 ```
 

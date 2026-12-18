@@ -27,8 +27,11 @@ import traceback
 from uuid import UUID
 
 # The last one parses the DAG file. The SDK only imports it in the task's process, where it costs 120 ms.
-SDK = ["airflow.sdk.execution_time.supervisor", "airflow.sdk.execution_time.task_runner",
-       "airflow.dag_processing.dagbag"]
+SDK = [
+    "airflow.sdk.execution_time.supervisor",
+    "airflow.sdk.execution_time.task_runner",
+    "airflow.dag_processing.dagbag",
+]
 
 
 def supervise(task):
@@ -37,7 +40,9 @@ def supervise(task):
 
     ti = task["ti"]
     return supervise_task(
-        ti=TaskInstance(**{**ti, "id": UUID(ti["id"]), "dag_version_id": UUID(ti["dag_version_id"])}),
+        ti=TaskInstance(
+            **{**ti, "id": UUID(ti["id"]), "dag_version_id": UUID(ti["dag_version_id"])}
+        ),
         bundle_info=BundleInfo(name=task["bundle"]),
         dag_rel_path=task["file"],
         token=task["token"],
@@ -70,7 +75,10 @@ class Host:
         signal.set_wakeup_fd(woken)
         signal.signal(signal.SIGCHLD, lambda *_: None)
         if sys.platform == "linux" and not self.can_fork():
-            print("a preloaded module started threads: every task gets a fresh interpreter", file=sys.stderr)
+            print(
+                "a preloaded module started threads: every task gets a fresh interpreter",
+                file=sys.stderr,
+            )
         say({"ready": True})
         rest = b""
         while True:
@@ -125,7 +133,9 @@ class Host:
         with contextlib.suppress(BrokenPipeError), open(theirs, "w") as stdin:
             try:
                 pid = os.posix_spawn(
-                    sys.executable, [sys.executable, "-P", __file__], {**os.environ, **order["env"]},
+                    sys.executable,
+                    [sys.executable, "-P", __file__],
+                    {**os.environ, **order["env"]},
                     file_actions=[(os.POSIX_SPAWN_DUP2, ours, 0), (os.POSIX_SPAWN_DUP2, 2, 1)],
                 )
             finally:
@@ -167,7 +177,9 @@ def kill(roots):
         for root in roots:
             with contextlib.suppress(psutil.Error):
                 process = psutil.Process(root)
-                found.update({child.pid: child for child in [process, *process.children(recursive=True)]})
+                found.update(
+                    {child.pid: child for child in [process, *process.children(recursive=True)]}
+                )
         new = [process for pid, process in found.items() if pid not in stopped]
         if not new:
             break

@@ -25,14 +25,24 @@ def mentions_dags(path):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("bundle", type=Path)
     parser.add_argument("files", nargs="*")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--group", help="worker group; by default the queue of the tasks")
-    parser.add_argument("--inputs", type=Path, help='JSON: {"variables": {"name": "value or null"}, "env": {}}')
-    parser.add_argument("--allow", action="append", default=[], metavar="NAME", help="accept a missing feature")
-    parser.add_argument("--now", type=datetime.fromisoformat, help="for timetables written in Python; default: today")
+    parser.add_argument(
+        "--inputs", type=Path, help='JSON: {"variables": {"name": "value or null"}, "env": {}}'
+    )
+    parser.add_argument(
+        "--allow", action="append", default=[], metavar="NAME", help="accept a missing feature"
+    )
+    parser.add_argument(
+        "--now",
+        type=datetime.fromisoformat,
+        help="for timetables written in Python; default: today",
+    )
     parser.add_argument("--timeout", type=float, default=60)
     parser.add_argument("--jobs", type=int, default=max((os.cpu_count() or 2) // 2, 1))
     args = parser.parse_args()
@@ -43,12 +53,23 @@ def main():
     if unknown := inputs.keys() - {"variables", "env"}:
         parser.error(f"unknown inputs: {', '.join(unknown)}")
     files = args.files or sorted(
-        str(path.relative_to(args.bundle)) for path in args.bundle.rglob("*.py") if mentions_dags(path))
+        str(path.relative_to(args.bundle))
+        for path in args.bundle.rglob("*.py")
+        if mentions_dags(path)
+    )
     args.out.mkdir(parents=True, exist_ok=True)
 
     def build(file):
-        return compile_file(args.bundle, file, now, group=args.group, variables=inputs.get("variables"),
-                            env=inputs.get("env"), allow=args.allow, timeout=args.timeout)
+        return compile_file(
+            args.bundle,
+            file,
+            now,
+            group=args.group,
+            variables=inputs.get("variables"),
+            env=inputs.get("env"),
+            allow=args.allow,
+            timeout=args.timeout,
+        )
 
     failed, seen = False, {}
     with ThreadPoolExecutor(args.jobs) as pool:
@@ -67,8 +88,16 @@ def main():
                     continue
                 path = args.out / f"{dag.dag_id}.json"
                 path.write_text(canonical(dag.graph) + "\n")
-                print(json.dumps({"dag_id": dag.dag_id, "version": dag.version, "graph": str(path),
-                                  "file": result.file}))
+                print(
+                    json.dumps(
+                        {
+                            "dag_id": dag.dag_id,
+                            "version": dag.version,
+                            "graph": str(path),
+                            "file": result.file,
+                        }
+                    )
+                )
     sys.exit(failed)
 
 

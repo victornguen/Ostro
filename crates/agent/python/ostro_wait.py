@@ -26,19 +26,27 @@ class Wait(BaseOperator):
         try:
             event, expired = asyncio.run(self.first_event(context))
         except Exception:
-            return {"error": TriggerFailureReason.TRIGGER_FAILURE.value, "traceback": traceback.format_exc().split("\n")}
+            return {
+                "error": TriggerFailureReason.TRIGGER_FAILURE.value,
+                "traceback": traceback.format_exc().split("\n"),
+            }
         if expired:
             return {"error": TriggerFailureReason.TRIGGER_TIMEOUT.value, "traceback": None}
         match event:
             case None:
-                return {"error": TriggerFailureReason.TRIGGER_FAILURE.value,
-                        "traceback": ["The trigger ended without an event"]}
+                return {
+                    "error": TriggerFailureReason.TRIGGER_FAILURE.value,
+                    "traceback": ["The trigger ended without an event"],
+                }
             case TaskSuccessEvent():
                 return {"end": event.xcoms or {}}
             case TaskSkippedEvent():
                 raise AirflowSkipException("The trigger asked to skip the task")
             case TaskFailedEvent():
-                return {"error": TriggerFailureReason.TRIGGER_FAILURE.value, "traceback": ["The trigger failed the task"]}
+                return {
+                    "error": TriggerFailureReason.TRIGGER_FAILURE.value,
+                    "traceback": ["The trigger failed the task"],
+                }
         return {"event": event.payload}
 
     async def first_event(self, context):
@@ -48,10 +56,14 @@ class Wait(BaseOperator):
         from importlib import import_module
 
         module, _, name = SPEC["classpath"].rpartition(".")
-        trigger = getattr(import_module(module), name)(**deserialize(json.loads(SPEC["trigger_kwargs"] or "{}")))
+        trigger = getattr(import_module(module), name)(
+            **deserialize(json.loads(SPEC["trigger_kwargs"] or "{}"))
+        )
         trigger.task_instance = context["ti"]
         timeout = SPEC["trigger_timeout"]
-        seconds = TypeAdapter(timedelta).validate_python(timeout).total_seconds() if timeout else None
+        seconds = (
+            TypeAdapter(timedelta).validate_python(timeout).total_seconds() if timeout else None
+        )
         event = None
         try:
             async with asyncio.timeout(seconds) as limit:

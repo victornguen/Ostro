@@ -14,8 +14,18 @@ class ExecutionApi:
         self.exchanges, self.xcoms, self.max_tries, self.fail_heartbeats = [], {}, 0, False
         self.lengths = {}
         self.variables = {"region": "north"}
-        self.connections = {"crm": {"conn_id": "crm", "conn_type": "http", "host": "crm.test", "schema": None,
-                                    "login": "robot", "password": "not-a-secret", "port": 443, "extra": None}}
+        self.connections = {
+            "crm": {
+                "conn_id": "crm",
+                "conn_type": "http",
+                "host": "crm.test",
+                "schema": None,
+                "login": "robot",
+                "password": "not-a-secret",
+                "port": 443,
+                "extra": None,
+            }
+        }
         api = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -28,10 +38,18 @@ class ExecutionApi:
                 query = parse_qsl(url.query, keep_blank_values=True)
                 with api.lock:
                     status, reply, headers = api.answer(self.command, url.path, query, body)
-                    api.exchanges.append({
-                        "request": {"method": self.command, "path": url.path, "query": query, "body": body,
-                                    "api_version": self.headers.get("airflow-api-version")},
-                        "response": {"status": status, "headers": headers, "body": reply}})
+                    api.exchanges.append(
+                        {
+                            "request": {
+                                "method": self.command,
+                                "path": url.path,
+                                "query": query,
+                                "body": body,
+                                "api_version": self.headers.get("airflow-api-version"),
+                            },
+                            "response": {"status": status, "headers": headers, "body": reply},
+                        }
+                    )
                 data = b"" if reply is None and status == 204 else json.dumps(reply).encode()
                 self.send_response(status)
                 for name, value in headers.items():
@@ -64,15 +82,27 @@ class ExecutionApi:
         if method == "PATCH" and re.fullmatch(r"task-instances/[^/]+/run", route):
             return 200, self.run_context(), {}
         if method == "PUT" and route.endswith("/heartbeat"):
-            return (409, {"detail": {"reason": "not_running"}}, {}) if self.fail_heartbeats else (204, None, {})
-        if method == "PATCH" and re.fullmatch(r"task-instances/[^/]+/(state|skip-downstream)", route):
+            return (
+                (409, {"detail": {"reason": "not_running"}}, {})
+                if self.fail_heartbeats
+                else (204, None, {})
+            )
+        if method == "PATCH" and re.fullmatch(
+            r"task-instances/[^/]+/(state|skip-downstream)", route
+        ):
             return 204, None, {}
         if method == "PATCH" and route.endswith("/rendered-map-index"):
             return 204, None, {}
         if method == "PUT" and route.endswith("/rtif"):
             return 201, {"message": "Rendered task instance fields successfully set"}, {}
         if method == "GET" and route.endswith("/previous-successful-dagrun"):
-            return 200, dict.fromkeys(("data_interval_start", "data_interval_end", "start_date", "end_date")), {}
+            return (
+                200,
+                dict.fromkeys(
+                    ("data_interval_start", "data_interval_end", "start_date", "end_date")
+                ),
+                {},
+            )
         if method == "GET" and route.startswith("task-reschedules/"):
             return 200, None, {}
         if method == "GET" and route.startswith("connections/"):
@@ -80,7 +110,11 @@ class ExecutionApi:
             return (200, found, {}) if found else missing
         if method == "GET" and route.startswith("variables/"):
             key = route.removeprefix("variables/")
-            return (200, {"key": key, "value": self.variables[key]}, {}) if key in self.variables else missing
+            return (
+                (200, {"key": key, "value": self.variables[key]}, {})
+                if key in self.variables
+                else missing
+            )
         if method == "POST" and route.startswith("dag-runs/"):
             return 204, None, {}
         if route.startswith("xcoms/"):
@@ -95,24 +129,41 @@ class ExecutionApi:
             if method == "DELETE":
                 self.xcoms.pop(key, None)
                 return 200, {"message": "XCom deleted"}, {}
-            mapped = [v for k, v in sorted(self.xcoms.items()) if k[:4] == tuple(parts[:4]) and k[4] >= 0]
+            mapped = [
+                v for k, v in sorted(self.xcoms.items()) if k[:4] == tuple(parts[:4]) and k[4] >= 0
+            ]
             if method == "HEAD":
                 return 200, None, {"content-range": f"map_indexes {len(mapped)}"}
             if parts[4:] == ["slice"]:
-                bounds = [int(params[n]) if n in params else None for n in ("start", "stop", "step")]
+                bounds = [
+                    int(params[n]) if n in params else None for n in ("start", "stop", "step")
+                ]
                 return 200, mapped[slice(*bounds)], {}
             if parts[4:5] == ["item"]:
                 offset = int(parts[5])
                 return (200, mapped[offset], {}) if offset < len(mapped) else missing
-            return (200, {"key": parts[3], "value": self.xcoms[key]}, {}) if key in self.xcoms else missing
+            return (
+                (200, {"key": parts[3], "value": self.xcoms[key]}, {})
+                if key in self.xcoms
+                else missing
+            )
         return 501, {"detail": f"not answered by the recorder: {method} {route}"}, {}
 
     def run_context(self):
         return {
             "dag_run": {
-                "dag_id": "probe", "run_id": "manual__1", "logical_date": WHEN, "data_interval_start": WHEN,
-                "data_interval_end": WHEN, "run_after": WHEN, "start_date": WHEN, "end_date": None,
-                "run_type": "manual", "state": "running", "conf": {}, "consumed_asset_events": [],
+                "dag_id": "probe",
+                "run_id": "manual__1",
+                "logical_date": WHEN,
+                "data_interval_start": WHEN,
+                "data_interval_end": WHEN,
+                "run_after": WHEN,
+                "start_date": WHEN,
+                "end_date": None,
+                "run_type": "manual",
+                "state": "running",
+                "conf": {},
+                "consumed_asset_events": [],
                 "partition_key": None,
             },
             "max_tries": self.max_tries,

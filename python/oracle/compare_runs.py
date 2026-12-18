@@ -41,29 +41,52 @@ def reference(bundle, template, dag):
     with tempfile.TemporaryDirectory() as home:
         shutil.copytree(template, home, dirs_exist_ok=True)
         env = {**os.environ, **airflow_settings(home, bundle)}
-        command = [sys.executable, "-P", "-m", "oracle.airflow_run", bundle, dag["file"], dag["dag_id"], dag["date"]]
+        command = [
+            sys.executable,
+            "-P",
+            "-m",
+            "oracle.airflow_run",
+            bundle,
+            dag["file"],
+            dag["dag_id"],
+            dag["date"],
+        ]
         try:
-            done = subprocess.run(command, env=env, capture_output=True, text=True, timeout=LONGEST_RUN)
+            done = subprocess.run(
+                command, env=env, capture_output=True, text=True, timeout=LONGEST_RUN
+            )
         except subprocess.TimeoutExpired:
             with contextlib.closing(sqlite3.connect(f"{home}/airflow.db")) as db:
                 return final("running", db.execute(STATES, [dag["dag_id"]]))
         try:
             return json.loads(done.stdout)
         except json.JSONDecodeError:
-            return {"state": "no answer", "tasks": {}, "log": done.stdout[-500:] + done.stderr[-2000:]}
+            return {
+                "state": "no answer",
+                "tasks": {},
+                "log": done.stdout[-500:] + done.stderr[-2000:],
+            }
 
 
 def final(run, tasks):
     """Both systems have their own names for what is not over."""
     ended = {"success", "failed", "skipped", "upstream_failed"}
-    return {"state": run, "tasks": {f"{task}[{index}]": state if state in ended else "not ended"
-                                    for task, index, state in tasks}}
+    return {
+        "state": run,
+        "tasks": {
+            f"{task}[{index}]": state if state in ended else "not ended"
+            for task, index, state in tasks
+        },
+    }
 
 
 def airflow_settings(home, bundle):
-    return {"PYTHONPATH": f"{PYTHON}:{bundle}",
-            "AIRFLOW_HOME": str(home), "AIRFLOW__DATABASE__SQL_ALCHEMY_CONN": f"sqlite:///{home}/airflow.db",
-            "AIRFLOW__CORE__LOAD_EXAMPLES": "False"}
+    return {
+        "PYTHONPATH": f"{PYTHON}:{bundle}",
+        "AIRFLOW_HOME": str(home),
+        "AIRFLOW__DATABASE__SQL_ALCHEMY_CONN": f"sqlite:///{home}/airflow.db",
+        "AIRFLOW__CORE__LOAD_EXAMPLES": "False",
+    }
 
 
 def report(out):
@@ -73,14 +96,22 @@ def report(out):
         for line in log.read_text(errors="replace").splitlines():
             if reason := re.search(r"'message': '([^']+)', 'reason': 'not_implemented'", line):
                 with contextlib.suppress(json.JSONDecodeError):
-                    unbuilt[json.loads(line).get("dag_id")] = re.sub(r"/[0-9a-f]{8}-[0-9a-f-]{27}", "/…", reason[1])
+                    unbuilt[json.loads(line).get("dag_id")] = re.sub(
+                        r"/[0-9a-f]{8}-[0-9a-f-]{27}", "/…", reason[1]
+                    )
     verdicts = Counter()
     for result in json.loads((out / "runs.json").read_text()):
         theirs, mine = result["airflow"], result["ostro"]
         same = theirs["tasks"] == mine["tasks"] and theirs["state"] == mine["state"]
         verdict = "not built" if result["dag_id"] in unbuilt else "same" if same else "different"
         verdicts[verdict] += 1
-        print(f"{verdict:9}", result["dag_id"], theirs["state"], mine["state"], unbuilt.get(result["dag_id"], ""))
+        print(
+            f"{verdict:9}",
+            result["dag_id"],
+            theirs["state"],
+            mine["state"],
+            unbuilt.get(result["dag_id"], ""),
+        )
         for task in sorted(theirs["tasks"].keys() | mine["tasks"].keys()):
             if theirs["tasks"].get(task) != mine["tasks"].get(task):
                 print("          ", task, theirs["tasks"].get(task), mine["tasks"].get(task))
@@ -96,11 +127,22 @@ def main():
         shutil.copytree(Path(airflow.__file__).parent / directory, bundle / name)
     now = datetime.now(UTC).replace(microsecond=0)
 
-    command = [sys.executable, "-m", "compiler", str(bundle), "--out", str(work / "graphs"), "--group", "default"]
+    command = [
+        sys.executable,
+        "-m",
+        "compiler",
+        str(bundle),
+        "--out",
+        str(work / "graphs"),
+        "--group",
+        "default",
+    ]
     for name in ALLOW:
         command += ["--allow", name]
     with open(out / "refused.txt", "w") as refused:
-        compiled = subprocess.run(command, cwd=PYTHON, stdout=subprocess.PIPE, stderr=refused, text=True)
+        compiled = subprocess.run(
+            command, cwd=PYTHON, stdout=subprocess.PIPE, stderr=refused, text=True
+        )
     dags = [json.loads(line) for line in compiled.stdout.splitlines()]
     for number, dag in enumerate(dags):
         # Some wait for or trigger others on their own date. In Airflow each is alone in its database, so let them be
@@ -114,12 +156,23 @@ def main():
     (template / "plugins" / "examples.py").write_text(PLUGINS)
     for module in (["airflow", "db", "migrate"], ["oracle.airflow_run", str(bundle)]):
         with open(out / "airflow.log", "a") as log:
-            subprocess.run([sys.executable, "-m", *module], env={**os.environ, **airflow_settings(template, bundle)},
-                           check=True, stdout=subprocess.DEVNULL, stderr=log)
+            subprocess.run(
+                [sys.executable, "-m", *module],
+                env={**os.environ, **airflow_settings(template, bundle)},
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=log,
+            )
     logs = {name: open(out / f"{name}.log", "w") for name in ("server", "agent")}
     server = subprocess.Popen([binaries / "ostro-server", "serve"], stderr=logs["server"])
-    agent_env = {**os.environ, "OSTRO_DAGS": str(bundle), "OSTRO_PYTHON": sys.executable, "OSTRO_CAPACITY": "16",
-                 "OSTRO_AGENT_DIR": str(out / "agent"), "OSTRO_WORKER": "compare"}
+    agent_env = {
+        **os.environ,
+        "OSTRO_DAGS": str(bundle),
+        "OSTRO_PYTHON": sys.executable,
+        "OSTRO_CAPACITY": "16",
+        "OSTRO_AGENT_DIR": str(out / "agent"),
+        "OSTRO_WORKER": "compare",
+    }
     agent = subprocess.Popen([binaries / "ostro-agent"], env=agent_env, stderr=logs["agent"])
 
     def control(*arguments):
@@ -151,8 +204,10 @@ def main():
     finally:
         agent.terminate()
         server.terminate()
-    results = [{"dag_id": dag["dag_id"], "file": dag["file"], "airflow": theirs, "ostro": mine}
-               for dag, theirs, mine in zip(dags, there, here, strict=True)]
+    results = [
+        {"dag_id": dag["dag_id"], "file": dag["file"], "airflow": theirs, "ostro": mine}
+        for dag, theirs, mine in zip(dags, there, here, strict=True)
+    ]
     (out / "runs.json").write_text(json.dumps(results, indent=1))
     report(out)
     shutil.rmtree(work, ignore_errors=True)

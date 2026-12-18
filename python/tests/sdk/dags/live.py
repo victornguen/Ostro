@@ -20,14 +20,20 @@ class Defers(BaseOperator):
 
     def execute(self, context):
         context["ti"].xcom_push(key="before", value=context["ti"].start_date)
-        self.defer(trigger=live_triggers.Behaves(self.behaviour), method_name="resume", timeout=self.timeout,
-                   kwargs={"exact": [2**64 - 1, 0.1 + 0.2], "when": START})
+        self.defer(
+            trigger=live_triggers.Behaves(self.behaviour),
+            method_name="resume",
+            timeout=self.timeout,
+            kwargs={"exact": [2**64 - 1, 0.1 + 0.2], "when": START},
+        )
 
     def resume(self, context, event, exact, when):
         assert exact == [2**64 - 1, 0.1 + 0.2] and when.replace(tzinfo=None) == START
         before = context["ti"].xcom_pull(task_ids=self.task_id, key="before")
         # The trigger takes 3 s. The SDK itself reads the clock twice for one start, so they are not quite equal.
-        assert abs(before - context["ti"].start_date) < timedelta(seconds=2), "the first start counts"
+        assert abs(before - context["ti"].start_date) < timedelta(seconds=2), (
+            "the first start counts"
+        )
         return event
 
 
@@ -50,7 +56,9 @@ with DAG("live", schedule=None, start_date=START):
     @task.sensor(mode="reschedule", poke_interval=1, timeout=60)
     def second_poke():
         context = get_current_context()
-        return PokeReturnValue(is_done=context["ti"].get_first_reschedule_date(context) is not None, xcom_value="done")
+        return PokeReturnValue(
+            is_done=context["ti"].get_first_reschedule_date(context) is not None, xcom_value="done"
+        )
 
     @task
     def large_xcom():
@@ -96,11 +104,23 @@ with DAG("other", schedule=None, start_date=START):
     only()
 
 with DAG("asks", schedule=None, start_date=START):
-    other = {"external_dag_id": "other", "execution_date_fn": lambda _: START.replace(tzinfo=UTC), "poke_interval": 1}
+    other = {
+        "external_dag_id": "other",
+        "execution_date_fn": lambda _: START.replace(tzinfo=UTC),
+        "poke_interval": 1,
+    }
     ExternalTaskSensor(task_id="for_a_run", **other)
-    ExternalTaskSensor(task_id="for_a_task", external_task_id="only", failed_states=["failed"], **other)
+    ExternalTaskSensor(
+        task_id="for_a_task", external_task_id="only", failed_states=["failed"], **other
+    )
     ExternalTaskSensor(task_id="deferred", external_task_id="only", deferrable=True, **other)
-    ExternalTaskSensor(task_id="for_a_failure", external_task_id="only", allowed_states=["failed"], timeout=2, **other)
+    ExternalTaskSensor(
+        task_id="for_a_failure",
+        external_task_id="only",
+        allowed_states=["failed"],
+        timeout=2,
+        **other,
+    )
 
 with DAG("history", schedule=None, start_date=START):
 

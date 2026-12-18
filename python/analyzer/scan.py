@@ -37,7 +37,15 @@ class Dag:
         return max((r.severity for r in self.reasons), key=SEVERITY.index, default="unchanged")
 
 
-FEATURES = ("operators", "trigger_rules", "pools", "sensors", "callbacks", "mapped_tasks", "timetables")
+FEATURES = (
+    "operators",
+    "trigger_rules",
+    "pools",
+    "sensors",
+    "callbacks",
+    "mapped_tasks",
+    "timetables",
+)
 
 
 def dotted(node):
@@ -51,7 +59,11 @@ def dotted(node):
 def matches(name, table):
     """Exact match, or a prefix match for keys ending in a dot."""
     for key, value in table.items():
-        if name == key or (key.endswith(".") and name.startswith(key)) or name.startswith(key + "."):
+        if (
+            name == key
+            or (key.endswith(".") and name.startswith(key))
+            or name.startswith(key + ".")
+        ):
             return value
     return None
 
@@ -70,10 +82,15 @@ class Module:
         self.imports, self.defs, self.constants = {}, {}, {}
         self.star_imports, self.import_nodes = [], []
         self._collect(tree.body)
-        stores = Counter(n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
+        stores = Counter(
+            n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+        )
         for node in tree.body:
-            target = node.targets[0] if isinstance(node, ast.Assign) and len(node.targets) == 1 else (
-                node.target if isinstance(node, ast.AnnAssign) and node.value else None)
+            target = (
+                node.targets[0]
+                if isinstance(node, ast.Assign) and len(node.targets) == 1
+                else (node.target if isinstance(node, ast.AnnAssign) and node.value else None)
+            )
             if isinstance(target, ast.Name) and stores[target.id] == 1:
                 self.constants[target.id] = node.value
 
@@ -121,7 +138,9 @@ class Project:
 
     def load(self, path):
         if path not in self.modules:
-            self.modules[path] = Module(path, self.root, ast.parse(path.read_bytes(), filename=str(path)))
+            self.modules[path] = Module(
+                path, self.root, ast.parse(path.read_bytes(), filename=str(path))
+            )
         return self.modules[path]
 
     def locate(self, name, importer):
@@ -163,7 +182,9 @@ class Scan:
                 for kind, counts in features.items():
                     dag.features[kind].update(counts)
                 if len(targets) > 1:
-                    dag.reasons.add(Reason("unknown", "task is not tied to one DAG statically", node_file, line))
+                    dag.reasons.add(
+                        Reason("unknown", "task is not tied to one DAG statically", node_file, line)
+                    )
 
     # --- names and constants
 
@@ -194,7 +215,9 @@ class Scan:
         node = module.defs.get(name)
         if node is None and name in module.imports and module is not self.module:
             found = self._locate(module.imports[name], module)
-            return (found[0], found[0].defs[found[1]]) if found and found[1] in found[0].defs else None
+            return (
+                (found[0], found[0].defs[found[1]]) if found and found[1] in found[0].defs else None
+            )
         return (module, node) if node is not None else None
 
     def _locate(self, name, importer=None):
@@ -211,7 +234,11 @@ class Scan:
                 return self.env[node.id]
             if node.id in self.module.constants:
                 return self.const(self.module.constants[node.id])
-            found = self._locate(self.module.imports[node.id]) if node.id in self.module.imports else None
+            found = (
+                self._locate(self.module.imports[node.id])
+                if node.id in self.module.imports
+                else None
+            )
             if found and found[1] in found[0].constants:
                 value = found[0].constants[found[1]]
                 return value.value if isinstance(value, ast.Constant) else UNRESOLVED
@@ -224,7 +251,9 @@ class Scan:
             values = [self.const(item) for item in node.elts]
             return UNRESOLVED if any(v is UNRESOLVED for v in values) else values
         if isinstance(node, ast.JoinedStr):
-            values = [self.const(v.value if isinstance(v, ast.FormattedValue) else v) for v in node.values]
+            values = [
+                self.const(v.value if isinstance(v, ast.FormattedValue) else v) for v in node.values
+            ]
             return UNRESOLVED if any(v is UNRESOLVED for v in values) else "".join(map(str, values))
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
             left, right = self.const(node.left), self.const(node.right)
@@ -240,7 +269,9 @@ class Scan:
                 continue
             entries = self.dict_entries(keyword.value)
             if entries is None:
-                self.reason("unknown", "arguments passed through ** cannot be read statically", call)
+                self.reason(
+                    "unknown", "arguments passed through ** cannot be read statically", call
+                )
             else:
                 result.update(entries)
         return result
@@ -249,7 +280,11 @@ class Scan:
         if isinstance(node, ast.Name):
             node = self.module.constants.get(node.id) if node.id not in self.env else None
         if isinstance(node, ast.Call) and self.qualify(node.func) == "dict" and not node.args:
-            return {k.arg: k.value for k in node.keywords} if all(k.arg for k in node.keywords) else None
+            return (
+                {k.arg: k.value for k in node.keywords}
+                if all(k.arg for k in node.keywords)
+                else None
+            )
         if isinstance(node, ast.Dict) and all(isinstance(k, ast.Constant) for k in node.keys):
             return {k.value: v for k, v in zip(node.keys, node.values)}
         return None
@@ -274,12 +309,19 @@ class Scan:
             return self.reason("manual", f"imports {name}: {why}", line)
         uncovered = matches(name, rules.UNCOVERED)
         if uncovered:
-            return self.reason("unknown", f"uses {uncovered}, which no design decision covers yet", line)
+            return self.reason(
+                "unknown", f"uses {uncovered}, which no design decision covers yet", line
+            )
         if name.split(".")[0] == "airflow":
-            known = name == "airflow" or name in rules.KNOWN_NAMES or any(
-                name == m or name.startswith(m + ".") for m in rules.KNOWN_MODULES)
+            known = (
+                name == "airflow"
+                or name in rules.KNOWN_NAMES
+                or any(name == m or name.startswith(m + ".") for m in rules.KNOWN_MODULES)
+            )
             if not known:
-                self.reason("unknown", f"imports {name}: not known to work through the Task SDK", line)
+                self.reason(
+                    "unknown", f"imports {name}: not known to work through the Task SDK", line
+                )
             return None
         try:
             found = self.project.locate(name, self.module)
@@ -305,7 +347,9 @@ class Scan:
         if isinstance(node, (ast.For, ast.AsyncFor)):
             self.expression(node.iter)
             saved = dict(self.env)
-            self.env.update({n.id: UNRESOLVED for n in ast.walk(node.target) if isinstance(n, ast.Name)})
+            self.env.update(
+                {n.id: UNRESOLVED for n in ast.walk(node.target) if isinstance(n, ast.Name)}
+            )
             self.body(node.body + node.orelse)
             self.env = saved
             return None
@@ -329,13 +373,21 @@ class Scan:
             call = decorator if isinstance(decorator, ast.Call) else None
             if self.qualify(call.func if call else decorator) in rules.DAG_DECORATORS:
                 dag = self._new_dag(node, call, default_id=node.name)
-                self._within(dag, node.body, {a.arg: UNRESOLVED for a in node.args.args + node.args.kwonlyargs})
+                self._within(
+                    dag,
+                    node.body,
+                    {a.arg: UNRESOLVED for a in node.args.args + node.args.kwonlyargs},
+                )
 
     def _with(self, node):
         pushed = 0
         for item in node.items:
             context = item.context_expr
-            dag = self._dag_call(context) if isinstance(context, ast.Call) else self.named.get(dotted(context))
+            dag = (
+                self._dag_call(context)
+                if isinstance(context, ast.Call)
+                else self.named.get(dotted(context))
+            )
             if dag:
                 if item.optional_vars is not None:
                     self.named[dotted(item.optional_vars)] = dag
@@ -344,7 +396,7 @@ class Scan:
             else:
                 self.expression(context)
         self.body(node.body)
-        del self.stack[len(self.stack) - pushed:]
+        del self.stack[len(self.stack) - pushed :]
 
     def _within(self, dag, statements, env):
         saved, self.env = self.env, {**self.env, **env}
@@ -372,7 +424,9 @@ class Scan:
             self.env = saved
             return
         if isinstance(node, ast.Attribute) and self.qualify(node) == "os.environ":
-            self.reason("needs_inputs", "reads an environment variable while the file is parsed", node)
+            self.reason(
+                "needs_inputs", "reads an environment variable while the file is parsed", node
+            )
         for child in ast.iter_child_nodes(node):
             if isinstance(child, (ast.expr, ast.keyword)):
                 self.expression(child.value if isinstance(child, ast.keyword) else child)
@@ -397,7 +451,9 @@ class Scan:
             if name in keywords:
                 self.reason("manual", f"`{name}` was removed in Airflow 3", node)
         self._schedule(keywords.get("schedule"), node)
-        self._task_features(self.dict_entries(keywords.get("default_args")) or {}, dag.features, node)
+        self._task_features(
+            self.dict_entries(keywords.get("default_args")) or {}, dag.features, node
+        )
         if "default_args" in keywords and self.dict_entries(keywords["default_args"]) is None:
             self.reason("unknown", "default_args cannot be read statically", node)
         self._callbacks(keywords, dag.features)
@@ -416,17 +472,27 @@ class Scan:
         if value is None or isinstance(value, str):
             kinds["none" if value is None else value if value.startswith("@") else "cron"] += 1
             if value == "@continuous":
-                self.reason("unknown", "uses the @continuous schedule, which the prototype does not have", dag_node)
+                self.reason(
+                    "unknown",
+                    "uses the @continuous schedule, which the prototype does not have",
+                    dag_node,
+                )
             return
         target = node.func if isinstance(node, ast.Call) else node
         name = self.qualify(target) or ""
         if name.startswith(("datetime.timedelta", "dateutil.relativedelta", "pendulum.duration")):
             kinds["timedelta"] += 1
-        elif name.startswith("airflow.timetables.") or (name.startswith("airflow.sdk.") and "Timetable" in name):
+        elif name.startswith("airflow.timetables.") or (
+            name.startswith("airflow.sdk.") and "Timetable" in name
+        ):
             kinds[name.rpartition(".")[2]] += 1
         elif self._is_asset(node):
             kinds["assets"] += 1
-            self.reason("unknown", "its schedule depends on assets, which the prototype does not have", dag_node)
+            self.reason(
+                "unknown",
+                "its schedule depends on assets, which the prototype does not have",
+                dag_node,
+            )
         elif (found := self.definition(name)) and self._inherits(found, "Timetable"):
             kinds["custom timetable"] += 1
         else:
@@ -434,15 +500,23 @@ class Scan:
             self.reason("unknown", "schedule cannot be determined statically", dag_node)
 
     def _is_asset(self, node):
-        if isinstance(node, ast.Name) and node.id in self.module.constants and node.id not in self.env:
+        if (
+            isinstance(node, ast.Name)
+            and node.id in self.module.constants
+            and node.id not in self.env
+        ):
             node = self.module.constants[node.id]
         if isinstance(node, (ast.List, ast.Tuple)):
             return bool(node.elts) and all(map(self._is_asset, node.elts))
         if isinstance(node, ast.BinOp):
             return self._is_asset(node.left) and self._is_asset(node.right)
         name = self.qualify(node.func) if isinstance(node, ast.Call) else None
-        return bool(name) and name.startswith("airflow.") and name.rpartition(".")[2] in (
-            "Asset", "Dataset", "AssetAlias", "DatasetAlias", "AssetAll", "AssetAny", "Model")
+        return (
+            bool(name)
+            and name.startswith("airflow.")
+            and name.rpartition(".")[2]
+            in ("Asset", "Dataset", "AssetAlias", "DatasetAlias", "AssetAll", "AssetAny", "Model")
+        )
 
     def _inherits(self, found, suffix, depth=0):
         """Whether a class from the scanned tree derives from an Airflow class ending in `suffix`."""
@@ -475,8 +549,16 @@ class Scan:
             previous, self.module = self.module, found[0]
             try:
                 for decorator in found[1].decorator_list:
-                    target = self.qualify(decorator.func if isinstance(decorator, ast.Call) else decorator) or ""
-                    if matches(target, dict.fromkeys(rules.TASK_DECORATORS, True)) or target in rules.OTHER_DECORATORS:
+                    target = (
+                        self.qualify(
+                            decorator.func if isinstance(decorator, ast.Call) else decorator
+                        )
+                        or ""
+                    )
+                    if (
+                        matches(target, dict.fromkeys(rules.TASK_DECORATORS, True))
+                        or target in rules.OTHER_DECORATORS
+                    ):
                         kind = target.rpartition("task.")[2] if "task." in target else ""
                         return (f"@task.{kind}" if kind else "@task", kind == "sensor", True)
             finally:
@@ -484,7 +566,9 @@ class Scan:
             return None
         if found and isinstance(found[1], ast.ClassDef):
             for suffix in ("Sensor", "Operator"):
-                if self._inherits(found, suffix) or self._inherits(found, "Base" + suffix + "Operator"):
+                if self._inherits(found, suffix) or self._inherits(
+                    found, "Base" + suffix + "Operator"
+                ):
                     return last, suffix == "Sensor", True
             return (last, "Sensor" in last, False) if looks_like else None
         return (last, "Sensor" in last, False) if looks_like and "." in name else None
@@ -495,7 +579,11 @@ class Scan:
             if isinstance(target, ast.Attribute) and target.attr in CHAIN:
                 mapped |= target.attr in ("expand", "expand_kwargs")
                 target = target.value
-            elif isinstance(target, ast.Call) and isinstance(target.func, ast.Attribute) and target.func.attr in CHAIN:
+            elif (
+                isinstance(target, ast.Call)
+                and isinstance(target.func, ast.Attribute)
+                and target.func.attr in CHAIN
+            ):
                 keywords = {**self.keywords(target), **keywords}
                 target = target.func
             else:
@@ -509,7 +597,9 @@ class Scan:
             self._task(node, name, kind, keywords, mapped)
         else:
             if mapped:
-                self.reason("unknown", "uses a mapped task group, which the prototype does not have", node)
+                self.reason(
+                    "unknown", "uses a mapped task group, which the prototype does not have", node
+                )
             self._plain_call(node, target, name, keywords)
         for argument in arguments:
             self.expression(argument.value if isinstance(argument, ast.Starred) else argument)
@@ -538,7 +628,14 @@ class Scan:
         if not trusted:
             self.reason("unknown", f"{label} comes from code that was not analyzed", node)
         elif found and isinstance(found[1], ast.ClassDef):
-            init = next((n for n in found[1].body if isinstance(n, ast.FunctionDef) and n.name == "__init__"), None)
+            init = next(
+                (
+                    n
+                    for n in found[1].body
+                    if isinstance(n, ast.FunctionDef) and n.name == "__init__"
+                ),
+                None,
+            )
             if init:
                 self._enter(found[0], init, node)
 
@@ -568,8 +665,14 @@ class Scan:
                 self.reason("unknown", f"uses {key}, which the prototype does not have", node)
 
     def _plain_call(self, node, target, name, keywords):
-        if isinstance(target, ast.Attribute) and target.attr == "loop" and keywords.keys() & {"max_iterations", "until"}:
-            return self.reason("unknown", "uses task loops, which no design decision covers yet", node)
+        if (
+            isinstance(target, ast.Attribute)
+            and target.attr == "loop"
+            and keywords.keys() & {"max_iterations", "until"}
+        ):
+            return self.reason(
+                "unknown", "uses task loops, which no design decision covers yet", node
+            )
         if isinstance(target, ast.Call):
             self.expression(target)
             if (self.qualify(target.func) or "").startswith("airflow."):
@@ -583,29 +686,53 @@ class Scan:
                 self.expression(target.value)
                 why = rules.INPUT_METHODS.get(target.attr)
                 if why:
-                    self.reason("needs_inputs", f"reads a {why} (.{target.attr}) while the file is parsed", node)
+                    self.reason(
+                        "needs_inputs",
+                        f"reads a {why} (.{target.attr}) while the file is parsed",
+                        node,
+                    )
             elif isinstance(target, ast.Name):
-                self.reason("unknown", f"calls {target.id}, which cannot be resolved statically", node)
+                self.reason(
+                    "unknown", f"calls {target.id}, which cannot be resolved statically", node
+                )
             return None
         why = matches(name, rules.INPUT_CALLS)
         if why:
-            return self.reason("needs_inputs", f"reads {why} ({name}) while the file is parsed", node)
+            return self.reason(
+                "needs_inputs", f"reads {why} ({name}) while the file is parsed", node
+            )
         if name in rules.DYNAMIC_CODE:
             return self.reason("unknown", f"runs dynamic code ({name})", node)
         last = name.rpartition(".")[2]
         if last in rules.INPUT_METHODS:
-            return self.reason("needs_inputs", f"reads a {rules.INPUT_METHODS[last]} ({name}) while the file is parsed", node)
+            return self.reason(
+                "needs_inputs",
+                f"reads a {rules.INPUT_METHODS[last]} ({name}) while the file is parsed",
+                node,
+            )
         found = self.definition(name)
         if found:
             if isinstance(found[1], ast.ClassDef):
-                init = next((n for n in found[1].body if isinstance(n, ast.FunctionDef) and n.name == "__init__"), None)
+                init = next(
+                    (
+                        n
+                        for n in found[1].body
+                        if isinstance(n, ast.FunctionDef) and n.name == "__init__"
+                    ),
+                    None,
+                )
                 return self._enter(found[0], init, node) if init else None
             decorators = [d.func if isinstance(d, ast.Call) else d for d in found[1].decorator_list]
             if any(self.qualify(d) in rules.DAG_DECORATORS for d in decorators):
                 return None  # the DAG was recorded where it is defined
             return self._enter(found[0], found[1], node)
         head = name.split(".")[0]
-        if name.startswith("<local>.") or head == "airflow" or hasattr(builtins, head) or head in sys.stdlib_module_names:
+        if (
+            name.startswith("<local>.")
+            or head == "airflow"
+            or hasattr(builtins, head)
+            or head in sys.stdlib_module_names
+        ):
             return None
         if name.startswith(rules.PURE_PREFIXES):
             return None
@@ -622,12 +749,24 @@ class Scan:
         names = names[1:] if names[:1] == ["self"] else names
         env = {a.arg: UNRESOLVED for a in ast.walk(function.args) if isinstance(a, ast.arg)}
         defaults = function.args.defaults
-        env.update({n: self.const(d) for n, d in zip(names[len(names) - len(defaults):], defaults)})
-        env.update({a.arg: self.const(d) for a, d in zip(function.args.kwonlyargs, function.args.kw_defaults) if d})
+        env.update(
+            {n: self.const(d) for n, d in zip(names[len(names) - len(defaults) :], defaults)}
+        )
+        env.update(
+            {
+                a.arg: self.const(d)
+                for a, d in zip(function.args.kwonlyargs, function.args.kw_defaults)
+                if d
+            }
+        )
         if not any(isinstance(a, ast.Starred) for a in call.args):
             env.update({n: self.const(a) for n, a in zip(names, call.args)})
         env.update({k.arg: self.const(k.value) for k in call.keywords if k.arg})
-        stored = {n.id for n in ast.walk(function) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+        stored = {
+            n.id
+            for n in ast.walk(function)
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+        }
         env.update(dict.fromkeys(stored, UNRESOLVED))
         saved = self.env, self.module
         self.env, self.module = env, module
@@ -641,11 +780,20 @@ class Scan:
 def scan_tree(root):
     root = Path(root).resolve()
     project, dags, others = Project(root), [], []
-    for path in sorted(p for p in root.rglob("*") if p.is_file() and not any(
-            part.startswith(".") or part in ("__pycache__", "node_modules") for part in p.relative_to(root).parts)):
+    for path in sorted(
+        p
+        for p in root.rglob("*")
+        if p.is_file()
+        and not any(
+            part.startswith(".") or part in ("__pycache__", "node_modules")
+            for part in p.relative_to(root).parts
+        )
+    ):
         file = path.relative_to(root).as_posix()
         if path.suffix == ".zip":
-            others.append({"file": file, "status": "unknown", "why": "packaged DAGs are not opened"})
+            others.append(
+                {"file": file, "status": "unknown", "why": "packaged DAGs are not opened"}
+            )
         if path.suffix != ".py":
             continue
         try:
@@ -658,8 +806,17 @@ def scan_tree(root):
         dags += result.dags
         if not result.dags:
             source = path.read_bytes()
-            doubt = sorted((r for r in result.file_reasons if r.severity == "unknown"), key=lambda r: r.line)
+            doubt = sorted(
+                (r for r in result.file_reasons if r.severity == "unknown"), key=lambda r: r.line
+            )
             unsure = doubt and b"airflow" in source.lower() and b"dag" in source.lower()
-            others.append({"file": file, "status": "unknown" if unsure else "no_dag",
-                           "why": f"line {doubt[0].line}: {doubt[0].message}" if unsure else "defines no DAG"})
+            others.append(
+                {
+                    "file": file,
+                    "status": "unknown" if unsure else "no_dag",
+                    "why": f"line {doubt[0].line}: {doubt[0].message}"
+                    if unsure
+                    else "defines no DAG",
+                }
+            )
     return dags, others

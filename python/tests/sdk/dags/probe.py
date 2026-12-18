@@ -52,9 +52,17 @@ with DAG("probe", schedule=None, start_date=datetime(2026, 1, 1)):
     def branch():
         return "left"
 
-    branch() >> [BashOperator(task_id="left", bash_command="true"), BashOperator(task_id="right", bash_command="true")]
+    branch() >> [
+        BashOperator(task_id="left", bash_command="true"),
+        BashOperator(task_id="right", bash_command="true"),
+    ]
 
-    DateTimeSensor(task_id="reschedules", target_time="2099-01-01T00:00:00+00:00", mode="reschedule", poke_interval=60)
+    DateTimeSensor(
+        task_id="reschedules",
+        target_time="2099-01-01T00:00:00+00:00",
+        mode="reschedule",
+        poke_interval=60,
+    )
     TimeDeltaSensor(task_id="defers", delta=timedelta(days=36500), deferrable=True)
     TriggerDagRunOperator(task_id="triggers", trigger_dag_id="other", conf={"a": 1})
 

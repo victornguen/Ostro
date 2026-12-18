@@ -14,7 +14,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-SPEC = importlib.util.spec_from_file_location("launch", Path(__file__).parents[2] / "crates/agent/python/launch.py")
+SPEC = importlib.util.spec_from_file_location(
+    "launch", Path(__file__).parents[2] / "crates/agent/python/launch.py"
+)
 launch = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(launch)
 
@@ -57,9 +59,12 @@ class Launch(unittest.TestCase):
             host = launch.Host(str(Path(directory) / "lock"), [])
             self.addCleanup(gc.unfreeze)
             before = len(os.listdir("/dev/fd"))
-            with (mock.patch.object(host, "can_fork", lambda: False), mock.patch.object(launch, "say") as say,
-                  mock.patch.object(os, "posix_spawn", side_effect=OSError("out of processes")),
-                  contextlib.redirect_stderr(io.StringIO())):
+            with (
+                mock.patch.object(host, "can_fork", lambda: False),
+                mock.patch.object(launch, "say") as say,
+                mock.patch.object(os, "posix_spawn", side_effect=OSError("out of processes")),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
                 host.obey({"attempt": 7, "fresh": False, "env": {}, "task": {}})
             say.assert_called_once_with({"attempt": 7})
             self.assertEqual(len(os.listdir("/dev/fd")), before)

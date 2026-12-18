@@ -19,8 +19,11 @@ STATES = (None, "success", "failed", "skipped", "upstream_failed")
 
 def main():
     home = tempfile.mkdtemp()
-    os.environ |= {"AIRFLOW_HOME": home, "AIRFLOW__CORE__LOAD_EXAMPLES": "False",
-                   "AIRFLOW__DATABASE__SQL_ALCHEMY_CONN": "sqlite:////nonexistent/airflow.db"}
+    os.environ |= {
+        "AIRFLOW_HOME": home,
+        "AIRFLOW__CORE__LOAD_EXAMPLES": "False",
+        "AIRFLOW__DATABASE__SQL_ALCHEMY_CONN": "sqlite:////nonexistent/airflow.db",
+    }
     with contextlib.redirect_stdout(sys.stderr):
         cases = record()
     print("[\n" + ",\n".join(json.dumps(case) for case in cases) + "\n]")
@@ -37,7 +40,7 @@ def record():
     cases = []
     for rule in TriggerRule:
         for size in (1, 2, 3):
-            for setups in ((0, 1) if rule is TriggerRule.ALL_DONE_SETUP_SUCCESS else (0,)):
+            for setups in (0, 1) if rule is TriggerRule.ALL_DONE_SETUP_SUCCESS else (0,):
                 with DAG("oracle", schedule=None):
                     ups = [EmptyOperator(task_id=f"u{n}") for n in range(size)]
                     for up in ups[:setups]:
@@ -48,18 +51,29 @@ def record():
                 for states in itertools.combinations_with_replacement(STATES, size):
                     orders = set(itertools.permutations(states)) if setups else {states}
                     for order in sorted(orders, key=str):
-                        cases.append([rule.value, setups, list(order),
-                                      decide(TriggerRuleDep, DepContext, task, ups, order)])
+                        cases.append(
+                            [
+                                rule.value,
+                                setups,
+                                list(order),
+                                decide(TriggerRuleDep, DepContext, task, ups, order),
+                            ]
+                        )
     return cases
 
 
 def decide(dep, context_type, task, ups, states):
-    finished = [mock.Mock(task_id=up.task_id, task=up, state=state, region_index=-1, map_index=-1)
-                for up, state in zip(ups, states) if state]
+    finished = [
+        mock.Mock(task_id=up.task_id, task=up, state=state, region_index=-1, map_index=-1)
+        for up, state in zip(ups, states)
+        if state
+    ]
     ti = mock.Mock(task=task, region_index=-1, map_index=-1)
     written = []
     ti.set_state = lambda state, session=None: written.append(state) or True
-    context = mock.Mock(spec=context_type, flag_upstream_failed=True, wait_for_past_depends_before_skipping=False)
+    context = mock.Mock(
+        spec=context_type, flag_upstream_failed=True, wait_for_past_depends_before_skipping=False
+    )
     context.ensure_finished_tis = lambda run, session: finished
     context.has_regions = lambda ti, session: False
     statuses = list(dep()._get_dep_statuses(ti, context, session=mock.Mock()))

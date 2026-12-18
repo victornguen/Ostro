@@ -105,6 +105,8 @@ jobs:
         working-directory: python
       - run: uv run --locked python ../scripts/check_licenses.py
         working-directory: python
+      - run: uv run --locked ruff format --check ..
+        working-directory: python
       - *sandbox
       - run: uv run --locked python -m unittest discover -s tests
         working-directory: python

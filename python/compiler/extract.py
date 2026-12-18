@@ -44,7 +44,9 @@ def isolate():
                 probe.connect((address, 9))
             except OSError:
                 continue
-        raise SystemExit(f"{reason}: run the compiler where it may create one, or in a container without network")
+        raise SystemExit(
+            f"{reason}: run the compiler where it may create one, or in a container without network"
+        )
 
 
 class Comms:
@@ -97,20 +99,32 @@ def schedule(dag, start, end, now):
     from pendulum import instance
 
     table = dag.timetable
-    if isinstance(table, (interval.CronDataIntervalTimetable, trigger.CronTriggerTimetable)) \
-            and "Partition" not in type(table).__name__:
+    if (
+        isinstance(table, (interval.CronDataIntervalTimetable, trigger.CronTriggerTimetable))
+        and "Partition" not in type(table).__name__
+    ):
         if getattr(table, "interval", None):
             raise Unsupported("a cron trigger with a data interval of its own")
         if getattr(table, "run_immediately", False) is not False and start is None:
             raise Unsupported("run_immediately without a start date")
         zone = table.timezone if isinstance(table.timezone, str) else table.timezone.name
-        return {"kind": "cron", "expression": table.expression, "tz": zone,
-                "interval": isinstance(table, interval.CronDataIntervalTimetable)}
+        return {
+            "kind": "cron",
+            "expression": table.expression,
+            "tz": zone,
+            "interval": isinstance(table, interval.CronDataIntervalTimetable),
+        }
     if isinstance(table, (interval.DeltaDataIntervalTimetable, trigger.DeltaTriggerTimetable)):
         if isinstance(table.delta, relativedelta) or getattr(table, "interval", None):
-            raise Unsupported("a relative delta, or a delta trigger with a data interval of its own")
-        return {"kind": "every", "ms": span(table.delta), "anchor": ms(start) or 0,
-                "interval": isinstance(table, interval.DeltaDataIntervalTimetable)}
+            raise Unsupported(
+                "a relative delta, or a delta trigger with a data interval of its own"
+            )
+        return {
+            "kind": "every",
+            "ms": span(table.delta),
+            "anchor": ms(start) or 0,
+            "interval": isinstance(table, interval.DeltaDataIntervalTimetable),
+        }
     if type(table) is simple.NullTimetable:
         return None
 
@@ -129,16 +143,24 @@ def schedule(dag, start, end, now):
         info = core.next_dagrun_info(last_automated_data_interval=last, restriction=limits)
         if info is None:
             break
-        runs.append({"at": ms(info.run_after), "logical": ms(info.logical_date),
-                     "interval_start": ms(info.data_interval.start), "interval_end": ms(info.data_interval.end)})
+        runs.append(
+            {
+                "at": ms(info.run_after),
+                "logical": ms(info.logical_date),
+                "interval_start": ms(info.data_interval.start),
+                "interval_end": ms(info.data_interval.end),
+            }
+        )
         if len(runs) > 1 and runs[-1]["at"] <= runs[-2]["at"]:
             raise Unsupported(f"{name} does not move forward in time")
         if len(runs) > MOST_PAST_RUNS + PLANNED_RUNS:
-            raise Unsupported(f"{name} has more than {MOST_PAST_RUNS} runs between the start date and now")
+            raise Unsupported(
+                f"{name} has more than {MOST_PAST_RUNS} runs between the start date and now"
+            )
         last = info.data_interval
     if not dag.catchup:
         past = [run for run in runs if run["at"] <= ms(now)]
-        runs = past[-1:] + runs[len(past):]
+        runs = past[-1:] + runs[len(past) :]
     return {"kind": "dates", "runs": runs}
 
 
@@ -152,7 +174,9 @@ def lengths(operator):
             value = value.arg
         if isinstance(value, PlainXComArg):
             if value.key != "return_value":
-                raise Unsupported(f"{operator.task_id} is mapped over XCom {value.key} instead of a return value")
+                raise Unsupported(
+                    f"{operator.task_id} is mapped over XCom {value.key} instead of a return value"
+                )
             return {"task": value.operator.task_id}
         if hasattr(value, "iter_references"):
             raise Unsupported(f"{operator.task_id} is mapped over zipped or concatenated results")
@@ -165,7 +189,9 @@ def lengths(operator):
 
 def priority(operator):
     from airflow.task.priority_strategy import (
-        _AbsolutePriorityWeightStrategy, _DownstreamPriorityWeightStrategy, _UpstreamPriorityWeightStrategy,
+        _AbsolutePriorityWeightStrategy,
+        _DownstreamPriorityWeightStrategy,
+        _UpstreamPriorityWeightStrategy,
         validate_and_load_priority_weight_strategy,
     )
 
@@ -176,7 +202,9 @@ def priority(operator):
     if rule is _AbsolutePriorityWeightStrategy:
         return operator.priority_weight
     relatives = operator.get_flat_relative_ids(upstream=rule is _UpstreamPriorityWeightStrategy)
-    return operator.priority_weight + sum(operator.dag.task_dict[task].priority_weight for task in relatives)
+    return operator.priority_weight + sum(
+        operator.dag.task_dict[task].priority_weight for task in relatives
+    )
 
 
 def describe(operator):
@@ -194,7 +222,9 @@ def describe(operator):
         "retries": operator.retries or 0,
         "retry_delay_ms": span(operator.retry_delay),
         "retry_backoff": 2.0 if backoff is True else float(backoff or 1),
-        "max_retry_delay_ms": None if operator.max_retry_delay is None else span(operator.max_retry_delay),
+        "max_retry_delay_ms": None
+        if operator.max_retry_delay is None
+        else span(operator.max_retry_delay),
         "mode": settings(operator).get("mode", "warm"),
     }
     if isinstance(operator, MappedOperator):
@@ -202,7 +232,9 @@ def describe(operator):
     if operator.is_setup:
         task["setup"] = True
     if not operator.is_teardown:
-        setups = {setup.task_id for setup in operator.get_upstreams_only_setups()} - operator.upstream_task_ids
+        setups = {
+            setup.task_id for setup in operator.get_upstreams_only_setups()
+        } - operator.upstream_task_ids
         if setups:
             task["setups"] = sorted(setups)
         return task
@@ -211,7 +243,9 @@ def describe(operator):
     task["fail_run"] = bool(operator.on_failure_fail_dagrun)
     indirect = operator.get_flat_relative_ids(upstream=True) - operator.upstream_task_ids
     own = [tasks[name] for name in operator.upstream_task_ids if tasks[name].is_setup]
-    scope = {name for setup in own for name in setup.get_flat_relative_ids(upstream=False) & indirect}
+    scope = {
+        name for setup in own for name in setup.get_flat_relative_ids(upstream=False) & indirect
+    }
     if scope:
         task["scope"] = sorted(scope)
     return task
@@ -234,11 +268,17 @@ def gaps(dag, start):
     if dag.fail_fast:
         yield "fail-fast", "fail_fast: other tasks go on after a failure"
     if dag.max_consecutive_failed_dag_runs:
-        yield "pause-after-failures", "max_consecutive_failed_dag_runs: the DAG is never paused by itself"
+        yield (
+            "pause-after-failures",
+            "max_consecutive_failed_dag_runs: the DAG is never paused by itself",
+        )
     if dag.has_on_success_callback or dag.has_on_failure_callback:
         yield "dag-callbacks", "callbacks of the DAG are not called (those of tasks are)"
     if dag.is_paused_upon_creation:
-        yield "paused-upon-creation", "is_paused_upon_creation: the DAG is active as soon as it is published"
+        yield (
+            "paused-upon-creation",
+            "is_paused_upon_creation: the DAG is active as soon as it is published",
+        )
     for name, task in sorted(dag.task_dict.items()):
         group = task.task_group
         while group is not None:
@@ -248,7 +288,11 @@ def gaps(dag, start):
                 raise Unsupported(f"mapped task groups ({group.group_id})")
             group = group.parent_group
         kind = getattr(task, "operator_class", type(task))
-        bases = {f"{base.__module__}.{base.__name__}" for base in kind.__mro__} if isinstance(kind, type) else set()
+        bases = (
+            {f"{base.__module__}.{base.__name__}" for base in kind.__mro__}
+            if isinstance(kind, type)
+            else set()
+        )
         if "airflow.providers.standard.operators.hitl.HITLOperator" in bases:
             raise Unsupported(f"human-in-the-loop tasks ({name})")
         if task.depends_on_past or task.wait_for_downstream:
@@ -256,7 +300,10 @@ def gaps(dag, start):
         if task.max_active_tis_per_dag is not None or task.max_active_tis_per_dagrun is not None:
             yield "max-active-tis", f"{name}: max_active_tis_per_dag, max_active_tis_per_dagrun"
         if getattr(task, "start_from_trigger", False):
-            yield "start-from-trigger", f"{name}: start_from_trigger: a worker starts the task and it defers itself"
+            yield (
+                "start-from-trigger",
+                f"{name}: start_from_trigger: a worker starts the task and it defers itself",
+            )
         if task.run_as_user:
             yield "run-as-user", f"{name}: run_as_user"
         if set(task.executor_config or {}) - {"ostro"}:
@@ -274,19 +321,34 @@ def graph(dag, request, now):
         raise Unsupported("a part of a DAG")
     tasks = list(dag.task_dict.values())
     # As `_time_restriction` in airflow/serialization/definitions/dag.py.
-    start = min((date for date in [dag.start_date, *(task.start_date for task in tasks)] if date), default=None)
+    start = min(
+        (date for date in [dag.start_date, *(task.start_date for task in tasks)] if date),
+        default=None,
+    )
     ends = [task.end_date for task in tasks]
-    end = max([*ends, *([dag.end_date] if dag.end_date else [])]) if ends and all(ends) else dag.end_date
+    end = (
+        max([*ends, *([dag.end_date] if dag.end_date else [])])
+        if ends and all(ends)
+        else dag.end_date
+    )
     found = [{"name": name, "what": what} for name, what in gaps(dag, start)]
     queues = {task.queue for task in tasks}
     group = request["group"] or (queues.pop() if len(queues) == 1 else None)
     if tasks and group is None:
-        raise Unsupported(f"tasks in different queues ({', '.join(sorted(queues))}): choose a worker group with --group")
+        raise Unsupported(
+            f"tasks in different queues ({', '.join(sorted(queues))}): choose a worker group with --group"
+        )
     return {
-        "format": FORMAT, "dag_id": dag.dag_id, "file": request["file"], "worker_group": group or "default",
-        "schedule": schedule(dag, start, end, now), "catchup": bool(dag.catchup),
-        "start_ms": ms(start), "end_ms": ms(end),
-        "max_active_runs": dag.max_active_runs, "max_active_tasks": dag.max_active_tasks,
+        "format": FORMAT,
+        "dag_id": dag.dag_id,
+        "file": request["file"],
+        "worker_group": group or "default",
+        "schedule": schedule(dag, start, end, now),
+        "catchup": bool(dag.catchup),
+        "start_ms": ms(start),
+        "end_ms": ms(end),
+        "max_active_runs": dag.max_active_runs,
+        "max_active_tasks": dag.max_active_tasks,
         "tasks": [describe(task) for task in sorted(tasks, key=lambda task: task.task_id)],
     }, found
 
@@ -298,7 +360,10 @@ def sources(bundle, file):
         path = getattr(module, "__file__", None)
         if isinstance(path, str) and Path(path).is_relative_to(bundle):
             paths.add(Path(path))
-    return {str(path.relative_to(bundle)): hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(paths)}
+    return {
+        str(path.relative_to(bundle)): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(paths)
+    }
 
 
 def extract(request):
@@ -308,13 +373,24 @@ def extract(request):
     bundle = Path(request["bundle"])
     comms = task_runner.SUPERVISOR_COMMS = Comms(request["variables"])
     # Exactly as the worker does it later, in `task_runner.parse`.
-    bag = BundleDagBag(dag_folder=str(bundle / request["file"]), safe_mode=False, load_op_links=False,
-                       bundle_path=bundle, bundle_name="dags")
-    answer = {"errors": list(bag.import_errors.values()), "undeclared": sorted(comms.undeclared), "dags": []}
+    bag = BundleDagBag(
+        dag_folder=str(bundle / request["file"]),
+        safe_mode=False,
+        load_op_links=False,
+        bundle_path=bundle,
+        bundle_name="dags",
+    )
+    answer = {
+        "errors": list(bag.import_errors.values()),
+        "undeclared": sorted(comms.undeclared),
+        "dags": [],
+    }
     for dag_id, dag in sorted(bag.dags.items()):
         entry = {"dag_id": dag_id}
         try:
-            entry["graph"], entry["gaps"] = graph(dag, request, datetime.fromisoformat(request["now"]))
+            entry["graph"], entry["gaps"] = graph(
+                dag, request, datetime.fromisoformat(request["now"])
+            )
         except Unsupported as reason:
             entry["unsupported"] = str(reason)
         answer["dags"].append(entry)

@@ -37,7 +37,9 @@ class Compiler(unittest.TestCase):
 
     def problems(self, source, **options):
         result = self.compile(source, **options)
-        return "\n".join(result.problems + [problem for dag in result.dags for problem in dag.problems])
+        return "\n".join(
+            result.problems + [problem for dag in result.dags for problem in dag.problems]
+        )
 
     def test_a_graph_has_what_the_scheduler_needs(self):
         dag = self.dag("""
@@ -55,20 +57,64 @@ class Compiler(unittest.TestCase):
                 each.partial().expand(x=items().map(str), y=[1, 2, 3]) << a
                 a >> b
         """)
-        base = {"trigger_rule": "all_success", "pool": "crm", "pool_slots": 1, "priority": 1, "retries": 2,
-                "retry_delay_ms": 300_000, "retry_backoff": 1.0, "max_retry_delay_ms": None, "mode": "warm"}
-        self.assertEqual(dag.graph, {
-            "format": 1, "dag_id": "d", "file": "d.py", "worker_group": "big", "catchup": True,
-            "schedule": {"kind": "cron", "expression": "0 0 * * *", "tz": "UTC", "interval": False},
-            "start_ms": 1_767_225_600_000, "end_ms": None, "max_active_runs": 2, "max_active_tasks": 16,
-            "tasks": [
-                {**base, "id": "a", "after": [], "pool_slots": 2, "priority": 3 + 10 + 1, "retry_delay_ms": 1500,
-                 "retry_backoff": 2.0, "max_retry_delay_ms": 60_000},
-                {**base, "id": "b", "after": ["a"], "trigger_rule": "all_done", "priority": 10, "mode": "process"},
-                {**base, "id": "each", "after": ["a", "items"], "expand": [{"task": "items"}, {"literal": 3}]},
-                {**base, "id": "items", "after": [], "priority": 2},
-            ],
-        })
+        base = {
+            "trigger_rule": "all_success",
+            "pool": "crm",
+            "pool_slots": 1,
+            "priority": 1,
+            "retries": 2,
+            "retry_delay_ms": 300_000,
+            "retry_backoff": 1.0,
+            "max_retry_delay_ms": None,
+            "mode": "warm",
+        }
+        self.assertEqual(
+            dag.graph,
+            {
+                "format": 1,
+                "dag_id": "d",
+                "file": "d.py",
+                "worker_group": "big",
+                "catchup": True,
+                "schedule": {
+                    "kind": "cron",
+                    "expression": "0 0 * * *",
+                    "tz": "UTC",
+                    "interval": False,
+                },
+                "start_ms": 1_767_225_600_000,
+                "end_ms": None,
+                "max_active_runs": 2,
+                "max_active_tasks": 16,
+                "tasks": [
+                    {
+                        **base,
+                        "id": "a",
+                        "after": [],
+                        "pool_slots": 2,
+                        "priority": 3 + 10 + 1,
+                        "retry_delay_ms": 1500,
+                        "retry_backoff": 2.0,
+                        "max_retry_delay_ms": 60_000,
+                    },
+                    {
+                        **base,
+                        "id": "b",
+                        "after": ["a"],
+                        "trigger_rule": "all_done",
+                        "priority": 10,
+                        "mode": "process",
+                    },
+                    {
+                        **base,
+                        "id": "each",
+                        "after": ["a", "items"],
+                        "expand": [{"task": "items"}, {"literal": 3}],
+                    },
+                    {**base, "id": "items", "after": [], "priority": 2},
+                ],
+            },
+        )
 
     def test_setups_and_teardowns_know_their_scope(self):
         graph = self.dag("""
@@ -116,7 +162,10 @@ class Compiler(unittest.TestCase):
             self.bundle = original
         self.assertEqual(sorted(versions(more="d e")), ["a", "b", "c", "d", "e"])
         (self.bundle / "helper.py").write_text("VALUE = 2")
-        self.assertTrue(set(versions().values()).isdisjoint(first.values()), "imported code is a part of the version")
+        self.assertTrue(
+            set(versions().values()).isdisjoint(first.values()),
+            "imported code is a part of the version",
+        )
 
     def test_undeclared_inputs_are_an_error(self):
         source = """
@@ -133,7 +182,9 @@ class Compiler(unittest.TestCase):
         self.assertEqual(self.dag(source, variables={"new": None, "old": "z"}).dag_id, "xz")
 
     def test_the_sandbox_has_no_network_and_no_secrets(self):
-        with mock.patch.dict(os.environ, {"SECRET": "abc", "AIRFLOW_VAR_SECRET": "abc", "AIRFLOW_HOME": "/home/me"}):
+        with mock.patch.dict(
+            os.environ, {"SECRET": "abc", "AIRFLOW_VAR_SECRET": "abc", "AIRFLOW_HOME": "/home/me"}
+        ):
             dag = self.dag("""
                 import os, socket
                 found = [name for name in ("SECRET", "AIRFLOW_VAR_SECRET") if name in os.environ]
@@ -150,22 +201,32 @@ class Compiler(unittest.TestCase):
         self.assertEqual(dag.dag_id, "found-no-no")
 
     def test_what_changes_between_imports_is_an_error(self):
-        self.assertIn("graph.start_ms", self.problems('dag = DAG("d", schedule=None, start_date=datetime.now())'))
-        self.assertIn("different DAGs", self.problems('import uuid\ndag = DAG(f"d{uuid.uuid4()}", schedule=None)'))
+        self.assertIn(
+            "graph.start_ms",
+            self.problems('dag = DAG("d", schedule=None, start_date=datetime.now())'),
+        )
+        self.assertIn(
+            "different DAGs",
+            self.problems('import uuid\ndag = DAG(f"d{uuid.uuid4()}", schedule=None)'),
+        )
 
     def test_a_broken_or_hanging_file_is_an_error(self):
         self.assertIn("ZeroDivisionError", self.problems("1 / 0"))
         self.assertIn("without an answer", self.problems("import os; os._exit(0)"))
         self.assertIn("no DAG", self.problems("pass"))
         self.assertIn("longer than 4 s", self.problems("import time; time.sleep(60)", timeout=4))
-        self.assertIn("cycle", self.problems("""
+        self.assertIn(
+            "cycle",
+            self.problems("""
             with DAG("d", schedule=None):
                 a, b = BaseOperator(task_id="a"), BaseOperator(task_id="b")
                 a >> b >> a
-        """).lower())
+        """).lower(),
+        )
 
     def test_timetables_in_python_are_asked_in_advance(self):
-        (self.bundle / "tables.py").write_text(textwrap.dedent("""
+        (self.bundle / "tables.py").write_text(
+            textwrap.dedent("""
             from airflow.timetables.base import DagRunInfo, DataInterval, Timetable
             from pendulum import duration
             class EveryThirdDay(Timetable):
@@ -174,7 +235,8 @@ class Compiler(unittest.TestCase):
                     last = last_automated_data_interval
                     start = last.end if last else restriction.earliest
                     return DagRunInfo.interval(start, start + duration(days=3))
-        """))
+        """)
+        )
         source = """
             from tables import EveryThirdDay
             dag = DAG("d", schedule=EveryThirdDay(), start_date=START, catchup=True)
@@ -182,8 +244,15 @@ class Compiler(unittest.TestCase):
         day, start = 86_400_000, 1_767_225_600_000
         runs = self.dag(source).graph["schedule"]["runs"]
         self.assertEqual(len(runs), 103, "100 after January 10, and January 4, 7 and 10")
-        self.assertEqual(runs[0], {"at": start + 3 * day, "logical": start, "interval_start": start,
-                                   "interval_end": start + 3 * day})
+        self.assertEqual(
+            runs[0],
+            {
+                "at": start + 3 * day,
+                "logical": start,
+                "interval_start": start,
+                "interval_end": start + 3 * day,
+            },
+        )
         runs = self.dag(source.replace("catchup=True", "catchup=False")).graph["schedule"]["runs"]
         self.assertEqual([runs[0]["at"], len(runs)], [start + 9 * day, 101])
         once = self.dag('dag = DAG("d", schedule="@once", start_date=START)').graph["schedule"]
@@ -192,36 +261,69 @@ class Compiler(unittest.TestCase):
     def test_what_is_not_supported_is_refused_by_name(self):
         cases = [
             ('dag = DAG("d", schedule=[Asset("s3://a")])', "assets"),
-            ('dag = DAG("d", schedule="@continuous", start_date=START, max_active_runs=1)', "@continuous"),
-            ('dag = DAG("d", schedule=None, dagrun_timeout=timedelta(1))', "--allow dagrun-timeout"),
+            (
+                'dag = DAG("d", schedule="@continuous", start_date=START, max_active_runs=1)',
+                "@continuous",
+            ),
+            (
+                'dag = DAG("d", schedule=None, dagrun_timeout=timedelta(1))',
+                "--allow dagrun-timeout",
+            ),
             ('dag = DAG("d", schedule=None, fail_fast=True)', "--allow fail-fast"),
             ('dag = DAG("d", schedule=None, on_failure_callback=print)', "--allow dag-callbacks"),
-            ('dag = DAG("d", schedule=None, is_paused_upon_creation=True)', "--allow paused-upon-creation"),
-            ('dag = DAG("d", schedule=None, max_consecutive_failed_dag_runs=3)', "--allow pause-after-failures"),
-            ('with DAG("d", schedule=None): BaseOperator(task_id="a", depends_on_past=True)', "--allow depends-on-past"),
-            ('with DAG("d", schedule=None): BaseOperator(task_id="a", max_active_tis_per_dag=1)', "max-active-tis"),
-            ('with DAG("d", schedule=None): BaseOperator(task_id="a", outlets=[Asset("s3://a")])', "asset-events"),
-            ('with DAG("d", schedule=None): BaseOperator(task_id="a", executor_config={"KubernetesExecutor": {}})',
-             "executor-config"),
-            ('with DAG("d", schedule=None): BaseOperator(task_id="a"); BaseOperator(task_id="b", queue="q")',
-             "different queues"),
-            ("""
+            (
+                'dag = DAG("d", schedule=None, is_paused_upon_creation=True)',
+                "--allow paused-upon-creation",
+            ),
+            (
+                'dag = DAG("d", schedule=None, max_consecutive_failed_dag_runs=3)',
+                "--allow pause-after-failures",
+            ),
+            (
+                'with DAG("d", schedule=None): BaseOperator(task_id="a", depends_on_past=True)',
+                "--allow depends-on-past",
+            ),
+            (
+                'with DAG("d", schedule=None): BaseOperator(task_id="a", max_active_tis_per_dag=1)',
+                "max-active-tis",
+            ),
+            (
+                'with DAG("d", schedule=None): BaseOperator(task_id="a", outlets=[Asset("s3://a")])',
+                "asset-events",
+            ),
+            (
+                'with DAG("d", schedule=None): BaseOperator(task_id="a", executor_config={"KubernetesExecutor": {}})',
+                "executor-config",
+            ),
+            (
+                'with DAG("d", schedule=None): BaseOperator(task_id="a"); BaseOperator(task_id="b", queue="q")',
+                "different queues",
+            ),
+            (
+                """
              with DAG("d", schedule=None):
                  @task_group
                  def group(x): BaseOperator(task_id="a")
                  group.expand(x=[1, 2])
-             """, "mapped task groups (group)"),
-            ("""
+             """,
+                "mapped task groups (group)",
+            ),
+            (
+                """
              with DAG("d", schedule=None):
                  @task
                  def items(): return [1]
                  @task
                  def each(x): pass
                  each.expand(x=items().zip(items()))
-             """, "zipped"),
+             """,
+                "zipped",
+            ),
         ]
         with ThreadPoolExecutor() as pool:
-            found = pool.map(lambda case: self.problems(case[1][0], file=f"case{case[0]}.py"), enumerate(cases))
+            found = pool.map(
+                lambda case: self.problems(case[1][0], file=f"case{case[0]}.py"), enumerate(cases)
+            )
         for (source, expected), problems in zip(cases, found, strict=True):
             with self.subTest(source):
                 self.assertIn(expected, problems)
