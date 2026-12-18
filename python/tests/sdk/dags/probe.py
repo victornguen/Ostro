@@ -1,5 +1,6 @@
 """Exercises the parts of the Execution API that ordinary DAGs use."""
 
+import time
 from datetime import datetime, timedelta
 
 from airflow.providers.standard.operators.bash import BashOperator
@@ -40,8 +41,7 @@ with DAG("probe", schedule=None, start_date=datetime(2026, 1, 1)):
 
     @task
     def slow():
-        import time
-
+        # Long enough for a heartbeat: the tests set the interval to 1 s.
         time.sleep(3)
 
     @task
