@@ -6,27 +6,32 @@ supervisor's exit code.
 
 `launch.py LOCK [MODULE ...]` is the host that the agent keeps running. On Linux it imports the SDK
 and the modules once and forks for every attempt, so a task does not pay for the imports; elsewhere,
-or if a module started threads, every attempt starts a new interpreter. It reads one JSON order per
-line on stdin (`RunOrder`, `KillOrder`) and writes one JSON line per answer on stdout
-(`ReadyAnswer`, `EndAnswer`).
+or if a module started threads, every attempt starts a new interpreter.
 
-`ReadyAnswer` comes once, when the host is set up. `EndAnswer` comes when an attempt has ended:
-- the attempt's supervisor was reaped. The answer does not wait for the task's other processes;
-- or, after a kill order, none of the processes that it stopped is left;
-- or the attempt could not be started.
-Known gap: an `EndAnswer` says only "the attempt", not which order it answers. A late answer to a
-run order can be taken for the answer to a kill order.
+The protocol with the agent (`crates/agent/src/host.rs`), described here and nowhere else:
+- The agent writes one JSON order per line on stdin (`RunOrder`, `KillOrder`). Each carries `seq`,
+  a number that no other order of the same host has.
+- The host writes one JSON answer per line on stdout, and nothing else: it keeps a copy of the
+  original stdout for its answers and points descriptor 1 at stderr before it imports anything.
+- The first line is `ReadyAnswer`, once the host is set up. The agent takes anything else for a
+  failed start.
+- Then every order gets exactly one `EndAnswer` with its `seq`, so a late answer to a run order
+  can never be taken for the answer to a kill order:
+  - a run order when its supervisor was reaped, or at once if it could not be started. The answer
+    does not wait for the task's other processes;
+  - a kill order when none of the processes that it stopped is left.
 
 When stdin ends, which it does when the agent dies, the host kills the supervisors it knows with all
-their children and exits. If this process is killed as well, the SDK's supervisors stop by
-themselves, because nobody answers their heartbeats.
-Known gap: an order that cannot be read raises out of `Host.run` before that kill. The host ends,
-and the supervisors it started keep running.
+their children and exits. It does the same before it ends on an order that it cannot read or any
+other error. If this process is killed as well, the SDK's supervisors stop by themselves, because
+nobody answers their heartbeats.
 
 The host locks LOCK and passes the descriptor on: the supervisors and the processes they fork hold
 it until they end, so the next agent can tell when they are gone.
 Known gap: a process that a task starts with `subprocess` (the shell of a BashOperator, for
-instance) closes inherited descriptors. It does not hold LOCK and can outlive it.
+instance) closes inherited descriptors and does not hold LOCK. The SDK kills it with the task's
+process group. One that has left the group (a session of its own, a daemon) outlives the attempt
+and the lock: `crates/server/tests/orphans.rs` shows it.
 """
 
 import contextlib
@@ -63,6 +68,8 @@ NEW_INTERPRETER_VARIABLE = "AIRFLOW__CORE__EXECUTE_TASKS_NEW_PYTHON_INTERPRETER"
 # Seconds between two looks at the processes of a killed attempt. Only the supervisor is a child of
 # this process, so the end of the others sends it no SIGCHLD.
 KILLED_POLL_SECONDS = 0.02
+# psutil's start times count from the boot time, which Linux gives in whole seconds.
+BIRTH_SLACK_SECONDS = 1.0
 # Every signal writes one byte to the wake-up pipe. A page takes whatever has piled up.
 WAKEUP_READ_SIZE = 4096
 # A pipe holds up to 64 KiB on Linux: one read takes everything that is waiting on stdin.
@@ -94,21 +101,32 @@ class TaskSpec(TypedDict):
 
 @final
 class RunOrder(TypedDict):
-    """`{"attempt": 1, "fresh": false, "env": {}, "task": {...}}`: starts an attempt."""
+    """`{"seq": 1, "attempt": 1, "fresh": false, "env": {}, "task": {...}}`: starts an attempt."""
 
+    seq: int
     attempt: int
     fresh: bool  # wants a new interpreter for the task's own process
     env: dict[str, str]  # added to the supervisor's environment
     task: TaskSpec
 
 
+class TaskProcess(TypedDict):
+    """The task's own process, as the agent heard of it. Times are seconds since the epoch."""
+
+    pid: int
+    born_after: float
+    born_before: float
+
+
 @final
 class KillOrder(TypedDict):
-    """`{"attempt": 1, "kill": [123]}`: ends an attempt now, with these processes, the supervisors
-    that the host started for it and all their children."""
+    """`{"seq": 2, "attempt": 1, "kill": [{"pid": 123, "born_after": 1.5, "born_before": 2.5}]}`:
+    ends an attempt now, with these processes, the supervisors that the host started for it and
+    all their children."""
 
+    seq: int
     attempt: int
-    kill: list[int]  # pids the agent knows of the attempt: none, or the task's process
+    kill: list[TaskProcess]  # what the agent knows of the attempt: nothing, or the task's process
 
 
 Order = RunOrder | KillOrder
@@ -123,20 +141,23 @@ class ReadyAnswer(TypedDict):
 
 @final
 class EndAnswer(TypedDict):
-    """`{"attempt": 1}`."""
+    """`{"seq": 1}`: the order with this number is done."""
 
-    attempt: int
+    seq: int
 
 
 def parse_order(line: bytes) -> Order:
     """Reads one line of stdin. Nothing is checked here: a field that is missing or of the wrong
-    kind raises where the host first reads it, as it always did.
-    Known gap: that can be far from the line, and in the host's loop it ends the host."""
+    kind raises where the host first reads it, which ends the host after it killed everything."""
     return cast("Order", json.loads(line))
 
 
+# The original stdout, which only answers go to. `__main__` replaces it with a private copy.
+answers_fd = STDOUT
+
+
 def send_answer(answer: ReadyAnswer | EndAnswer) -> None:
-    os.write(STDOUT, json.dumps(answer).encode() + b"\n")
+    os.write(answers_fd, json.dumps(answer).encode() + b"\n")
 
 
 def supervise(task: TaskSpec) -> int:
@@ -168,9 +189,10 @@ class Host:
         self.lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         fcntl.flock(self.lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         os.set_inheritable(self.lock_fd, True)
-        self.attempt_by_pid: dict[int, int] = {}  # pid of a supervisor -> its attempt
-        # Attempts that a kill order ended -> their processes. The answer waits until none is left.
+        self.order_by_pid: dict[int, RunOrder] = {}  # pid of a supervisor -> the order it runs
+        # Kill orders -> the processes they stopped. The answer waits until none is left.
         self.killed: dict[int, list[psutil.Process]] = {}
+        self.wakeup_fds: tuple[int, int] | None = None
         if sys.platform == "linux":  # elsewhere system libraries do not survive a fork
             for name in SDK_MODULES + modules:
                 importlib.import_module(name)
@@ -184,7 +206,14 @@ class Host:
         return sys.platform == "linux" and len(os.listdir("/proc/self/task")) == 1  # noqa: PTH208
 
     def run(self) -> None:
-        wakeup_read, wakeup_write = os.pipe()
+        try:
+            self.serve()
+        finally:
+            kill(list(self.order_by_pid))
+
+    def serve(self) -> None:
+        """Returns when stdin ends."""
+        wakeup_read, wakeup_write = self.wakeup_fds = os.pipe()
         os.set_blocking(wakeup_read, False)
         os.set_blocking(wakeup_write, False)
         signal.set_wakeup_fd(wakeup_write)
@@ -211,7 +240,6 @@ class Host:
                 *lines, partial_line = (partial_line + chunk).split(b"\n")
                 for line in lines:
                     self.handle(parse_order(line))
-        kill(list(self.attempt_by_pid))
 
     def handle(self, order: Order) -> None:
         if "kill" in order:
@@ -221,9 +249,9 @@ class Host:
 
     def kill_attempt(self, order: KillOrder) -> None:
         own_supervisors = [
-            pid for pid, attempt in self.attempt_by_pid.items() if attempt == order["attempt"]
+            pid for pid, run in self.order_by_pid.items() if run["attempt"] == order["attempt"]
         ]
-        self.killed[order["attempt"]] = kill(own_supervisors + order["kill"])
+        self.killed[order["seq"]] = kill(own_supervisors + owned(order["kill"]))
 
     def start_attempt(self, order: RunOrder) -> None:
         start_supervisor = self.fork if self.can_fork() else self.spawn
@@ -231,19 +259,26 @@ class Host:
             # The supervisor can still be a fork: only the task's own process matters.
             order["env"][NEW_INTERPRETER_VARIABLE] = "True"
         try:
-            self.attempt_by_pid[start_supervisor(order)] = order["attempt"]
+            self.order_by_pid[start_supervisor(order)] = order
         except OSError:  # no memory or no process ids left: the other attempts go on
             traceback.print_exc()
-            send_answer({"attempt": order["attempt"]})
+            send_answer({"seq": order["seq"]})
 
     def fork(self, order: RunOrder) -> int:
+        sys.stdout.flush()  # or the child would write it a second time
         if pid := os.fork():
             return pid
         code = 1
         try:
             signal.set_wakeup_fd(-1)
             signal.signal(signal.SIGCHLD, signal.SIG_DFL)
-            os.dup2(os.open(os.devnull, os.O_RDONLY), STDIN)
+            # The child keeps only the lock and the standard descriptors of the host's own.
+            for fd in [*(self.wakeup_fds or ()), answers_fd]:
+                if fd > STDERR:
+                    os.close(fd)
+            devnull = os.open(os.devnull, os.O_RDONLY)
+            os.dup2(devnull, STDIN)
+            os.close(devnull)
             os.dup2(STDERR, STDOUT)
             os.environ.update(order["env"])
             code = supervise(order["task"])
@@ -276,16 +311,14 @@ class Host:
         return pid
 
     def reap(self) -> None:
-        for pid in list(self.attempt_by_pid):
+        for pid in list(self.order_by_pid):
             exited_pid, _ = os.waitpid(pid, os.WNOHANG)
             if exited_pid:
-                attempt = self.attempt_by_pid.pop(pid)
-                if attempt not in self.killed:
-                    send_answer({"attempt": attempt})
-        for attempt, processes in list(self.killed.items()):
+                send_answer({"seq": self.order_by_pid.pop(pid)["seq"]})
+        for seq, processes in list(self.killed.items()):
             if not any(alive(process) for process in processes):
-                del self.killed[attempt]
-                send_answer({"attempt": attempt})
+                del self.killed[seq]
+                send_answer({"seq": seq})
 
 
 def alive(process: "psutil.Process") -> bool:
@@ -297,6 +330,21 @@ def alive(process: "psutil.Process") -> bool:
     with contextlib.suppress(psutil.Error):
         return process.is_running() and process.status() != psutil.STATUS_ZOMBIE
     return False
+
+
+def owned(tasks: list[TaskProcess]) -> list[int]:
+    """The pids that still belong to these processes. A process that started outside its window
+    only got the pid after the task's process ended."""
+    import psutil  # noqa: PLC0415 - as in `alive`
+
+    pids = []
+    for task in tasks:
+        with contextlib.suppress(psutil.Error):
+            born = psutil.Process(task["pid"]).create_time()
+            low, high = task["born_after"] - BIRTH_SLACK_SECONDS, task["born_before"]
+            if low <= born <= high + BIRTH_SLACK_SECONDS:
+                pids.append(task["pid"])
+    return pids
 
 
 def kill(roots: list[int]) -> list["psutil.Process"]:
@@ -330,6 +378,9 @@ def kill(roots: list[int]) -> list["psutil.Process"]:
 
 if __name__ == "__main__":
     if len(sys.argv) > 1:
+        # Before any import can print: stdout carries the answers and nothing else.
+        answers_fd = os.dup(STDOUT)
+        os.dup2(STDERR, STDOUT)
         Host(sys.argv[1], sys.argv[2:]).run()
     else:
         sys.exit(supervise(json.load(sys.stdin)))

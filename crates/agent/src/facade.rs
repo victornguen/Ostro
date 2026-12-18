@@ -6,9 +6,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use axum::Router;
 use axum::body::Bytes;
@@ -28,9 +28,12 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Status};
 use tracing::warn;
+
+use crate::host::TaskProcess;
 
 /// Larger values need object storage, which is not built yet.
 const MAX_XCOM_BYTES: usize = 64 * 1024;
@@ -42,6 +45,8 @@ const MAX_SKIPS: usize = 1 << 16;
 const MAX_BODY_BYTES: usize = 64 << 20;
 const ASK_TIMEOUT: Duration = Duration::from_secs(5);
 const ASK_AGAIN: Duration = Duration::from_millis(500);
+/// What a node or the network says when another node or a later try may succeed. Every other code is the answer.
+const RETRYABLE: [Code; 4] = [Code::Unavailable, Code::Unknown, Code::Cancelled, Code::DeadlineExceeded];
 
 /// What the process of an attempt does: the task itself, or waiting for the trigger it deferred to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -64,6 +69,9 @@ pub struct Deferred {
     pub trigger_timeout: Option<String>,
     next_method: String,
     next_kwargs: Option<Kwargs>,
+    /// When the task deferred.
+    #[serde(skip, default = "SystemTime::now")]
+    pub at: SystemTime,
 }
 
 /// Values stay as the SDK wrote them, or large integers and some floats would change.
@@ -72,7 +80,9 @@ type Kwargs = BTreeMap<String, Box<RawValue>>;
 struct Progress {
     phase: Phase,
     begun: Option<Box<dyn FnOnce() + Send>>,
-    pid: Option<i32>,
+    /// When the current phase started: its processes are younger.
+    entered: SystemTime,
+    pid: Option<TaskProcess>,
     end: Option<End>,
     xcoms: BTreeMap<String, String>,
     length: Option<u32>,
@@ -107,18 +117,27 @@ impl Attempt {
     }
 
     /// The task's own process. It is the leader of a process group.
-    pub fn pid(&self) -> Option<i32> {
+    pub fn pid(&self) -> Option<TaskProcess> {
         self.progress().pid
     }
 
     /// Call when the process is gone. Nothing was reported if it was killed.
     pub fn take_end(&self) -> Option<End> {
-        self.progress().end.take()
+        let mut progress = self.progress();
+        match progress.end.take() {
+            // What the task skipped and returned counts as of now: a report of success may come twice, and the wait for
+            // a trigger reports a success of its own.
+            Some(End::Done(Outcome::Success(_))) if progress.phase == Phase::Task => {
+                Some(End::Done(success(&mut progress)))
+            }
+            end => end,
+        }
     }
 
     pub fn enter(&self, phase: Phase) {
         let mut progress = self.progress();
         progress.phase = phase;
+        progress.entered = SystemTime::now();
         progress.pid = None;
     }
 
@@ -169,7 +188,8 @@ pub struct Facade {
 }
 
 impl Facade {
-    pub async fn start(servers: &[String]) -> anyhow::Result<Arc<Self>> {
+    /// The second value ends if the HTTP server does.
+    pub async fn start(servers: &[String]) -> anyhow::Result<(Arc<Self>, JoinHandle<std::io::Result<()>>)> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let servers = servers.iter().map(|server| {
             let endpoint = Endpoint::from_shared(server.clone())?.connect_timeout(ASK_TIMEOUT).timeout(ASK_TIMEOUT);
@@ -182,8 +202,8 @@ impl Facade {
         });
         let router = Router::new().route("/execution/{*path}", any(handle));
         let router = router.layer(DefaultBodyLimit::max(MAX_BODY_BYTES)).with_state(facade.clone());
-        tokio::spawn(async move { axum::serve(listener, router).await });
-        Ok(facade)
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        Ok((facade, server))
     }
 
     fn attempts(&self) -> MutexGuard<'_, HashMap<String, Arc<Attempt>>> {
@@ -203,6 +223,7 @@ impl Facade {
             progress: Mutex::new(Progress {
                 phase: Phase::Task,
                 begun: Some(Box::new(begun)),
+                entered: SystemTime::now(),
                 pid: None,
                 end: None,
                 xcoms: BTreeMap::new(),
@@ -234,12 +255,8 @@ impl Facade {
                 for server in &self.servers {
                     match ask(server.clone()).await {
                         Ok(answer) => return Ok((answer.into_inner(), doubtful)),
-                        Err(status) => match status.code() {
-                            Code::NotFound | Code::AlreadyExists | Code::InvalidArgument | Code::OutOfRange => {
-                                return Err(status);
-                            }
-                            _ => doubtful |= was_heard(&status),
-                        },
+                        Err(status) if RETRYABLE.contains(&status.code()) => doubtful |= was_heard(&status),
+                        Err(status) => return Err(status),
                     }
                 }
                 tokio::time::sleep(ASK_AGAIN).await;
@@ -252,17 +269,19 @@ impl Facade {
     }
 }
 
-/// Whether the request may have had an effect although it failed. A core that steps down halfway and a server that
-/// cannot be reached have the same status code.
+/// Whether the request may have had an effect although it failed. A core that steps down halfway, a standby and a
+/// server that cannot be reached all say `Unavailable`.
 fn was_heard(status: &Status) -> bool {
     let mut reason: Option<&dyn Error> = Some(status);
     while let Some(error) = reason {
-        if error.to_string().contains("connect error") {
+        if error.downcast_ref::<std::io::Error>().is_some_and(|error| error.kind() == ErrorKind::ConnectionRefused) {
             return false;
         }
         reason = error.source();
     }
-    !status.message().contains("standby")
+    // The words are the fallback for a server that does not mark its refusal yet (`ostro_proto::standby`). Remove them
+    // once every server does.
+    !(ostro_proto::is_standby(status) || status.message().contains("standby"))
 }
 
 type Answer = Result<Response, Response>;
@@ -387,11 +406,12 @@ async fn answer(
                 found = find_runs(facade, attempt, ask).await?;
             }
             let all = found.pop().map_or_else(|| Ok(json!({})), |run| describe(&run))?;
-            let mut previous = json!({});
-            for field in ["data_interval_start", "data_interval_end", "start_date", "end_date"] {
-                previous[field] = all[field].clone();
-            }
-            Ok(reply(StatusCode::OK, previous.to_string()))
+            let fields = ["data_interval_start", "data_interval_end", "start_date", "end_date"];
+            let previous: serde_json::Map<_, _> = fields
+                .map(|field| (field.to_owned(), all.get(field).cloned().unwrap_or_default()))
+                .into_iter()
+                .collect();
+            Ok(reply(StatusCode::OK, Value::Object(previous).to_string()))
         }
         ("GET", ["task-instances", "count"]) => {
             let states: Vec<&String> = params.all("states").collect();
@@ -401,9 +421,9 @@ async fn answer(
             Ok(reply(StatusCode::OK, count.to_string()))
         }
         ("GET", ["task-instances", "states"]) => {
-            let mut states = json!({});
+            let mut states: BTreeMap<String, BTreeMap<String, Option<&str>>> = BTreeMap::new();
             for (run_key, task, state) in find_tasks(facade, attempt, params).await? {
-                states[run_key][task] = json!(state);
+                states.entry(run_key).or_default().insert(task, state);
             }
             Ok(reply(StatusCode::OK, json!({"task_states": states}).to_string()))
         }
@@ -541,7 +561,7 @@ fn enter(attempt: &Attempt, body: &str) -> Answer {
     let run = start.run.as_ref().ok_or_else(|| invalid("the core sent no run"))?;
     let dag_run = describe(&FoundRun { run: Some(run.clone()), state: "running".into(), ..Default::default() })?;
     let mut progress = attempt.progress();
-    progress.pid = Some(pid);
+    progress.pid = Some(TaskProcess { pid, born_after: progress.entered, born_before: SystemTime::now() });
     let entered_at = progress.entered_at.get_or_insert(start_date).clone();
     let resume = progress.resume.as_ref().filter(|_| progress.phase == Phase::Task);
     let context = json!({
@@ -574,7 +594,7 @@ fn end(attempt: &Attempt, body: &str) -> Answer {
             if report.outlet_events.is_some_and(|events| !events.is_empty()) {
                 warn!(attempt = attempt.start.attempt, "asset events are not supported and get lost");
             }
-            success(&mut progress)
+            Outcome::Success(Success::default()) // see `take_end`
         }
         "skipped" => Outcome::Skipped(Empty {}),
         "failed" => Outcome::Failed(Failed { retry: false, delay_ms: None }),
@@ -722,7 +742,8 @@ async fn xcom(
         }
         Part::Slice => {
             let chosen = slice(items.len(), number("start")?, number("stop")?, number("step")?);
-            let values: Vec<_> = chosen.into_iter().map(|index| items[index].value.as_str()).collect();
+            let values: Vec<_> =
+                chosen.into_iter().filter_map(|index| Some(items.get(index)?.value.as_str())).collect();
             Ok(reply(StatusCode::OK, format!("[{}]", values.join(","))))
         }
         Part::Count => {
@@ -786,6 +807,11 @@ async fn trigger(facade: &Facade, attempt: &Attempt, dag_id: &str, run_key: &str
     let message = format!("A run of {dag_id} with id {run_key} exists already");
     Err(refuse(StatusCode::CONFLICT, "already_exists", &message))
 }
+
+#[cfg(test)]
+mod asking;
+#[cfg(test)]
+pub mod replay;
 
 #[cfg(test)]
 mod tests {

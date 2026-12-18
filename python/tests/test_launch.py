@@ -79,7 +79,9 @@ class Launch(unittest.TestCase):
             host = launch.Host(str(Path(directory) / "lock"), [])
             self.addCleanup(gc.unfreeze)
             descriptors_before = count_open_descriptors()
-            run_order = launch.parse_order(b'{"attempt": 7, "fresh": false, "env": {}, "task": {}}')
+            run_order = launch.parse_order(
+                b'{"seq": 3, "attempt": 7, "fresh": false, "env": {}, "task": {}}'
+            )
             with (
                 mock.patch.object(host, "can_fork", lambda: False),
                 mock.patch.object(launch, "send_answer") as send_answer,
@@ -87,7 +89,7 @@ class Launch(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()),
             ):
                 host.handle(run_order)
-            send_answer.assert_called_once_with({"attempt": 7})
+            send_answer.assert_called_once_with({"seq": 3})
             self.assertEqual(count_open_descriptors(), descriptors_before)
 
     @unittest.skipUnless(sys.platform == "linux", "tasks are only forked on Linux")

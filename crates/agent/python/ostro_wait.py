@@ -6,6 +6,7 @@ any other code of the user.
 import asyncio
 import json
 import os
+import time
 import traceback
 from datetime import timedelta
 from importlib import import_module
@@ -35,6 +36,7 @@ class WaitSpec(TypedDict):
     classpath: str  # of the trigger class
     trigger_kwargs: str | None  # the trigger's keyword arguments, as JSON text
     trigger_timeout: str | None  # a duration as the SDK sends it, None for no timeout
+    deferred_at: float  # when the task deferred, in seconds since the epoch
 
 
 FILE = Path(os.environ["OSTRO_WAIT"])
@@ -55,12 +57,12 @@ def load_trigger() -> BaseTrigger:
 
 
 def trigger_timeout_seconds() -> float | None:
-    # Known gap: the time runs from the start of this process, not from the moment the task
-    # deferred. A wait that starts again, after the agent lost the first one, starts the time over.
+    """What is left of the timeout. As in Airflow, it runs from the moment the task deferred."""
     timeout = SPEC["trigger_timeout"]
     if not timeout:
         return None
-    return TypeAdapter(timedelta).validate_python(timeout).total_seconds()
+    total = TypeAdapter(timedelta).validate_python(timeout).total_seconds()
+    return max(0.0, total - (time.time() - SPEC["deferred_at"]))
 
 
 def reply_to(event: TriggerEvent | None) -> dict[str, Any]:

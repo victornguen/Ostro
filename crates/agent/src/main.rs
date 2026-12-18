@@ -5,6 +5,8 @@ mod execute;
 mod facade;
 mod host;
 mod spool;
+#[cfg(test)]
+mod testing;
 
 use std::fs::OpenOptions;
 use std::path::PathBuf;
@@ -14,7 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, bail};
 
 use crate::agent::{Agent, Config, LONGEST_STOP_AFTER};
-use crate::execute::Executor;
+use crate::execute::{Executor, remove_wait_files};
 use crate::facade::Facade;
 use crate::host::{Host, Settings};
 use crate::spool::Spool;
@@ -54,8 +56,12 @@ async fn main() -> anyhow::Result<()> {
         capacity: u32::try_from(number("OSTRO_CAPACITY", 16)?)?,
         stop_after,
     };
-    let spool = Spool::open(&directory, &config.name)?;
-    let mut host_died: Pin<Box<dyn Future<Output = anyhow::Error>>> = Box::pin(std::future::pending());
+    // Waits up to minutes for the processes of an earlier agent, which must not hold up a runtime thread.
+    let spool = {
+        let (directory, name) = (directory.clone(), config.name.clone());
+        tokio::task::spawn_blocking(move || Spool::open(&directory, &name)).await??
+    };
+    let mut died: Pin<Box<dyn Future<Output = anyhow::Error>>> = Box::pin(std::future::pending());
     let executor = if std::env::var_os("OSTRO_STUB_MS").is_some() {
         let log = std::env::var("OSTRO_STUB_LOG").ok();
         let log = log.map(|path| OpenOptions::new().create(true).append(true).open(path)).transpose()?;
@@ -68,13 +74,20 @@ async fn main() -> anyhow::Result<()> {
             preload: preload.into_iter().filter(|name| !name.is_empty()).collect(),
         };
         let logs = std::path::absolute(directory.join("logs"))?;
-        let (host, died) = Host::start(&settings, &directory).await?;
-        host_died = Box::pin(died);
-        Executor::Python { host, facade: Facade::start(&config.servers).await?, logs }
+        remove_wait_files(&logs)?; // the processes that read them are gone, see `Spool::open`
+        let (host, host_died) = Host::start(&settings, &directory).await?;
+        let (facade, server) = Facade::start(&config.servers).await?;
+        died = Box::pin(async move {
+            tokio::select! {
+                reason = host_died => reason,
+                ended = server => anyhow::anyhow!("the Execution API server ended: {ended:?}"),
+            }
+        });
+        Executor::Python { host, facade, logs }
     };
     tokio::select! {
         result = Agent::run(config, executor, spool) => result,
-        reason = host_died => Err(reason),
+        reason = died => Err(reason),
         result = tokio::signal::ctrl_c() => Ok(result?),
     }
 }

@@ -25,9 +25,11 @@ pub struct Spool {
 /// Locked by every process that runs tasks, for as long as it lives. Invariant 9 rests on it: results and deaths of
 /// an earlier agent's tasks are only reported once nobody holds this lock.
 pub const PROCESSES: &str = "processes";
-/// Tasks normally die with their agent at once. At the worst the SDK stops them, after it has missed 3 answers to its
-/// heartbeats and waited 60 s for the task to clean up.
-const ORPHANS_END: Duration = Duration::from_secs(100);
+/// Tasks normally die with their agent at once. At the worst only the SDK's supervisor stops them, and by its defaults
+/// in Task SDK 1.4.1 that takes 100 s: 30 heartbeats without an answer, one second apart (`max_failed_heartbeats`, and
+/// the interval that `host.rs` sets), 5 s each for SIGTERM and SIGKILL, and 60 s for whoever still holds the task's
+/// output (`socket_cleanup_timeout`). The rest is margin. An agent that gives up here exits and has started nothing.
+const ORPHANS_END: Duration = Duration::from_secs(150);
 
 /// Enough for many restarts in a row without reaching the core.
 const PREDECESSORS: usize = 100;
@@ -56,13 +58,18 @@ impl Spool {
         predecessors.drain(..predecessors.len().saturating_sub(PREDECESSORS));
         let all: Vec<_> = predecessors.iter().map(String::as_str).chain([worker, ""]).collect();
         write(&names, all.join("\n").as_bytes())?;
+        let broken = directory.join("broken");
         let mut spool = Self { running, results, held: BTreeMap::new(), predecessors, _lock: lock };
         for path in whole_files(&spool.results)? {
-            let result = Finished::decode(fs::read(path)?.as_slice()).map_err(io::Error::other)?;
-            spool.held.insert(result.attempt, result);
+            let valid = |result: &Finished| result.key.is_some() && result.outcome.is_some();
+            if let Some(result) = load(&path, &broken, |result: &Finished| valid(result).then_some(result.attempt))? {
+                spool.held.insert(result.attempt, result);
+            }
         }
         for path in whole_files(&spool.running)? {
-            let started = Started::decode(fs::read(path)?.as_slice()).map_err(io::Error::other)?;
+            let Some(started) = load(&path, &broken, |started: &Started| started.key.map(|_| started.attempt))? else {
+                continue;
+            };
             if spool.held.contains_key(&started.attempt) {
                 drop(fs::remove_file(spool.running.join(started.attempt.to_string())));
             } else {
@@ -108,6 +115,27 @@ fn write(path: &Path, content: &[u8]) -> io::Result<()> {
     let partial = path.with_extension("part");
     fs::write(&partial, content)?;
     fs::rename(partial, path)
+}
+
+/// What the file holds, if it is what its name says. Nothing else is ever sent: the core would cut the connection over
+/// it, again after every reconnect. Such a file is moved to `broken`, where nobody reads it, but somebody can look.
+fn load<T: Message + Default>(
+    path: &Path,
+    broken: &Path,
+    attempt: impl Fn(&T) -> Option<i64>,
+) -> io::Result<Option<T>> {
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    let content = T::decode(fs::read(path)?.as_slice()).ok();
+    if let Some(content) = content.filter(|content| attempt(content).is_some_and(|attempt| attempt.to_string() == name))
+    {
+        return Ok(Some(content));
+    }
+    let kind = path.parent().and_then(Path::file_name).and_then(|kind| kind.to_str()).unwrap_or_default();
+    let aside = broken.join(format!("{kind}-{name}"));
+    error!("{} is not valid, moved to {}", path.display(), aside.display());
+    fs::create_dir_all(broken)?;
+    fs::rename(path, aside)?;
+    Ok(None)
 }
 
 /// Removes what a dying process left half written. That attempt had not started, or still has its marker.
@@ -158,6 +186,42 @@ mod tests {
         assert_eq!(reopened.predecessors(), ["first"]);
         assert_eq!(reopened.held().cloned().collect::<Vec<_>>(), [result(1), result(3), lost(&started(4))]);
         assert_eq!(fs::read_dir(directory.join("running")).unwrap().count(), 0);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_bad_file_is_put_aside_and_the_rest_is_kept() {
+        let directory = std::env::temp_dir().join(format!("ostro-spool-bad-{}", std::process::id()));
+        drop(fs::remove_dir_all(&directory));
+        let started = |attempt| Started { key: Some(TaskKey { run: 7, task: 1, map: -1 }), attempt };
+        let mut spool = Spool::open(&directory, "first").unwrap();
+        spool.finish(lost(&started(1)));
+        spool.start(&started(2)).unwrap();
+        drop(spool);
+        let garbage = [0xff; 8];
+        for (path, content) in [
+            ("results/5", &[][..]),                            // renamed, but never written: power loss
+            ("results/6", &garbage),                           // not a result at all
+            ("results/7", &lost(&started(8)).encode_to_vec()), // a result under another name
+            ("running/9", &[]),
+            ("running/10", &garbage),
+        ] {
+            fs::write(directory.join(path), content).unwrap();
+        }
+
+        let reopened = Spool::open(&directory, "second").unwrap();
+        assert_eq!(reopened.held().cloned().collect::<Vec<_>>(), [lost(&started(1)), lost(&started(2))]);
+        let names = |name| {
+            let mut names: Vec<_> = fs::read_dir(directory.join(name))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names("results"), ["1", "2"]);
+        assert_eq!(names("running"), Vec::<String>::new());
+        assert_eq!(names("broken"), ["results-5", "results-6", "results-7", "running-10", "running-9"]);
         fs::remove_dir_all(directory).unwrap();
     }
 }
