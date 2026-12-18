@@ -279,9 +279,7 @@ fn was_heard(status: &Status) -> bool {
         }
         reason = error.source();
     }
-    // The words are the fallback for a server that does not mark its refusal yet (`ostro_proto::standby`). Remove them
-    // once every server does.
-    !(ostro_proto::is_standby(status) || status.message().contains("standby"))
+    !ostro_proto::is_standby(status)
 }
 
 type Answer = Result<Response, Response>;

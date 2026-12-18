@@ -14,12 +14,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ostro_proto::{PutDagRequest, SetPoolRequest, TriggerRequest, to_agent};
 use serde_json::json;
+use tokio::task::JoinSet;
 use tokio::time::sleep;
 
 use crate::cluster::{Cluster, FakeAgent, ask};
 
-/// Below what the load asks for at its peaks, so that the pool limit binds.
-const SLOTS: u32 = 50;
+/// More than the steady load needs: a run every 40 ms is 75 tasks at once. With a pool that is always full, a task that
+/// lost its agent waits behind the others for about as long as the agents are killed apart. One in a few thousand was
+/// then started just before three kills in a row and given up, as it should be.
+const SLOTS: u32 = 100;
+/// Runs that are triggered together as soon as the next core is active. Their eight parallel tasks each are more than
+/// `SLOTS`, so the limit binds while that core works from what it read in the journal.
+const BURST: u32 = 16;
 const TASKS: usize = 10;
 
 /// extract -> eight in parallel -> load
@@ -45,6 +51,16 @@ async fn put_dag(addresses: &[String]) {
     ask(addresses, |mut c| {
         let dag = dag.clone();
         async move { c.put_dag(dag).await }
+    })
+    .await;
+}
+
+/// Returns when the run is acknowledged, so it must never get lost.
+async fn trigger(addresses: &[String], run_key: String) {
+    let request = TriggerRequest { dag_id: "d".into(), run_key, logical_at: None, conf_json: String::new() };
+    ask(addresses, |mut c| {
+        let request = request.clone();
+        async move { c.trigger(request).await }
     })
     .await;
 }
@@ -83,23 +99,18 @@ async fn scenario(name: &str, core_kills: u32, agent_kills: u32) {
     let load = tokio::spawn({
         let (stop, triggered, addresses) = (stop.clone(), triggered.clone(), addresses.clone());
         async move {
+            let mut number = 0;
             while !stop.load(Ordering::Relaxed) {
-                let run_key = format!("run{}", triggered.load(Ordering::Relaxed));
-                let request =
-                    TriggerRequest { dag_id: "d".into(), run_key, logical_at: None, conf_json: String::new() };
-                ask(&addresses, |mut c| {
-                    let request = request.clone();
-                    async move { c.trigger(request).await }
-                })
-                .await;
-                triggered.fetch_add(1, Ordering::Relaxed); // acknowledged, so it must never get lost
+                trigger(&addresses, format!("run{number}")).await;
+                number += 1;
+                triggered.fetch_add(1, Ordering::Relaxed);
                 sleep(Duration::from_millis(40)).await;
             }
         }
     });
 
     let began = Instant::now();
-    let (mut pauses, mut dead) = (Vec::new(), Vec::new());
+    let (mut pauses, mut dead, mut first_kill) = (Vec::new(), Vec::new(), i64::MAX);
     for kill in 0..core_kills.max(agent_kills) {
         let (active, epoch) = cluster.active(0).await;
         // Somewhere inside a batch, at a different moment each time.
@@ -111,13 +122,23 @@ async fn scenario(name: &str, core_kills: u32, agent_kills: u32) {
             let agent = kill as usize % 2;
             cluster.agents[agent].kill();
             dead.push(now_us());
+            first_kill = first_kill.min(now_us());
             cluster.agents[agent] = cluster.agent(agent);
         }
         if kill < core_kills {
             cluster.servers[active].kill();
             let killed = now_us();
+            first_kill = first_kill.min(killed);
             cluster.servers[active] = cluster.server(active);
             let (_, next) = cluster.active(epoch).await;
+            let burst: JoinSet<()> = (0..BURST)
+                .map(|n| {
+                    let addresses = addresses.clone();
+                    async move { trigger(&addresses, format!("burst{kill}_{n}")).await }
+                })
+                .collect();
+            burst.join_all().await;
+            triggered.fetch_add(BURST, Ordering::Relaxed);
             let sql = "select (extract(epoch from min(at)) * 1000000)::bigint from event where epoch = $1";
             let first: i64 = sqlx::query_scalar(sql).bind(next).fetch_one(&cluster.db).await.unwrap();
             pauses.push((first - killed) / 1000);
@@ -156,16 +177,19 @@ async fn scenario(name: &str, core_kills: u32, agent_kills: u32) {
     let total = edges.len() as i64 / 2;
     assert!(total <= tasks + losses, "{total} executions of {tasks} tasks with {losses} losses");
     edges.sort_unstable();
-    let most = edges
+    let at_once: Vec<(i64, i64)> = edges
         .iter()
-        .scan(0, |now, (_, change)| {
+        .scan(0, |now, &(at, change)| {
             *now += change;
-            Some(*now)
+            Some((at, *now))
         })
-        .max()
-        .unwrap();
+        .collect();
+    let most = at_once.iter().map(|&(_, tasks)| tasks).max().unwrap();
     assert!(most <= i64::from(SLOTS), "invariant 7: {most} tasks in {SLOTS} slots");
-    assert_eq!(most, i64::from(SLOTS), "the pool limit was never reached, so invariant 7 was not tested");
+    // Before the first kill a full pool says nothing about a failover.
+    let later = at_once.iter().filter(|&&(at, _)| at > first_kill).map(|&(_, tasks)| tasks).max();
+    assert_eq!(later, Some(i64::from(SLOTS)), "no full pool after a kill, so invariant 7 was not tested");
+    let twice = cluster.count("select count(*) from task where losses > 1").await;
 
     // The journal and the agents run on one clock here. A start must have been committed before it happened.
     let sql = "select attempt, (extract(epoch from min(at)) * 1000000)::bigint from event
@@ -180,7 +204,8 @@ async fn scenario(name: &str, core_kills: u32, agent_kills: u32) {
     pauses.sort_unstable();
     println!(
         "{name}: {core_kills} core kills, {agent_kills} agent kills in {took:.0?}; {triggered} runs, {tasks} tasks, \
-         {total} executions, {losses} attempts lost with their agent, at most {most} of {SLOTS} slots used; \
+         {total} executions, {losses} attempts lost with their agent, {twice} tasks lost twice, at most {most} of \
+         {SLOTS} slots used; \
          ms from kill to the first commit of the next core: {pauses:?}"
     );
     std::fs::remove_dir_all(&cluster.directory).unwrap();
