@@ -6,6 +6,7 @@ any other code of the user.
 import asyncio
 import json
 import os
+import sys
 import time
 import traceback
 from datetime import timedelta
@@ -49,6 +50,10 @@ def failure(reason: TriggerFailureReason, lines: list[str] | None) -> dict[str, 
 
 
 def load_trigger() -> BaseTrigger:
+    # A trigger may be defined next to the user's DAG files. Airflow has put only the bundle of this
+    # file on the path, and at its end; so are the others.
+    bundles = json.loads(os.environ["AIRFLOW__DAG_PROCESSOR__DAG_BUNDLE_CONFIG_LIST"])
+    sys.path.extend(bundle["kwargs"]["path"] for bundle in bundles)
     module, _, name = SPEC["classpath"].rpartition(".")
     trigger_class = getattr(import_module(module), name)
     kwargs = cast("dict[str, Any]", deserialize(json.loads(SPEC["trigger_kwargs"] or "{}")))

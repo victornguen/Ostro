@@ -79,11 +79,6 @@ impl Host {
         let mut command = Command::new(&settings.python);
         command.arg("-P").arg(scripts.join("launch.py")).arg(directory.join(PROCESSES)).args(&settings.preload);
         command.env("AIRFLOW__DAG_PROCESSOR__DAG_BUNDLE_CONFIG_LIST", Value::from(bundles).to_string());
-        // As in Airflow, code next to the DAG files can be imported, also by triggers.
-        let path = std::env::var_os("PYTHONPATH").unwrap_or_default();
-        let path =
-            std::iter::once(dags).chain(std::env::split_paths(&path).filter(|path| !path.as_os_str().is_empty()));
-        command.env("PYTHONPATH", std::env::join_paths(path)?);
         // There is no metadata database, and nothing may try to use one.
         command.env("AIRFLOW__DATABASE__SQL_ALCHEMY_CONN", "sqlite:////nonexistent/airflow.db");
         // While the control plane is away the facade lets a call wait, longer than any outage that tasks survive.
@@ -216,7 +211,7 @@ mod tests {
     use tokio::task::JoinHandle;
     use tokio::time::timeout;
 
-    /// Imported by every interpreter that the host starts, and by the host itself.
+    /// Imported by every interpreter that the host starts, and by the host itself: `python` puts it on their path.
     const SITE: &str = r#"
 import os, threading, time
 # A thread keeps the host from forking, so that every platform starts supervisors the same way: as new
@@ -242,8 +237,10 @@ if mode:
     fn directory(name: &str, site: &str) -> PathBuf {
         let directory = std::env::temp_dir().join(format!("ostro-host-{name}-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&directory));
-        std::fs::create_dir_all(directory.join("dags")).unwrap();
-        std::fs::write(directory.join("dags/sitecustomize.py"), site).unwrap();
+        for part in ["dags", "site"] {
+            std::fs::create_dir_all(directory.join(part)).unwrap();
+        }
+        std::fs::write(directory.join("site/sitecustomize.py"), site).unwrap();
         directory
     }
 
@@ -256,6 +253,11 @@ if mode:
         directory: &Path,
         preload: Vec<String>,
     ) -> anyhow::Result<(Host, JoinHandle<anyhow::Error>)> {
+        let wrapper = directory.join("site/python");
+        let script = format!("#!/bin/sh\nPYTHONPATH='{}' exec '{python}' \"$@\"\n", directory.join("site").display());
+        std::fs::write(&wrapper, script).unwrap();
+        std::fs::set_permissions(&wrapper, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let python = wrapper.to_string_lossy().into_owned();
         let settings = Settings { python, dags: directory.join("dags"), preload };
         let (host, died) = Host::start(&settings, directory).await?;
         Ok((host, tokio::spawn(died)))
@@ -291,6 +293,19 @@ if mode:
         let directory = directory("noise", "print('noise', flush=True)\n");
         let started = host(python, &directory).await;
         assert!(started.is_err(), "took noise for the ready line");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// Airflow puts the DAG files at the end of the path. At the front, a file there named like a module that the host
+    /// imports would stop every task.
+    #[tokio::test]
+    async fn a_file_next_to_the_dags_does_not_replace_a_module_of_the_standard_library() {
+        let Some(python) = python() else { return };
+        let directory = directory("shadow", SITE);
+        std::fs::write(directory.join("dags/json.py"), "raise SystemExit('this is not the standard library')\n")
+            .unwrap();
+        let started = host(python, &directory).await;
+        assert!(started.is_ok(), "{:?}", started.err());
         std::fs::remove_dir_all(directory).unwrap();
     }
 

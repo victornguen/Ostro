@@ -13,6 +13,9 @@ SDK itself is not changed.
   `mode: process`.
 - macOS libraries do not survive a fork. There every attempt gets a fresh interpreter.
 - The DAG file is parsed again for every task. Only its imports are shared.
+- Code next to the DAG files can be imported, also by a trigger. The folder is at the end of the import path, where
+  Airflow puts it, and not in `PYTHONPATH`: a file there named like a module of the standard library or of an installed
+  package is never imported in its place. In `PYTHONPATH` such a file stopped the host and with it every task.
 - The agent and the host talk over the host's stdin and stdout, one JSON line each way. Every order has a number and
   its answer repeats it, so a late answer to one order is never taken for the answer to another. Nothing else may
   appear on that stdout: the host keeps it for itself and gives its tasks stderr. `launch.py` describes the protocol.

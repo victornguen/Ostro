@@ -377,6 +377,10 @@ def kill(roots: list[int]) -> list["psutil.Process"]:
 
 
 if __name__ == "__main__":
+    # Modules to load ahead may be next to the DAG files. At the end of the path, where Airflow puts
+    # the bundle of a task: a file there never replaces an installed module of the same name.
+    bundles = json.loads(os.environ.get("AIRFLOW__DAG_PROCESSOR__DAG_BUNDLE_CONFIG_LIST", "[]"))
+    sys.path.extend(bundle["kwargs"]["path"] for bundle in bundles)
     if len(sys.argv) > 1:
         # Before any import can print: stdout carries the answers and nothing else.
         answers_fd = os.dup(STDOUT)
