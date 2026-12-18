@@ -86,6 +86,8 @@ pub fn from_outcome(outcome: Option<finished::Outcome>) -> Result<Outcome, Statu
 /// As in Airflow.
 const LONGEST_NAME: usize = 250;
 const LONGEST_XCOM_KEY: usize = 512;
+/// Rows per result. The size of a message bounds the bytes.
+const MOST_XCOMS: usize = 1000;
 
 pub fn check_name(what: &str, name: &str) -> Result<(), Status> {
     if name.is_empty() || name.len() > LONGEST_NAME || name.contains('\0') {
@@ -104,6 +106,9 @@ pub fn check_json(what: &str, text: &str) -> Result<(), Status> {
 }
 
 pub fn check_xcoms(xcoms: &[proto::XCom]) -> Result<(), Status> {
+    if xcoms.len() > MOST_XCOMS {
+        return Err(Status::invalid_argument(format!("more than {MOST_XCOMS} XComs")));
+    }
     let mut keys = BTreeSet::new();
     for proto::XCom { key, value } in xcoms {
         let reason = if value.len() > MAX_XCOM_BYTES {
@@ -130,6 +135,8 @@ mod tests {
     fn what_the_journal_would_refuse_is_kept_out() {
         let xcom = |key: &str, value: String| proto::XCom { key: key.into(), value };
         assert!(check_xcoms(&[xcom("a", "1".into()), xcom("b", "x".repeat(MAX_XCOM_BYTES))]).is_ok());
+        let many = |n: usize| (0..n).map(|n| xcom(&n.to_string(), "1".into())).collect::<Vec<_>>();
+        assert!(check_xcoms(&many(MOST_XCOMS)).is_ok() && check_xcoms(&many(MOST_XCOMS + 1)).is_err());
         for bad in [
             vec![xcom("a", "1".into()), xcom("a", "2".into())],
             vec![xcom("a", "x".repeat(MAX_XCOM_BYTES + 1))],

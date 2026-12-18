@@ -14,12 +14,25 @@ Status: accepted, 2026-12-17.
   answers to heartbeats, leave only while the lease is valid by the node's own monotonic clock.
 - All cores take the time from the database at the takeover and then count with a monotonic clock. Clocks of different
   nodes cannot disagree, and a clock correction cannot end leases early.
-- The lease is renewed every 3 s, lasts 10 s, and standbys ask for it every second.
+- The lease is renewed every 3 s, lasts 10 s, and standbys ask for it every second. A node that led for less than a
+  minute waits twice as long before it takes the lease again, up to 64 s: a batch that the journal refuses comes back
+  with every takeover, and the pause leaves time for a fix or for another node. Such a batch is logged by its ids only.
+- The active core has database connections of its own. Reads for the gateway cannot hold up a commit or the renewal of
+  the lease, which would cost the leadership.
+- A batch has at most 5,000 rows and 16 MiB of XCom values. A core that holds as much stops reading requests until it
+  has written them, so the gateway and the agents wait and no single write becomes long enough to cost the lease.
+- The schema is migrated by the node that has just taken the lease, before it reads the journal: nobody else writes
+  then. A node that starts as a standby changes nothing, so a new version cannot lock tables under the active core.
+- A node ends when its core's task ends for any reason, also a panic, so that whatever supervises it starts it again.
+  On SIGTERM it closes the agents' streams and stops. It does not hand the lease over, see below.
 - Times are `timestamptz` and rows travel as JSON. That is slower than binary arrays, but short. The load test shows
   whether it matters.
 
 - The journal refuses whole batches, so input is checked at the gateway: names, keys, JSON, times and sizes. A result that
   cannot be stored counts as a failed attempt. Sending it back would only make the agent repeat it to every new core.
+  A message from an agent that cannot be read gets an answer that makes the agent stop sending it; it does not end the
+  stream. Numbers that the core keeps in 16 or 32 bits have range checks in the schema.
+- A read of the journal that fails while a trigger is checked fails that one request. It does not depose the core.
 
 - A trigger for a logical date that has a run already is refused, as in Airflow: `ExternalTaskSensor` expects exactly one
   run for a date and would wait for ever with two. The leader asks the journal before it creates the run. The journal has no

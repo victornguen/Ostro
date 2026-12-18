@@ -47,10 +47,10 @@ fn dag() -> Arc<Dag> {
 #[tokio::test]
 async fn inv3_a_core_without_the_lease_writes_nothing() {
     let Some((store, _)) = store("fence").await else { return };
-    let first = store.take_lease("one", Duration::from_millis(50)).await.unwrap().unwrap();
+    let first = store.take_lease("one", LEASE).await.unwrap().unwrap();
     assert_eq!(store.take_lease("two", LEASE).await.unwrap(), None, "the lease is still held");
-    assert!(store.renew_lease(first.epoch, Duration::from_millis(50)).await.unwrap());
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Renewed until now: over by the time the next statement reads the clock.
+    assert!(store.renew_lease(first.epoch, Duration::ZERO).await.unwrap());
     let second = store.take_lease("two", LEASE).await.unwrap().unwrap();
     assert_eq!(second.epoch, first.epoch + 1);
 
@@ -68,19 +68,31 @@ async fn inv3_a_core_without_the_lease_writes_nothing() {
 async fn inv3_a_takeover_waits_for_the_batch_that_is_being_written() {
     let Some((store, url)) = store("overlap").await else { return };
     store.take_lease("one", Duration::ZERO).await.unwrap().unwrap();
+    // An uncommitted row with the same key holds the real commit up after it has read the lease row.
     let pool = sqlx::PgPool::connect(&url).await.unwrap();
-    let mut old = pool.begin().await.unwrap();
-    sqlx::query("select 1 from core_lease where epoch = 1 for share").execute(&mut *old).await.unwrap();
-    sqlx::query("insert into pool values (0, 'late', 1)").execute(&mut *old).await.unwrap();
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("insert into pool values (0, 'late', 1)").execute(&mut *blocker).await.unwrap();
+    let batch = Batch { changes: vec![Change::Pool(PoolRow { name: "late".into(), slots: 2 })], xcoms: vec![] };
+    let commit = tokio::spawn({
+        let store = store.clone();
+        async move { store.commit(1, &batch).await }
+    });
+    let waiting =
+        "select count(*) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'";
+    while sqlx::query_scalar::<_, i64>(waiting).fetch_one(&pool).await.unwrap() == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let takeover = tokio::spawn({
         let store = store.clone();
         async move { store.take_lease("two", LEASE).await.unwrap().unwrap() }
     });
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(!takeover.is_finished());
-    old.commit().await.unwrap();
+    assert!(!takeover.is_finished(), "the takeover did not wait for the batch");
+    blocker.rollback().await.unwrap();
+    commit.await.unwrap().unwrap();
     assert_eq!(takeover.await.unwrap().epoch, 2);
-    assert_eq!(store.load().await.unwrap().pools[0].name, "late");
+    let pools = store.load().await.unwrap().pools;
+    assert_eq!((pools[0].name.as_str(), pools[0].slots), ("late", 2));
 }
 
 #[tokio::test]
@@ -196,4 +208,82 @@ async fn values_of_an_earlier_attempt_are_not_visible() {
         store.find_runs("d", &RunFilter { run_keys: vec!["nothing".into()], ..RunFilter::default() }).await.unwrap(),
         []
     );
+}
+
+#[tokio::test]
+async fn tasks_of_several_runs_come_in_one_answer() {
+    let Some((store, _)) = store("tasks_of").await else { return };
+    let epoch = store.take_lease("one", LEASE).await.unwrap().unwrap().epoch;
+    let mut core = Core::restore(epoch, Config::default(), store.load().await.unwrap(), 0).unwrap();
+    let changes = core.handle(Event::PutDag(dag()), 1_767_225_600_000 + 150_000).changes;
+    store.commit(epoch, &Batch { changes, xcoms: vec![] }).await.unwrap();
+    let runs: Vec<RunId> = store.load().await.unwrap().runs.iter().map(|run| run.id).collect();
+    assert_eq!(runs.len(), 3);
+    let tasks = store.tasks_of(&runs).await.unwrap();
+    let found: Vec<_> = tasks.iter().map(|task| (task.key.run, task.task_id.as_str(), task.state.as_str())).collect();
+    let expected: Vec<_> = runs.iter().flat_map(|&run| [(run, "a", "ready"), (run, "b", "waiting")]).collect();
+    assert_eq!(found, expected);
+}
+
+#[tokio::test]
+async fn the_schema_refuses_numbers_the_core_cannot_hold() {
+    let Some((store, url)) = store("ranges").await else { return };
+    let epoch = store.take_lease("one", LEASE).await.unwrap().unwrap().epoch;
+    let mut core = Core::restore(epoch, Config::default(), store.load().await.unwrap(), 0).unwrap();
+    let changes = core.handle(Event::PutDag(dag()), 1_767_225_600_000).changes;
+    store.commit(epoch, &Batch { changes, xcoms: vec![] }).await.unwrap();
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    for change in [
+        "task = 65536",
+        "task = -1",
+        "try_number = 4294967296",
+        "losses = -1",
+        "reschedules = -1",
+        "length = 4294967296",
+    ] {
+        let sql = format!("update task set {change} where ctid = (select ctid from task limit 1)");
+        let refused = sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&pool).await.unwrap_err();
+        assert!(refused.to_string().contains("check constraint"), "{change}: {refused}");
+    }
+    let refused = sqlx::raw_sql("insert into pool values (0, 'big', 4294967296)").execute(&pool).await.unwrap_err();
+    assert!(refused.to_string().contains("check constraint"), "{refused}");
+}
+
+/// Partitions that someone else made, such as a default one, must not keep every core from starting.
+#[tokio::test]
+async fn partition_upkeep_leaves_other_partitions_alone() {
+    let Some((store, url)) = store("partitions").await else { return };
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::raw_sql("create table event_default partition of event default").execute(&pool).await.unwrap();
+    store.keep_partitions().await.unwrap();
+    store.drop_old_partitions().await.unwrap();
+    let left: i64 = sqlx::query_scalar("select count(*) from pg_class where relname = 'event_default'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 1);
+}
+
+/// A standby asks every second. While the lease is held, asking must not wait for the batch being written.
+#[tokio::test]
+async fn a_standby_does_not_wait_for_a_batch() {
+    let Some((store, url)) = store("poll").await else { return };
+    let epoch = store.take_lease("one", LEASE).await.unwrap().unwrap().epoch;
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("insert into pool values (0, 'late', 1)").execute(&mut *blocker).await.unwrap();
+    let batch = Batch { changes: vec![Change::Pool(PoolRow { name: "late".into(), slots: 2 })], xcoms: vec![] };
+    let commit = tokio::spawn({
+        let store = store.clone();
+        async move { store.commit(epoch, &batch).await }
+    });
+    let waiting =
+        "select count(*) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'";
+    while sqlx::query_scalar::<_, i64>(waiting).fetch_one(&pool).await.unwrap() == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let asked = tokio::time::timeout(Duration::from_secs(2), store.take_lease("two", LEASE)).await;
+    blocker.rollback().await.unwrap();
+    commit.await.unwrap().unwrap();
+    assert_eq!(asked.expect("the standby waited for the batch").unwrap(), None);
 }

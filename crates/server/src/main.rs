@@ -15,7 +15,11 @@ use ostro_proto::control_client::ControlClient;
 use ostro_proto::control_server::ControlServer;
 use ostro_proto::{self as proto, MAX_MESSAGE_BYTES};
 use ostro_store::Store;
+use tokio::signal::unix::{SignalKind, signal};
 use tonic::transport::{Channel, Server};
+
+/// How long requests in flight may take after a signal to stop.
+const GRACE: Duration = Duration::from_secs(5);
 
 const USAGE: &str = "usage:
   ostro-server serve                          needs OSTRO_DATABASE_URL; OSTRO_LISTEN (127.0.0.1:7400), OSTRO_SHARD (0)
@@ -55,19 +59,39 @@ async fn serve() -> anyhow::Result<()> {
         bail!("there is no authentication yet, so {listen} needs OSTRO_NO_AUTH=yes");
     }
     let shard: i16 = setting("OSTRO_SHARD", "0").parse().context("OSTRO_SHARD")?;
+    // Reads from anyone must not keep the core from committing or renewing its lease: each has connections of its own.
+    // The core needs one for the batch in flight, one for the renewal, one for upkeep and one for a trigger's read.
     let store = Store::connect(&url, shard, 8).await?;
-    store.migrate().await?;
+    let journal = Store::connect(&url, shard, 4).await?;
+    store.create().await?; // an existing schema is brought up to date by the active core
     let hub = Arc::new(hub::Hub::default());
     let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
     let holder = format!("{listen}/{}/{started}", std::process::id());
-    tokio::spawn(leader::run(store.clone(), holder, hub.clone()));
-    let service = ControlServer::new(gateway::Gateway { store, hub }).max_decoding_message_size(MAX_MESSAGE_BYTES);
-    // Finds out about agents that vanished without closing their connection.
-    let server = Server::builder().http2_keepalive_interval(Some(Duration::from_secs(10)));
-    let stop = async { drop(tokio::signal::ctrl_c().await) };
+    let mut leader = tokio::spawn(leader::run(journal, holder, hub.clone()));
+    let gateway = gateway::Gateway { store, hub: hub.clone() };
+    let service = ControlServer::new(gateway).max_decoding_message_size(MAX_MESSAGE_BYTES);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    // Keepalives find out about agents that vanished without closing their connection.
+    let server = Server::builder()
+        .http2_keepalive_interval(Some(Duration::from_secs(10)))
+        .http2_keepalive_timeout(Some(Duration::from_secs(10)))
+        .add_service(service)
+        .serve_with_shutdown(listen, async { drop(stopped.await) });
+    tokio::pin!(server);
+    let mut terminate = signal(SignalKind::terminate())?;
     tokio::select! {
-        result = server.http2_keepalive_timeout(Some(Duration::from_secs(10))).add_service(service).serve(listen) => result?,
-        () = stop => {}
+        result = &mut server => return Ok(result?),
+        result = tokio::signal::ctrl_c() => result?,
+        _ = terminate.recv() => {}
+        // A node that no longer competes for the lease would serve as a standby for ever: let the supervisor restart it.
+        ended = &mut leader => bail!("the core's task ended: {ended:?}"),
+    }
+    // Ends the agents' streams, which never end by themselves, and refuses new commands. Requests that the core has
+    // already taken are answered once their batch is committed.
+    hub.set_leader(None);
+    let _ = stop.send(()); // the server may have ended by itself
+    if tokio::time::timeout(GRACE, server).await.is_err() {
+        tracing::warn!("requests were still open after {GRACE:?}");
     }
     Ok(())
 }

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use ostro_core::model::{Effect, Event, Ms, PoolRow};
+use ostro_core::model::{Change, Effect, Event, Ms, PoolRow};
 use ostro_core::{Config, Core, SCHEDULED};
 use ostro_store::{Batch, Lease, RunFilter, Store, StoreError};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -19,24 +19,41 @@ use crate::wire;
 const LEASE: Duration = Duration::from_secs(10);
 const RENEW: Duration = Duration::from_secs(3);
 const BATCH: Duration = Duration::from_millis(10);
+/// The core stops reading commands while a batch holds this many rows, so that the gateway has to wait.
+const MOST_ROWS: usize = 5_000;
+/// Values of accepted results, likewise.
+const MOST_XCOM_BYTES: usize = 16 * 1024 * 1024;
 const UPKEEP: Duration = Duration::from_secs(3600);
+const ASK: Duration = Duration::from_secs(1);
+const LONGEST_PAUSE: Duration = Duration::from_secs(64);
+/// Leading for less than this counts as failing to lead.
+const STEADY: Duration = Duration::from_secs(60);
 
 /// Competes for the lease for as long as the process lives.
 pub async fn run(store: Store, holder: String, hub: Arc<Hub>) {
+    let mut pause = ASK;
     loop {
         let asked_at = Instant::now();
-        match store.take_lease(&holder, LEASE).await {
+        let wait = match store.take_lease(&holder, LEASE).await {
             Ok(Some(lease)) => {
                 info!(epoch = lease.epoch, "took the lease");
                 if let Err(error) = lead(&store, lease, asked_at, &hub).await {
                     warn!(epoch = lease.epoch, "stepped down: {error:#}");
                 }
                 hub.set_leader(None);
+                // A batch that the journal refuses comes back with every takeover, and so would this node, every
+                // second. The pause gives a fix, or another node, a chance.
+                pause = if asked_at.elapsed() < STEADY { (pause * 2).min(LONGEST_PAUSE) } else { ASK };
+                pause
             }
-            Ok(None) => {}
-            Err(error) => warn!("cannot ask for the lease: {error}"),
-        }
-        sleep(Duration::from_secs(1)).await;
+            // A standby keeps asking every second, but remembers its pause for when it leads again.
+            Ok(None) => ASK,
+            Err(error) => {
+                warn!("cannot ask for the lease: {error}");
+                ASK
+            }
+        };
+        sleep(wait).await;
     }
 }
 
@@ -62,9 +79,17 @@ impl Clock {
 #[derive(Default)]
 struct Pending {
     batch: Batch,
+    xcom_bytes: usize,
     effects: Vec<Effect>,
     replies: Vec<(oneshot::Sender<Reply>, Reply)>,
     flush_at: Option<Instant>,
+}
+
+impl Pending {
+    /// More would make a write long enough to cost the lease, and the next core would get the same.
+    fn full(&self) -> bool {
+        self.batch.changes.len() + self.batch.xcoms.len() >= MOST_ROWS || self.xcom_bytes >= MOST_XCOM_BYTES
+    }
 }
 
 struct Leader<'a> {
@@ -85,6 +110,8 @@ async fn lead(store: &Store, lease: Lease, asked_at: Instant, hub: &Hub) -> anyh
     let (renewed, mut valid_until) = watch::channel(asked_at + LEASE);
     let mut background = JoinSet::new(); // stops its tasks when it is dropped
     background.spawn(renew(store.clone(), lease.epoch, renewed));
+    // Here, because nobody else writes now: a migration may lock tables that the active core writes.
+    store.migrate().await.context("migrating the journal")?;
     store.keep_partitions().await.context("journal partitions")?;
     background.spawn(upkeep(store.clone()));
 
@@ -100,7 +127,7 @@ async fn lead(store: &Store, lease: Lease, asked_at: Instant, hub: &Hub) -> anyh
     let mut leader =
         Leader { store, hub, epoch: lease.epoch, clock, core, pending, writing, valid_until: valid_until.clone() };
     if no_pool {
-        leader.apply(Event::PutPool(PoolRow { name: "default_pool".into(), slots: 128 })); // as Airflow does
+        leader.apply(Event::PutPool(PoolRow { name: "default_pool".into(), slots: 128 }))?; // as Airflow does
     }
     loop {
         let expires = *valid_until.borrow_and_update();
@@ -115,19 +142,26 @@ async fn lead(store: &Store, lease: Lease, asked_at: Instant, hub: &Hub) -> anyh
                 leader.deliver(written?)?;
             }
             () = sleep_until(flush_at.unwrap_or(expires)), if flush_at.is_some() => leader.write(),
-            () = sleep_until(wakeup.unwrap_or(expires)), if wakeup.is_some() => drop(leader.apply(Event::Tick)),
-            command = inbox.recv() => leader.obey(command.context("the gateway is gone")?).await?,
+            () = sleep_until(wakeup.unwrap_or(expires)), if wakeup.is_some() => {
+                leader.apply(Event::Tick)?;
+            }
+            command = inbox.recv(), if !leader.pending.full() => {
+                leader.obey(command.context("the gateway is gone")?).await?;
+            }
         }
     }
 }
 
 impl Leader<'_> {
-    fn apply(&mut self, event: Event) -> ostro_core::model::Output {
+    fn apply(&mut self, event: Event) -> anyhow::Result<ostro_core::model::Output> {
         let mut output = self.core.handle(event, self.clock.now());
+        // Such a core creates no run and starts no task, and its due timers would keep the loop spinning. The next epoch
+        // starts counting again. What is pending was not committed, so nothing of it has been answered or sent.
+        self.core.ids_left()?;
         self.pending.batch.changes.append(&mut output.changes);
         self.pending.effects.append(&mut output.effects);
         self.touch();
-        output
+        Ok(output)
     }
 
     fn touch(&mut self) {
@@ -137,8 +171,9 @@ impl Leader<'_> {
     async fn obey(&mut self, command: Command) -> anyhow::Result<()> {
         match command {
             Command::Event { event, xcoms, reply } => {
-                let output = self.apply(event);
+                let output = self.apply(event)?;
                 if output.accepted.is_some() {
+                    self.pending.xcom_bytes += xcoms.iter().map(|xcom| xcom.value.len()).sum::<usize>();
                     self.pending.batch.xcoms.extend(xcoms);
                 }
                 self.pending.replies.extend(reply.map(|reply| (reply, Ok(true))));
@@ -148,16 +183,16 @@ impl Leader<'_> {
                     Err(Status::invalid_argument(format!("run keys starting with {SCHEDULED} belong to the schedule")))
                 } else if !self.core.has_dag(&dag_id) {
                     Err(Status::not_found(format!("no DAG {dag_id}")))
-                } else if self.core.has_active_run(&dag_id, &run_key) || self.has(&dag_id, by_key(&run_key)).await? {
+                } else if self.core.has_active_run(&dag_id, &run_key) {
                     Ok(false)
-                } else if let Some(at) = logical_at
-                    && self.has(&dag_id, RunFilter { logical_at: vec![at], ..RunFilter::default() }).await?
-                {
-                    // As in Airflow. Sensors that wait for a run on a date count on finding one.
-                    Err(Status::already_exists(format!("{dag_id} has a run with this logical date already")))
                 } else {
-                    self.apply(Event::Trigger { dag_id, run_key, logical_at, conf });
-                    Ok(true)
+                    // Only the journal knows finished runs, and only once everything before is written.
+                    self.flush().await?;
+                    let answer = self.may_create(&dag_id, &run_key, logical_at).await;
+                    if let Ok(true) = answer {
+                        self.apply(Event::Trigger { dag_id, run_key, logical_at, conf })?;
+                    }
+                    answer
                 };
                 self.pending.replies.push((reply, answer));
                 self.touch();
@@ -166,10 +201,35 @@ impl Leader<'_> {
         Ok(())
     }
 
-    /// Whether there is such a run. Only the journal knows finished ones, and only once everything before is written.
-    // ponytail: the core waits for about one commit per trigger. Look several up at once if triggers come in hundreds
-    // per second.
-    async fn has(&mut self, dag_id: &str, filter: RunFilter) -> anyhow::Result<bool> {
+    // ponytail: the core waits for about one commit and a read per trigger. Look several up at once if triggers come in
+    // hundreds per second.
+    /// True if the run is new, false if it exists.
+    async fn may_create(&self, dag_id: &str, run_key: &str, logical_at: Option<Ms>) -> Reply {
+        if self.has(dag_id, by_key(run_key)).await? {
+            return Ok(false);
+        }
+        if let Some(at) = logical_at
+            && self.has(dag_id, RunFilter { logical_at: vec![at], ..RunFilter::default() }).await?
+        {
+            // As in Airflow. Sensors that wait for a run on a date count on finding one.
+            return Err(Status::already_exists(format!("{dag_id} has a run with this logical date already")));
+        }
+        Ok(true)
+    }
+
+    /// Whether there is such a run. A failed read fails the one request, not the core.
+    async fn has(&self, dag_id: &str, filter: RunFilter) -> Result<bool, Status> {
+        match self.store.find_runs(dag_id, &filter).await {
+            Ok(runs) => Ok(!runs.is_empty()),
+            Err(error) => {
+                warn!("cannot read the journal for a trigger: {error}");
+                Err(Status::unavailable("the journal cannot be read"))
+            }
+        }
+    }
+
+    /// Writes everything that is pending, and delivers what follows from it.
+    async fn flush(&mut self) -> anyhow::Result<()> {
         while self.writing.is_some() || self.pending.flush_at.is_some() {
             if self.writing.is_none() {
                 self.write();
@@ -178,15 +238,21 @@ impl Leader<'_> {
             self.writing = None;
             self.deliver(written)?;
         }
-        Ok(!self.store.find_runs(dag_id, &filter).await?.is_empty())
+        Ok(())
     }
 
     fn write(&mut self) {
         let pending = std::mem::take(&mut self.pending);
         let (store, epoch) = (self.store.clone(), self.epoch);
         self.writing = Some(tokio::spawn(async move {
-            if !pending.batch.changes.is_empty() {
-                store.commit(epoch, &pending.batch).await?;
+            if !pending.batch.changes.is_empty()
+                && let Err(error) = store.commit(epoch, &pending.batch).await
+            {
+                if !matches!(error, StoreError::Fenced(_)) {
+                    // The same rows come back with the next core. Ids only: values and confs may hold secrets.
+                    warn!(epoch, rows = %ids(&pending.batch), "the journal refused a batch: {error}");
+                }
+                return Err(error);
             }
             Ok(pending)
         }));
@@ -194,8 +260,9 @@ impl Leader<'_> {
 
     /// Invariant 2: the only place where messages leave, and they come out of a finished write.
     fn deliver(&mut self, written: Pending) -> anyhow::Result<()> {
-        if written.batch.changes.is_empty() && Instant::now() >= *self.valid_until.borrow() {
-            bail!("the lease ran out"); // no commit has proven that it is still ours
+        // A commit proves the lease only for the moment it ran, and an empty batch not at all.
+        if Instant::now() >= *self.valid_until.borrow() || self.valid_until.has_changed().is_err() {
+            bail!("the lease ran out");
         }
         for effect in written.effects {
             let (worker, message) = wire::to_agent(effect);
@@ -232,7 +299,7 @@ async fn renew(store: Store, epoch: i64, renewed: watch::Sender<Instant>) {
 async fn upkeep(store: Store) {
     loop {
         sleep(UPKEEP).await;
-        for result in [store.keep_partitions().await, store.analyze_journal().await] {
+        for result in [store.keep_partitions().await, store.drop_old_partitions().await] {
             if let Err(error) = result {
                 warn!("journal upkeep: {error}");
             }
@@ -242,4 +309,20 @@ async fn upkeep(store: Store) {
 
 fn by_key(run_key: &str) -> RunFilter {
     RunFilter { run_keys: vec![run_key.to_owned()], ..RunFilter::default() }
+}
+
+/// What a batch holds, without values.
+fn ids(batch: &Batch) -> String {
+    let changes = batch.changes.iter().map(|change| match change {
+        Change::Version(dag) => format!("version {} of {}", dag.version, dag.graph.dag_id),
+        Change::Dag(row) => format!("dag {}", row.dag_id),
+        Change::Pool(row) => format!("pool {}", row.name),
+        Change::Run(row) => format!("run {} {} of {}", row.id, row.run_key, row.dag_id),
+        Change::Task(row) => format!("task {}/{}/{}", row.key.run, row.key.task, row.key.map),
+    });
+    let xcoms = batch
+        .xcoms
+        .iter()
+        .map(|xcom| format!("xcom {}/{}/{} {}", xcom.task.run, xcom.task.task, xcom.task.map, xcom.key));
+    changes.chain(xcoms).collect::<Vec<_>>().join(", ")
 }

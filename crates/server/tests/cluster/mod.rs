@@ -7,15 +7,35 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use ostro_proto::control_client::ControlClient;
+use ostro_proto::{FromAgent, Hello, ToAgent, from_agent, to_agent};
 use sqlx::PgPool;
+use tokio::sync::mpsc;
 use tokio::time::sleep;
-use tonic::{Code, Status};
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::{Code, Status, Streaming};
 
 pub struct Process(Child);
 
 impl Process {
     pub fn id(&self) -> u32 {
         self.0.id()
+    }
+
+    /// SIGTERM, as a supervisor sends it.
+    pub fn terminate(&self) {
+        assert!(Command::new("kill").args(["-TERM", &self.id().to_string()]).status().unwrap().success());
+    }
+
+    /// How the process ended, if it did within `within`.
+    pub fn wait(&mut self, within: Duration) -> Option<std::process::ExitStatus> {
+        let deadline = Instant::now() + within;
+        while Instant::now() < deadline {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                return Some(status);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
     }
 
     /// SIGKILL: no cleanup, no goodbye.
@@ -129,12 +149,68 @@ impl Cluster {
             if let Ok(Some((holder, epoch))) =
                 sqlx::query_as::<_, (String, i64)>(sql).bind(after).fetch_optional(&self.db).await
             {
-                let port: u16 = holder.split(['/', ':']).nth(1).unwrap().parse().unwrap();
-                return (self.ports.iter().position(|&p| p == port).unwrap(), epoch);
+                return (self.node(&holder), epoch);
             }
             assert!(Instant::now() < deadline, "no core became active, see {}", self.directory.display());
             sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// Who holds the lease now, in which epoch: written or not.
+    pub async fn lease(&self) -> (usize, i64) {
+        let sql = "select holder, epoch from core_lease";
+        let (holder, epoch): (String, i64) = sqlx::query_as(sql).fetch_one(&self.db).await.unwrap();
+        (self.node(&holder), epoch)
+    }
+
+    fn node(&self, holder: &str) -> usize {
+        let port: u16 = holder.split(['/', ':']).nth(1).unwrap().parse().unwrap();
+        self.ports.iter().position(|&p| p == port).unwrap()
+    }
+}
+
+/// An agent played by the test: it says only what the test makes it say.
+pub struct FakeAgent {
+    pub to_core: mpsc::Sender<FromAgent>,
+    from_core: Streaming<ToAgent>,
+}
+
+impl FakeAgent {
+    /// Says Hello to the active node.
+    pub async fn attach(addresses: &[String], worker: &str, capacity: u32) -> Self {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            for address in addresses {
+                let Ok(mut client) = ControlClient::connect(address.clone()).await else { continue };
+                let (to_core, messages) = mpsc::channel(100);
+                let hello = Hello { worker: worker.into(), group: "default".into(), capacity, seq: 1, known: vec![] };
+                to_core.send(FromAgent { message: Some(from_agent::Message::Hello(hello)) }).await.unwrap();
+                match client.attach(ReceiverStream::new(messages)).await {
+                    Ok(from_core) => return Self { to_core, from_core: from_core.into_inner() },
+                    Err(status) if status.code() == Code::Unavailable => {}
+                    Err(status) => panic!("{status}"),
+                }
+            }
+            assert!(Instant::now() < deadline, "nobody accepts an agent");
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    pub async fn say(&self, message: from_agent::Message) {
+        self.to_core.send(FromAgent { message: Some(message) }).await.unwrap();
+    }
+
+    /// Whether the core ends the stream within `within`. Messages before the end are skipped.
+    pub async fn ends(&mut self, within: Duration) -> bool {
+        let end = async { while let Ok(Some(_)) = self.from_core.message().await {} };
+        tokio::time::timeout(within, end).await.is_ok()
+    }
+
+    /// The next message, or `None` if none comes in time. Panics when the stream ends.
+    pub async fn next(&mut self, within: Duration) -> Option<to_agent::Message> {
+        let message = tokio::time::timeout(within, self.from_core.message()).await.ok()?;
+        let Some(message) = message.unwrap() else { panic!("the core closed the stream") };
+        Some(message.message.unwrap())
     }
 }
 
@@ -149,7 +225,10 @@ where
             let Ok(client) = ControlClient::connect(address.clone()).await else { continue };
             match request(client).await {
                 Ok(answer) => return answer,
-                Err(status) if matches!(status.code(), Code::Unavailable | Code::Unknown | Code::Cancelled) => {}
+                Err(status) if matches!(status.code(), Code::Unavailable | Code::Cancelled) => {}
+                // The connection broke, typically because the node was killed. A server never sends this one.
+                Err(status)
+                    if std::error::Error::source(&status).is_some_and(|s| s.is::<tonic::transport::Error>()) => {}
                 Err(status) => panic!("{status}"),
             }
         }

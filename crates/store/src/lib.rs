@@ -82,7 +82,8 @@ macro_rules! run_rows {
 /// [`Store::find_runs`] returns at most this many. Whoever gets that many has to assume that there are more.
 pub const MOST_RUNS: usize = 1000;
 
-/// Empty fields do not restrict anything.
+/// Empty fields do not restrict anything, but one of `run_keys`, `logical_at` and `before` must be set: without them
+/// nothing is found.
 #[derive(Debug, Default)]
 pub struct RunFilter {
     pub logical_at: Vec<i64>,
@@ -119,17 +120,34 @@ impl Store {
         Ok(Self { pool: pool.connect_with(options).await?, shard })
     }
 
+    /// Brings the schema up to date. Call it while holding the lease: a migration may lock tables that the active
+    /// core writes.
     pub async fn migrate(&self) -> Result<(), StoreError> {
-        sqlx::migrate!().run(&self.pool).await?;
+        // An index build may take longer than any statement of the core. The later setting wins.
+        let options = (*self.pool.connect_options()).clone().options([("statement_timeout", "0")]);
+        let pool = PgPoolOptions::new().max_connections(1).connect_with(options).await?;
+        let migrated = sqlx::migrate!().run(&pool).await;
+        pool.close().await;
+        Ok(migrated?)
+    }
+
+    /// Creates the schema in a database that has none. An existing one is left to [`Store::migrate`].
+    pub async fn create(&self) -> Result<(), StoreError> {
+        let sql = "select to_regclass('core_lease') is null";
+        if sqlx::query_scalar(sql).fetch_one(&self.pool).await? {
+            self.migrate().await?; // nodes that start together wait for each other there
+        }
         Ok(())
     }
 
     /// Becomes the active core if nobody is, or if `holder` was it before. The epoch grows with every takeover.
     pub async fn take_lease(&self, holder: &str, lasts: Duration) -> Result<Option<Lease>, StoreError> {
-        // Waits for a batch that the old core is writing at this moment: it holds a share lock on the row.
+        // Waits for a batch that the old core is writing at this moment: it holds a share lock on the row. A standby
+        // that finds the lease held does not get that far: `on conflict` would lock the row even to find nothing to do.
         let sql = "
             insert into core_lease as l (shard, epoch, holder, expires_at)
-            values ($1, 1, $2, now() + $3 * interval '1 millisecond')
+            select $1, 1, $2, clock_timestamp() + $3 * interval '1 millisecond'
+            where not exists (select from core_lease where shard = $1 and holder <> $2 and expires_at >= clock_timestamp())
             on conflict (shard) do update
             set epoch = l.epoch + 1, holder = excluded.holder, expires_at = clock_timestamp() + $3 * interval '1 millisecond'
             where l.expires_at < clock_timestamp() or l.holder = excluded.holder
@@ -147,17 +165,17 @@ impl Store {
         Ok(done.rows_affected() == 1)
     }
 
-    /// Creates the journal's partitions for the coming days and drops the ones that are too old. Without a partition
-    /// for today nothing can be committed.
+    /// Creates the journal's partitions for the coming days. Without a partition for today nothing can be committed.
     pub async fn keep_partitions(&self) -> Result<(), StoreError> {
-        let sql = "select keep_event_partitions($1, $2)";
-        sqlx::query(sql).bind(EVENT_DAYS_AHEAD).bind(EVENT_DAYS_KEPT).execute(&self.pool).await?;
+        let sql = "select keep_event_partitions($1, null)";
+        sqlx::query(sql).bind(EVENT_DAYS_AHEAD).execute(&self.pool).await?;
         Ok(())
     }
 
-    /// Autovacuum does not analyze a partitioned parent, and the planner guesses badly without it.
-    pub async fn analyze_journal(&self) -> Result<(), StoreError> {
-        sqlx::query("analyze event").execute(&self.pool).await?;
+    /// Drops the journal's partitions that are too old. That locks the journal for a moment.
+    pub async fn drop_old_partitions(&self) -> Result<(), StoreError> {
+        let sql = "select keep_event_partitions(0, $1)";
+        sqlx::query(sql).bind(EVENT_DAYS_KEPT).execute(&self.pool).await?;
         Ok(())
     }
 
@@ -277,42 +295,66 @@ impl Store {
 
     /// Runs of a DAG, finished or not, the latest first.
     pub async fn find_runs(&self, dag_id: &str, filter: &RunFilter) -> Result<Vec<RunRow>, StoreError> {
-        let sql = concat!(
-            run_rows!(),
-            " where shard = $1 and dag_id = $2
-                and ($3::bigint[] = '{}' or logical_at = any (array(select from_ms(ms) from unnest($3) as ms)))
-                and ($4::text[] = '{}' or run_key = any ($4))
-                and ($5::bigint is null or logical_at < from_ms($5))
-                and ($6::text = '' or state = $6)
-              order by logical_at desc nulls last, id desc limit $7"
-        );
-        let rows: Vec<String> = sqlx::query_scalar(sql)
-            .bind(self.shard)
-            .bind(dag_id)
-            .bind(&filter.logical_at)
-            .bind(&filter.run_keys)
-            .bind(filter.before)
-            .bind(&filter.state)
-            .bind(if filter.before.is_some() { 1 } else { MOST_RUNS as i64 })
-            .fetch_all(&self.pool)
-            .await?;
+        // One statement for each way in: a statement for all of them would be planned once for the case that has none,
+        // and then read every run of the DAG.
+        let RunFilter { logical_at, run_keys, before, state } = filter;
+        let most = if before.is_some() { 1 } else { MOST_RUNS as i64 };
+        let rows: Vec<String> = if !run_keys.is_empty() {
+            let sql = concat!(
+                run_rows!(),
+                " where shard = $1 and dag_id = $2 and run_key = any ($3)
+                    and ($4::bigint[] = '{}' or logical_at = any (array(select from_ms(ms) from unnest($4) as ms)))
+                    and ($5::bigint is null or logical_at < from_ms($5)) and ($6::text = '' or state = $6)
+                  order by logical_at desc nulls last, id desc limit $7"
+            );
+            let query = sqlx::query_scalar(sql).bind(self.shard).bind(dag_id).bind(run_keys).bind(logical_at);
+            query.bind(before).bind(state).bind(most).fetch_all(&self.pool).await?
+        } else if !logical_at.is_empty() {
+            let sql = concat!(
+                run_rows!(),
+                " where shard = $1 and dag_id = $2
+                    and logical_at = any (array(select from_ms(ms) from unnest($3::bigint[]) as ms))
+                    and ($4::bigint is null or logical_at < from_ms($4)) and ($5::text = '' or state = $5)
+                  order by logical_at desc nulls last, id desc limit $6"
+            );
+            let query = sqlx::query_scalar(sql).bind(self.shard).bind(dag_id).bind(logical_at).bind(before);
+            query.bind(state).bind(most).fetch_all(&self.pool).await?
+        } else if let Some(before) = before {
+            let sql = concat!(
+                run_rows!(),
+                " where shard = $1 and dag_id = $2 and logical_at < from_ms($3) and ($4::text = '' or state = $4)
+                  order by logical_at desc nulls last, id desc limit 1"
+            );
+            let query = sqlx::query_scalar(sql).bind(self.shard).bind(dag_id).bind(before).bind(state);
+            query.fetch_all(&self.pool).await?
+        } else {
+            Vec::new()
+        };
         rows.iter().map(|row| Ok(serde_json::from_str(row)?)).collect()
     }
 
-    pub async fn tasks_of(&self, run: RunId) -> Result<Vec<TaskStatus>, StoreError> {
-        let sql = "select t.task, t.map, v.graph -> 'tasks' -> t.task ->> 'id', t.state, t.try_number
-                   from task t join run r on r.shard = t.shard and r.id = t.run
-                   join dag_version v on v.shard = r.shard and v.dag_id = r.dag_id and v.version = r.version
-                   where t.shard = $1 and t.run = $2 order by t.task, t.map";
-        let rows: Vec<(i32, i32, String, String, i64)> =
-            sqlx::query_as(sql).bind(self.shard).bind(run).fetch_all(&self.pool).await?;
-        let status = |(task, map, task_id, state, try_number): (i32, i32, String, String, i64)| TaskStatus {
-            key: TaskKey { run, task: u16::try_from(task).unwrap_or(u16::MAX), map },
-            task_id,
-            state,
-            try_number: u32::try_from(try_number).unwrap_or(u32::MAX),
+    /// Tasks of these runs, by run, task and map index.
+    pub async fn tasks_of(&self, runs: &[RunId]) -> Result<Vec<TaskStatus>, StoreError> {
+        // Each graph is read once per run, not once per task.
+        let sql = "with names as materialized (
+                       select r.id as run, (g.n - 1)::integer as task, g.task ->> 'id' as task_id
+                       from run r join dag_version v on v.shard = r.shard and v.dag_id = r.dag_id and v.version = r.version,
+                       jsonb_array_elements(v.graph -> 'tasks') with ordinality as g (task, n)
+                       where r.shard = $1 and r.id = any ($2))
+                   select t.run, t.task, t.map, n.task_id, t.state, t.try_number
+                   from task t left join names n on n.run = t.run and n.task = t.task
+                   where t.shard = $1 and t.run = any ($2) order by t.run, t.task, t.map";
+        let rows: Vec<(RunId, i32, i32, String, String, i64)> =
+            sqlx::query_as(sql).bind(self.shard).bind(runs).fetch_all(&self.pool).await?;
+        let status = |(run, task, map, task_id, state, try_number): (RunId, i32, i32, String, String, i64)| {
+            Ok(TaskStatus {
+                key: TaskKey { run, task: u16::try_from(task).map_err(corrupt)?, map },
+                task_id,
+                state,
+                try_number: u32::try_from(try_number).map_err(corrupt)?,
+            })
         };
-        Ok(rows.into_iter().map(status).collect())
+        rows.into_iter().map(status).collect()
     }
 
     /// Values of one key of one task, by map index. `map` selects a single instance.
@@ -342,6 +384,11 @@ impl Store {
 fn json<T: Serialize>(rows: impl Iterator<Item = T>) -> Result<Option<String>, serde_json::Error> {
     let rows: Vec<T> = rows.collect();
     if rows.is_empty() { Ok(None) } else { serde_json::to_string(&rows).map(Some) }
+}
+
+/// A row that the schema should not have let in.
+fn corrupt(error: std::num::TryFromIntError) -> StoreError {
+    StoreError::Database(sqlx::Error::Decode(Box::new(error)))
 }
 
 fn millis(duration: Duration) -> f64 {

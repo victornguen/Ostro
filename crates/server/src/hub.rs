@@ -59,16 +59,18 @@ impl Hub {
     }
 
     pub fn leader(&self) -> Result<mpsc::Sender<Command>, Status> {
-        self.lock().leader.clone().ok_or_else(|| Status::unavailable("this node is a standby"))
+        self.lock().leader.clone().ok_or_else(ostro_proto::standby)
     }
 
-    /// A worker has one stream at a time. The number tells an old one from its successor.
-    pub fn open(&self, worker: &str, stream: Stream) -> u64 {
+    /// A worker has one stream at a time. The number tells an old one from its successor. Opened together with the
+    /// core it talks to, so that a stream never belongs to a core that has stepped down.
+    pub fn open(&self, worker: &str, stream: Stream) -> Result<(u64, mpsc::Sender<Command>), Status> {
         let mut state = self.lock();
+        let core = state.leader.clone().ok_or_else(ostro_proto::standby)?;
         state.opened += 1;
         let session = state.opened;
         state.sessions.insert(worker.to_owned(), (session, stream));
-        session
+        Ok((session, core))
     }
 
     /// True if this was the worker's current stream.

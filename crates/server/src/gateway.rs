@@ -1,10 +1,11 @@
 //! Turns requests into commands for the core and answers reads from the journal.
 
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use ostro_core::graph::{Dag, Graph};
-use ostro_core::model::{Event, Outcome, PoolRow};
+use ostro_core::model::{AttemptId, Effect, Event, Outcome, PoolRow, RunId};
 use ostro_core::schedule::TIMES;
 use ostro_proto::control_server::Control;
 use ostro_proto::{self as proto, from_agent::Message};
@@ -51,7 +52,7 @@ impl Control for Gateway {
     type AttachStream = Pin<Box<dyn Stream<Item = Result<proto::ToAgent, Status>> + Send>>;
 
     async fn attach(&self, request: Request<Streaming<proto::FromAgent>>) -> Answer<Self::AttachStream> {
-        let core = self.hub.leader()?;
+        self.hub.leader()?; // before waiting for Hello
         let mut inbound = request.into_inner();
         let first = inbound.message().await?.and_then(|first| first.message);
         let Some(Message::Hello(hello)) = first else {
@@ -62,28 +63,32 @@ impl Control for Gateway {
         let (outbound, messages) = mpsc::channel(UNREAD);
         // Weak, so that the stream ends when the hub lets go of it.
         let failed = outbound.downgrade();
-        let session = self.hub.open(&worker, outbound);
+        let (session, core) = self.hub.open(&worker, outbound)?;
         info!(worker, "connected");
         let hub = self.hub.clone();
         tokio::spawn(async move {
             let mut message = Some(Message::Hello(hello));
-            while let Some(current) = message {
-                let command = match command(&worker, current) {
-                    Ok(command) => command,
-                    Err(status) => {
-                        if let Some(outbound) = failed.upgrade() {
-                            drop(outbound.send(Err(status)).await);
+            loop {
+                match message.map(|message| command(&worker, message)) {
+                    Some(Ok(command)) => {
+                        if core.send(command).await.is_err() {
+                            break; // this node is no longer the active one
                         }
-                        break;
                     }
-                };
-                if core.send(command).await.is_err() {
-                    break; // this node is no longer the active one
+                    // Not answering, or ending the stream, would only make the agent send it again, for ever.
+                    Some(Err(Some(attempt))) => {
+                        let (_, answer) = wire::to_agent(Effect::Rejected { worker: worker.clone(), attempt });
+                        if let Some(outbound) = failed.upgrade() {
+                            drop(outbound.send(Ok(answer)).await);
+                        }
+                    }
+                    Some(Err(None)) => {}
+                    None => warn!(worker, "ignored a message of a kind this version does not know"),
                 }
                 // A broken stream and one that ended mean the same: the worker may still be running tasks.
                 message = match inbound.next().await {
                     Some(Ok(next)) => next.message,
-                    Some(Err(_)) | None => None,
+                    Some(Err(_)) | None => break,
                 };
             }
             if hub.close(&worker, session) {
@@ -110,27 +115,29 @@ impl Control for Gateway {
             return Err(Status::invalid_argument("a date is out of range"));
         }
         let filter = RunFilter { logical_at, run_keys, before, state };
-        let mut runs = Vec::new();
         let found = self.store.find_runs(&dag_id, &filter).await.map_err(hide)?;
         if found.len() >= MOST_RUNS {
             return Err(Status::out_of_range("too many runs match"));
         }
-        for row in found {
-            let tasks = if with_tasks { self.store.tasks_of(row.id).await.map_err(hide)? } else { Vec::new() };
-            let tasks = tasks.into_iter().map(|task| proto::TaskStatus {
-                task_id: task.task_id,
-                map: task.key.map,
-                state: task.state,
-                try_number: task.try_number,
-            });
-            runs.push(proto::FoundRun {
-                state: wire::run_state(row.state).into(),
-                finished_at: row.finished_at,
-                tasks: tasks.collect(),
-                run: Some(wire::to_run(row)),
-            });
+        let mut tasks: HashMap<RunId, Vec<proto::TaskStatus>> = HashMap::new();
+        if with_tasks {
+            let ids: Vec<RunId> = found.iter().map(|row| row.id).collect();
+            for task in self.store.tasks_of(&ids).await.map_err(hide)? {
+                tasks.entry(task.key.run).or_default().push(proto::TaskStatus {
+                    task_id: task.task_id,
+                    map: task.key.map,
+                    state: task.state,
+                    try_number: task.try_number,
+                });
+            }
         }
-        Ok(Response::new(proto::FindRunsReply { runs }))
+        let runs = found.into_iter().map(|row| proto::FoundRun {
+            state: wire::run_state(row.state).into(),
+            finished_at: row.finished_at,
+            tasks: tasks.remove(&row.id).unwrap_or_default(),
+            run: Some(wire::to_run(row)),
+        });
+        Ok(Response::new(proto::FindRunsReply { runs: runs.collect() }))
     }
 
     async fn put_dag(&self, request: Request<proto::PutDagRequest>) -> Answer<proto::Done> {
@@ -176,7 +183,9 @@ impl Control for Gateway {
     }
 }
 
-fn command(worker: &str, message: Message) -> Result<Command, Status> {
+/// The command for the core, or else the attempt to reject, if anything waits for an answer: the core cannot use the
+/// message.
+fn command(worker: &str, message: Message) -> Result<Command, Option<AttemptId>> {
     let worker = worker.to_owned();
     Ok(match message {
         Message::Hello(hello) => {
@@ -185,14 +194,25 @@ fn command(worker: &str, message: Message) -> Result<Command, Status> {
         }
         Message::Heartbeat(heartbeat) => Event::Heartbeat { worker, seq: heartbeat.seq }.into(),
         Message::Gone(gone) => Event::WorkerGone { worker: gone.worker }.into(),
-        Message::Started(started) => {
-            Event::Started { key: wire::from_key(started.key)?, attempt: started.attempt }.into()
-        }
+        Message::Started(started) => match wire::from_key(started.key) {
+            Ok(key) => Event::Started { key, attempt: started.attempt }.into(),
+            Err(status) => {
+                warn!(worker, attempt = started.attempt, "ignored a start: {}", status.message());
+                return Err(None); // nothing waits for an answer
+            }
+        },
         Message::Finished(finished) => {
-            let (key, attempt) = (wire::from_key(finished.key)?, finished.attempt);
-            // Refusing the message would only make the agent send it again, for ever.
-            let (outcome, xcoms) = match wire::check_xcoms(&finished.xcoms) {
-                Ok(()) => (wire::from_outcome(finished.outcome)?, finished.xcoms),
+            let attempt = finished.attempt;
+            let key = match wire::from_key(finished.key) {
+                Ok(key) => key,
+                Err(status) => {
+                    // No task to fail. The agent forgets the result, and the attempt is lost when its lease runs out.
+                    warn!(worker, attempt, "rejected a result: {}", status.message());
+                    return Err(Some(attempt));
+                }
+            };
+            let (outcome, xcoms) = match wire::check_xcoms(&finished.xcoms).and(wire::from_outcome(finished.outcome)) {
+                Ok(outcome) => (outcome, finished.xcoms),
                 Err(status) => {
                     warn!(worker, attempt, "counted as failed: {}", status.message());
                     (Outcome::Failed { retry: true, delay_ms: None }, Vec::new())

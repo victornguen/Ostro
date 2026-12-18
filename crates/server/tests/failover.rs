@@ -12,13 +12,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ostro_proto::{PutDagRequest, SetPoolRequest, TriggerRequest};
+use ostro_proto::{PutDagRequest, SetPoolRequest, TriggerRequest, to_agent};
 use serde_json::json;
 use tokio::time::sleep;
 
-use crate::cluster::{Cluster, ask};
+use crate::cluster::{Cluster, FakeAgent, ask};
 
-const SLOTS: u32 = 100;
+/// Below what the load asks for at its peaks, so that the pool limit binds.
+const SLOTS: u32 = 50;
 const TASKS: usize = 10;
 
 /// extract -> eight in parallel -> load
@@ -164,6 +165,7 @@ async fn scenario(name: &str, core_kills: u32, agent_kills: u32) {
         .max()
         .unwrap();
     assert!(most <= i64::from(SLOTS), "invariant 7: {most} tasks in {SLOTS} slots");
+    assert_eq!(most, i64::from(SLOTS), "the pool limit was never reached, so invariant 7 was not tested");
 
     // The journal and the agents run on one clock here. A start must have been committed before it happened.
     let sql = "select attempt, (extract(epoch from min(at)) * 1000000)::bigint from event
@@ -227,4 +229,37 @@ async fn inv5_a_key_has_one_run_and_so_has_a_date() {
     assert_eq!(trigger("b", Some(2000)).await, "created");
     assert_eq!(trigger("c", None).await, "created");
     assert_eq!(trigger("d", None).await, "created"); // runs without a date do not exclude each other
+}
+
+/// Holds the lease row so that no batch can be committed, and watches what the agent gets meanwhile.
+#[tokio::test]
+async fn inv2_a_start_leaves_only_after_its_commit() {
+    let Some(cluster) = Cluster::start("commit_first", 0, &[]).await else { return };
+    let addresses = cluster.addresses();
+    put_dag(&addresses).await;
+    let mut agent = FakeAgent::attach(&addresses, "fake", 10).await;
+    assert!(matches!(agent.next(Duration::from_secs(10)).await, Some(to_agent::Message::Heard(_))));
+
+    // A commit reads this row `for share`, so it waits here.
+    let mut lock = cluster.db.begin().await.unwrap();
+    sqlx::query("select from core_lease for update").execute(&mut *lock).await.unwrap();
+    let trigger = tokio::spawn(async move {
+        let request =
+            TriggerRequest { dag_id: "d".into(), run_key: "r".into(), logical_at: None, conf_json: "".into() };
+        ask(&addresses, |mut c| {
+            let request = request.clone();
+            async move { c.trigger(request).await }
+        })
+        .await
+    });
+    // Well below the lock timeout of the core's connection, after which the commit would fail.
+    let early = agent.next(Duration::from_secs(3)).await;
+    assert!(early.is_none(), "invariant 2: {early:?} left before its batch was committed");
+    assert!(!trigger.is_finished(), "the trigger was answered before it was committed");
+    lock.commit().await.unwrap();
+
+    let start = agent.next(Duration::from_secs(10)).await;
+    assert!(matches!(start, Some(to_agent::Message::Start(_))), "{start:?}");
+    assert!(trigger.await.unwrap().into_inner().created);
+    assert_eq!(cluster.count("select count(*) from run").await, 1);
 }
