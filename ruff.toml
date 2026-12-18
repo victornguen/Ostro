@@ -1,3 +1,20 @@
 # One configuration for every Python file in the repository: python/, scripts/ and crates/agent/python.
 target-version = "py312"
 line-length = 100
+
+[lint]
+select = [
+    "E", "W", "F", "I", "N", "B", "UP", "SIM", "C4", "RET", "PERF", "PTH", "RUF", "ERA",
+    "ANN",  # type hints on every function
+    "ARG",  # unused arguments
+    "BLE",  # no blind `except Exception`
+    "C90",  # complexity
+    "PL",
+]
+
+[lint.mccabe]
+max-complexity = 10
+
+[lint.per-file-ignores]
+# Tests are read as examples: no annotations, and literal expected values.
+"python/tests/**" = ["ANN", "PLR2004"]

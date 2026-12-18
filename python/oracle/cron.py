@@ -7,6 +7,7 @@ import contextlib
 import json
 import sys
 from datetime import UTC, datetime
+from typing import NamedTuple
 
 from airflow._shared.timezones.timezone import coerce_datetime
 from airflow.timetables.trigger import CronTriggerTimetable
@@ -60,7 +61,8 @@ ZONES = [
     "Asia/Kolkata",
     "America/Sao_Paulo",
 ]
-# Ordinary days, both European and American clock changes of 2026, Lord Howe's half hour, a leap year.
+# Ordinary days, both European and American clock changes of 2026, Lord Howe's half hour,
+# a leap year.
 STARTS = [
     "2026-01-15T10:20:30",
     "2026-03-28T22:00:00",
@@ -82,28 +84,54 @@ STARTS = [
 ]
 
 
-def ms(value):
+class CronCase(NamedTuple):
+    """One fixture row. The Rust test reads the row by position, so keep the order of the fields."""
+
+    expression: str
+    zone: str
+    start_ms: int
+    next_ms: list[int]  # NEXT_COUNT trigger times after the start, each found from the one before
+    previous_ms: int  # the trigger time before the start
+
+
+NEXT_COUNT = 4
+
+
+def to_ms(value: datetime) -> int:
     return int(value.timestamp() * 1000)
 
 
-def record():
-    cases = []
+def record_case(
+    timetable: CronTriggerTimetable, expression: str, zone: str, start: str
+) -> CronCase:
+    # _get_next and _get_prev are private, but the public next_dagrun_info needs the last run's data
+    # interval and a restriction. These two are the bare cron step in the timetable's zone, which is
+    # all the Rust port copies.
+    current = coerce_datetime(datetime.fromisoformat(start).replace(tzinfo=UTC))
+    following = []
+    cursor = current
+    for _ in range(NEXT_COUNT):
+        cursor = timetable._get_next(cursor)
+        following.append(to_ms(cursor))
+    return CronCase(
+        expression,
+        zone,
+        to_ms(current),
+        following,
+        to_ms(timetable._get_prev(current)),
+    )
+
+
+def record() -> list[CronCase]:
+    cases: list[CronCase] = []
     for expression in CRONS:
         for zone in ZONES:
             timetable = CronTriggerTimetable(expression, timezone=zone)
-            for start in STARTS:
-                current = coerce_datetime(datetime.fromisoformat(start).replace(tzinfo=UTC))
-                following, cursor = [], current
-                for _ in range(4):
-                    cursor = timetable._get_next(cursor)
-                    following.append(ms(cursor))
-                cases.append(
-                    [expression, zone, ms(current), following, ms(timetable._get_prev(current))]
-                )
+            cases.extend(record_case(timetable, expression, zone, start) for start in STARTS)
     return cases
 
 
-def main():
+def main() -> None:
     with contextlib.redirect_stdout(sys.stderr):  # Airflow logs warnings to stdout
         cases = record()
     print("[\n" + ",\n".join(json.dumps(case) for case in cases) + "\n]")
