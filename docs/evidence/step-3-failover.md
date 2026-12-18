@@ -37,6 +37,10 @@ every task was executed; no two executions of a task overlap; never more executi
 some moment after the first kill; every start was committed before it happened; and without agent kills every task was
 executed exactly once.
 
+In the run with agent kills the pool is full after its one core kill. This test cannot show that the tasks of a missing
+agent keep their slots, because here they die with the agent; `inv7_a_missing_worker_keeps_its_slots_…` in the core's
+tests and the simulator check that.
+
 Hardware: Apple M4 Pro (14 cores, 24 GB), macOS 27.2. Postgres in Docker on the same machine with default settings.
 
 ## What it found
@@ -57,8 +61,9 @@ Hardware: Apple M4 Pro (14 cores, 24 GB), macOS 27.2. Postgres in Docker on the 
 - The limit used to count as reached if the pool was full at any time. It could be full before the first kill only,
   which says nothing about a failover. The test now asks for a full pool after the first kill.
 
-**Open.** One earlier run of the short test, on a version before these changes and while other suites used the machine,
-ended with runs that did not finish within 120 s. In its log the agents say several times that the core does not
-answer. It did not happen again in more than 60 later runs and is not explained.
+**Open.** One run of the short test with the core of commit `496d1fb`, before the fixes of this round, ended with runs
+that did not finish within 120 s. The journal had 60 tasks as running, 48 of them never started by an agent, and in
+their log the agents say several times that the core does not answer. It did not happen again in more than 60 runs on
+the later code. Which change removed it, if any did, is not known.
 
 Not measured: a network partition between real machines, a failover of Postgres itself, more than one machine.

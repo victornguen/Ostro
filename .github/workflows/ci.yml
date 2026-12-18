@@ -68,7 +68,11 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
       - run: uv sync --locked
         working-directory: python
-      - run: cargo test -p ostro-server --test python --locked -- --test-threads=1
+      - run: cargo test -p ostro-server --test python --test orphans --locked -- --test-threads=1
+        env:
+          OSTRO_TEST_PYTHON: ${{ github.workspace }}/python/.venv/bin/python
+      # The tests of the agent's Python host skip without an interpreter, as they do in the job above.
+      - run: cargo test -p ostro-agent --locked
         env:
           OSTRO_TEST_PYTHON: ${{ github.workspace }}/python/.venv/bin/python
       # Ubuntu forbids it to processes without privileges, and without it the compiler refuses to import anything.
