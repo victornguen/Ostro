@@ -624,6 +624,57 @@ async fn an_attempt_whose_params_or_inputs_cannot_be_given_fails_as_the_tasks_ow
     assert!(rig.host.hear_within(Duration::from_millis(100)).await.is_none(), "forked for unusable work");
 }
 
+/// Code of the flow runs while an attempt is prepared. A process that ends before it is ready is the task's failure:
+/// the attempt is accepted and fails on `Start`, with retry, so it is not assigned again for free.
+#[tokio::test]
+async fn an_attempt_whose_process_ends_while_it_is_prepared_fails_as_the_tasks_own_on_start() {
+    let mut rig = rig("endsprepared", &[]).await;
+    let id = rig.fork(1, work(60_000)).await;
+    let (root, _) = spawn("sleep 324", 1, &mut rig.pids).await;
+    rig.host.say(&json!({"forked": {"id": id, "pid": root}})).await;
+    let mut task = Line::connect(&rig.agent.socket()).await;
+    task.say(&json!({"hello": {"id": id}})).await;
+    drop(task);
+    // Whether what is left of its process is ended depends on whether it was identified before its end: a pid the
+    // host gave is taken only once it is known to be the host's own child.
+    assert_eq!(rig.link.accepted().await, token(1));
+    rig.link.say(EPOCH, to_agent::Message::Start(token(1))).await;
+    let result = rig.link.result().await;
+    assert_eq!(failure(&result), Some((true, false)), "an end while prepared is the task's doing");
+    assert_eq!(reason(&result), "its process ended while it was prepared: its connection closed");
+}
+
+/// The same after `Accepted`: the attempt is not dropped, and `Start` gets the failure.
+#[tokio::test]
+async fn an_accepted_attempt_whose_process_ends_before_start_fails_as_the_tasks_own_on_start() {
+    let mut rig = rig("endsaccepted", &[]).await;
+    let (task, pids, _) = rig.prepare(1, work(60_000), "sleep 325", 1).await;
+    drop(task);
+    assert!(all_dead(&pids, WAIT).await, "what was left of its process lives");
+    rig.link.say(EPOCH, to_agent::Message::Start(token(1))).await;
+    let result = rig.link.result().await;
+    assert_eq!(failure(&result), Some((true, false)), "an end while prepared is the task's doing");
+    assert_eq!(reason(&result), "its process ended while it was prepared: its connection closed");
+}
+
+/// A process that is not ready within the preparing deadline (an import that hangs, say) is ended, and the attempt
+/// is accepted and fails on `Start` as the task's own.
+#[tokio::test]
+async fn an_attempt_not_ready_in_time_fails_as_the_tasks_own_on_start() {
+    let mut rig = rig("notready", &[("OSTRO_ACCEPT_MS", "1500")]).await;
+    let id = rig.fork(1, work(60_000)).await;
+    let (root, pids) = spawn("sleep 326", 1, &mut rig.pids).await;
+    rig.host.say(&json!({"forked": {"id": id, "pid": root}})).await;
+    let mut task = Line::connect(&rig.agent.socket()).await;
+    task.say(&json!({"hello": {"id": id}})).await;
+    assert_eq!(rig.link.accepted().await, token(1));
+    assert!(all_dead(&pids, WAIT).await, "the process that was not ready lives");
+    rig.link.say(EPOCH, to_agent::Message::Start(token(1))).await;
+    let result = rig.link.result().await;
+    assert_eq!(failure(&result), Some((true, false)), "not ready in time is the task's doing");
+    assert_eq!(reason(&result), "it was not ready in 1500 ms");
+}
+
 // Kills.
 
 #[tokio::test]
@@ -867,7 +918,7 @@ async fn sigterm_leaves_no_task_process() {
     let mut rig = rig("sigterm", &[]).await;
     let (mut task, mut pids, _) = rig.prepare(1, work(60_000), FAMILY, 4).await;
     rig.start(1, &mut task).await;
-    // Its connection is kept: a prepared attempt whose connection closes is discarded.
+    // Its connection is kept: a prepared attempt whose connection closes is ended.
     let (_prepared_task, prepared, _) = rig.prepare(2, work(60_000), "sleep 323", 1).await;
     pids.extend(prepared);
     assert_eq!(living(&pids), pids);
@@ -1284,7 +1335,8 @@ async fn sigterm_does_not_wait_for_a_hung_disk() {
 }
 
 /// The runner host names its child by pid; a pid that is not its child's (reused meanwhile) is not taken, and the
-/// process that has it is left alone. Nor is a child the host said had exited while it was being looked up.
+/// process that has it is left alone. Nor is a child the host said had exited while it was being looked up. Either
+/// way the attempt's own process is gone, so it fails on `Start` as the task's.
 #[tokio::test]
 async fn only_the_hosts_own_child_that_has_not_exited_is_taken_for_an_attempt() {
     let mut rig = rig("notchild", &[]).await;
@@ -1295,9 +1347,14 @@ async fn only_the_hosts_own_child_that_has_not_exited_is_taken_for_an_attempt() 
     let mut task = Line::connect(&rig.agent.socket()).await;
     task.try_say(&json!({"hello": {"id": id}})).await;
     task.try_say(&json!({"ready": {}})).await;
-    let heard = rig.link.during(Duration::from_secs(1)).await;
-    assert!(!heard.iter().any(|m| matches!(m, from_agent::Message::Accepted(_))), "took another's process: {heard:?}");
+    // Its own process is gone: the attempt fails on `Start` as the task's, without taking the other process.
+    assert_eq!(rig.link.accepted().await, token(1));
+    rig.link.say(EPOCH, to_agent::Message::Start(token(1))).await;
+    let result = rig.link.result().await;
+    assert_eq!(failure(&result), Some((true, false)), "took another's process");
+    assert_eq!(reason(&result), "its process was not found when looked up");
     assert!(alive(grandchild), "ended a process that is not the host's child");
+    rig.link.say(EPOCH, to_agent::Message::Settled(token(1))).await;
 
     let id = rig.fork(2, work(60_000)).await;
     let (child, _) = spawn("sleep 336", 1, &mut rig.pids).await;
@@ -1310,8 +1367,15 @@ async fn only_the_hosts_own_child_that_has_not_exited_is_taken_for_an_attempt() 
     let mut task = Line::connect(&rig.agent.socket()).await;
     task.try_say(&json!({"hello": {"id": id}})).await;
     task.try_say(&json!({"ready": {}})).await;
-    let heard = rig.link.during(Duration::from_secs(1)).await;
-    assert!(!heard.iter().any(|m| matches!(m, from_agent::Message::Accepted(_))), "took an exited child: {heard:?}");
+    assert_eq!(rig.link.accepted().await, token(2));
+    rig.link.say(EPOCH, to_agent::Message::Start(token(2))).await;
+    let mut result = rig.link.result().await;
+    // The first result may have been sent again before its Settled arrived.
+    while result.token != Some(token(2)) {
+        result = rig.link.result().await;
+    }
+    assert_eq!(failure(&result), Some((true, false)), "took an exited child");
+    assert_eq!(reason(&result), "its process ended while it was prepared: its process ended with 0");
 }
 
 /// A connection that has not said who it is and sends anything else is closed at that line, so such connections

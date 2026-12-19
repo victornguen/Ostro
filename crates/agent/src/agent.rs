@@ -59,8 +59,8 @@ pub struct Settings {
     pub servers: Vec<String>,
     /// How often an unanswered `AskStart` or renewal is repeated.
     pub again: Duration,
-    /// A prepared attempt with no `Start` this long after `Accepted` was sent is discarded. The core gives up on it
-    /// after as long.
+    /// A prepared attempt with no `Start` this long after `Accepted` was sent is discarded, and one not ready this
+    /// long after its assignment arrived fails on `Start`. Shorter than the core's accept deadline (see `main.rs`).
     pub accept: Duration,
     /// How often a result is sent again until it is settled.
     pub resend: Duration,
@@ -819,7 +819,7 @@ impl Agent {
                 *slot = Some(process);
                 self.prepared(key);
             }
-            Ok(None) => self.discard(key, "its process is gone"),
+            Ok(None) => self.refuse(key, "its process was not found when looked up".into()),
             Err(error) => error!(?key, "cannot look up its process: {error}"),
         }
     }
@@ -844,10 +844,43 @@ impl Agent {
         self.say(from_agent::Message::Accepted(token));
     }
 
+    /// Its own process ended, or was not ready in time, before `Start`. Code of the flow already runs while an
+    /// attempt is prepared (imports, at-fork hooks), so this is the task's failure, told on `Start` like an entrypoint
+    /// that cannot be loaded: dropping it would have it assigned again and again at no cost to its retries. What is
+    /// left of its process is ended now.
+    fn refuse(&mut self, key: Key, reason: String) {
+        let now = self.now();
+        let Some(attempt) = self.attempts.get_mut(&key) else { return };
+        let refusal = Refusal { reason, retry: true, infra: false };
+        let (process, writer) = match &mut attempt.stage {
+            Stage::Preparing { process, writer, .. } => {
+                let ended = (process.take(), writer.take());
+                attempt.stage =
+                    Stage::Prepared { accepted: now, asked: now, process: None, writer: None, refusal: Some(refusal) };
+                let token = attempt.token;
+                self.say(from_agent::Message::Accepted(token));
+                ended
+            }
+            // A refusal it already has, such as a broken entrypoint, is the better reason.
+            Stage::Prepared { process, writer, refusal: slot, .. } => {
+                slot.get_or_insert(refusal);
+                if process.is_none() && writer.is_none() {
+                    return;
+                }
+                (process.take(), writer.take())
+            }
+            _ => return,
+        };
+        info!(?key, "it fails on Start: its process ended or was not ready while it was prepared");
+        self.end(None, process, writer);
+    }
+
     /// Its process ended by itself.
     fn process_gone(&mut self, key: Key, why: &str) {
         match self.attempts.get(&key).map(|attempt| &attempt.stage) {
-            Some(Stage::Preparing { .. } | Stage::Prepared { .. }) => self.discard(key, why),
+            Some(Stage::Preparing { .. } | Stage::Prepared { .. }) => {
+                self.refuse(key, format!("its process ended while it was prepared: {why}"));
+            }
             Some(Stage::Running { .. }) => {
                 // The task's own even while the runner host is down: a task can end its host, so the host's
                 // state is no proof that the end was not the task's doing.
@@ -874,7 +907,7 @@ impl Agent {
         self.end(Some(key), process, writer);
     }
 
-    /// Forgets a prepared attempt, which never ran user code, and ends its process.
+    /// Forgets a prepared attempt the core gave up, or that never had a process, and ends its process.
     fn discard(&mut self, key: Key, why: &str) {
         let Some(attempt) = self.attempts.remove(&key) else { return };
         info!(?key, "discarded: {why}");
@@ -993,7 +1026,11 @@ impl Agent {
         for key in due {
             let Some(attempt) = self.attempts.get_mut(&key) else { continue };
             match &mut attempt.stage {
-                Stage::Preparing { .. } => self.discard(key, "it was not prepared in time"),
+                // No process of it ever existed: the runner host forked none.
+                Stage::Preparing { child: None, process: None, .. } => self.discard(key, "it was never forked"),
+                Stage::Preparing { .. } => {
+                    self.refuse(key, format!("it was not ready in {} ms", accept.as_millis()));
+                }
                 Stage::Prepared { accepted, .. } if now >= *accepted + accept => self.discard(key, "no Start came"),
                 Stage::Prepared { asked, .. } => {
                     if now >= *asked + again {

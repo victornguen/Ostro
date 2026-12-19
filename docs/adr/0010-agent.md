@@ -84,15 +84,17 @@ would no longer be counted.
   ignores the soft signal moves by about four reads (each read delayed by 1 s: 4.2 s later, one run per value). Not
   measured on Linux under load.
 - No privilege separation: tasks run as the agent's user. A task can therefore end its agent, and the restarted agent
-  reports a platform failure for it (0012): bounded by the platform's budget, closed only by another user or a
-  container per task, not built.
+  reports a platform failure for it (0012), or stop it (`SIGSTOP`), and the core then suspects its attempts and
+  spends the platform's budget whether or not the feature is enabled: bounded by the platform's budget, closed only
+  by another user or a container per task, not built.
 - Task output goes to one file in the agent's directory, with no size bound and no shipping.
 - A failure says whose it is and why (0012), but the core counts that only once the `failure-cause` feature is enabled:
   before, the failure of an attempt that was lost to a restart is charged to the task's own retries, and its reason is
   dropped. The agent logs a reason the task gave only at debug level: it may quote the task's data.
 - A task process that ends without an answer is the task's failure even while the runner host is down: a task can end
   its own host first, so the host's state does not show whose doing the end was. A task that dies with its host is
-  therefore charged to its own retries; its reason says the host was lost.
+  therefore charged to its own retries. Its reason says the host was lost only when the agent heard the host's
+  connection close before the task's.
 - An agent rolled back in place to a version before the failure's cause re-sends a spooled failure without its cause
   and reason, and it arrives as the task's own.
 - A deposed leader can still send `Renewed` before the agent has heard the new epoch.

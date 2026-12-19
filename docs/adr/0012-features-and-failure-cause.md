@@ -31,14 +31,25 @@ safe until the feature is enabled, and not after.
   under the attempt, it could not prepare the attempt or record its start, it had no random id for it). A task's own
   failure, its timeout, a task that cannot run as declared, and a task process that ends without an answer are the
   task's, whether or not the runner host is connected: otherwise user code could choose its budget by exiting, and a
-  task can end its own runner host first. The reason of a task that ends while its host is down says so, for people.
-  The loss of the runner host is the platform's only where user code has not started: an attempt being prepared
-  whose process goes, or whose preparing deadline passes, is discarded without a report, and the core ends it as any
-  attempt that never started (assigned again if it was not accepted, suspected at its deadline if it was).
+  task can end its own runner host first.
+- Code of the flow runs while an attempt is prepared, before `Start`: the runner host imports the flow's modules,
+  the attempt's process imports its entrypoint and evaluates its annotations, and at-fork hooks run. So an attempt
+  whose own process ends, or is not ready within the preparing deadline, before `Start` is not dropped: it is
+  accepted (if it was not yet) and fails on `Start` as the task's own failure, with retry, as an entrypoint that
+  cannot be loaded does. What is left of its process is ended. During preparation only what happens where no process
+  of the attempt existed, or where the agent itself failed, is the platform's: no runner host forked it, no random
+  id, the spool cannot record it. The agent's preparing deadline (`OSTRO_ACCEPT_MS`, 8 s from the assignment's
+  arrival) ends before the core's accept deadline (10 s from the assignment's commit), so by default an attempt that
+  hangs while prepared spends the task's retry. The gap reopens only when the deadline is configured at or above the
+  core's, or when the assignment and `Accepted` together take longer than the difference: the core then gives the
+  attempt up first and assigns it again at no cost.
+- A flow module whose import ends the runner host itself makes every attempt of that agent fail as the platform's
+  until the host is back: isolation between flows on one agent is not built.
 - Nothing a task process sends can set `infra`; what a task does can. A task runs as the agent's user, so it can end
-  its agent or change its spool, and the restarted agent then reports the platform's failure for it. The lever is
-  bounded by the platform's budget, and it is closed only by running tasks as another user or in a container, which
-  is not built.
+  its agent or change its spool, and the restarted agent then reports the platform's failure for it. It can also
+  stop its agent (`SIGSTOP`): the core then suspects its attempts and spends the platform's budget, whether or not
+  the feature is enabled. The lever is bounded by the platform's budget, and it is closed only by running tasks as
+  another user or in a container, which is not built.
 - An infrastructure failure of a running attempt is recorded as `TaskFailed { cause: infra }`, the fact an attempt
   lost with its agent already writes, so `fold` did not change for it and no kind was added for it. It spends the
   platform's budget, never the task's retries, and `retry` is ignored for it. The budget is `INFRA_ATTEMPTS` = 3

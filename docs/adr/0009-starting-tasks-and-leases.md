@@ -33,7 +33,7 @@ takeover every running attempt gets a full new lease and margin from the takeove
 
 | Constant | Value | Where |
 | --- | --- | --- |
-| `ACCEPT_MS` | 10 s | `crates/core/src/leader.rs`; the agent's `OSTRO_ACCEPT_MS` has the same default |
+| `ACCEPT_MS` | 10 s | `crates/core/src/leader.rs`; the agent's `OSTRO_ACCEPT_MS` defaults to 8 s, below it (0012) |
 | `LEASE_MARGIN_MS` | 60 s | same file |
 | `INFRA_ATTEMPTS` | 3 | same file: a task loses at most this many attempts to lost workers |
 | `AskStart` and renewal retries | every 3 s | the agent's `OSTRO_AGAIN_MS` |
