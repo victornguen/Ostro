@@ -21,6 +21,11 @@ use tokio::time::{Instant, sleep};
 
 /// How often the process table is read while processes are dying.
 const POLL: Duration = Duration::from_millis(20);
+/// How often it is read once nothing readable of them is left and only a process that cannot be read keeps the end
+/// from being confirmed: a full read costs about 5 µs per process, and such a state may last.
+const UNCONFIRMED_POLL: Duration = Duration::from_secs(1);
+/// How often the agent repeats that it cannot confirm an end, while it cannot.
+const UNCONFIRMED_LOG: Duration = Duration::from_secs(60);
 
 /// A process, told apart from a later one with the same pid by when it started.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,14 +101,33 @@ fn boot() -> io::Result<String> {
 }
 
 /// The live process with this pid, if `parent` (when given) is its parent: a pid that was reused meanwhile names
-/// somebody else's process.
+/// somebody else's process. It fails while the table cannot be read in full: a task whose end could not be confirmed
+/// is not started.
 pub async fn identify(pid: u32, parent: Option<u32>) -> io::Result<Option<Proc>> {
-    let table = table().await?;
-    if let Some((_, why)) = table.unreadable.into_iter().find(|(unreadable, _)| *unreadable == pid) {
-        return Err(io::Error::other(why));
-    }
+    find(table().await?, pid, parent)
+}
+
+fn find(table: Table, pid: u32, parent: Option<u32>) -> io::Result<Option<Proc>> {
+    whole(&table)?;
     let found = table.rows.into_iter().find(|row| row.pid == pid && parent.is_none_or(|parent| row.ppid == parent));
     Ok(found.map(|row| Proc { pid, leads_group: row.pgid == pid, started: row.started }))
+}
+
+/// Fails unless the agent can read every process, process 1 included, which a `/proc` mounted with `hidepid` hides
+/// from an unprivileged agent or keeps it from reading. Without that no end could ever be confirmed.
+pub async fn readable() -> io::Result<()> {
+    whole(&table().await?)
+}
+
+fn whole(table: &Table) -> io::Result<()> {
+    if !table.unreadable.is_empty() {
+        let why: Vec<&str> = table.unreadable.iter().map(|(_, why)| why.as_str()).collect();
+        return Err(io::Error::other(format!("cannot read every process: {}", why.join("; "))));
+    }
+    if !table.rows.iter().any(|row| row.pid == 1) {
+        return Err(io::Error::other("cannot see process 1"));
+    }
+    Ok(())
 }
 
 /// Those of `known` that still live, and every live process they or the groups in `groups` started. Adds the groups
@@ -174,6 +198,10 @@ async fn end_reading<F: Future<Output = io::Result<Table>>>(
     grace: Duration,
     read: impl Fn() -> F,
 ) -> io::Result<()> {
+    // Nothing can be linked to no process, not even one that cannot be read.
+    if roots.is_empty() {
+        return Ok(());
+    }
     let boot = boot()?;
     // The group of a root of another boot is not that root's: its id may be anybody's now.
     let mut groups: HashMap<u32, String> = roots
@@ -181,10 +209,10 @@ async fn end_reading<F: Future<Output = io::Result<Table>>>(
         .filter(|proc| proc.leads_group && this_boot(proc, &boot))
         .map(|proc| (proc.pid, proc.started.clone()))
         .collect();
-    let mut said = Vec::new();
+    let mut said = None;
     let table = read().await?;
     let mut seen_all = complete(&table, &mut said);
-    let mut known = members(&table.rows, roots, &mut groups);
+    let mut known = still(&table, roots, &mut groups);
     signal("TERM", pids(&known)).await;
     let soft_until = Instant::now() + grace;
     loop {
@@ -197,13 +225,13 @@ async fn end_reading<F: Future<Output = io::Result<Table>>>(
         sleep(POLL).await;
         let table = read().await?;
         seen_all = complete(&table, &mut said);
-        known = members(&table.rows, &known, &mut groups);
+        known = still(&table, &known, &mut groups);
     }
     // Stopped, a process cannot start another one, so a few rounds find them all.
     let mut stopped: Vec<Proc> = Vec::new();
     loop {
         let all: Vec<Proc> = known.iter().chain(&stopped).cloned().collect();
-        let found = members(&read().await?.rows, &all, &mut groups);
+        let found = still(&read().await?, &all, &mut groups);
         let unseen: Vec<Proc> = found.into_iter().filter(|proc| !stopped.contains(proc)).collect();
         if unseen.is_empty() {
             break;
@@ -214,27 +242,41 @@ async fn end_reading<F: Future<Output = io::Result<Table>>>(
     loop {
         let table = read().await?;
         let seen_all = complete(&table, &mut said);
-        stopped = members(&table.rows, &stopped, &mut groups);
+        stopped = still(&table, &stopped, &mut groups);
         if stopped.is_empty() && seen_all {
             return Ok(());
         }
         signal("KILL", kill_targets(&table.rows, &groups, &stopped)).await;
-        sleep(POLL).await;
+        let readable_left = stopped.iter().any(|proc| table.rows.iter().any(|row| row.pid == proc.pid));
+        sleep(if readable_left { POLL } else { UNCONFIRMED_POLL }).await;
     }
 }
 
-/// Whether the read saw every process. It says which it could not read, loudly, whenever that list changes.
-fn complete(table: &Table, said: &mut Vec<u32>) -> bool {
-    let unreadable: Vec<u32> = table.unreadable.iter().map(|(pid, _)| *pid).collect();
-    if !unreadable.is_empty() && unreadable != *said {
+/// `members`, and those of `tracked` that could not be read this time: not seen is not gone.
+fn still(table: &Table, tracked: &[Proc], groups: &mut HashMap<u32, String>) -> Vec<Proc> {
+    let mut found = members(&table.rows, tracked, groups);
+    let unreadable = |proc: &&Proc| table.unreadable.iter().any(|(pid, _)| *pid == proc.pid);
+    let hidden: Vec<Proc> = tracked.iter().filter(unreadable).filter(|proc| !found.contains(proc)).cloned().collect();
+    found.extend(hidden);
+    found
+}
+
+/// Whether the read saw every process. When it did not, it says which it could not read, loudly: when that starts,
+/// then every `UNCONFIRMED_LOG` while it lasts. `said` is when it last said so.
+fn complete(table: &Table, said: &mut Option<Instant>) -> bool {
+    if table.unreadable.is_empty() {
+        *said = None;
+        return true;
+    }
+    if said.is_none_or(|said| said.elapsed() >= UNCONFIRMED_LOG) {
         let why: Vec<&str> = table.unreadable.iter().map(|(_, why)| why.as_str()).collect();
         tracing::error!(
             "cannot confirm that the processes are gone while some cannot be read (still signalling the rest): {}",
             why.join("; ")
         );
+        *said = Some(Instant::now());
     }
-    *said = unreadable;
-    said.is_empty()
+    false
 }
 
 /// The groups that have members in this read, then the processes. An empty group's id may soon be another
@@ -491,6 +533,98 @@ mod tests {
         }
         readable.store(true, std::sync::atomic::Ordering::SeqCst);
         tokio::time::timeout(Duration::from_secs(5), end).await.unwrap().unwrap();
+    }
+
+    fn made_up(rows: Vec<Row>, unreadable: &[u32]) -> Table {
+        Table { rows, unreadable: unreadable.iter().map(|pid| (*pid, format!("/proc/{pid}/stat: made up"))).collect() }
+    }
+
+    /// At start and for every new task: a table with a process that cannot be read, or without process 1 (hidden
+    /// by `hidepid`), is refused, and no process is identified in it.
+    #[test]
+    fn a_table_that_cannot_be_read_in_full_is_refused() {
+        let rows = || vec![row(1, 0, 1), row(4_000_000_060, 1, 4_000_000_060)];
+        assert!(whole(&made_up(rows(), &[])).is_ok());
+        let unreadable = whole(&made_up(rows(), &[4_000_000_061])).unwrap_err().to_string();
+        assert!(unreadable.contains("/proc/4000000061/stat"), "{unreadable}");
+        let hidden = made_up(vec![row(4_000_000_060, 1, 4_000_000_060)], &[]);
+        assert!(whole(&hidden).is_err(), "a table without process 1 was taken");
+        let found = find(made_up(rows(), &[4_000_000_061]), 4_000_000_060, None);
+        assert!(found.is_err(), "a process was identified while another could not be read: {found:?}");
+    }
+
+    /// Nothing tracked, nothing to confirm: also with a process that cannot be read.
+    #[tokio::test]
+    async fn an_end_of_nothing_returns_at_once() {
+        let read = || async { Ok(made_up(vec![row(1, 0, 1)], &[4_000_000_070])) };
+        let ended = tokio::time::timeout(Duration::from_secs(1), end_reading(&[], Duration::from_millis(100), read));
+        assert!(matches!(ended.await, Ok(Ok(()))), "an end of nothing did not return");
+    }
+
+    /// A process of the task that cannot be read for a while is not taken for gone: once it can be read again, it
+    /// is still ended. Here it ignores the soft signal and leads no group, so nothing else finds it again.
+    #[tokio::test]
+    async fn a_process_that_could_not_be_read_for_a_while_is_still_ended() {
+        let (_child, pids) = tree("trap '' TERM; exec sleep 345", 1).await;
+        let root = identify(pids[0], None).await.unwrap().unwrap();
+        assert!(!root.leads_group, "the test needs a process that leads no group");
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let read = || async {
+            let mut table = table().await?;
+            if reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+                table.rows.retain(|row| row.pid != root.pid);
+                table.unreadable.push((root.pid, "made up".into()));
+            }
+            Ok(table)
+        };
+        let ended = tokio::time::timeout(
+            Duration::from_secs(10),
+            end_reading(std::slice::from_ref(&root), Duration::from_millis(300), read),
+        );
+        ended.await.unwrap().unwrap();
+        let left = alive(pids[0]);
+        signal("KILL", [pids[0].to_string()]).await;
+        assert!(!left, "confirmed gone while it lived");
+    }
+
+    /// An end that only a process that cannot be read keeps from being confirmed reads the table about once a
+    /// second, not every 20 ms.
+    #[tokio::test]
+    async fn an_end_that_cannot_be_confirmed_reads_the_table_about_once_a_second() {
+        let (_child, pids) = tree("exec sleep 346", 1).await;
+        let root = identify(pids[0], None).await.unwrap().unwrap();
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let read = || async {
+            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut table = table().await?;
+            table.unreadable.push((4_000_000_080, "made up".into()));
+            Ok(table)
+        };
+        let end = end_reading(std::slice::from_ref(&root), Duration::from_millis(100), read);
+        let ended = tokio::time::timeout(Duration::from_secs(3), end).await;
+        let reads = reads.load(std::sync::atomic::Ordering::SeqCst);
+        let left = alive(pids[0]);
+        signal("KILL", [pids[0].to_string()]).await;
+        assert!(ended.is_err(), "confirmed while a process could not be read");
+        assert!(!left, "the task's process was not ended");
+        // The soft phase (100 ms at 20 ms), the search for what to stop, then one read a second.
+        assert!(reads <= 15, "read the table {reads} times in 3 s");
+    }
+
+    /// While the end cannot be confirmed, it says so once, then once a minute: not on every read, nor whenever the
+    /// list of what cannot be read changes.
+    #[test]
+    fn that_an_end_cannot_be_confirmed_is_said_once_a_minute() {
+        let mut said = None;
+        assert!(!complete(&made_up(vec![], &[4_000_000_090]), &mut said));
+        let first = said;
+        assert!(first.is_some(), "not said");
+        for pid in 4_000_000_091..4_000_000_191 {
+            assert!(!complete(&made_up(vec![], &[pid]), &mut said));
+        }
+        assert_eq!(said, first, "said again within a minute");
+        assert!(complete(&made_up(vec![], &[]), &mut said));
+        assert_eq!(said, None);
     }
 
     #[cfg(target_os = "linux")]

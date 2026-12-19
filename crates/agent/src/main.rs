@@ -19,6 +19,9 @@ use tracing::{info, warn};
 use crate::agent::{Agent, MOST_CAPACITY, Settings};
 use crate::spool::{PROCESSES, Spool};
 
+const TABLE_REQUIRED: &str = "the agent must be able to read every process in the process table, process 1 \
+included (on Linux: /proc mounted without hidepid, or the agent given the capability to read every process)";
+
 const USAGE: &str = "usage: ostro-agent [RUNNER HOST COMMAND...]
 The agent starts the runner host command, and again whenever it ends; it finds the agent's socket in
 OSTRO_RUNNER_SOCKET. Without a command, a runner host started otherwise may connect to the socket.
@@ -39,7 +42,10 @@ Settings, from the environment:
   OSTRO_RESEND_MS       5000                    a result is sent again this often until it is settled
   OSTRO_KILL_AFTER_MS   10000                   a stopped task is killed this long after the soft signal, at most 10000
   OSTRO_DISK_WAIT_MS    10000                   on SIGTERM, how long the agent waits for its disk writes once its
-                                                tasks are gone; past it the disk is taken to hang";
+                                                tasks are gone; past it the disk is taken to hang
+Requirement: the agent must be able to read every process in the process table, process 1 included. On Linux,
+/proc is mounted without hidepid, or the agent has the capability to read every process. Otherwise it does not
+start, as it could never confirm that a task's processes are gone.";
 
 /// A kill completes within 30 s of the lease's end: the processes get this long after the soft signal, then are
 /// killed, which takes moments. The core suspects an attempt only 60 s after its lease, and its safety rests on that
@@ -83,6 +89,8 @@ async fn main() -> anyhow::Result<()> {
     if settings.grace > LONGEST_KILL_AFTER {
         bail!("OSTRO_KILL_AFTER_MS must not exceed {}", LONGEST_KILL_AFTER.as_millis());
     }
+    // Its kills could never be confirmed: it would take work it cannot finish.
+    procs::readable().await.context(TABLE_REQUIRED)?;
     std::fs::create_dir_all(&directory)?;
     let (spool, earlier) = Spool::open(&directory)?;
 
