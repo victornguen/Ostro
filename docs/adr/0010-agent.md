@@ -50,6 +50,14 @@ held the task output file, and refuses to start if one remains.
 - Never signalled: the agent itself and its own group, the group of pid 1, and ids 0 and 1, whatever a record says.
 - An attempt counts as gone, and a failure is reported, only when no process of the task is left.
 
+### What a deployment must provide
+
+The agent refuses to start unless it can read every process, process 1 included, and on Linux unless `/proc` is mounted
+without `hidepid` (the `gid=` exemption and capabilities are not supported) and in full (no `subset=pid`). It checks
+this once, at start, before it opens its spool: remounting `/proc` under a running agent is not supported. Nothing may
+deny the agent reading `/proc/<pid>/stat` later either (a security module, for example): the gaps below that begin with
+a process that cannot be read all need that.
+
 ### Time
 
 Every second the agent compares the wall clock with the monotonic one. What the wall clock counted beyond it (more than
@@ -63,9 +71,17 @@ would no longer be counted.
 - A child that leaves into a session of its own and outlives a task that exits by itself is not found. A task process
   therefore waits for its socket to close after it answers, so the agent ends it first. Production would use a cgroup or
   a pod per attempt: not built.
-- `/proc` must be readable. If the agent cannot read some process's `stat` for a reason other than its end (a `/proc`
-  mounted with `hidepid`, for example), the whole table read fails, the agent logs an error and tries again every
-  second, and nothing is signalled meanwhile.
+- A process that cannot be read is neither signalled nor taken for gone: its number may be another process's by
+  now. Its attempt stays unconfirmed, the agent says so once a minute, and the core starts the next attempt after the
+  lease and its margin all the same, so the old process may then run beside the new one. See "What a deployment must
+  provide".
+- A recorded process group whose leader's entry cannot be read is kept on its record, and its readable members are
+  signalled. With a record left from the same boot, or process numbers wrapping during an end, that can reach a
+  group that is not the task's.
+- The core gives work to the least loaded agent, so it prefers one whose attempts cannot be confirmed.
+- A kill takes the grace plus four or five reads of the process table and three runs of `kill`, each a process of its
+  own outside Linux's reads. Measured only on a development machine, by delaying the read: the end of a task that ignores
+  the soft signal moves by about four reads (each read delayed by 1 s: 4.2 s later, one run per value). Not measured on Linux under load.
 - No privilege separation: tasks run as the agent's user.
 - Task output goes to one file in the agent's directory, with no size bound and no shipping.
 - A failure says whose it is and why (0012), but the core counts that only once the `failure-cause` feature is enabled:
