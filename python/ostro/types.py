@@ -8,7 +8,7 @@ import dataclasses
 import enum
 import types
 import typing
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import date, datetime
 from decimal import Decimal
 
@@ -36,6 +36,16 @@ class Schema:
     def __init_subclass__(cls, **kwargs: object) -> None:
         super().__init_subclass__(**kwargs)
         dataclasses.dataclass(cls)
+        # The generated __init__ is kept aside, not on the class: a `@dataclass(frozen=True)` above
+        # the class then writes its own, as it would not replace one that is there.
+        _INITS[cls] = vars(cls)["__init__"]
+        type.__delattr__(cls, "__init__")
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        _INITS[type(self)](self, *args, **kwargs)
+
+
+_INITS: dict[type, Callable[..., None]] = {}
 
 
 class UnsupportedTypeError(TypeError):
@@ -169,6 +179,8 @@ def fits(descriptor: Descriptor, value: object) -> str | None:
     if kind in ("list", "enum", "record", "table"):
         return _fits_composite(descriptor, value)
     expected = SCALAR_TYPES.get(str(kind))
+    if isinstance(value, enum.Enum) and isinstance(value, str | int):
+        value = value.value  # a StrEnum or IntEnum member is written as its value
     if type(value) is expected or (kind == "float" and type(value) is int):
         return None
     return f"expected {render(descriptor)}, got {type(value).__name__}"
@@ -194,6 +206,8 @@ def _fits_fields(fields: Descriptor, value: object) -> str | None:
     for name in fields:
         if isinstance(value, Mapping):
             if name not in value:
+                if _sub(fields, name)["kind"] == "optional":
+                    continue  # the reader gets None
                 return f"field `{name}` is missing"
             item = value[name]
         else:

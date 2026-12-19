@@ -13,7 +13,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
-from dataclasses import dataclass
+from dataclasses import FrozenInstanceError, dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -35,11 +35,11 @@ from ostro import (
     task,
 )
 from ostro.__main__ import main
-from ostro.compiler import canonical
+from ostro.compiler import MAX_TASKS, canonical
 from ostro.schedule import cron_problem
 from ostro.types import UnsupportedTypeError, accepts, describe, fits, mismatch
 
-from tests.flows import hourly, nightly, sales
+from tests.flows import hourly, nightly, sales, typed
 
 PYTHON = Path(__file__).resolve().parent.parent
 FIXTURES = PYTHON / "tests" / "fixtures" / "ir"
@@ -264,6 +264,11 @@ class Color(enum.StrEnum):
     BLUE = "blue"
 
 
+class Rank(enum.IntEnum):
+    ONE = 1
+    TWO = 2
+
+
 class Shape(enum.Enum):
     ROUND = 1
     SQUARE = 2
@@ -286,6 +291,12 @@ class Tree(Schema):
 
 
 class Size(Schema):
+    width: int
+    height: float
+
+
+@dataclass(frozen=True)
+class FrozenSize(Schema):
     width: int
     height: float
 
@@ -370,6 +381,17 @@ class Types(unittest.TestCase):
             "list item: field `x`: expected int, got str",
         )
 
+    def test_a_frozen_schema_record_works(self):
+        size = FrozenSize(width=1, height=2.5)
+        with self.assertRaises(FrozenInstanceError):
+            size.width = 2
+        self.assertEqual(hash(size), hash(FrozenSize(width=1, height=2.5)))
+        self.assertEqual(
+            describe(FrozenSize),
+            {"kind": "record", "fields": {"width": {"kind": "int"}, "height": {"kind": "float"}}},
+        )
+        self.assertEqual(Size(width=1, height=2).width, 1)
+
     def test_constants_fit_or_say_why(self):
         for annotation, value, why in [
             (int, 3, None),
@@ -382,7 +404,13 @@ class Types(unittest.TestCase):
             (Shape, Shape.ROUND, None),
             (Shape, 3, "3 is not a member"),
             (Point, Point(1, None), None),
-            (Point, {"x": 1}, "field `label` is missing"),
+            (Point, {"x": 1}, None),
+            (Point, {"label": "a"}, "field `x` is missing"),
+            (str, Color.RED, None),
+            (int, Rank.TWO, None),
+            (float, Rank.TWO, None),
+            (int, Shape.ROUND, "expected int, got Shape"),
+            (FrozenSize, FrozenSize(width=1, height=2.5), None),
             (Size, Size(width=1, height=2), None),
             (Table[Point], [], "a table cannot be a constant"),
         ]:
@@ -412,6 +440,11 @@ def inline_table_out() -> Table[Point]:
 @task
 def wants_int(n: int) -> None:
     del n
+
+
+@task
+def wants_str(s: str) -> None:
+    del s
 
 
 @task
@@ -471,6 +504,11 @@ def odd_durations() -> None:
 
 @task(retry=Retry(max_attempts=1.5, backoff=0.5), limits=[Limit("x", capacity="10").use(True)])
 def odd_numbers() -> None:
+    pass
+
+
+@task(retry=Retry(delay=5, max_delay="soon"))
+def odd_delay() -> None:
     pass
 
 
@@ -883,7 +921,7 @@ class Errors(unittest.TestCase):
         def constants(day: date = 5) -> None:
             wants_int("not an int")
             wants_int(3.5)
-            wants_int(2**60)
+            wants_int(2**63)
             wants_int([text()])
             wants_int(object())
             del day
@@ -897,8 +935,8 @@ class Errors(unittest.TestCase):
                 "does not fit int: expected int, got str",
                 "flow `constants`, task `wants_int_2`, parameter `n`: the constant 3.5 does not "
                 "fit int: expected int, got float",
-                "flow `constants`, task `wants_int_3`, parameter `n`: integers beyond ±2^53 lose "
-                "precision as JSON: 1152921504606846976",
+                "flow `constants`, task `wants_int_3`, parameter `n`: integers outside the 64-bit "
+                "signed range are not supported: 9223372036854775808",
                 "flow `constants`, task `wants_int_4`, parameter `n`: a task's output or a flow "
                 "parameter inside a list, dict or record is not supported; pass it as an argument "
                 "of its own",
@@ -906,6 +944,41 @@ class Errors(unittest.TestCase):
                 "object is not JSON",
             ],
         )
+
+    def test_integers_of_the_64_bit_range_compile_exactly(self):
+        @flow(namespace="n")
+        def big_ids(n: int = -(2**63)) -> None:
+            wants_int(1234567890123456789)
+            wants_int(2**63 - 1)
+            del n
+
+        ir = compile_ir(big_ids)
+        self.assertEqual(ir["params"]["n"]["default"], -(2**63))
+        constants = [task["inputs"][0]["from"]["constant"] for task in ir["tasks"]]
+        self.assertEqual(constants, [1234567890123456789, 2**63 - 1])
+        self.assertIn("1234567890123456789", canonical(ir))
+
+    def test_a_retry_delay_that_is_not_a_timedelta(self):
+        @flow(namespace="n")
+        def delays() -> None:
+            odd_delay()
+
+        self.assertEqual(
+            problems(delays),
+            [
+                "flow `delays`, task `odd_delay`: retry delay must be a timedelta, not 5",
+                "flow `delays`, task `odd_delay`: retry max_delay must be a timedelta, not 'soon'",
+            ],
+        )
+
+    def test_more_tasks_than_the_core_accepts(self):
+        @flow(namespace="n")
+        def huge() -> None:
+            for _ in range(MAX_TASKS + 1):
+                nothing()
+
+        self.assertEqual(MAX_TASKS, 4_000)
+        self.assertEqual(problems(huge), ["flow `huge`: more than 4000 tasks"])
 
     def test_durations_the_core_would_refuse(self):
         @flow(namespace="n", catch_up=timedelta(0))
@@ -1031,6 +1104,31 @@ class Errors(unittest.TestCase):
 
 
 class Graph(unittest.TestCase):
+    def test_enum_members_of_a_scalar_type_are_written_as_their_values(self):
+        @flow(namespace="n")
+        def members() -> None:
+            wants_int(Rank.TWO)
+            wants_str(Color.BLUE)
+            wants_point({"x": 1}, Size(width=1, height=2), Shape.ROUND)
+
+        tasks = compile_ir(members)["tasks"]
+        self.assertEqual(
+            [task["inputs"][0]["from"] for task in tasks],
+            [{"constant": 2}, {"constant": "blue"}, {"constant": {"x": 1}}],
+        )
+
+    def test_the_typed_example_compiles(self):
+        tasks = compile_ir(typed.typed)["tasks"]
+        self.assertEqual(
+            [(task["id"], task["kind"], task["after"]) for task in tasks],
+            [
+                ("extract", "python", []),
+                ("copy", "container", []),
+                ("count", "python", []),
+                ("done", "python", ["copy"]),
+            ],
+        )
+
     def test_an_order_only_dependency_lands_in_after(self):
         @flow(namespace="n")
         def ordered() -> None:

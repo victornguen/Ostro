@@ -21,9 +21,11 @@ from .schedule import LONGEST, ms, schedule_ir
 from .types import Descriptor, UnsupportedTypeError, describe, fits, mismatch, render, unref
 
 FORMAT = 2
-MAX_TASKS = 65_535  # the core numbers tasks with 16 bits
+# The largest flow the core accepts. The core is the authority: keep this equal to its bound.
+MAX_TASKS = 4_000
 U32 = 2**32 - 1  # counts are u32 in the core
-SAFE_INT = 2**53  # beyond it an integer does not survive every JSON reader
+# The core reads JSON integers as 64-bit signed numbers, exactly; anything wider it cannot hold.
+I64 = range(-(2**63), 2**63)
 LEASE = timedelta(minutes=5)
 ID = re.compile(r"[A-Za-z0-9_.-]{1,250}")
 MODES = ("warm", "pod")
@@ -357,10 +359,13 @@ def _sha256(text: str) -> str:
 def _check_graph(c: Compilation) -> None:
     nodes = c.trace.nodes
     ids = [node.id for node in nodes]
+    first: dict[str, Node] = {}
+    for node in nodes:
+        first.setdefault(node.id, node)
     for node in nodes:
         if _bad_id(node.id):
             c.problem("the id must be 1 to 250 letters, digits, `_`, `.` or `-`", node)
-        elif ids.count(node.id) > 1 and ids.index(node.id) != nodes.index(node):
+        elif first[node.id] is not node:
             c.problem("the id is used by more than one task; give each its own with named()", node)
     if len(set(ids)) != len(ids):
         return
@@ -474,7 +479,11 @@ def _constant(
         c.problem(f"a constant must be JSON: {error}", node, param)
         return None
     if _too_big(encoded):
-        c.problem(f"integers beyond ±2^53 lose precision as JSON: {_short(value)}", node, param)
+        c.problem(
+            f"integers outside the 64-bit signed range are not supported: {_short(value)}",
+            node,
+            param,
+        )
     elif typed is not None and not typed.inline:
         c.problem(f"expects {typed}, which only a task's output can give", node, param)
     elif typed is not None and (why := fits(typed.descriptor, value)) is not None:
@@ -501,7 +510,7 @@ def _too_big(value: object) -> bool:
         return any(_too_big(item) for item in value)
     if isinstance(value, dict):
         return any(_too_big(item) for item in value.values())
-    return type(value) is int and abs(value) > SAFE_INT
+    return type(value) is int and value not in I64
 
 
 def _short(value: object) -> str:
