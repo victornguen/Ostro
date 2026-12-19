@@ -1,139 +1,96 @@
--- The journal of the control plane. The active core writes it in batches and reads it only when it takes over.
--- Every key starts with the shard, so DAGs can be split between several cores later without moving data.
+-- The journal of facts. The leader appends a batch in one fenced transaction; standbys and readers fold what they
+-- read. Nothing was deployed before this file, so it replaces the earlier migrations and there is no upgrade path
+-- from them. It may be run again on a database that has it: every statement is `if not exists` or `or replace`.
+-- Every key starts with the shard, so flows can be split between several cores later without moving data.
 
-create function to_ms(t timestamptz) returns bigint
-    language sql immutable strict parallel safe
+-- Both bodies are stable (`extract` from a timestamptz, `timestamptz + interval`). Declared immutable, they were never
+-- inlined: every row of a batch made several SQL function calls.
+create or replace function to_ms(t timestamptz) returns bigint
+    language sql stable strict parallel safe
     return (extract(epoch from t) * 1000)::bigint;
 
-create function from_ms(ms bigint) returns timestamptz
-    language sql immutable strict parallel safe
+create or replace function from_ms(ms bigint) returns timestamptz
+    language sql stable strict parallel safe
     return timestamptz '1970-01-01 00:00:00+00' + ms * interval '1 millisecond';
 
--- Which core is active. Every batch checks the epoch, so a core that lost its lease can write nothing.
-create table core_lease (
+-- Which core is active. Every batch checks the epoch, so a core that lost its lease can write nothing. `last_seq`
+-- makes every batch name the journal it extends, so no gap and no repeat can be committed.
+create table if not exists core_lease (
     shard smallint primary key,
     epoch bigint not null,
     holder text not null,
-    expires_at timestamptz not null
+    expires_at timestamptz not null,
+    address text not null default '',
+    last_seq bigint not null default 0
 );
 
-create table dag_version (
+-- Partitions are made ahead and dropped whole, so old facts leave without vacuum. The key must hold `at` because it
+-- is the partition key; `seq` alone stays unique because the lease row fences every batch.
+create table if not exists fact (
     shard smallint not null,
-    dag_id text not null,
-    version text not null,
-    graph jsonb not null,
-    created_at timestamptz not null default now(),
-    primary key (shard, dag_id, version)
-);
-
-create table dag (
-    shard smallint not null,
-    dag_id text not null,
-    version text not null,
-    paused boolean not null,
-    next_run_at timestamptz,
-    primary key (shard, dag_id),
-    foreign key (shard, dag_id, version) references dag_version
-);
-
-create table pool (
-    shard smallint not null,
-    name text not null,
-    slots bigint not null check (slots >= 0),
-    primary key (shard, name)
-);
-
-create table run (
-    shard smallint not null,
-    id bigint not null,
-    dag_id text not null,
-    version text not null,
-    run_key text not null,
-    kind text not null check (kind in ('scheduled', 'manual')),
-    state text not null check (state in ('queued', 'running', 'success', 'failed')),
-    logical_at timestamptz,
-    interval_start timestamptz,
-    interval_end timestamptz,
-    run_after timestamptz not null,
-    created_at timestamptz not null,
-    started_at timestamptz,
-    finished_at timestamptz,
-    conf jsonb not null,
-    primary key (shard, id),
-    unique (shard, dag_id, run_key),
-    foreign key (shard, dag_id, version) references dag_version
-);
-
-create index run_active on run (shard, id) where state in ('queued', 'running');
-
-create table task (
-    shard smallint not null,
-    run bigint not null,
-    task integer not null,
-    map integer not null,
-    state text not null check (state in (
-        'waiting', 'ready', 'running', 'sleeping', 'success', 'failed', 'skipped', 'upstream_failed', 'expanded')),
-    try_number bigint not null,
-    losses bigint not null,
-    attempt bigint,
-    worker text,
-    accepted bigint,
-    ready_at timestamptz,
-    started_at timestamptz,
-    try_started_at timestamptz,
-    reschedules bigint not null,
-    wake_at timestamptz,
-    finished_at timestamptz,
-    length bigint,
-    primary key (shard, run, task, map),
-    foreign key (shard, run) references run on delete cascade,
-    check ((state = 'running') = (attempt is not null and worker is not null))
-) with (fillfactor = 70); -- no indexed column ever changes, so updates can stay in the same page
-
--- What tasks returned or pushed. A value counts only while `attempt` is the one the task's result was accepted from:
--- as in Airflow, a new attempt starts without the values of the last one. Larger values belong in object storage,
--- which is not built yet.
-create table xcom (
-    shard smallint not null,
-    run bigint not null,
-    task integer not null,
-    map integer not null,
-    key text not null,
-    attempt bigint not null,
-    value text not null check (octet_length(value) <= 65536),
-    primary key (shard, run, task, key, map),
-    foreign key (shard, run) references run on delete cascade
-);
-
--- Every transition, for people and for the history database. Partitions are made ahead of time and dropped whole.
-create table event (
-    at timestamptz not null default now(),
-    shard smallint not null,
-    epoch bigint not null,
-    run bigint not null,
-    task integer,
-    map integer,
-    state text not null,
-    try_number bigint,
-    attempt bigint,
-    worker text
+    seq bigint not null,
+    at timestamptz not null,
+    kind text not null,
+    payload bytea not null,
+    primary key (shard, seq, at)
 ) partition by range (at);
 
-create index event_run on event (shard, run);
+-- The backstop that a scheduled run is never created twice. Rows are never deleted.
+create table if not exists run_key (
+    shard smallint not null,
+    flow_id text not null,
+    run_key text not null,
+    run_id bigint not null,
+    generation integer not null,
+    primary key (shard, flow_id, run_key)
+);
 
-create function keep_event_partitions(days_ahead integer, days_kept integer) returns void language plpgsql as $$
+-- ponytail: bodies live here until the object store exists; then this row keeps only a pointer to the object.
+create table if not exists snapshot (
+    shard smallint not null,
+    seq bigint not null,
+    body bytea not null,
+    created_at timestamptz not null default now(),
+    primary key (shard, seq)
+);
+
+-- Creating a partition locks `fact`, which the leader writes every few milliseconds: rather fail and try again at the
+-- next upkeep than queue the leader behind a lock long enough to cost its lease.
+create or replace function keep_fact_partitions(days_ahead integer) returns void language plpgsql as $$
 declare
     day date;
-    old record;
 begin
+    perform set_config('lock_timeout', '200ms', true);
     for day in select generate_series(current_date, current_date + days_ahead, interval '1 day')::date loop
-        execute format('create table if not exists %I partition of event for values from (%L) to (%L)',
-                       'event_' || to_char(day, 'YYYYMMDD'), day::timestamp at time zone 'utc',
+        execute format('create table if not exists %I partition of fact for values from (%L) to (%L)',
+                       'fact_' || to_char(day, 'YYYYMMDD'), day::timestamp at time zone 'utc',
                        (day + 1)::timestamp at time zone 'utc');
     end loop;
-    for old in select inhrelid::regclass as name from pg_inherits
-               where inhparent = 'event'::regclass
-                 and to_date(right(inhrelid::regclass::text, 8), 'YYYYMMDD') < current_date - days_kept loop
-        execute format('drop table %s', old.name);
+end $$;
+
+-- A partition goes only when every shard's oldest kept snapshot covers all of its facts: recovery replays the journal
+-- after the snapshot, so nothing it needs may be gone, and the older snapshots are kept in case the latest is bad. A
+-- shard writes facts only while it has a lease row. A batch still writing into the partition is waited for first.
+create or replace function drop_old_fact_partitions(days_kept integer) returns void language plpgsql as $$
+declare
+    old record;
+    covered boolean;
+begin
+    perform set_config('lock_timeout', '200ms', true);
+    for old in select c.oid::regclass as name from pg_inherits i join pg_class c on c.oid = i.inhrelid
+               where i.inhparent = 'fact'::regclass
+                 -- `case`, because `and` does not promise to test the name before `to_date` reads it
+                 and case when c.relname ~ '^fact_[0-9]{8}$'
+                          then to_date(right(c.relname, 8), 'YYYYMMDD') < current_date - days_kept end loop
+        -- Waits for batches that are writing into the partition and keeps new ones out until the drop commits, so the
+        -- check below sees every fact that the drop would remove.
+        execute format('lock table %s in share mode', old.name);
+        execute format('select not exists (select from core_lease l where exists (
+                            select from %s f where f.shard = l.shard and f.seq > coalesce(
+                                (select min(s.seq) from snapshot s where s.shard = l.shard), 0)))', old.name)
+            into covered;
+        if covered then
+            execute format('drop table %s', old.name);
+        end if;
     end loop;
 end $$;

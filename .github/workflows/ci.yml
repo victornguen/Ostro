@@ -51,8 +51,7 @@ jobs:
       - run: cargo test -p ostro-server --locked -- --test-threads=1
       - run: cargo run --release --locked -p ostro-sim -- 20000
 
-  # The agent's tests on Linux, where processes and their groups behave as in production, and the compiler's graphs
-  # checked by the server.
+  # The agent's tests on Linux, where processes and their groups behave as in production.
   end-to-end:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -71,18 +70,8 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
       - run: uv sync --locked
         working-directory: python
-      # The step that checks the compiler's graphs below runs this binary.
       - run: cargo build -p ostro-server --locked
       - run: cargo test -p ostro-agent --locked
-      # Ubuntu forbids it to processes without privileges, and without it the compiler refuses to import anything.
-      - &sandbox
-        name: let the compiler create a network namespace
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - name: the core accepts what the compiler writes
-        run: |
-          uv run --locked python -m compiler tests/sdk/dags --out "$RUNNER_TEMP/graphs"
-          ../target/debug/ostro-server check-dag "$RUNNER_TEMP"/graphs/*.json
-        working-directory: python
 
   licences:
     runs-on: ubuntu-latest
@@ -114,6 +103,8 @@ jobs:
         working-directory: python
       - run: uv run --locked mypy
         working-directory: python
-      - *sandbox
+      # Ubuntu forbids it to processes without privileges, and without it the compiler refuses to import anything.
+      - name: let the compiler create a network namespace
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: uv run --locked python -m unittest discover -s tests
         working-directory: python

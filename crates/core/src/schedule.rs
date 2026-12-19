@@ -43,14 +43,6 @@ pub struct Planned {
     pub interval_end: Ms,
 }
 
-/// One scheduled run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Slot {
-    pub logical: Ms,
-    pub interval_start: Ms,
-    pub interval_end: Ms,
-}
-
 impl Schedule {
     pub fn validate(&self) -> Result<(), String> {
         match self {
@@ -97,18 +89,6 @@ impl Schedule {
             Self::Every { ms, anchor, .. } => Some(anchor + (at - anchor).div_euclid(*ms) * ms),
             Self::Dates { runs } => runs.iter().map(|run| run.at).rfind(|&date| date <= at),
         }
-    }
-
-    /// What a run that became due at `due` covers.
-    pub fn slot(&self, due: Ms) -> Slot {
-        if let Self::Dates { runs } = self
-            && let Some(run) = runs.iter().find(|run| run.at == due)
-        {
-            return Slot { logical: run.logical, interval_start: run.interval_start, interval_end: run.interval_end };
-        }
-        let interval = matches!(self, Self::Cron { interval: true, .. } | Self::Every { interval: true, .. });
-        let start = if interval { self.at_or_before(due - 1).unwrap_or(due) } else { due };
-        Slot { logical: start, interval_start: start, interval_end: due }
     }
 }
 

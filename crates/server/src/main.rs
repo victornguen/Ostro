@@ -13,7 +13,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use ostro_core::graph::Dag;
 use ostro_proto::MAX_MESSAGE_BYTES;
 use ostro_proto::v2::control_client::ControlClient;
 use ostro_proto::v2::control_server::ControlServer;
@@ -33,7 +32,6 @@ const USAGE: &str = "usage:
                                         OSTRO_ADDRESS (http:// and the listen address), OSTRO_SNAPSHOT_SECS (300)
                                         other addresses need OSTRO_NO_AUTH=yes: nobody is asked who they are
   ostro-server check-flow IR_JSON_FILE ...   needs no server
-  ostro-server check-dag GRAPH_JSON_FILE ... the older graph format; needs no server
   ostro-server put-flow IR_JSON_FILE
   ostro-server deactivate FLOW
   ostro-server set-limit NAME CAPACITY
@@ -54,9 +52,6 @@ async fn main() -> anyhow::Result<()> {
         ["check-flow", files @ ..] => {
             files.iter().try_for_each(|file| check_flow(file).with_context(|| file.to_string()))
         }
-        ["check-dag", files @ ..] => {
-            files.iter().try_for_each(|file| check_dag(file).with_context(|| file.to_string()))
-        }
         [command, rest @ ..] => control(command, rest).await,
         [] => bail!(USAGE),
     }
@@ -65,11 +60,6 @@ async fn main() -> anyhow::Result<()> {
 /// What the server checks when a flow is published.
 fn check_flow(file: &str) -> anyhow::Result<()> {
     wire::flow(&std::fs::read_to_string(file)?)?;
-    Ok(())
-}
-
-fn check_dag(file: &str) -> anyhow::Result<()> {
-    Dag::new(serde_json::from_str(&std::fs::read_to_string(file)?)?, "unpublished".into())?;
     Ok(())
 }
 

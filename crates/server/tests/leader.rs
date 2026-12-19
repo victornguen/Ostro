@@ -193,9 +193,9 @@ async fn a_starting_node_does_not_migrate_under_the_leader() {
     let addresses = cluster.addresses();
     put_flow(&addresses, flow("f", &ONE, None)).await;
     let (leader, epoch) = cluster.lease().await.unwrap();
-    // As if the new release added the last migration, which replaces a function and may be run again.
-    let last = "select count(*) from _sqlx_migrations where version = 6";
-    sqlx::query("delete from _sqlx_migrations where version = 6").execute(&cluster.db).await.unwrap();
+    // As if the new release added the last migration, which may be run again: the schema file is written that way.
+    let last = "select count(*) from _sqlx_migrations where version = 1";
+    sqlx::query("delete from _sqlx_migrations where version = 1").execute(&cluster.db).await.unwrap();
     let standby = (leader + 1) % 3;
     cluster.servers[standby].kill();
     cluster.servers[standby] = cluster.server(standby);

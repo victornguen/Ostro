@@ -1080,8 +1080,6 @@ name = "ostro-store"
 version = "0.0.0"
 dependencies = [
  "ostro-core",
- "serde",
- "serde_json",
  "sqlx",
  "thiserror",
  "tokio",

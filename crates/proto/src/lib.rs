@@ -1,8 +1,5 @@
-//! Generated from `ostro.proto` (the older protocol, at the root) and `v2.proto` (the facts core, in [`v2`]).
+//! Generated from `v2.proto`, the protocol of the core that journals facts, in [`v2`].
 
-tonic::include_proto!("ostro.v1");
-
-/// The protocol of the core that journals facts.
 pub mod v2 {
     tonic::include_proto!("ostro.v2");
 }
