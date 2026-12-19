@@ -11,6 +11,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 
+mod journal;
+pub use journal::{Entry, Held, LeaderInfo, MOST_BYTES, MOST_ROWS, NewFact, NewKey, Tail};
+
 /// Larger values belong in object storage, which is not built yet. The schema enforces the same limit.
 pub const MAX_XCOM_BYTES: usize = 64 * 1024;
 const EVENT_DAYS_AHEAD: i32 = 7;
@@ -28,9 +31,21 @@ pub enum StoreError {
     Restore(#[from] RestoreError),
     #[error("graph of {dag_id} is not valid: {reason}")]
     Graph { dag_id: String, reason: String },
-    /// Invariant 3: another core is active now. Nothing was written.
-    #[error("epoch {0} is over: another core has taken the lease")]
+    /// Invariant 3: another core is active now, or the journal no longer ends where the batch says. Nothing was
+    /// written.
+    #[error("epoch {0} cannot write: another core has taken the lease, or the journal moved")]
     Fenced(i64),
+    /// Nothing was sent.
+    #[error("a batch of {rows} rows and {bytes} bytes is over the limit")]
+    TooBig { rows: usize, bytes: usize },
+    /// A run key is taken already. Nothing was written: the leader that tried is wrong and steps down.
+    #[error("run key taken: {0}")]
+    KeyClash(sqlx::Error),
+    /// The connection failed at or after `COMMIT`: the batch may or may not be in the journal.
+    #[error("the outcome of a commit is unknown: {0}")]
+    Unknown(sqlx::Error),
+    #[error("{0:?} cannot be a session's application name")]
+    Holder(String),
 }
 
 /// The right to write, held until it expires or another core takes it.

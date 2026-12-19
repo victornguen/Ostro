@@ -1,0 +1,273 @@
+//! The facts journal: the leader appends batches of facts in fenced transactions, standbys and readers tail them.
+//! The store does not read facts: it keeps the kind and the bytes that the core encoded.
+
+use std::time::Duration;
+
+use ostro_core::model::{Ms, RunId};
+use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
+
+use crate::{Store, StoreError, millis};
+
+/// A batch with more rows than this would take long enough to write to cost the lease.
+pub const MOST_ROWS: usize = 5_000;
+/// Payload bytes of one batch, for the same reason.
+pub const MOST_BYTES: usize = 16 * 1024 * 1024;
+const FACT_DAYS_AHEAD: i32 = 7;
+const FACT_DAYS_KEPT: i32 = 30;
+const CHANNEL: &str = "ostro_journal";
+
+/// The lease, as the takeover left it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Held {
+    pub epoch: i64,
+    /// The journal continues after this seq.
+    pub last_seq: i64,
+    /// The database's clock at the takeover: all leaders use this one, so it never jumps back.
+    pub now: Ms,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub seq: i64,
+    pub at: Ms,
+    pub kind: String,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct NewFact<'a> {
+    pub at: Ms,
+    pub kind: &'a str,
+    pub payload: &'a [u8],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct NewKey<'a> {
+    pub flow: &'a str,
+    pub key: &'a str,
+    pub run: RunId,
+    pub generation: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaderInfo {
+    pub epoch: i64,
+    pub holder: String,
+    /// Where clients reach the leader.
+    pub address: String,
+    pub last_seq: i64,
+}
+
+/// Notifications of commits to one shard's journal.
+pub struct Tail {
+    listener: PgListener,
+    shard: i16,
+}
+
+impl Tail {
+    /// The newest `last_seq` after a commit. Notifications sent while the connection was down are lost without a word,
+    /// so callers also poll.
+    pub async fn recv(&mut self) -> Result<i64, StoreError> {
+        loop {
+            let notification = self.listener.recv().await?;
+            if let Some((shard, seq)) = notification.payload().split_once(':')
+                && shard.parse() == Ok(self.shard)
+                && let Ok(seq) = seq.parse()
+            {
+                return Ok(seq);
+            }
+        }
+    }
+}
+
+impl Store {
+    /// The leader's own connection. Its sessions carry `holder` as their application name, which is how the next
+    /// leader finds and ends them; holder names must differ between processes. The timeouts keep a takeover from
+    /// waiting on a leader that froze or vanished in the middle of a batch.
+    pub async fn connect_as(url: &str, shard: i16, holder: &str) -> Result<Self, StoreError> {
+        // Postgres cuts application names at 63 bytes and replaces what is not printable ASCII: such a name would
+        // never be found again.
+        if holder.is_empty() || holder.len() > 63 || !holder.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err(StoreError::Holder(holder.to_owned()));
+        }
+        let options: PgConnectOptions = url.parse()?;
+        // sqlx cannot set keepalives on its side; the server's settings let Postgres drop a leader that vanished.
+        let options = options.application_name(holder).options([
+            ("statement_timeout", "5s"),
+            ("lock_timeout", "1s"),
+            ("idle_in_transaction_session_timeout", "5s"),
+            ("tcp_keepalives_idle", "5"),
+            ("tcp_keepalives_interval", "1"),
+            ("tcp_keepalives_count", "3"),
+        ]);
+        let pool = PgPoolOptions::new().max_connections(1).acquire_timeout(Duration::from_secs(5));
+        Ok(Self { pool: pool.connect_with(options).await?, shard })
+    }
+
+    /// Takes the lease if it has expired, or nobody ever held it, by the database's clock. Only on a store from
+    /// [`Store::connect_as`] with the same `holder`. Ends the sessions of the holder it replaces first, so a frozen
+    /// old leader cannot hold the lock on the lease row. Every takeover adds 1 to the epoch.
+    pub async fn take_over(&self, holder: &str, address: &str, lasts: Duration) -> Result<Option<Held>, StoreError> {
+        // The next takeover ends the sessions named like the holder: a holder that its sessions are not named after
+        // would make it end the wrong ones, or none.
+        let sql = "select current_setting('application_name') = $1";
+        if !sqlx::query_scalar::<_, bool>(sql).bind(holder).fetch_one(&self.pool).await? {
+            return Err(StoreError::Holder(holder.to_owned()));
+        }
+        // Reads without a lock: a standby that asks while the lease is held must neither wait for a batch nor end
+        // anyone's session.
+        let sql = "select holder, expires_at < clock_timestamp() from core_lease where shard = $1";
+        let row: Option<(String, bool)> = sqlx::query_as(sql).bind(self.shard).fetch_optional(&self.pool).await?;
+        match row {
+            Some((_, false)) => return Ok(None),
+            Some((old, true)) => {
+                // Waits up to a second for each session to be gone. The session of this takeover is spared, so a
+                // holder can take its own expired lease back.
+                let sql = "select count(pg_terminate_backend(pid, 1000)) from pg_stat_activity
+                           where application_name = $1 and datname = current_database() and pid <> pg_backend_pid()";
+                sqlx::query(sql).bind(&old).execute(&self.pool).await?;
+            }
+            None => {}
+        }
+        // Two standbys may get here at once: the second waits for the first, then finds the lease held.
+        let sql = "insert into core_lease as l (shard, epoch, holder, address, last_seq, expires_at)
+                   values ($1, 1, $2, $3, 0, clock_timestamp() + $4 * interval '1 millisecond')
+                   on conflict (shard) do update
+                   set epoch = l.epoch + 1, holder = excluded.holder, address = excluded.address,
+                       expires_at = excluded.expires_at
+                   where l.expires_at < clock_timestamp()
+                   returning epoch, last_seq, to_ms(clock_timestamp())";
+        let query = sqlx::query_as(sql).bind(self.shard).bind(holder).bind(address).bind(millis(lasts));
+        let row: Option<(i64, i64, i64)> = query.fetch_optional(&self.pool).await?;
+        Ok(row.map(|(epoch, last_seq, now)| Held { epoch, last_seq, now }))
+    }
+
+    /// Commits a batch in one transaction: the lease statement checks the epoch and that the journal still ends at
+    /// `prev_seq`, moves it to `prev_seq + facts.len()` and renews the lease; then the facts with the seqs after
+    /// `prev_seq`, the run keys and the notification. An empty batch only renews. Returns the new `last_seq`.
+    ///
+    /// [`StoreError::Unknown`] means the batch may or may not be in the journal: the caller must step down and must
+    /// not assume either. A caller that stops waiting for this call has to treat that the same way.
+    pub async fn append(
+        &self,
+        epoch: i64,
+        prev_seq: i64,
+        facts: &[NewFact<'_>],
+        keys: &[NewKey<'_>],
+        lasts: Duration,
+    ) -> Result<i64, StoreError> {
+        let (rows, bytes) = (facts.len() + keys.len(), facts.iter().map(|fact| fact.payload.len()).sum());
+        if rows > MOST_ROWS || bytes > MOST_BYTES {
+            return Err(StoreError::TooBig { rows, bytes });
+        }
+        // Seqs and the new `last_seq` come from the same array, in SQL: no caller can commit a gap or a repeat.
+        let sql = "with lease as (
+                       update core_lease
+                       set last_seq = $3 + cardinality($5::bigint[]),
+                           expires_at = clock_timestamp() + $4 * interval '1 millisecond'
+                       where shard = $1 and epoch = $2 and last_seq = $3
+                       returning shard, last_seq
+                   ), facts as (
+                       insert into fact (shard, seq, at, kind, payload)
+                       select l.shard, $3 + f.n, from_ms(f.at), f.kind, f.payload
+                       from lease l,
+                            unnest($5::bigint[], $6::text[], $7::bytea[]) with ordinality as f (at, kind, payload, n)
+                   ), keys as (
+                       insert into run_key (shard, flow_id, run_key, run_id, generation)
+                       select l.shard, k.flow, k.key, k.run, k.generation
+                       from lease l,
+                            unnest($8::text[], $9::text[], $10::bigint[], $11::integer[])
+                                as k (flow, key, run, generation)
+                   )
+                   select l.last_seq from lease l, pg_notify($12, l.shard || ':' || l.last_seq)";
+        let query = sqlx::query_scalar(sql)
+            .bind(self.shard)
+            .bind(epoch)
+            .bind(prev_seq)
+            .bind(millis(lasts))
+            .bind(facts.iter().map(|fact| fact.at).collect::<Vec<_>>())
+            .bind(facts.iter().map(|fact| fact.kind).collect::<Vec<_>>())
+            .bind(facts.iter().map(|fact| fact.payload).collect::<Vec<_>>())
+            .bind(keys.iter().map(|key| key.flow).collect::<Vec<_>>())
+            .bind(keys.iter().map(|key| key.key).collect::<Vec<_>>())
+            .bind(keys.iter().map(|key| key.run).collect::<Vec<_>>())
+            .bind(keys.iter().map(|key| key.generation).collect::<Vec<_>>())
+            .bind(CHANNEL);
+        // Until `COMMIT` is sent, a failure leaves nothing behind: the transaction cannot commit without it.
+        let mut batch = self.pool.begin().await?;
+        let last_seq: Option<i64> = query.fetch_optional(&mut *batch).await.map_err(|error| match error {
+            sqlx::Error::Database(ref db) if db.constraint() == Some("run_key_pkey") => StoreError::KeyClash(error),
+            error => StoreError::Database(error),
+        })?;
+        let Some(last_seq) = last_seq else {
+            return Err(StoreError::Fenced(epoch)); // dropping `batch` rolls it back
+        };
+        // Even an error answer to `COMMIT` does not prove an abort: a session ended while it waits for the
+        // synchronous standby has already committed locally.
+        batch.commit().await.map_err(StoreError::Unknown)?;
+        Ok(last_seq)
+    }
+
+    /// Planned hand-off: the holder lets its lease end now, so a standby can take over at once.
+    pub async fn release(&self, epoch: i64) -> Result<(), StoreError> {
+        let sql = "update core_lease set expires_at = clock_timestamp() where shard = $1 and epoch = $2";
+        let done = sqlx::query(sql).bind(self.shard).bind(epoch).execute(&self.pool).await?;
+        if done.rows_affected() == 1 { Ok(()) } else { Err(StoreError::Fenced(epoch)) }
+    }
+
+    /// Facts after `seq`, in ascending seq, at most `limit`.
+    pub async fn read_after(&self, seq: i64, limit: i64) -> Result<Vec<Entry>, StoreError> {
+        let sql = "select seq, to_ms(at), kind, payload from fact where shard = $1 and seq > $2 order by seq limit $3";
+        let rows: Vec<(i64, i64, String, Vec<u8>)> =
+            sqlx::query_as(sql).bind(self.shard).bind(seq).bind(limit).fetch_all(&self.pool).await?;
+        Ok(rows.into_iter().map(|(seq, at, kind, payload)| Entry { seq, at, kind, payload }).collect())
+    }
+
+    /// Hears of every commit to this shard's journal. Holds one of the store's connections for as long as it lives.
+    pub async fn listen(&self) -> Result<Tail, StoreError> {
+        let mut listener = PgListener::connect_with(&self.pool).await?;
+        listener.listen(CHANNEL).await?;
+        Ok(Tail { listener, shard: self.shard })
+    }
+
+    pub async fn find_key(&self, flow: &str, key: &str) -> Result<Option<RunId>, StoreError> {
+        let sql = "select run_id from run_key where shard = $1 and flow_id = $2 and run_key = $3";
+        Ok(sqlx::query_scalar(sql).bind(self.shard).bind(flow).bind(key).fetch_optional(&self.pool).await?)
+    }
+
+    /// The current leader; `None` when the lease has expired or was never taken.
+    pub async fn leader(&self) -> Result<Option<LeaderInfo>, StoreError> {
+        let sql = "select epoch, holder, address, last_seq from core_lease
+                   where shard = $1 and expires_at >= clock_timestamp()";
+        let row: Option<(i64, String, String, i64)> =
+            sqlx::query_as(sql).bind(self.shard).fetch_optional(&self.pool).await?;
+        Ok(row.map(|(epoch, holder, address, last_seq)| LeaderInfo { epoch, holder, address, last_seq }))
+    }
+
+    /// Keeps the latest three: one bad snapshot still leaves older ones to recover from.
+    pub async fn put_snapshot(&self, seq: i64, body: &[u8]) -> Result<(), StoreError> {
+        let sql = "insert into snapshot (shard, seq, body) values ($1, $2, $3) on conflict (shard, seq) do nothing";
+        sqlx::query(sql).bind(self.shard).bind(seq).bind(body).execute(&self.pool).await?;
+        let sql = "delete from snapshot where shard = $1
+                   and seq < (select seq from snapshot where shard = $1 order by seq desc offset 2 limit 1)";
+        sqlx::query(sql).bind(self.shard).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    pub async fn latest_snapshot(&self) -> Result<Option<(i64, Vec<u8>)>, StoreError> {
+        let sql = "select seq, body from snapshot where shard = $1 order by seq desc limit 1";
+        Ok(sqlx::query_as(sql).bind(self.shard).fetch_optional(&self.pool).await?)
+    }
+
+    /// Creates partitions for the coming days. Without one for a fact's day, its batch cannot be committed.
+    pub async fn keep_fact_partitions(&self) -> Result<(), StoreError> {
+        sqlx::query("select keep_fact_partitions($1)").bind(FACT_DAYS_AHEAD).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Drops old partitions whose facts the latest snapshot of every shard covers. Locks the journal for a moment.
+    pub async fn drop_old_fact_partitions(&self) -> Result<(), StoreError> {
+        sqlx::query("select drop_old_fact_partitions($1)").bind(FACT_DAYS_KEPT).execute(&self.pool).await?;
+        Ok(())
+    }
+}
