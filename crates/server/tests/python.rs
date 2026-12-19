@@ -164,21 +164,25 @@ async fn sdk_flow_passes_values_retries_and_outlives_its_leader() {
     std::fs::remove_dir_all(&cluster.directory).unwrap();
 }
 
-/// When each process stopped running the runner, by this machine's wall clock in ns.
-async fn gone(pids: &[u32], within: Duration) -> Vec<i128> {
+/// When each process was last seen running the runner and first seen not to, by this machine's wall clock in ns. Its
+/// end lies between the two: a check that the end came late enough uses the second, one that it came early enough
+/// uses the first, so the poll's own delay never fails a correct system. A process is known to run at its stamp.
+async fn gone(stamps: &[&Stamp], within: Duration) -> Vec<(i128, i128)> {
     let wall = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as i128;
     let deadline = Instant::now() + within;
-    let mut gone = vec![None; pids.len()];
-    while gone.contains(&None) {
-        for (pid, at) in pids.iter().zip(&mut gone) {
-            if at.is_none() && !runs_the_runner(*pid) {
-                *at = Some(wall());
+    let mut seen: Vec<(i128, Option<i128>)> = stamps.iter().map(|stamp| (stamp.wall_ns, None)).collect();
+    while seen.iter().any(|(_, gone)| gone.is_none()) {
+        for (stamp, (last, gone)) in stamps.iter().zip(&mut seen) {
+            if gone.is_none() {
+                // Read before the look: the process ran at least until then if it is still there.
+                let now = wall();
+                if runs_the_runner(stamp.pid) { *last = now } else { *gone = Some(wall()) }
             }
         }
-        assert!(Instant::now() < deadline, "still running: {pids:?} {gone:?}");
+        assert!(Instant::now() < deadline, "still running: {seen:?}");
         sleep(Duration::from_millis(10)).await;
     }
-    gone.into_iter().flatten().collect()
+    seen.into_iter().map(|(last, gone)| (last, gone.unwrap())).collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -192,38 +196,51 @@ async fn sdk_tasks_past_their_timeout_end_on_the_soft_signal_or_the_kill() {
     // Both sleep 600 s with a timeout of 2 s; `stubborn` ignores SIGTERM.
     let stuck = agent.stamp("stuck", Duration::from_secs(120)).await;
     let stubborn = agent.stamp("stubborn", Duration::from_secs(120)).await;
-    let ended = gone(&[stuck.pid, stubborn.pid], Duration::from_secs(30)).await;
-    // From the first line, which comes a few ms after the attempt starts and its timeout begins.
-    let lived = |stamp: &Stamp, ended: i128| (ended - stamp.wall_ns) as f64 / 1e6;
-    let (stuck_lived, stubborn_lived) = (lived(&stuck, ended[0]), lived(&stubborn, ended[1]));
-    let timeout = 2_000.0;
-    let kill = timeout + grace.as_millis() as f64;
-    assert!(
-        (timeout - 100.0..kill - 1_000.0).contains(&stuck_lived),
-        "`stuck` lived {stuck_lived:.0} ms: the soft signal at its timeout, {timeout} ms, should have ended it"
-    );
-    assert!(
-        (kill - 200.0..kill + 5_000.0).contains(&stubborn_lived),
-        "`stubborn` lived {stubborn_lived:.0} ms: only the kill, {kill} ms after its start, should have ended it"
-    );
+    let seen = gone(&[&stuck, &stubborn], Duration::from_secs(30)).await;
 
     let (end, journal) = finished(&cluster, &mut agent, run, Duration::from_secs(30)).await;
     let directory = cluster.directory.display();
     assert_eq!(end, RunEnd::Failed, "see {directory}");
     let flow = registered(&journal, "hangs");
-    for (stamp, ended) in [(&stuck, ended[0]), (&stubborn, ended[1])] {
+    // Times on the database's clock, which the leader's facts use, in ms. `clocks`: what the offset between the two
+    // clocks may be wrong by; it was read within a few ms in every run.
+    let database = |wall_ns: i128| wall_ns as f64 / 1e6 + offset;
+    let clocks = 100.0;
+    let (timeout, kill) = (2_000.0, 2_000.0 + grace.as_millis() as f64);
+    // Bounds after `TaskRunning`, which is decided before `Start` is sent and so before the agent's timer starts:
+    // the lag from it to the timer only makes a task live longer, so it needs room only above. Below: the timeout
+    // (soft signal) or the timeout plus the grace (kill). Above: `stuck` must have ended a second before the kill
+    // would have come, which leaves 2 s for the lag; `stubborn` within 5 s of its kill, which a missing kill breaks.
+    // The two stay apart while the lag stays under 2 s: `stuck` ignoring the soft signal lives past 4 s, `stubborn`
+    // ending on it lives under 4.9 s only with a lag under 2.9 s.
+    for (stamp, (last_seen, first_gone), lower, upper) in
+        [(&stuck, seen[0], timeout, kill - 1_000.0), (&stubborn, seen[1], kill, kill + 5_000.0)]
+    {
         let task = stamp.what.as_str();
+        let position = flow.position(task).unwrap();
+        let at = |wanted: fn(&Fact) -> Option<(i64, u16, i64)>| {
+            journal.iter().find_map(|(_, fact)| wanted(fact).filter(|(r, t, _)| *r == run && *t == position)).unwrap().2
+        };
+        let running = at(|fact| match fact {
+            Fact::TaskRunning { at, run, task } => Some((*run, *task, *at)),
+            _ => None,
+        }) as f64;
+        let failed = at(|fact| match fact {
+            Fact::TaskFailed { at, run, task, .. } => Some((*run, *task, *at)),
+            _ => None,
+        }) as f64;
+        let (earliest, latest) = (database(last_seen) - running, database(first_gone) - running);
+        eprintln!(
+            "`{task}` ended {earliest:.0}..{latest:.0} ms after TaskRunning, failed after {:.0}",
+            failed - running
+        );
+        assert!(latest >= lower - clocks, "`{task}` ended {latest:.0} ms after it started, before {lower} ms");
+        assert!(earliest < upper, "`{task}` still ran {earliest:.0} ms after it started, past {upper} ms");
+        // Its process is gone before its failure is decided.
+        assert!(database(last_seen) <= failed + clocks, "`{task}` still ran when it was failed");
         // One attempt each, so the run fails.
         assert_eq!(failures(&journal, &flow, run, task), [(Cause::User, None)], "{task}");
         assert_eq!(stamps_of(&agent, task).len(), 1, "{task}");
-        // Its processes are gone before its failure is decided. 100 ms: the poll and the clocks' offset.
-        let position = flow.position(task).unwrap();
-        let failed = journal.iter().find_map(|(_, fact)| match fact {
-            Fact::TaskFailed { at, run: r, task, .. } if *r == run && *task == position => Some(*at),
-            _ => None,
-        });
-        let ended = ended as f64 / 1e6 + offset;
-        assert!(ended <= failed.unwrap() as f64 + 100.0, "{task}: failed before its process ended");
     }
     assert!(agent.log().contains("it ran out of time"), "{}", agent.log());
 
