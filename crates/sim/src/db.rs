@@ -2,7 +2,6 @@
 //! run keys. A batch is appended in one fenced step, as the store's single statement does it.
 
 use std::collections::BTreeMap;
-use std::hash::{DefaultHasher, Hasher};
 
 use ostro_core::fact::{Fact, decode, encode};
 
@@ -21,7 +20,7 @@ pub struct Db {
     facts: Vec<Fact>,
     writers: Vec<i64>,
     keys: BTreeMap<(String, String), RunId>,
-    hash: DefaultHasher,
+    hash: Fnv,
 }
 
 /// The batch's epoch or its idea of the journal's end is out of date: nothing was written.
@@ -48,7 +47,7 @@ impl Db {
 
     /// Equal for two runs of the same seed.
     pub fn hash(&self) -> u64 {
-        self.hash.finish()
+        self.hash.0
     }
 
     /// Takes an expired lease: the new epoch and the journal's length.
@@ -66,7 +65,7 @@ impl Db {
     pub fn release(&mut self, epoch: i64, now: Ms) {
         if epoch == self.epoch {
             self.holder = None;
-            self.expires_at = now;
+            self.expires_at = now - 1;
         }
     }
 
@@ -93,5 +92,22 @@ impl Db {
         }
         self.expires_at = now + LEASE;
         Ok(())
+    }
+}
+
+/// FNV-1a: the same value on every platform and toolchain, unlike the standard library's hasher.
+struct Fnv(u64);
+
+impl Default for Fnv {
+    fn default() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Fnv {
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
     }
 }

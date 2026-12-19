@@ -9,7 +9,7 @@ mod load;
 mod nodes;
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use ostro_core::fact::Token;
 use ostro_core::ir::Flow;
@@ -18,7 +18,7 @@ use ostro_core::state::State;
 
 use crate::db::{Db, Ms};
 use crate::rng::Rng;
-use agents::{Agent, Timer, Up};
+use agents::{Agent, KILL_WITHIN, Timer, Up};
 use checks::Model;
 use nodes::{Batch, Node};
 
@@ -32,8 +32,13 @@ const POOLS: [&str; 2] = ["p0", "p1"];
 const LIMITS: [&str; 2] = ["l0", "l1"];
 /// More than any task's weight: once the faults stop, every task fits.
 const CALM_CAPACITY: u32 = 10;
-/// Once the faults stop, every run must finish within this time.
-const SETTLE: Ms = 24 * HOUR;
+/// Once the faults stop, the journal must grow at least this often until every run has finished. The longest
+/// wait without a fact: a task of 20 minutes, a retry of 2 minutes, an agent cut off for 20 minutes.
+const PATIENCE: Ms = 2 * HOUR;
+/// A backstop against a livelock that keeps writing facts.
+const SETTLE: Ms = 7 * 24 * HOUR;
+/// Node clocks run up to this far ahead of or behind the database's.
+const SKEW: Ms = 2 * SECOND;
 
 /// What may go wrong, in percent or as an upper bound.
 #[derive(Debug, Clone)]
@@ -51,9 +56,11 @@ pub struct Plan {
     pub longest_delay: Ms,
     /// Per thousand commits.
     pub unknown_commits: i64,
+    /// Percent of commits that take 20 ms to 3 s instead of a few milliseconds, so that batches pile up in flight.
+    pub slow_commits: i64,
     pub longest_task: Ms,
     pub longest_retry: Ms,
-    /// How long a killed process takes to stop.
+    /// How long a killed process takes to stop, at most `KILL_WITHIN`.
     pub longest_kill: Ms,
     /// Every task's lease, or none to draw one per task.
     pub lease: Option<Ms>,
@@ -70,6 +77,10 @@ impl Plan {
     pub fn chaos(seed: u64) -> Self {
         let mut rng = Rng::new(seed ^ 0x5eed);
         let agents = rng.range(1, 4) as usize;
+        // One plan in five commits slowly and often without knowing whether it committed, and one in five has a
+        // network that repeats and delays much: late copies of old messages.
+        let slow_commits = rng.chance(20);
+        let noisy = rng.chance(20);
         Self {
             agents,
             pools: rng.range(1, agents.min(2) as i64) as usize,
@@ -78,23 +89,37 @@ impl Plan {
             fault_every: Some(rng.range(20, 300) * SECOND),
             work_every: rng.range(2, 60) * SECOND,
             lost: rng.range(0, 5),
-            duplicated: rng.range(0, 10),
-            slow: rng.range(0, 10),
+            duplicated: if noisy { rng.range(20, 50) } else { rng.range(0, 10) },
+            slow: if noisy { rng.range(20, 50) } else { rng.range(0, 10) },
             longest_delay: rng.range(1, 120) * SECOND,
-            unknown_commits: rng.range(0, 5),
-            longest_task: rng.range(1, 300) * SECOND,
+            unknown_commits: if slow_commits { rng.range(10, 50) } else { rng.range(0, 5) },
+            slow_commits: if slow_commits { rng.range(20, 80) } else { 2 },
+            longest_task: rng.range(1, 600) * SECOND,
             longest_retry: rng.range(0, 120) * SECOND,
-            longest_kill: rng.range(0, 30) * SECOND,
+            longest_kill: rng.range(0, KILL_WITHIN / SECOND) * SECOND,
             lease: None,
             outage: None,
         }
     }
 
-    /// An outage that running tasks have to survive: tasks with a five minute lease, cores down for 30 s to 209 s.
+    /// An outage that running tasks have to survive: tasks with a five minute lease, cores down for 30 s up to the
+    /// bound of invariant 10, the later half of them near it. Every other such plan also loses, repeats and delays
+    /// messages.
     pub fn short_outage(seed: u64) -> Self {
-        let at = 10 * MINUTE + (seed as i64 % 60) * SECOND;
-        let lasts = 30 * SECOND + (seed as i64 * 7919 % 180) * SECOND;
-        Self::outage(seed, 5 * MINUTE, at, lasts)
+        let lease = 5 * MINUTE;
+        let bound = survivable(lease) / SECOND;
+        let n = seed as i64 / 10;
+        let at = 10 * MINUTE + (n % 60) * SECOND;
+        let lasts = if n % 4 < 2 { 30 + (n * 7919) % (bound - 29) } else { bound - (n * 7919) % 10 };
+        let mut plan = Self::outage(seed, lease, at, lasts * SECOND);
+        if n % 2 == 1 {
+            let mut rng = Rng::new(seed ^ 0x0a7a);
+            plan.lost = rng.range(1, 5);
+            plan.duplicated = rng.range(1, 10);
+            plan.slow = rng.range(1, 10);
+            plan.longest_delay = rng.range(1, 3) * SECOND;
+        }
+        plan
     }
 
     /// No faults but one outage of every core.
@@ -107,6 +132,7 @@ impl Plan {
             duplicated: 0,
             slow: 0,
             unknown_commits: 0,
+            slow_commits: 2,
             longest_task: 20 * MINUTE,
             lease: Some(lease),
             outage: Some((at, lasts)),
@@ -132,6 +158,10 @@ pub struct Stats {
     pub self_kills: usize,
     /// Attempts that ran user code and that the journal gave up on as lost.
     pub lost: usize,
+    /// Attempts that ran on, up to `KILL_WITHIN`, after their machine woke from a freeze past their lease.
+    pub overruns: usize,
+    /// Facts a leader made and could not fold; it then stepped down.
+    pub faults: usize,
     /// A hash of the journal, so two runs of one seed can be compared; over many seeds, their XOR.
     pub journal: u64,
 }
@@ -149,6 +179,8 @@ impl Stats {
         self.started += other.started;
         self.self_kills += other.self_kills;
         self.lost += other.lost;
+        self.overruns += other.overruns;
+        self.faults += other.faults;
         self.journal ^= other.journal;
     }
 }
@@ -217,6 +249,11 @@ enum Act {
         agent: usize,
         life: u64,
     },
+    /// What an agent sends is lost for this long, while what it is sent still arrives.
+    Mute {
+        agent: usize,
+        lasts: Ms,
+    },
     /// The cluster watcher is certain that this agent and everything on it is dead.
     Gone(String),
     Work,
@@ -274,6 +311,13 @@ pub struct World {
     stats: Stats,
 }
 
+/// The longest outage of every core that running tasks of this lease survive. An agent renews every quarter lease
+/// and gives up a full lease after the last renewal that was acknowledged, so the renewal sent just before an outage
+/// may be the one lost: three quarters of a lease, less 10 s to elect a leader, reconnect and renew.
+pub fn survivable(lease: Ms) -> Ms {
+    lease * 3 / 4 - 10 * SECOND
+}
+
 impl World {
     pub fn new(seed: u64, plan: Plan) -> Self {
         let mut rng = Rng::new(seed);
@@ -285,7 +329,7 @@ impl World {
             })
             .collect();
         let agents = (0..plan.agents).map(|n| Agent::new(n, pools[n % pools.len()], rng.range(1, 4) as u32)).collect();
-        let nodes = (0..NODES).map(|_| Node::new(rng.range(-500, 500), rng.range(200, 1000))).collect();
+        let nodes = (0..NODES).map(|_| Node::new(rng.range(-SKEW, SKEW), rng.range(200, 1000))).collect();
         let limits = LIMITS.iter().map(|name| ((*name).to_owned(), rng.range(1, 4) as u32)).collect();
         let mut world = Self {
             rng,
@@ -330,11 +374,17 @@ impl World {
         self
     }
 
-    /// Faults stop after `chaos_for`; then every run has to finish.
+    /// Faults stop after `chaos_for`; then every run has to finish, and the journal has to keep growing until then.
     pub fn run(mut self) -> Stats {
         let limit = START + self.plan.chaos_for + SETTLE;
+        let mut progress = (0, START + self.plan.chaos_for);
         while let Some(Due { at, act, .. }) = self.queue.pop() {
             assert!(at <= limit, "liveness: runs never finished: {:?}", self.model.unfinished());
+            if self.calm && self.db.len() != progress.0 {
+                progress = (self.db.len(), at);
+            }
+            let idle = at - progress.1;
+            assert!(!self.calm || idle <= PATIENCE, "liveness: no fact for {idle} ms: {:?}", self.model.unfinished());
             self.now = at;
             if self.trace {
                 eprintln!("{:>10} {act:?}", at - START);
@@ -355,17 +405,14 @@ impl World {
         stats.started = self.model.started.len();
         stats.lost = self.model.lost;
         stats.journal = self.db.hash();
-        // An agent renews every quarter lease and gives up a full lease after its last acknowledged renewal, so the
-        // renewal sent just before an outage may be the one lost: three quarters of a lease, less time to recover.
+        // No plan makes the core fail to fold its own facts.
+        assert_eq!(stats.faults, 0, "invariant 4: a leader made facts it could not fold");
         if let (Some((_, lasts)), Some(lease)) = (self.plan.outage, self.plan.lease)
-            && lasts <= lease * 3 / 4 - 10 * SECOND
+            && lasts <= survivable(lease)
         {
-            let losses = (stats.self_kills, stats.lost, stats.late_rejected);
-            assert_eq!(
-                losses,
-                (0, 0, 0),
-                "invariant 10: a {lasts} ms outage cost running attempts (self-kills, lost, late)"
-            );
+            let running: BTreeSet<Token> = self.all_running().collect();
+            let cut = self.model.cut_short(&running);
+            assert!(cut.is_empty(), "invariant 10: a {lasts} ms outage cut short {} attempts: {cut:?}", cut.len());
         }
         self.stats
     }
@@ -402,6 +449,7 @@ impl World {
                 Some(node) => self.feed(node, Input::AgentGone { agent: name }, None),
                 None => self.after(SECOND, Act::Gone(name)),
             },
+            Act::Mute { agent, lasts } => self.agents[agent].mute_until = self.now + lasts,
             Act::Work => self.work(),
             Act::Fault => self.fault(),
             Act::Calm => self.calm(),

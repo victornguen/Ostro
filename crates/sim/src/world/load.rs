@@ -103,7 +103,7 @@ impl World {
         self.after(next, Act::Fault);
         let agent = self.rng.range(0, self.agents.len() as i64 - 1) as usize;
         let leader = self.db.holder.filter(|&node| self.nodes[node].leads());
-        match self.rng.range(0, 19) {
+        match self.rng.range(0, 21) {
             0..=2 => {
                 if let Some(node) = leader {
                     let down = self.rng.range(1, 120) * SECOND;
@@ -136,6 +136,16 @@ impl World {
             13 | 14 => {
                 let lasts = self.rng.range(1, 600) * SECOND;
                 self.freeze_agent(agent, lasts);
+            }
+            // Acknowledgements of renewals crawl, then nothing the agent sends gets through while the late
+            // acknowledgements still arrive: an agent that counted its lease from an acknowledgement's arrival instead
+            // of its renewal's sending would run on past the core's margin.
+            20 | 21 => {
+                let agent = self.busiest_agent();
+                self.agents[agent].slow_acks_until = self.now + self.rng.range(2, 5) * MINUTE;
+                let mute = self.rng.range(60, 180) * SECOND;
+                let lasts = self.rng.range(5, 20) * MINUTE;
+                self.after(mute, Act::Mute { agent, lasts });
             }
             _ => {
                 let lasts =

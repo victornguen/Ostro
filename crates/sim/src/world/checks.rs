@@ -5,14 +5,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ostro_core::fact::{Cause, Data, Fact, SkipReason, Token};
-use ostro_core::ir::{Flow, TaskIr};
+use ostro_core::fact::{Cause, Data, Fact, SkipReason, Token, Value};
+use ostro_core::ir::{Flow, Source, TaskIr};
+use ostro_core::leader::Outcome;
 use ostro_core::state::{State, TaskState};
+use serde_json::Value as Json;
 
 use super::World;
 use crate::db::{Ms, RunId};
 
 use TaskState::*;
+
+/// Infra failures a task may have before it fails for good, by the design and not taken from the core.
+const INFRA_BUDGET: u32 = 3;
 
 #[derive(Default)]
 pub struct Model {
@@ -21,10 +26,15 @@ pub struct Model {
     capacity: BTreeMap<String, u32>,
     assignments: BTreeMap<Token, Assignment>,
     time: Ms,
-    /// What user code really returned, by attempt.
-    pub produced: BTreeMap<Token, Vec<Data>>,
+    /// What user code itself returned, by attempt: not there for an attempt that was killed or self-killed.
+    pub own: BTreeMap<Token, Outcome>,
+    /// What each agent reported for an attempt: its own outcome, or a failure after a kill.
+    pub reported: BTreeMap<Token, Outcome>,
+    /// The result the journal took for an attempt: true for a success, false for a failure in user code.
+    journaled: BTreeMap<Token, bool>,
     /// Attempts that ran user code.
     pub started: BTreeSet<Token>,
+    cancelled: BTreeSet<RunId>,
     suspected_tokens: BTreeSet<Token>,
     accepted: BTreeSet<Token>,
     pub finished_runs: usize,
@@ -38,6 +48,7 @@ pub struct Model {
 struct RunModel {
     flow: String,
     version: String,
+    params: Json,
     tasks: Vec<TaskModel>,
 }
 
@@ -46,6 +57,11 @@ struct TaskModel {
     state: TaskState,
     token: Option<Token>,
     suspected: bool,
+    /// The outputs of its accepted success.
+    outputs: Option<Vec<Data>>,
+    /// Failures in user code and failures of the infrastructure so far.
+    user: u32,
+    infra: u32,
 }
 
 struct Assignment {
@@ -55,6 +71,8 @@ struct Assignment {
     seq: usize,
     /// Per limit the task uses: its weight and the capacity in force when it was assigned.
     uses: Vec<(String, u32, u32)>,
+    /// What the attempt must be given, from the journal's accepted outputs, the run's params and constants.
+    inputs: Vec<Data>,
     running: bool,
 }
 
@@ -80,9 +98,23 @@ impl Model {
         self.assignments.get(&token).is_some_and(|assignment| assignment.running)
     }
 
+    /// The inputs an assignment must carry.
+    pub fn inputs(&self, token: Token) -> &[Data] {
+        self.assignments.get(&token).map_or(&[], |assignment| &assignment.inputs)
+    }
+
     pub fn late_rejected(&self) -> usize {
-        let late = self.suspected_tokens.iter().filter(|token| self.produced.contains_key(token));
+        let succeeded = |token: &&Token| matches!(self.own.get(token), Some(Outcome::Success { .. }));
+        let late = self.suspected_tokens.iter().filter(succeeded);
         late.filter(|token| !self.accepted.contains(token)).count()
+    }
+
+    /// Started attempts of runs never cancelled whose own result the journal does not hold: killed by the core,
+    /// killed by their agent, or given up as lost. `running` are those whose code still runs.
+    pub fn cut_short(&self, running: &BTreeSet<Token>) -> Vec<Token> {
+        let started =
+            self.started.iter().filter(|token| !self.cancelled.contains(&token.run) && !running.contains(token));
+        started.filter(|token| !self.own.contains_key(token) || !self.journaled.contains_key(token)).copied().collect()
     }
 
     /// Unfinished runs and their tasks' states, for a failure message.
@@ -107,15 +139,22 @@ impl Model {
                 assert!(self.versions.insert(key, flow.clone()).is_none(), "invariant 4: a version came twice");
             }
             Fact::FlowActivated { .. } | Fact::FlowDeactivated { .. } | Fact::Fired { .. } => {}
-            Fact::RunCreated { run, flow, version, .. } => {
+            Fact::RunCreated { run, flow, version, params, .. } => {
                 assert!(self.versions.contains_key(&(flow.clone(), version.clone())), "invariant 4: unknown version");
-                let row = RunModel { flow: flow.clone(), version: version.clone(), tasks: Vec::new() };
+                let row = RunModel {
+                    flow: flow.clone(),
+                    version: version.clone(),
+                    params: params.clone(),
+                    tasks: Vec::new(),
+                };
                 assert!(self.runs.insert(*run, row).is_none(), "invariant 4: run {run} was created twice");
             }
             Fact::RunStarted { run, .. } => {
                 let row = self.runs.get_mut(run).expect("invariant 4: an unknown run started");
                 let count = self.versions[&(row.flow.clone(), row.version.clone())].tasks().len();
-                row.tasks = vec![TaskModel { state: Pending, token: None, suspected: false }; count];
+                let fresh =
+                    TaskModel { state: Pending, token: None, suspected: false, outputs: None, user: 0, infra: 0 };
+                row.tasks = vec![fresh; count];
             }
             Fact::TaskReady { run, task, .. } => self.step(fact, *run, *task, &[Pending, RetryWait], Ready),
             Fact::TaskAssigned { token, .. } => {
@@ -123,7 +162,8 @@ impl Model {
                 let uses = self.room(*token);
                 let run = &self.runs[&token.run];
                 let flow = self.versions[&(run.flow.clone(), run.version.clone())].clone();
-                self.assignments.insert(*token, Assignment { flow, seq, uses, running: false });
+                let inputs = self.expected_inputs(token.run, &flow, token.task);
+                self.assignments.insert(*token, Assignment { flow, seq, uses, inputs, running: false });
                 let entry = self.task_mut(token.run, token.task);
                 entry.token = Some(*token);
                 entry.suspected = false;
@@ -142,23 +182,63 @@ impl Model {
                 let late = entry.suspected && matches!(entry.state, Ready | RetryWait);
                 assert!(entry.state == Running || late, "invariant 7: a task in {:?} succeeded", entry.state);
                 let token = entry.token.expect("a task that ran has a token");
-                let produced = self.produced.get(&token);
-                assert!(produced == Some(outputs), "invariant 7: success of {token:?} is not what it produced");
-                self.task_mut(*run, *task).state = Succeeded;
+                let own = match self.own.get(&token) {
+                    Some(Outcome::Success { outputs }) => Some(outputs),
+                    _ => None,
+                };
+                assert!(own == Some(outputs), "invariant 7: success of {token:?} is not what it produced");
+                let entry = self.task_mut(*run, *task);
+                entry.state = Succeeded;
+                entry.outputs = Some(outputs.clone());
                 self.accepted.insert(token);
+                self.journaled.insert(token, true);
                 self.late_accepted += usize::from(late);
             }
             Fact::TaskFailed { run, task, cause, retry_at, .. } => {
-                let token = self.task_mut(*run, *task).token;
+                let token = self.task_mut(*run, *task).token.expect("a running task has a token");
                 self.step(fact, *run, *task, &[Running], if retry_at.is_some() { RetryWait } else { Failed });
-                let ran = token.is_some_and(|token| self.started.contains(&token));
-                self.lost += usize::from(*cause == Cause::Infra && ran);
+                let max_attempts = self.spec(token).retry.max_attempts;
+                let reported = self.reported.get(&token).cloned();
+                let entry = self.task_mut(*run, *task);
+                let retry = match cause {
+                    Cause::User => {
+                        entry.user += 1;
+                        // A success fails in user code only when its outputs are too large, and that may be retried.
+                        let asked = match reported {
+                            Some(Outcome::Failure { retry }) => retry,
+                            Some(Outcome::Success { .. }) => true,
+                            None => panic!("invariant 7: {token:?} failed in user code without reporting a result"),
+                        };
+                        asked && entry.user < max_attempts
+                    }
+                    Cause::Infra => {
+                        entry.infra += 1;
+                        entry.infra < INFRA_BUDGET
+                    }
+                };
+                let (user, infra) = (entry.user, entry.infra);
+                assert_eq!(
+                    retry_at.is_some(),
+                    retry,
+                    "invariant 4: {cause:?} failure of {token:?} after {user} user and {infra} infra failures, {max_attempts} attempts allowed"
+                );
+                if *cause == Cause::User {
+                    self.journaled.insert(token, false);
+                }
+                self.lost += usize::from(*cause == Cause::Infra && self.started.contains(&token));
             }
             Fact::AttemptSuspected { run, task, retry_at, .. } => {
                 self.step(fact, *run, *task, &[Running], if retry_at.is_some() { RetryWait } else { Failed });
                 let entry = self.task_mut(*run, *task);
                 entry.suspected = true;
+                entry.infra += 1;
+                let infra = entry.infra;
                 let token = entry.token.expect("a running task has a token");
+                assert_eq!(
+                    retry_at.is_some(),
+                    infra < INFRA_BUDGET,
+                    "invariant 4: suspicion of {token:?} after {infra} infra failures"
+                );
                 self.suspected_tokens.insert(token);
                 self.suspected += 1;
                 self.lost += usize::from(self.started.contains(&token));
@@ -174,13 +254,34 @@ impl Model {
             Fact::TaskCancelled { run, task, .. } => {
                 self.step(fact, *run, *task, &[Pending, Ready, RetryWait, Cancelling], Cancelled);
             }
-            Fact::RunCancelling { run, .. } => assert!(self.runs.contains_key(run), "invariant 4: unknown run"),
+            Fact::RunCancelling { run, .. } => {
+                assert!(self.runs.contains_key(run), "invariant 4: unknown run");
+                self.cancelled.insert(*run);
+            }
             Fact::RunFinished { run, .. } => {
                 let row = self.runs.remove(run).expect("invariant 4: an unknown run finished");
                 assert!(row.tasks.iter().all(|t| final_state(t.state)), "invariant 4: run {run} finished too early");
                 self.finished_runs += 1;
             }
         }
+    }
+
+    /// What the core must hand an attempt, by the flow's inputs: an upstream output only once the journal accepted
+    /// it, as null otherwise.
+    fn expected_inputs(&self, run: RunId, flow: &Flow, task: u16) -> Vec<Data> {
+        let row = &self.runs[&run];
+        let spec = flow.task(task).expect("invariant 4: a task outside its version was assigned");
+        let value = |from: &Source| match from {
+            Source::Param(name) => Value::Inline(row.params.get(name).cloned().unwrap_or(Json::Null)),
+            Source::Constant(value) => Value::Inline(value.clone()),
+            Source::Output { task, name } => flow
+                .position(task)
+                .and_then(|up| row.tasks.get(usize::from(up)))
+                .and_then(|up| up.outputs.as_ref())
+                .and_then(|outputs| outputs.iter().find(|output| &output.name == name))
+                .map_or(Value::Inline(Json::Null), |output| output.value.clone()),
+        };
+        spec.inputs.iter().map(|input| Data { name: input.name.clone(), value: value(&input.from) }).collect()
     }
 
     fn task_mut(&mut self, run: RunId, task: u16) -> &mut TaskModel {

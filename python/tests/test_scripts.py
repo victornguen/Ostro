@@ -186,14 +186,20 @@ class MutantApply(unittest.TestCase):
     def test_mutants_break_the_core_of_facts_or_the_simulator(self):
         allowed = ("crates/core/src/leader", "crates/core/src/state", "crates/sim/src/")
         for mutant in sim_mutants.MUTANTS:
-            with self.subTest(mutant.what):
-                self.assertTrue(mutant.file.startswith(allowed), mutant.file)
+            for file, _, _ in mutant.edits():
+                with self.subTest(mutant.what, file=file):
+                    self.assertTrue(file.startswith(allowed), file)
 
-    def test_every_mutant_still_applies_to_the_source_exactly_once(self):
+    def test_every_edit_of_every_mutant_still_applies_to_the_source_exactly_once(self):
         for mutant in sim_mutants.MUTANTS:
-            with self.subTest(mutant.what):
-                self.assertNotEqual(mutant.old, mutant.new)
-                mutant.apply((ROOT / mutant.file).read_text())
+            for file, old, new in mutant.edits():
+                with self.subTest(mutant.what, old=old):
+                    self.assertNotEqual(old, new)
+                    sim_mutants.apply_edit(mutant.what, (ROOT / file).read_text(), old, new)
+
+    def test_the_names_of_the_mutants_differ(self):
+        names = [mutant.what for mutant in sim_mutants.MUTANTS]
+        self.assertEqual(len(names), len(set(names)))
 
 
 def finished(returncode, stderr=""):
@@ -245,6 +251,26 @@ class RunCommand(unittest.TestCase):
 
 
 class TryMutant(unittest.TestCase):
+    def test_every_edit_is_made_for_the_run_and_undone_after_it(self):
+        mutant = sim_mutants.Mutant(
+            "two places", "f.rs", "a", "b", (("f.rs", "c", "d"), ("g.rs", "e", "f"))
+        )
+        seen = {}
+
+        def look(_command, directory, _timeout):
+            seen.update({name: (directory / name).read_text() for name in ("f.rs", "g.rs")})
+            return finished(0)
+
+        with tempfile.TemporaryDirectory() as directory:
+            copy = Path(directory)
+            (copy / "f.rs").write_text("a c")
+            (copy / "g.rs").write_text("e")
+            with mock.patch.object(sim_mutants, "run_command", side_effect=look):
+                sim_mutants.try_mutant(mutant, copy, "10")
+            after = {name: (copy / name).read_text() for name in ("f.rs", "g.rs")}
+        self.assertEqual(seen, {"f.rs": "b d", "g.rs": "f"})
+        self.assertEqual(after, {"f.rs": "a c", "g.rs": "e"})
+
     def test_a_timeout_is_an_error_of_the_run_and_the_source_is_restored(self):
         mutant = sim_mutants.Mutant("loops for ever", "f.rs", "a", "b")
         with tempfile.TemporaryDirectory() as directory:

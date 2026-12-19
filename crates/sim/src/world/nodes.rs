@@ -145,8 +145,10 @@ impl World {
             return;
         }
         let out = lead.leader.decide(input, now);
-        if let Some(error) = out.fault {
-            panic!("invariant 4: the leader made a fact it cannot fold: {error}");
+        // The core's contract: give up the lease without committing this output.
+        if out.fault.is_some() {
+            self.stats.faults += 1;
+            return self.step_down(node);
         }
         if lead.leader.ids_left().is_err() {
             return self.step_down(node);
@@ -189,7 +191,8 @@ impl World {
     /// Sends the current batch, empty or not, in one fenced append.
     pub(super) fn flush(&mut self, node: usize, id: u64) {
         let (now, clock) = (self.now, self.clock(node));
-        let latency = if self.rng.chance(2) { self.rng.range(20, 3000) } else { self.rng.range(1, 15) };
+        let slow = self.rng.chance(self.plan.slow_commits);
+        let latency = if slow { self.rng.range(20, 3000) } else { self.rng.range(1, 15) };
         let arrival = (now + latency).max(self.nodes[node].request_at);
         self.nodes[node].request_at = arrival;
         let Some(lead) = self.lead_mut(node, id) else { return };
@@ -280,11 +283,17 @@ impl World {
         self.after(0, Act::Flush { node, lead: id });
     }
 
+    /// The node whose clock is furthest behind takes over at once if it can: its clock may be behind the journal's
+    /// last fact, the case invariant 11 is about.
     fn hand_over(&mut self, node: usize) {
         let Role::Leader(lead) = &self.nodes[node].role else { return };
         let (epoch, state, applied) = (lead.epoch, lead.leader.state().clone(), lead.sent);
         self.db.release(epoch, self.now);
         self.nodes[node].role = Role::Standby { state, applied };
+        let next = (0..self.nodes.len()).filter(|&other| other != node).min_by_key(|&other| self.nodes[other].skew);
+        if let Some(next) = next.filter(|&next| self.nodes[next].up && self.nodes[next].frozen_until <= self.now) {
+            self.take_over(next);
+        }
     }
 
     pub(super) fn crash_node(&mut self, node: usize, down: Ms) {
@@ -327,8 +336,21 @@ impl World {
                 }
             }
             Role::Standby { state, applied } => {
-                if catch_up(state, applied, self.db.facts()) {
-                    assert!(*state == self.mirror, "invariant 4: a standby's fold differs from the reference fold");
+                // It reads at most a page of the tail at a time, so it may lag behind.
+                let page = self.rng.range(1, 200) as usize;
+                let end = self.db.len().min(*applied + page);
+                if catch_up(state, applied, &self.db.facts()[..end]) {
+                    if end == self.db.len() {
+                        assert!(*state == self.mirror, "invariant 4: a standby's fold differs from the reference fold");
+                    } else if self.rng.chance(5) {
+                        let mut reference = State::default();
+                        let mut folded = 0;
+                        catch_up(&mut reference, &mut folded, &self.db.facts()[..end]);
+                        assert!(
+                            *state == reference,
+                            "invariant 4: a standby's fold of {end} facts differs from a fresh one"
+                        );
+                    }
                 }
                 if self.now > self.db.expires_at {
                     self.take_over(node);
@@ -344,7 +366,7 @@ impl World {
         let state = std::mem::take(state);
         // The mirror has folded every fact from the first, in one pass.
         assert!(state == self.mirror, "invariant 4: a new leader's state differs from the full fold");
-        let clock = self.clock(node).max(state.time());
+        let clock = self.clock(node);
         let leader = Leader::take_over(state, epoch, self.rng.next(), clock);
         self.leads += 1;
         self.stats.takeovers += 1;
@@ -365,7 +387,8 @@ impl World {
             handing_off: false,
         };
         self.nodes[node].role = Role::Leader(Box::new(lead));
-        self.arm_tick(node);
+        // Whatever came due while no one led is decided at once, by the new leader's clock.
+        self.feed(node, Input::Tick, None);
     }
 
     /// What an agent says reaches the leadership it is connected to, through that connection only.

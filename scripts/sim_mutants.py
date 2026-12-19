@@ -3,7 +3,9 @@
     python3 scripts/sim_mutants.py [SEEDS]
 
 Works on a copy of the repository. Each mutant must fail within SEEDS simulations, or the matching
-check is worthless.
+check is worthless. Mutants named "model self-test" break the simulator's own model of the
+store, not the system: they show that the model's fence matters, not that the store's does.
+Exits with 1 when a mutant survives.
 """
 
 import os
@@ -38,10 +40,18 @@ FOLD = "crates/core/src/state/fold.rs"
 DB = "crates/sim/src/db.rs"
 NODES = "crates/sim/src/world/nodes.rs"
 AGENTS = "crates/sim/src/world/agents.rs"
+CORE_AGENTS = "crates/core/src/leader/agents.rs"
 
 
 class MutantError(Exception):
     """A mutant that cannot be tried: it is stale or it does not compile."""
+
+
+def apply_edit(what: str, source: str, old: str, new: str) -> str:
+    # An exact-once match, so that a mutant whose code has moved is an error, not a silent pass.
+    if source.count(old) != 1:
+        raise MutantError(f"mutant does not apply any more: {what}")
+    return source.replace(old, new)
 
 
 @dataclass(frozen=True)
@@ -50,12 +60,14 @@ class Mutant:
     file: str
     old: str
     new: str
+    # Further edits of the same mutant, as (file, old, new).
+    also: tuple[tuple[str, str, str], ...] = ()
 
     def apply(self, source: str) -> str:
-        # An exact-once match, so that a mutant whose code has moved is an error, not a silent pass.
-        if source.count(self.old) != 1:
-            raise MutantError(f"mutant does not apply any more: {self.what}")
-        return source.replace(self.old, self.new)
+        return apply_edit(self.what, source, self.old, self.new)
+
+    def edits(self) -> list[tuple[str, str, str]]:
+        return [(self.file, self.old, self.new), *self.also]
 
 
 MUTANTS = [
@@ -65,20 +77,41 @@ MUTANTS = [
         "        lead.in_flight.push_back((clock, effects));\n",
         "        lead.in_flight.push_back((clock, Vec::new()));\n        self.release(effects);\n",
     ),
-    Mutant("the journal ignores the epoch", DB, "if epoch != self.epoch {", "if false {"),
     Mutant(
-        "the journal ignores the previous sequence number",
+        "model self-test: the journal ignores the epoch",
         DB,
-        "if prev != self.facts.len() {",
+        "if epoch != self.epoch {",
         "if false {",
     ),
     Mutant(
-        "an agent starts user code on its own accept",
+        "model self-test: the journal ignores the previous sequence number, "
+        "and the check that restates it is off",
+        DB,
+        "if prev != self.facts.len() {",
+        "if false {",
+        (
+            (
+                NODES,
+                'assert_eq!(batch.prev, length, "invariant 3: a batch meant for position {} '
+                'landed at {length}", batch.prev);',
+                "",
+            ),
+        ),
+    ),
+    Mutant(
+        "the agent, not the core, starts user code on its own accept",
         AGENTS,
         "                self.say(agent, Up::Accepted(token));\n"
         "                self.agent_act(agent, ASK_AGAIN, token, Timer::AskStart);\n",
         "                self.say(agent, Up::Accepted(token));\n"
         "                self.start(agent, token, now);\n",
+    ),
+    Mutant(
+        "the core sends Start without TaskRunning in its batch",
+        ATTEMPTS,
+        "            self.emit(Fact::TaskRunning "
+        "{ at: self.now, run: token.run, task: token.task });\n",
+        "",
     ),
     Mutant(
         "an agent starts an attempt after its accept deadline",
@@ -99,10 +132,28 @@ MUTANTS = [
         "attempts } if session >= current => {",
     ),
     Mutant(
+        "messages of an older connection of an agent are taken",
+        NODES,
+        "_ if session != current || !open => return,",
+        "_ if !open => return,",
+    ),
+    Mutant(
         "an agent kills its task half a lease after the last renewal",
         AGENTS,
         "let end = term + attempt.lease;",
         "let end = term + attempt.lease / 2;",
+    ),
+    Mutant(
+        "an agent kills its task a margin after its lease",
+        AGENTS,
+        "let end = term + attempt.lease;",
+        "let end = term + attempt.lease + 60_000;",
+    ),
+    Mutant(
+        "an agent counts a renewal from its acknowledgement's arrival",
+        AGENTS,
+        "*term = (*term).max(sent);",
+        "*term = (*term).max(self.now);",
     ),
     Mutant(
         "the core suspects an attempt without the margin after its lease",
@@ -117,10 +168,17 @@ MUTANTS = [
         "|entry: &&Task| entry.token.is_some() && entry.agent",
     ),
     Mutant(
-        "a cancelling task gives up its slots",
+        "the core kills every running attempt an agent reports on reconnecting",
+        CORE_AGENTS,
+        "                Some(_) => {}\n",
+        "                Some(_) => self.effect(Effect::Kill { agent: agent.clone(), token }),\n",
+    ),
+    Mutant(
+        "the limit index forgets the slots of a cancelling task",
         STATE,
-        "matches!(self, Self::Assigned | Self::Running | Self::Cancelling)",
-        "matches!(self, Self::Assigned | Self::Running)",
+        "for limit in flow.task(position).map_or(&[][..], |task| &task.limits) {",
+        "for limit in flow.task(position).filter(|_| task.state != TaskState::Cancelling)"
+        ".map_or(&[][..], |task| &task.limits) {",
     ),
     Mutant(
         "the key of a finished run is forgotten at once",
@@ -133,6 +191,28 @@ MUTANTS = [
         FOLD,
         "                self.set_task(*run, *task, |t| t.state = Running);\n",
         "",
+    ),
+    Mutant(
+        "fold drops the outputs of a success",
+        FOLD,
+        "t.outputs = outputs.clone();",
+        "t.outputs = Vec::new();",
+    ),
+    Mutant(
+        "fold counts a failure in user code as one of the infrastructure",
+        FOLD,
+        "Cause::User => t.user_failures = t.user_failures.saturating_add(1),",
+        "Cause::User => t.infra_failures = t.infra_failures.saturating_add(1),",
+    ),
+    Mutant(
+        "time may go back: no clamp in the core and no check in fold",
+        LEADER,
+        "self.now = now.max(self.state.time());",
+        "self.now = now;",
+        (
+            (LEADER, "let now = now.max(state.time());", ""),
+            (FOLD, "if fact.at() < self.time {", "if false {"),
+        ),
     ),
 ]
 
@@ -196,10 +276,13 @@ def run_command(
 
 
 def try_mutant(mutant: Mutant, copy: Path, seeds: str) -> subprocess.CompletedProcess[str]:
-    path = copy / mutant.file
-    source = path.read_text()
-    path.write_text(mutant.apply(source))
+    originals: dict[Path, str] = {}
     try:
+        for file, old, new in mutant.edits():
+            path = copy / file
+            source = path.read_text()
+            originals.setdefault(path, source)
+            path.write_text(apply_edit(mutant.what, source, old, new))
         return run_command(
             ["cargo", "run", "-q", "--release", "-p", "ostro-sim", "--", seeds],
             copy,
@@ -208,7 +291,8 @@ def try_mutant(mutant: Mutant, copy: Path, seeds: str) -> subprocess.CompletedPr
     except subprocess.TimeoutExpired as error:
         raise MutantError(f"{mutant.what}: no answer after {MUTANT_TIMEOUT} seconds") from error
     finally:
-        path.write_text(source)
+        for path, source in originals.items():
+            path.write_text(source)
 
 
 def run_all(seeds: str) -> int:
