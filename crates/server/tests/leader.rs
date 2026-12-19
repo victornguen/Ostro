@@ -1,226 +1,196 @@
-//! How the active core holds up when its database, its agents or its operator misbehave. Real server processes on a
-//! real Postgres; the agents are played by the test.
-#![expect(clippy::unwrap_used, reason = "a failed setup step fails the test")]
+//! How the leader holds up when its database, its agents or its clients misbehave. Real server processes on a real
+//! Postgres; the agents are played by the test.
+#![allow(clippy::unwrap_used, clippy::panic)]
 
 mod cluster;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use ostro_proto::control_client::ControlClient;
-use ostro_proto::{
-    FindRunsRequest, Finished, Heartbeat, PutDagRequest, Started, TaskKey, TriggerRequest, from_agent, to_agent,
-};
-use serde_json::json;
-use tokio::time::sleep;
+use ostro_proto::v2::{self as proto, from_agent, to_agent};
+use tokio::time::{Instant, sleep};
 use tonic::Code;
 
-use crate::cluster::{Cluster, FakeAgent, ask};
+use crate::cluster::{Cluster, FakeAgent, TestAgent, ask, client, flow, put_flow, trigger};
 
-/// One task in `default_pool`, without retries.
-async fn put_dag(cluster: &Cluster) {
-    let task = json!({"id": "only", "after": [], "pool": "default_pool", "pool_slots": 1, "priority": 1, "retries": 0,
-                      "retry_delay_ms": 0, "retry_backoff": 1.0, "max_retry_delay_ms": null});
-    let graph = json!({"format": 1, "dag_id": "d", "file": "d.py", "worker_group": "default", "schedule": null,
-                       "catchup": false, "start_ms": null, "end_ms": null, "max_active_runs": 10_000,
-                       "max_active_tasks": 16, "tasks": [task]});
-    let dag = PutDagRequest { graph_json: graph.to_string(), version: "v1".into() };
-    ask(&cluster.addresses(), |mut client| {
-        let dag = dag.clone();
-        async move { client.put_dag(dag).await }
-    })
-    .await;
-}
+const ONE: [(&str, &[&str]); 1] = [("only", &[])];
 
-fn trigger_request(run_key: &str, conf_json: &str) -> TriggerRequest {
-    TriggerRequest { dag_id: "d".into(), run_key: run_key.into(), logical_at: None, conf_json: conf_json.into() }
-}
-
-async fn trigger(cluster: &Cluster, run_key: &str) -> bool {
-    let request = trigger_request(run_key, "");
-    let reply = ask(&cluster.addresses(), |mut client| {
-        let request = request.clone();
-        async move { client.trigger(request).await }
-    })
-    .await;
-    reply.into_inner().created
-}
-
-async fn client(cluster: &Cluster, node: usize) -> ControlClient<tonic::transport::Channel> {
-    ControlClient::connect(cluster.addresses()[node].clone()).await.unwrap()
-}
-
-/// Reads that wait for the database take all connections of the gateway; the core must still renew its lease.
-#[tokio::test(flavor = "multi_thread")]
-async fn slow_reads_do_not_depose_the_active_core() {
-    let Some(cluster) = Cluster::start("slow_reads", 0, &[]).await else { return };
-    put_dag(&cluster).await;
-    assert!(trigger(&cluster, "first").await);
-    let (node, epoch) = cluster.lease().await;
-
-    // Nothing writes now, so only the renewals of the lease need the database.
-    let mut lock = cluster.db.begin().await.unwrap();
-    sqlx::query("lock table run in access exclusive mode").execute(&mut *lock).await.unwrap();
-    let until = Instant::now() + Duration::from_secs(15);
-    let mut readers = tokio::task::JoinSet::new();
-    for _ in 0..16 {
-        let mut client = client(&cluster, node).await;
-        readers.spawn(async move {
-            while Instant::now() < until {
-                let request =
-                    FindRunsRequest { dag_id: "d".into(), run_keys: vec!["first".into()], ..Default::default() };
-                drop(client.find_runs(request).await);
-            }
-        });
+async fn get_run(addresses: &[String], run: i64) -> Result<proto::GetRunReply, tonic::Status> {
+    let mut last = None;
+    for address in addresses {
+        match client(address).get_run(proto::GetRunRequest { run }).await {
+            Ok(reply) => return Ok(reply.into_inner()),
+            Err(status) => last = Some(status),
+        }
     }
-    readers.join_all().await;
-    lock.commit().await.unwrap();
-    sleep(Duration::from_secs(2)).await;
-    assert_eq!(
-        cluster.lease().await,
-        (node, epoch),
-        "the core lost its lease to readers, see {}",
-        cluster.directory.display()
-    );
+    Err(last.unwrap())
 }
 
-/// A trigger needs a read. If it fails, that trigger fails, and the core goes on.
+/// Holds the lease row so that no batch can commit, and watches what the agent gets meanwhile.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_failed_read_fails_one_trigger_and_not_the_core() {
-    let Some(cluster) = Cluster::start("failed_read", 0, &[]).await else { return };
-    put_dag(&cluster).await;
-    assert!(trigger(&cluster, "first").await);
-    let (node, epoch) = cluster.lease().await;
+async fn inv2_nothing_is_sent_before_its_facts_are_committed() {
+    let Some(cluster) = Cluster::start("commit_first", &[]).await else { return };
+    let addresses = cluster.addresses();
+    put_flow(&addresses, flow("f", &ONE, None)).await;
+    let mut agent = FakeAgent::attach(&addresses, "fake", 10).await;
+    sleep(Duration::from_millis(300)).await; // its Up is decided
 
+    // A batch updates this row first, so it waits here; its lock timeout is 1 s, and it tries again.
     let mut lock = cluster.db.begin().await.unwrap();
-    sqlx::query("lock table run in access exclusive mode").execute(&mut *lock).await.unwrap();
-    // The read gives up at the lock timeout of the core's connections.
-    let status = client(&cluster, node).await.trigger(trigger_request("second", "")).await.unwrap_err();
+    sqlx::query("select from core_lease for update").execute(&mut *lock).await.unwrap();
+    let trigger = tokio::spawn({
+        let addresses = addresses.clone();
+        async move { trigger(&addresses, "f", "r").await }
+    });
+    // Well within the lease, which a leader that cannot renew gives up after 5 s.
+    let early = agent.next(Duration::from_millis(2500)).await;
+    assert!(early.is_none(), "invariant 2: {early:?} left before its batch was committed");
+    assert!(!trigger.is_finished(), "the trigger was answered before it was committed");
     lock.commit().await.unwrap();
-    assert_eq!(status.code(), Code::Unavailable, "{status}");
-    assert_eq!(cluster.lease().await, (node, epoch), "the core stepped down, see {}", cluster.directory.display());
-    assert!(trigger(&cluster, "second").await);
-    assert_eq!(cluster.lease().await, (node, epoch));
+
+    let assign = agent.next(Duration::from_secs(5)).await.unwrap();
+    let Some(to_agent::Message::Assign(assign)) = assign.message else { panic!("{assign:?}") };
+    assert!(!trigger.await.unwrap().existed);
+    let token = assign.token.unwrap();
+    agent.say(from_agent::Message::Accepted(token)).await;
+    let start = agent.next(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(start.message, Some(to_agent::Message::Start(token)));
+    let sql = "select count(*) from fact where kind = 'task_running'";
+    assert_eq!(cluster.count(sql).await, 1, "Start left before its TaskRunning was in the journal");
 }
 
-/// Messages the core cannot use are answered or ignored: only a missing Hello ends the stream. Ending it would make the
-/// agent reconnect and send the same message again, for ever.
+/// Messages the core cannot use are ignored, and a result it cannot use counts as a failure: ending the stream
+/// would make the agent send the same again, for ever.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_malformed_message_from_an_agent_gets_an_answer() {
-    let Some(cluster) = Cluster::start("malformed", 0, &[]).await else { return };
-    put_dag(&cluster).await;
-    let mut agent = FakeAgent::attach(&cluster.addresses(), "fake", 1).await;
-    assert!(matches!(agent.next(Duration::from_secs(10)).await, Some(to_agent::Message::Heard(_))));
+async fn a_malformed_message_from_an_agent_is_ignored_or_counted_as_a_failure() {
+    let Some(cluster) = Cluster::start("malformed", &[]).await else { return };
+    let addresses = cluster.addresses();
+    put_flow(&addresses, flow("f", &ONE, None)).await;
+    let mut agent = FakeAgent::attach(&addresses, "fake", 1).await;
+    let wide = proto::Token { run: 1, task: 70_000, attempt: 1, nonce: 1 };
+    agent.say(from_agent::Message::Renew(wide)).await;
+    agent.say(from_agent::Message::Result(proto::Result { token: None, outcome: None })).await;
 
-    agent.say(from_agent::Message::Started(Started { key: None, attempt: 7 })).await;
-    let finished = Finished { key: None, attempt: 7, ..Default::default() };
-    agent.say(from_agent::Message::Finished(finished)).await;
-    let answer = agent.next(Duration::from_secs(10)).await;
-    assert!(matches!(answer, Some(to_agent::Message::Rejected(ref a)) if a.attempt == 7), "{answer:?}");
-    agent.say(from_agent::Message::Heartbeat(Heartbeat { seq: 2 })).await;
-    let answer = agent.next(Duration::from_secs(10)).await;
-    assert!(matches!(answer, Some(to_agent::Message::Heard(ref h)) if h.seq == 2), "{answer:?}");
-
-    // A result without an outcome, say one that a newer agent knows: the attempt counts as failed.
-    assert!(trigger(&cluster, "r").await);
-    let Some(to_agent::Message::Start(start)) = agent.next(Duration::from_secs(10)).await else { panic!("no start") };
-    let key = start.key.map(|key| TaskKey { run: key.run, task: key.task, map: key.map });
-    agent.say(from_agent::Message::Finished(Finished { key, attempt: start.attempt, ..Default::default() })).await;
-    let answer = agent.next(Duration::from_secs(10)).await;
-    assert!(matches!(answer, Some(to_agent::Message::Accepted(ref a)) if a.attempt == start.attempt), "{answer:?}");
+    let run = trigger(&addresses, "f", "r").await.run;
+    let assign = agent.next(Duration::from_secs(10)).await.unwrap();
+    let Some(to_agent::Message::Assign(assign)) = assign.message else { panic!("{assign:?}") };
+    let token = assign.token.unwrap();
+    agent.say(from_agent::Message::Accepted(token)).await;
+    assert_eq!(agent.next(Duration::from_secs(10)).await.unwrap().message, Some(to_agent::Message::Start(token)));
+    // An outcome a newer agent might know: the attempt fails, without retries left here.
+    agent.say(from_agent::Message::Result(proto::Result { token: Some(token), outcome: None })).await;
+    let settled = agent.next(Duration::from_secs(10)).await.unwrap();
+    assert_eq!(settled.message, Some(to_agent::Message::Settled(token)));
     let deadline = Instant::now() + Duration::from_secs(10);
-    while cluster.count("select count(*) from task where state = 'failed'").await == 0 {
-        assert!(Instant::now() < deadline, "the attempt did not fail");
+    while get_run(&addresses, run).await.map(|r| r.state).ok().as_deref() != Some("failed") {
+        assert!(Instant::now() < deadline, "the run did not fail");
         sleep(Duration::from_millis(50)).await;
     }
 }
 
-/// SIGTERM, as a supervisor sends it, ends the process cleanly.
+/// What clients are told: why a flow is refused, where the leader is, the run a known key has, and what is left of a
+/// finished run.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_node_stops_cleanly_on_sigterm() {
-    let Some(mut cluster) = Cluster::start("sigterm", 0, &[]).await else { return };
-    put_dag(&cluster).await;
-    let mut agent = FakeAgent::attach(&cluster.addresses(), "fake", 1).await;
-    assert!(matches!(agent.next(Duration::from_secs(10)).await, Some(to_agent::Message::Heard(_))));
-    let (node, _) = cluster.lease().await;
-    cluster.servers[node].terminate();
-    // So that it looks for the next core at once, and does not wait for heartbeats to go unanswered.
-    assert!(agent.ends(Duration::from_secs(3)).await, "the agent's stream is still open");
-    let status = cluster.servers[node].wait(Duration::from_secs(10));
-    assert!(status.is_some_and(|status| status.success()), "{status:?}");
-}
+async fn clients_get_reasons_the_leader_and_the_run_of_a_known_key() {
+    let Some(cluster) = Cluster::start("clients", &[]).await else { return };
+    let addresses = cluster.addresses();
+    let cycle: [(&str, &[&str]); 2] = [("a", &["b"]), ("b", &["a"])];
+    put_flow(&addresses, flow("f", &ONE, None)).await;
+    let (leader, _) = cluster.lease().await.unwrap();
+    let mut leader_client = client(&addresses[leader]);
+    let refused = leader_client.put_flow(proto::PutFlowRequest { ir_json: flow("g", &cycle, None) }).await;
+    let refused = refused.unwrap_err();
+    assert!(refused.code() == Code::InvalidArgument && refused.message().contains("cycle"), "{refused}");
 
-/// A node that starts during a rolling upgrade must not block the active core's commits with a migration.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_starting_node_does_not_migrate_under_the_active_core() {
-    let Some(mut cluster) = Cluster::start("migrate", 0, &[]).await else { return };
-    put_dag(&cluster).await;
-    assert!(trigger(&cluster, "first").await);
-    let (node, epoch) = cluster.lease().await;
-    // As if the new release added the last migration.
-    sqlx::raw_sql("drop index run_by_date; delete from _sqlx_migrations where version = 2")
-        .execute(&cluster.db)
-        .await
-        .unwrap();
+    let standby = (leader + 1) % 3;
+    let request = proto::TriggerRequest { flow: "f".into(), key: "k".into(), params_json: String::new() };
+    let refused = client(&addresses[standby]).trigger(request).await.unwrap_err();
+    assert!(ostro_proto::is_standby(&refused), "{refused}");
+    let named = refused.metadata().get(ostro_proto::LEADER).map(|value| value.to_str().unwrap().to_owned());
+    assert_eq!(named.as_deref(), Some(addresses[leader].as_str()));
+    let who = leader_client.leader(proto::LeaderRequest {}).await.unwrap().into_inner();
+    assert_eq!(who.address, addresses[leader]);
 
-    // A long transaction that writes to `run`: an index build has to wait for it, and the core's commits queue
-    // behind the index build.
-    let mut writer = cluster.db.begin().await.unwrap();
-    sqlx::query("lock table run in row exclusive mode").execute(&mut *writer).await.unwrap();
-    let standby = (node + 1) % 3;
-    cluster.servers[standby].kill();
-    cluster.servers[standby] = cluster.server(standby);
-    sleep(Duration::from_secs(2)).await;
-    let began = Instant::now();
-    assert!(trigger(&cluster, "second").await);
-    let took = began.elapsed();
-    writer.commit().await.unwrap();
-    assert!(took < Duration::from_secs(3), "a commit waited {took:?} for a migration");
-    assert_eq!(cluster.lease().await, (node, epoch));
-
-    // The next active core brings the schema up to date.
-    cluster.servers[node].kill();
-    assert!(trigger(&cluster, "third").await);
-    let sql = "select count(*) from pg_indexes where indexname = 'run_by_date'";
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while cluster.count(sql).await == 0 {
-        assert!(Instant::now() < deadline, "the new core did not migrate");
-        sleep(Duration::from_millis(100)).await;
+    let _agent = TestAgent::start("agent", 1, addresses.clone(), |_: &_| Duration::ZERO, cluster.db.clone());
+    let first = trigger(&addresses, "f", "k").await;
+    assert!(!first.existed);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while get_run(&addresses, first.run).await.map(|r| r.state).ok().as_deref() != Some("succeeded") {
+        assert!(Instant::now() < deadline, "the run did not finish");
+        sleep(Duration::from_millis(50)).await;
     }
+    let again = trigger(&addresses, "f", "k").await;
+    assert_eq!((again.run, again.existed), (first.run, true));
+    let missing = get_run(&addresses, 12_345).await.unwrap_err();
+    assert!(missing.code() == Code::NotFound && missing.message().contains("history is not built"), "{missing}");
+    let unknown = proto::TriggerRequest { flow: "nope".into(), key: "k".into(), params_json: String::new() };
+    assert_eq!(leader_client.trigger(unknown).await.unwrap_err().code(), Code::NotFound);
 }
 
-/// A batch the journal refuses comes back with every retry. The log names its rows, without their contents, and the
-/// node does not take the lease back every second for ever.
+/// A batch the journal refuses is tried again until the lease runs out. The log names its facts and keys, never
+/// their values.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_refused_batch_is_logged_and_retried_slower_and_slower() {
-    let Some(cluster) = Cluster::start("refused", 0, &[]).await else { return };
-    put_dag(&cluster).await;
-    assert!(trigger(&cluster, "first").await);
-    let (_, epoch) = cluster.lease().await;
+async fn a_refused_batch_is_logged_without_values() {
+    let Some(cluster) = Cluster::start("refused", &[]).await else { return };
+    let addresses = cluster.addresses();
+    put_flow(&addresses, flow("f", &ONE, None)).await;
     sqlx::raw_sql(
         "create function refuse() returns trigger language plpgsql as $$
          begin raise exception 'refused for the test'; end $$;
-         create trigger refuse before insert on run for each row when (new.run_key = 'poison') execute function refuse()",
+         create trigger refuse before insert on run_key for each row when (new.run_key = 'poison')
+             execute function refuse()",
     )
     .execute(&cluster.db)
     .await
     .unwrap();
-
-    let request = trigger_request("poison", r#"{"password": "do-not-log-me"}"#);
-    let until = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < until {
-        for address in cluster.addresses() {
-            if let Ok(mut client) = ControlClient::connect(address).await {
-                drop(client.trigger(request.clone()).await);
+    let request = proto::TriggerRequest {
+        flow: "f".into(),
+        key: "poison".into(),
+        params_json: r#"{"password": "do-not-log-me"}"#.into(),
+    };
+    let refused = ask(&addresses, |mut c| {
+        let request = request.clone();
+        async move {
+            match c.trigger(request).await {
+                // The leader stepped down without the run: the request is not retried here.
+                Err(status) if status.code() == Code::Unavailable && !ostro_proto::is_standby(&status) => {
+                    Ok(tonic::Response::new(status))
+                }
+                other => other.map(|_| panic!("the poisoned run was created")),
             }
         }
+    })
+    .await;
+    assert!(refused.message().contains("may or may not"), "{refused}");
+    let logs: String = (0..3).map(|node| cluster.log(node)).collect();
+    assert!(!logs.contains("do-not-log-me"), "a value got into the log");
+    assert!(logs.contains("f/poison") && logs.contains("run_created"), "the log does not say what was refused");
+    // The next leader goes on without it.
+    sqlx::raw_sql("drop trigger refuse on run_key").execute(&cluster.db).await.unwrap();
+    assert!(!trigger(&addresses, "f", "fine").await.existed);
+}
+
+/// A node that starts during a rolling upgrade must not migrate under the leader; the next leader does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_starting_node_does_not_migrate_under_the_leader() {
+    let Some(mut cluster) = Cluster::start("migrate", &[]).await else { return };
+    let addresses = cluster.addresses();
+    put_flow(&addresses, flow("f", &ONE, None)).await;
+    let (leader, epoch) = cluster.lease().await.unwrap();
+    // As if the new release added the last migration, which replaces a function and may be run again.
+    let last = "select count(*) from _sqlx_migrations where version = 6";
+    sqlx::query("delete from _sqlx_migrations where version = 6").execute(&cluster.db).await.unwrap();
+    let standby = (leader + 1) % 3;
+    cluster.servers[standby].kill();
+    cluster.servers[standby] = cluster.server(standby);
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(cluster.count(last).await, 0, "a standby migrated");
+    assert_eq!(cluster.lease().await, Some((leader, epoch)));
+
+    cluster.servers[leader].kill();
+    cluster.leader(epoch).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while cluster.count(last).await == 0 {
+        assert!(Instant::now() < deadline, "the next leader did not migrate");
         sleep(Duration::from_millis(100)).await;
     }
-    let (_, last) = cluster.lease().await;
-    let logs: String = (0..3)
-        .map(|node| std::fs::read_to_string(cluster.directory.join(format!("server{node}.log"))).unwrap())
-        .collect();
-    assert!(!logs.contains("do-not-log-me"), "a value got into the log");
-    assert!(logs.contains("poison"), "the log does not say which rows were refused");
-    // Every takeover bumps the epoch. A retry each second would make about 20.
-    assert!(last - epoch <= 8, "{} takeovers in 20 s", last - epoch);
 }

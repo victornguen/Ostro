@@ -3,9 +3,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The control plane has no way to run user code: it embeds no interpreter and starts no processes.
+/// The server has no way to run user code: it embeds no interpreter, starts no processes, and does not depend on the
+/// agent.
 #[test]
-fn inv1_the_control_plane_cannot_run_python() {
+fn inv1_the_server_runs_no_user_code() {
     let tree = Command::new(env!("CARGO"))
         .args(["tree", "-p", "ostro-server", "-e", "normal", "--prefix", "none", "--offline"])
         .output()

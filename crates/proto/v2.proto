@@ -1,0 +1,212 @@
+syntax = "proto3";
+
+package ostro.v2;
+
+// Times are milliseconds since the Unix epoch, durations milliseconds. JSON travels as text.
+service Control {
+  // An agent keeps one such stream open to the leader. Other nodes refuse it with UNAVAILABLE, marked as a standby's
+  // refusal, with the leader's address when they know it.
+  rpc Attach(stream FromAgent) returns (stream ToAgent);
+
+  // Only the leader answers these, after the change is committed. A plain UNAVAILABLE means the leader stepped down
+  // while the request was in flight: it may or may not have taken effect.
+  rpc PutFlow(PutFlowRequest) returns (Done);
+  rpc Deactivate(DeactivateRequest) returns (Done);
+  rpc SetLimit(SetLimitRequest) returns (Done);
+  rpc Trigger(TriggerRequest) returns (TriggerReply);
+  rpc Cancel(CancelRequest) returns (Done);
+  // Confirms that an agent and everything it ran are gone, so its tasks can start elsewhere at once. Only for whoever
+  // can prove it.
+  rpc AgentGone(AgentGoneRequest) returns (Done);
+
+  // Any node answers these, from what it has folded.
+  rpc GetRun(GetRunRequest) returns (GetRunReply);
+  rpc Leader(LeaderRequest) returns (LeaderReply);
+  // The node's whole state and the seq it stands for. For tests and operators.
+  rpc GetState(GetStateRequest) returns (GetStateReply);
+}
+
+message Done {}
+
+// Fences every message about one attempt.
+message Token {
+  int64 run = 1;
+  uint32 task = 2;
+  uint32 attempt = 3;
+  uint64 nonce = 4;
+}
+
+message FromAgent {
+  oneof message {
+    Up up = 1;
+    // The attempt is prepared and waits for Start.
+    Token accepted = 2;
+    // Accepted, but no answer came.
+    Token ask_start = 3;
+    Token renew = 4;
+    // Repeated until Settled.
+    Result result = 5;
+  }
+}
+
+// First message of a stream: the agent and every attempt it has.
+message Up {
+  string agent = 1;
+  string pool = 2;
+  uint32 capacity = 3;
+  repeated Attempt attempts = 4;
+}
+
+message Attempt {
+  Token token = 1;
+  Phase phase = 2;
+}
+
+enum Phase {
+  PHASE_UNSPECIFIED = 0;
+  PHASE_PREPARED = 1;
+  PHASE_RUNNING = 2;
+  // A result is held that is not settled yet.
+  PHASE_FINISHED = 3;
+}
+
+message Result {
+  Token token = 1;
+  oneof outcome {
+    Success success = 2;
+    Failure failure = 3;
+  }
+}
+
+message Success { repeated Data outputs = 1; }
+
+message Failure {
+  // False when the task asked to fail without further attempts.
+  bool retry = 1;
+}
+
+message Data {
+  string name = 1;
+  oneof value {
+    string inline_json = 2;
+    Ref ref = 3;
+  }
+}
+
+// An object in storage, pinned to the version the attempt wrote.
+message Ref {
+  string uri = 1;
+  string version_id = 2;
+  string checksum = 3;
+  uint64 size = 4;
+  string schema_json = 5;
+}
+
+// Every message carries the leader's epoch. An agent drops anything older than the newest epoch it has seen.
+message ToAgent {
+  int64 epoch = 1;
+  oneof message {
+    Assign assign = 2;
+    Token start = 3;
+    // Discard the prepared attempt: it must not start.
+    Token abandon = 4;
+    Renewed renewed = 5;
+    Token kill = 6;
+    // The result is recorded or never will be: forget it.
+    Token settled = 7;
+  }
+}
+
+message Assign {
+  Token token = 1;
+  Work work = 2;
+}
+
+message Renewed {
+  Token token = 1;
+  int64 lease_ms = 2;
+}
+
+enum Kind {
+  KIND_UNSPECIFIED = 0;
+  KIND_PYTHON = 1;
+  KIND_CONTAINER = 2;
+}
+
+// Everything an agent needs to prepare an attempt.
+message Work {
+  string flow = 1;
+  string version = 2;
+  string task = 3;
+  Kind kind = 4;
+  string entrypoint = 5;
+  repeated Data inputs = 6;
+  string params_json = 7;
+  optional string partition = 8;
+  uint32 attempt = 9;
+  // The same for every attempt of the task: what it uses to deduplicate its side effects.
+  string idempotency_key = 10;
+  int64 lease_ms = 11;
+  optional int64 timeout_ms = 12;
+}
+
+message PutFlowRequest {
+  // As the compiler wrote it. The server checks it and never runs or imports user code.
+  string ir_json = 1;
+}
+
+message DeactivateRequest { string flow = 1; }
+
+message SetLimitRequest {
+  string name = 1;
+  uint32 capacity = 2;
+}
+
+message TriggerRequest {
+  string flow = 1;
+  string key = 2;
+  // A JSON object, or empty.
+  string params_json = 3;
+}
+
+message TriggerReply {
+  int64 run = 1;
+  // The key had a run already: this one.
+  bool existed = 2;
+}
+
+message CancelRequest { int64 run = 1; }
+
+message AgentGoneRequest { string agent = 1; }
+
+message GetRunRequest { int64 run = 1; }
+
+// An unfinished run in full; a recently finished one only with its end state.
+message GetRunReply {
+  int64 run = 1;
+  string flow = 2;
+  string key = 3;
+  string state = 4;
+  repeated TaskView tasks = 5;
+}
+
+message TaskView {
+  string id = 1;
+  string state = 2;
+  uint32 attempts = 3;
+}
+
+message LeaderRequest {}
+
+message LeaderReply {
+  // Absent when nobody holds the lease.
+  optional int64 epoch = 1;
+  string address = 2;
+}
+
+message GetStateRequest {}
+
+message GetStateReply {
+  int64 seq = 1;
+  string state_json = 2;
+}

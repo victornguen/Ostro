@@ -1,233 +1,188 @@
-//! Turns requests into commands for the core and answers reads from the journal.
+//! Turns requests and agents' messages into inputs for the leader, and reads into questions for the node.
 
-use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use ostro_core::graph::{Dag, Graph};
-use ostro_core::model::{AttemptId, Effect, Event, Outcome, PoolRow, RunId};
-use ostro_core::schedule::TIMES;
-use ostro_proto::control_server::Control;
-use ostro_proto::{self as proto, from_agent::Message};
-use ostro_store::{MOST_RUNS, RunFilter, Store, StoreError, XCom};
+use ostro_core::leader::Input;
+use ostro_proto::v2::control_server::Control;
+use ostro_proto::v2::{self as proto, from_agent};
+use ostro_store::Store;
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status, Streaming};
 use tracing::{error, info, warn};
 
-use crate::hub::{Command, Hub};
+use crate::hub::{Answer, Command, Hub, Read, Reply};
 use crate::wire;
 
 /// Messages an agent may leave unread before it is cut off.
 const UNREAD: usize = 10_000;
 
 pub struct Gateway {
+    /// Not the leader's connection: reads here never hold up a commit.
     pub store: Store,
     pub hub: Arc<Hub>,
 }
 
-type Answer<T> = Result<Response<T>, Status>;
+type Answered<T> = Result<Response<T>, Status>;
+
+fn stepped_down() -> Status {
+    Status::unavailable("the leader stepped down; the change may or may not have been made")
+}
 
 impl Gateway {
-    /// Returns once the core has committed the change.
-    async fn ask(
-        &self,
-        command: impl FnOnce(oneshot::Sender<Result<bool, Status>>) -> Command,
-    ) -> Result<bool, Status> {
-        let (reply, answer) = oneshot::channel();
-        let stepped_down = |_| Status::unavailable("the core stepped down; the change may or may not be stored");
-        self.hub.leader()?.send(command(reply)).await.map_err(|_| stepped_down(()))?;
-        answer.await.map_err(|_| stepped_down(()))?
+    /// The leader's inbox, or the refusal of a standby that names the leader if it knows one.
+    async fn inbox(&self) -> Result<mpsc::Sender<Command>, Status> {
+        if let Some((_, inbox)) = self.hub.leader() {
+            return Ok(inbox);
+        }
+        Err(match self.store.leader().await {
+            Ok(Some(leader)) => ostro_proto::standby_of(&leader.address),
+            _ => ostro_proto::standby(),
+        })
     }
 
-    async fn tell(&self, event: Event) -> Answer<proto::Done> {
-        self.ask(|reply| Command::Event { event, xcoms: Vec::new(), reply: Some(reply) }).await?;
+    /// Returns once the leader has committed what follows from the input.
+    async fn decide(&self, input: Input) -> Result<Answer, Status> {
+        let inbox = self.inbox().await?;
+        let (reply, answer) = oneshot::channel();
+        inbox.send(Command { input, reply: Some(reply) }).await.map_err(|_| stepped_down())?;
+        answer.await.map_err(|_| stepped_down())?
+    }
+
+    async fn done(&self, input: Input) -> Answered<proto::Done> {
+        self.decide(input).await?;
         Ok(Response::new(proto::Done {}))
     }
+
+    async fn read(&self, read: impl FnOnce(Reply) -> Read) -> Result<Answer, Status> {
+        let (reply, answer) = oneshot::channel();
+        let gone = || Status::unavailable("this node does not follow the journal now");
+        self.hub.reads.send(read(reply)).await.map_err(|_| gone())?;
+        answer.await.map_err(|_| gone())?
+    }
+}
+
+fn unexpected(answer: Answer) -> Status {
+    error!(?answer, "an answer of the wrong kind");
+    Status::internal("an answer of the wrong kind")
 }
 
 #[tonic::async_trait]
 impl Control for Gateway {
     type AttachStream = Pin<Box<dyn Stream<Item = Result<proto::ToAgent, Status>> + Send>>;
 
-    async fn attach(&self, request: Request<Streaming<proto::FromAgent>>) -> Answer<Self::AttachStream> {
-        self.hub.leader()?; // before waiting for Hello
+    async fn attach(&self, request: Request<Streaming<proto::FromAgent>>) -> Answered<Self::AttachStream> {
+        self.inbox().await?; // before waiting for Up
         let mut inbound = request.into_inner();
-        let first = inbound.message().await?.and_then(|first| first.message);
-        let Some(Message::Hello(hello)) = first else {
-            return Err(Status::invalid_argument("the first message must be Hello"));
+        let Some(from_agent::Message::Up(up)) = inbound.message().await?.and_then(|first| first.message) else {
+            return Err(Status::invalid_argument("the first message must be Up"));
         };
-        let worker = hello.worker.clone();
-        wire::check_name("worker", &worker)?;
+        let agent = up.agent.clone();
+        wire::check_name("agent", &agent)?;
+        let first = wire::input(&agent, from_agent::Message::Up(up)).map_err(Status::invalid_argument)?;
         let (outbound, messages) = mpsc::channel(UNREAD);
-        // Weak, so that the stream ends when the hub lets go of it.
-        let failed = outbound.downgrade();
-        let (session, core) = self.hub.open(&worker, outbound)?;
-        info!(worker, "connected");
+        let (session, inbox) = self.hub.open(&agent, outbound).ok_or_else(ostro_proto::standby)?;
+        info!(agent, "connected");
         let hub = self.hub.clone();
         tokio::spawn(async move {
-            let mut message = Some(Message::Hello(hello));
+            let mut input = Some(first);
             loop {
-                match message.map(|message| command(&worker, message)) {
-                    Some(Ok(command)) => {
-                        if core.send(command).await.is_err() {
-                            break; // this node is no longer the active one
-                        }
-                    }
-                    // Not answering, or ending the stream, would only make the agent send it again, for ever.
-                    Some(Err(Some(attempt))) => {
-                        let (_, answer) = wire::to_agent(Effect::Rejected { worker: worker.clone(), attempt });
-                        if let Some(outbound) = failed.upgrade() {
-                            drop(outbound.send(Ok(answer)).await);
-                        }
-                    }
-                    Some(Err(None)) => {}
-                    None => warn!(worker, "ignored a message of a kind this version does not know"),
+                if let Some(input) = input.take()
+                    && inbox.send(Command { input, reply: None }).await.is_err()
+                {
+                    break; // the term ended
                 }
-                // A broken stream and one that ended mean the same: the worker may still be running tasks.
-                message = match inbound.next().await {
+                // A broken stream and one that ended mean the same: the agent may still be running tasks.
+                let message = match inbound.next().await {
                     Some(Ok(next)) => next.message,
                     Some(Err(_)) | None => break,
                 };
+                // Answering nothing is the least harm: ending the stream would make the agent send it again.
+                match message.map(|message| wire::input(&agent, message)) {
+                    Some(Ok(next)) => input = Some(next),
+                    Some(Err(reason)) => warn!(agent, "ignored a message: {reason}"),
+                    None => warn!(agent, "ignored a message of a kind this version does not know"),
+                }
             }
-            if hub.close(&worker, session) {
-                info!(worker, "connection lost");
-                drop(core.send(Event::WorkerCut { worker }.into()).await);
+            if hub.close(&agent, session) {
+                info!(agent, "connection lost");
+                drop(inbox.send(Command { input: Input::AgentCut { agent }, reply: None }).await);
             }
         });
         Ok(Response::new(Box::pin(ReceiverStream::new(messages))))
     }
 
-    async fn get_x_com(&self, request: Request<proto::GetXComRequest>) -> Answer<proto::GetXComReply> {
-        let ask = request.into_inner();
-        let found = self.store.xcoms(&ask.dag_id, &ask.run_key, &ask.task_id, &ask.key, ask.map).await.map_err(hide)?;
-        let items = found.into_iter().map(|(map, value)| proto::XComItem { map, value }).collect();
-        Ok(Response::new(proto::GetXComReply { items }))
+    async fn put_flow(&self, request: Request<proto::PutFlowRequest>) -> Answered<proto::Done> {
+        let flow = wire::flow(&request.into_inner().ir_json)?;
+        self.done(Input::PutFlow(flow)).await
     }
 
-    async fn find_runs(&self, request: Request<proto::FindRunsRequest>) -> Answer<proto::FindRunsReply> {
-        let proto::FindRunsRequest { dag_id, logical_at, run_keys, before, state, with_tasks } = request.into_inner();
-        if logical_at.is_empty() && run_keys.is_empty() && before.is_none() {
-            return Err(Status::invalid_argument("say which runs"));
-        }
-        if !logical_at.iter().chain(&before).all(|at| TIMES.contains(at)) {
-            return Err(Status::invalid_argument("a date is out of range"));
-        }
-        let filter = RunFilter { logical_at, run_keys, before, state };
-        let found = self.store.find_runs(&dag_id, &filter).await.map_err(hide)?;
-        if found.len() >= MOST_RUNS {
-            return Err(Status::out_of_range("too many runs match"));
-        }
-        let mut tasks: HashMap<RunId, Vec<proto::TaskStatus>> = HashMap::new();
-        if with_tasks {
-            let ids: Vec<RunId> = found.iter().map(|row| row.id).collect();
-            for task in self.store.tasks_of(&ids).await.map_err(hide)? {
-                tasks.entry(task.key.run).or_default().push(proto::TaskStatus {
-                    task_id: task.task_id,
-                    map: task.key.map,
-                    state: task.state,
-                    try_number: task.try_number,
-                });
-            }
-        }
-        let runs = found.into_iter().map(|row| proto::FoundRun {
-            state: wire::run_state(row.state).into(),
-            finished_at: row.finished_at,
-            tasks: tasks.remove(&row.id).unwrap_or_default(),
-            run: Some(wire::to_run(row)),
-        });
-        Ok(Response::new(proto::FindRunsReply { runs: runs.collect() }))
+    async fn deactivate(&self, request: Request<proto::DeactivateRequest>) -> Answered<proto::Done> {
+        let flow = request.into_inner().flow;
+        wire::check_name("flow", &flow)?;
+        self.done(Input::Deactivate { flow }).await
     }
 
-    async fn put_dag(&self, request: Request<proto::PutDagRequest>) -> Answer<proto::Done> {
-        let ask = request.into_inner();
-        wire::check_name("version", &ask.version)?;
-        wire::check_json("graph", &ask.graph_json)?;
-        let invalid = |reason: String| Status::invalid_argument(format!("invalid graph: {reason}"));
-        let graph: Graph = serde_json::from_str(&ask.graph_json).map_err(|e| invalid(e.to_string()))?;
-        wire::check_name("DAG id", &graph.dag_id)?;
-        let dag = Dag::new(graph, ask.version).map_err(|e| invalid(e.to_string()))?;
-        self.tell(Event::PutDag(Arc::new(dag))).await
+    async fn set_limit(&self, request: Request<proto::SetLimitRequest>) -> Answered<proto::Done> {
+        let proto::SetLimitRequest { name, capacity } = request.into_inner();
+        wire::check_name("limit", &name)?;
+        self.done(Input::SetLimit { name, capacity }).await
     }
 
-    async fn pause_dag(&self, request: Request<proto::PauseDagRequest>) -> Answer<proto::Done> {
-        let proto::PauseDagRequest { dag_id, paused } = request.into_inner();
-        self.tell(Event::PauseDag { dag_id, paused }).await
-    }
-
-    async fn set_pool(&self, request: Request<proto::SetPoolRequest>) -> Answer<proto::Done> {
-        let proto::SetPoolRequest { name, slots } = request.into_inner();
-        wire::check_name("pool", &name)?;
-        self.tell(Event::PutPool(PoolRow { name, slots })).await
-    }
-
-    async fn trigger(&self, request: Request<proto::TriggerRequest>) -> Answer<proto::TriggerReply> {
-        let proto::TriggerRequest { dag_id, run_key, logical_at, conf_json } = request.into_inner();
-        wire::check_name("run key", &run_key)?;
-        wire::check_json("conf", &conf_json)?;
-        if logical_at.is_some_and(|at| !TIMES.contains(&at)) {
-            return Err(Status::invalid_argument("the logical date is out of range"));
+    async fn trigger(&self, request: Request<proto::TriggerRequest>) -> Answered<proto::TriggerReply> {
+        let proto::TriggerRequest { flow, key, params_json } = request.into_inner();
+        wire::check_name("flow", &flow)?;
+        wire::check_name("key", &key)?;
+        let params = wire::params(&params_json)?;
+        self.inbox().await?; // a standby need not read anything
+        // Keys of runs that finished long ago are only in the store, which the leader does not read. A key that is
+        // not there yet is in the leader's state, and the leader prefers that.
+        let existing = self.store.find_key(&flow, &key).await.map_err(|error| {
+            warn!("cannot read the run keys: {error}");
+            Status::unavailable("the journal cannot be read")
+        })?;
+        match self.decide(Input::Trigger { flow, key, params, existing }).await? {
+            Answer::Run { run, existed } => Ok(Response::new(proto::TriggerReply { run, existed })),
+            other => Err(unexpected(other)),
         }
-        let conf = if conf_json.is_empty() { Ok(serde_json::json!({})) } else { serde_json::from_str(&conf_json) };
-        let conf: serde_json::Value = conf.map_err(|e| Status::invalid_argument(format!("conf: {e}")))?;
-        if !conf.is_object() {
-            return Err(Status::invalid_argument("conf must be a JSON object"));
-        }
-        let created = self.ask(|reply| Command::Trigger { dag_id, run_key, logical_at, conf, reply }).await?;
-        Ok(Response::new(proto::TriggerReply { created }))
     }
 
-    async fn worker_gone(&self, request: Request<proto::WorkerGoneRequest>) -> Answer<proto::Done> {
-        self.tell(Event::WorkerGone { worker: request.into_inner().worker }).await
+    async fn cancel(&self, request: Request<proto::CancelRequest>) -> Answered<proto::Done> {
+        self.done(Input::Cancel { run: request.into_inner().run }).await
     }
-}
 
-/// The command for the core, or else the attempt to reject, if anything waits for an answer: the core cannot use the
-/// message.
-fn command(worker: &str, message: Message) -> Result<Command, Option<AttemptId>> {
-    let worker = worker.to_owned();
-    Ok(match message {
-        Message::Hello(hello) => {
-            let proto::Hello { group, capacity, seq, known, .. } = hello;
-            Event::WorkerUp { worker, group, capacity, seq, known }.into()
-        }
-        Message::Heartbeat(heartbeat) => Event::Heartbeat { worker, seq: heartbeat.seq }.into(),
-        Message::Gone(gone) => Event::WorkerGone { worker: gone.worker }.into(),
-        Message::Started(started) => match wire::from_key(started.key) {
-            Ok(key) => Event::Started { key, attempt: started.attempt }.into(),
-            Err(status) => {
-                warn!(worker, attempt = started.attempt, "ignored a start: {}", status.message());
-                return Err(None); // nothing waits for an answer
-            }
-        },
-        Message::Finished(finished) => {
-            let attempt = finished.attempt;
-            let key = match wire::from_key(finished.key) {
-                Ok(key) => key,
-                Err(status) => {
-                    // No task to fail. The agent forgets the result, and the attempt is lost when its lease runs out.
-                    warn!(worker, attempt, "rejected a result: {}", status.message());
-                    return Err(Some(attempt));
-                }
-            };
-            let (outcome, xcoms) = match wire::check_xcoms(&finished.xcoms).and(wire::from_outcome(finished.outcome)) {
-                Ok(outcome) => (outcome, finished.xcoms),
-                Err(status) => {
-                    warn!(worker, attempt, "counted as failed: {}", status.message());
-                    (Outcome::Failed { retry: true, delay_ms: None }, Vec::new())
-                }
-            };
-            let xcoms = xcoms.into_iter();
-            let xcoms = xcoms.map(|xcom| XCom { task: key, key: xcom.key, attempt, value: xcom.value }).collect();
-            Command::Event { event: Event::Finished { worker, key, attempt, outcome }, xcoms, reply: None }
-        }
-    })
-}
+    async fn agent_gone(&self, request: Request<proto::AgentGoneRequest>) -> Answered<proto::Done> {
+        let agent = request.into_inner().agent;
+        wire::check_name("agent", &agent)?;
+        self.done(Input::AgentGone { agent }).await
+    }
 
-/// Details of a database error stay in the log.
-#[expect(clippy::needless_pass_by_value)]
-fn hide(reason: StoreError) -> Status {
-    error!("{reason}");
-    Status::unavailable("the journal cannot be read")
+    async fn get_run(&self, request: Request<proto::GetRunRequest>) -> Answered<proto::GetRunReply> {
+        let run = request.into_inner().run;
+        match self.read(|reply| Read::Run { run, reply }).await? {
+            Answer::View(Some(view)) => Ok(Response::new(view)),
+            Answer::View(None) => Err(Status::not_found("not found: history is not built")),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    async fn leader(&self, _: Request<proto::LeaderRequest>) -> Answered<proto::LeaderReply> {
+        let leader = self.store.leader().await.map_err(|error| {
+            warn!("cannot read the lease: {error}");
+            Status::unavailable("the lease cannot be read")
+        })?;
+        Ok(Response::new(proto::LeaderReply {
+            epoch: leader.as_ref().map(|leader| leader.epoch),
+            address: leader.map(|leader| leader.address).unwrap_or_default(),
+        }))
+    }
+
+    async fn get_state(&self, _: Request<proto::GetStateRequest>) -> Answered<proto::GetStateReply> {
+        match self.read(|reply| Read::State { reply }).await? {
+            Answer::State { seq, json } => Ok(Response::new(proto::GetStateReply { seq, state_json: json })),
+            other => Err(unexpected(other)),
+        }
+    }
 }

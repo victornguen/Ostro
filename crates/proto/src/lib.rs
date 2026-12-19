@@ -1,6 +1,13 @@
-//! Generated from `ostro.proto`.
+//! Generated from `ostro.proto` (the older protocol, at the root) and `v2.proto` (the facts core, in [`v2`]).
 
 tonic::include_proto!("ostro.v1");
+
+/// The protocol of the core that journals facts.
+pub mod v2 {
+    tonic::include_proto!("ostro.v2");
+}
+
+pub use prost;
 
 /// A run may return several values at once, so messages may be larger than the usual 4 MiB.
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
@@ -9,11 +16,23 @@ pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 /// next node without wondering whether the first one did something.
 pub const STANDBY: &str = "ostro-standby";
 
+/// Metadata key of the leader's address in a standby's refusal, when the standby knows it.
+pub const LEADER: &str = "ostro-leader";
+
 /// The refusal of a node that is not the active core.
 pub fn standby() -> tonic::Status {
     let mut metadata = tonic::metadata::MetadataMap::new();
     metadata.insert(STANDBY, tonic::metadata::MetadataValue::from_static("1"));
     tonic::Status::with_metadata(tonic::Code::Unavailable, "this node is a standby", metadata)
+}
+
+/// The refusal of a node that is not the active core, pointing at the one that is.
+pub fn standby_of(leader: &str) -> tonic::Status {
+    let mut status = standby();
+    if let Ok(value) = leader.parse() {
+        status.metadata_mut().insert(LEADER, value);
+    }
+    status
 }
 
 /// Whether a node said that it is not the active core.

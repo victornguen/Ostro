@@ -1,328 +1,379 @@
-//! The active core: applies events, writes what changed every 10 ms, and only then sends messages.
+//! One term as leader: decide, group-commit the facts every 10 ms, and only then release what follows from them.
+//!
+//! Order: outputs queue behind each other in batches, batches are written one at a time, and a batch's effects and
+//! replies leave only after it and every batch before it committed. An output without facts waits like any other,
+//! because it may answer from facts that are not durable yet.
+//!
+//! The term ends at the first doubt: a fenced batch, a clashing run key, a commit whose outcome is unknown, a lease
+//! that ran out on this node's clock, or a fact the core could not fold. What was not committed is dropped, and the
+//! node rebuilds its state from the journal before it may lead again.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::future::Future;
+use std::io::Read as _;
+use std::pin::Pin;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use ostro_core::model::{Change, Effect, Event, Ms, PoolRow};
-use ostro_core::{Config, Core, SCHEDULED};
-use ostro_store::{Batch, Lease, RunFilter, Store, StoreError};
-use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::{Instant, sleep, sleep_until};
+use ostro_core::fact::{self, Fact};
+use ostro_core::leader::{Effect, Input, Leader, Output, Refusal, Reply as CoreReply};
+use ostro_core::model::{Ms, RunId};
+use ostro_store::{Held, MOST_BYTES, MOST_ROWS, NewFact, NewKey, Store, StoreError};
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
+use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 use tonic::Status;
 use tracing::{info, warn};
 
-use crate::hub::{Command, Hub, Reply};
+use crate::clock::Clock;
+use crate::hub::{Answer, Command, Hub, Read, Reply};
+use crate::node::stopped;
+use crate::standby::{Follower, view};
 use crate::wire;
 
-const LEASE: Duration = Duration::from_secs(10);
-const RENEW: Duration = Duration::from_secs(3);
+pub const LEASE: Duration = Duration::from_secs(5);
+/// An idle leader renews its lease with an empty batch this often.
+const IDLE: Duration = Duration::from_secs(1);
 const BATCH: Duration = Duration::from_millis(10);
-/// The core stops reading commands while a batch holds this many rows, so that the gateway has to wait.
-const MOST_ROWS: usize = 5_000;
-/// Values of accepted results, likewise.
-const MOST_XCOM_BYTES: usize = 16 * 1024 * 1024;
+/// After a batch failed before `COMMIT`: nothing was written, so the same batch is tried again.
+const RETRY: Duration = Duration::from_millis(50);
 const UPKEEP: Duration = Duration::from_secs(3600);
-const ASK: Duration = Duration::from_secs(1);
-const LONGEST_PAUSE: Duration = Duration::from_secs(64);
-/// Leading for less than this counts as failing to lead.
-const STEADY: Duration = Duration::from_secs(60);
+/// Commands the gateway may queue for the leader before it has to wait.
+const INBOX: usize = 10_000;
 
-/// Competes for the lease for as long as the process lives.
-pub async fn run(store: Store, holder: String, hub: Arc<Hub>) {
-    let mut pause = ASK;
-    loop {
-        let asked_at = Instant::now();
-        let wait = match store.take_lease(&holder, LEASE).await {
-            Ok(Some(lease)) => {
-                info!(epoch = lease.epoch, "took the lease");
-                if let Err(error) = lead(&store, lease, asked_at, &hub).await {
-                    warn!(epoch = lease.epoch, "stepped down: {error:#}");
-                }
-                hub.set_leader(None);
-                // A batch that the journal refuses comes back with every takeover, and so would this node, every
-                // second. The pause gives a fix, or another node, a chance.
-                pause = if asked_at.elapsed() < STEADY { (pause * 2).min(LONGEST_PAUSE) } else { ASK };
-                pause
-            }
-            // A standby keeps asking every second, but remembers its pause for when it leads again.
-            Ok(None) => ASK,
-            Err(error) => {
-                warn!("cannot ask for the lease: {error}");
-                ASK
-            }
-        };
-        sleep(wait).await;
-    }
+/// A lease just taken.
+pub struct Term {
+    /// The leader's own connection: nothing else waits for it, and the next leader ends its sessions by name.
+    pub own: Store,
+    pub held: Held,
+    /// Sent just before the takeover: the lease lasts from at least then.
+    pub asked_at: Instant,
 }
 
-/// The database's time at the takeover plus a monotonic clock. All cores agree on it and it never jumps.
-// ponytail: follows changes of the database's clock only at the next takeover; re-anchor slowly if that matters.
-#[derive(Clone, Copy)]
-struct Clock {
-    base: Ms,
-    at: Instant,
+struct Encoded {
+    at: Ms,
+    kind: &'static str,
+    payload: Vec<u8>,
 }
 
-impl Clock {
-    fn now(&self) -> Ms {
-        self.base + self.at.elapsed().as_millis() as Ms
-    }
-
-    fn instant(&self, at: Ms) -> Instant {
-        self.at + Duration::from_millis(u64::try_from(at - self.base).unwrap_or(0))
-    }
+struct Key {
+    flow: String,
+    key: String,
+    run: RunId,
 }
 
-/// Everything since the last write.
 #[derive(Default)]
-struct Pending {
-    batch: Batch,
-    xcom_bytes: usize,
-    effects: Vec<Effect>,
-    replies: Vec<(oneshot::Sender<Reply>, Reply)>,
-    flush_at: Option<Instant>,
+struct Rows {
+    facts: Vec<Encoded>,
+    keys: Vec<Key>,
 }
 
-impl Pending {
-    /// More would make a write long enough to cost the lease, and the next core would get the same.
-    fn full(&self) -> bool {
-        self.batch.changes.len() + self.batch.xcoms.len() >= MOST_ROWS || self.xcom_bytes >= MOST_XCOM_BYTES
+/// What leaves once an output's facts are committed.
+struct Release {
+    effects: Vec<Effect>,
+    reply: Option<(Reply, Result<Answer, Status>)>,
+}
+
+/// Outputs that are committed together.
+struct Batch {
+    rows: Rows,
+    bytes: usize,
+    releases: Vec<Release>,
+    due: Instant,
+    /// Failed once already: logged then.
+    failed: bool,
+}
+
+impl Batch {
+    fn new() -> Self {
+        Self { rows: Rows::default(), bytes: 0, releases: Vec::new(), due: Instant::now() + BATCH, failed: false }
+    }
+
+    fn count(&self) -> usize {
+        self.rows.facts.len() + self.rows.keys.len()
     }
 }
 
-struct Leader<'a> {
-    store: &'a Store,
+type Write = Pin<Box<dyn Future<Output = (Instant, Rows, Result<i64, StoreError>)> + Send>>;
+
+struct Writing {
+    write: Write,
+    releases: Vec<Release>,
+    failed: bool,
+}
+
+struct Leading<'a> {
+    own: Store,
     hub: &'a Hub,
     epoch: i64,
     clock: Clock,
-    core: Core,
-    pending: Pending,
-    /// The batch that is being written. What follows from it waits here.
-    writing: Option<JoinHandle<Result<Pending, StoreError>>>,
-    /// Until when this node holds the lease for certain, by its own clock.
-    valid_until: watch::Receiver<Instant>,
+    leader: Leader,
+    recent: crate::standby::Recent,
+    /// The journal ends here, as far as this term has committed.
+    last_seq: i64,
+    /// Waiting to be written, oldest first. Only the last one takes more outputs.
+    open: VecDeque<Batch>,
+    writing: Option<Writing>,
+    retry_at: Option<Instant>,
+    /// When the last successful batch was sent.
+    sent: Instant,
+    /// Until when the lease holds for certain, by this node's clock: a full lease from the last renewal that
+    /// succeeded, counted from when it was sent.
+    valid_until: Instant,
 }
 
-async fn lead(store: &Store, lease: Lease, asked_at: Instant, hub: &Hub) -> anyhow::Result<()> {
-    let clock = Clock { base: lease.now, at: Instant::now() };
-    let (renewed, mut valid_until) = watch::channel(asked_at + LEASE);
-    let mut background = JoinSet::new(); // stops its tasks when it is dropped
-    background.spawn(renew(store.clone(), lease.epoch, renewed));
-    // Here, because nobody else writes now: a migration may lock tables that the active core writes.
-    store.migrate().await.context("migrating the journal")?;
-    store.keep_partitions().await.context("journal partitions")?;
-    background.spawn(upkeep(store.clone()));
+/// Leads until the term ends. `Ok` after a planned hand-off; an error says why the node stepped down.
+pub async fn lead(
+    term: Term,
+    plain: &Store,
+    follower: Follower,
+    hub: &Hub,
+    reads: &mut mpsc::Receiver<Read>,
+    stop: &mut watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    let Term { own, held, asked_at } = term;
+    let valid_until = asked_at + LEASE;
+    let clock = Clock::new(held.now, Instant::now());
+    // Here, because nobody else writes now; and before the first batch, which needs a partition for today.
+    timeout_at(valid_until, plain.migrate()).await.context("migrating the schema took too long")??;
+    timeout_at(valid_until, plain.keep_fact_partitions()).await.context("making partitions took too long")??;
+    let mut upkeep = JoinSet::new(); // stops its task when the term ends
+    upkeep.spawn(keep_partitions(plain.clone()));
 
-    let rows = store.load().await.context("reading the journal")?;
-    let no_pool = !rows.pools.iter().any(|pool| pool.name == "default_pool");
-    let core = Core::restore(lease.epoch, Config::default(), rows, clock.now())?;
-    let (ready, running, runs) = core.load();
-    info!(epoch = lease.epoch, ready, running, runs, took = ?clock.at.elapsed(), "active");
-
-    let (commands, mut inbox) = mpsc::channel::<Command>(10_000);
-    hub.set_leader(Some(commands));
-    let (pending, writing) = (Pending::default(), None);
-    let mut leader =
-        Leader { store, hub, epoch: lease.epoch, clock, core, pending, writing, valid_until: valid_until.clone() };
-    if no_pool {
-        leader.apply(Event::PutPool(PoolRow { name: "default_pool".into(), slots: 128 }))?; // as Airflow does
-    }
+    let leader = Leader::take_over(follower.state, held.epoch, seed().context("no seed for tokens")?, clock.now());
+    let runs = leader.state().runs().len();
+    info!(epoch = held.epoch, last_seq = held.last_seq, runs, took = ?asked_at.elapsed(), "leading");
+    let (inbox, mut commands) = mpsc::channel::<Command>(INBOX);
+    hub.set_leader(Some((held.epoch, inbox)));
+    let mut term = Leading {
+        own,
+        hub,
+        epoch: held.epoch,
+        clock,
+        leader,
+        recent: follower.recent,
+        last_seq: held.last_seq,
+        open: VecDeque::new(),
+        writing: None,
+        retry_at: None,
+        sent: asked_at,
+        valid_until,
+    };
     loop {
-        let expires = *valid_until.borrow_and_update();
-        let wakeup = leader.core.next_wakeup().map(|at| clock.instant(at));
-        let flush_at = leader.pending.flush_at.filter(|_| leader.writing.is_none());
+        let now = Instant::now();
+        let write_at = term.write_at(now);
+        let wakeup = term.leader.next_wakeup().map(|at| term.clock.instant(at));
+        // Full batches stop the intake, so the gateway has to wait.
+        let room = term.open.len() < 2;
         tokio::select! {
             biased;
-            () = sleep_until(expires) => bail!("the lease could not be renewed in time"),
-            changed = valid_until.changed() => changed.context("another core has the lease")?,
-            written = finish(&mut leader.writing) => {
-                leader.writing = None;
-                leader.deliver(written?)?;
-            }
-            () = sleep_until(flush_at.unwrap_or(expires)), if flush_at.is_some() => leader.write(),
-            () = sleep_until(wakeup.unwrap_or(expires)), if wakeup.is_some() => {
-                leader.apply(Event::Tick)?;
-            }
-            command = inbox.recv(), if !leader.pending.full() => {
-                leader.obey(command.context("the gateway is gone")?).await?;
+            () = sleep_until(term.valid_until) => bail!("the lease ran out on this node's clock"),
+            () = stopped(stop) => break,
+            done = written(&mut term.writing) => term.written(done)?,
+            () = sleep_until(write_at.unwrap_or(now)), if write_at.is_some() => term.write(),
+            () = sleep_until(wakeup.unwrap_or(now)), if wakeup.is_some() && room => term.decide(Input::Tick, None)?,
+            read = reads.recv(), if room => term.read(read.context("the gateway is gone")?)?,
+            command = commands.recv(), if room => {
+                let Command { input, reply } = command.context("the gateway is gone")?;
+                term.decide(input, reply)?;
             }
         }
     }
+    // Planned hand-off. Commands not yet taken are refused with the inbox; what was decided is committed and released.
+    drop(commands);
+    while term.writing.is_some() || !term.open.is_empty() {
+        if term.writing.is_none() {
+            if let Some(at) = term.retry_at {
+                sleep_until(at).await;
+            }
+            term.write();
+        }
+        let done = timeout_at(term.valid_until, written(&mut term.writing)).await;
+        term.written(done.context("the lease ran out during the hand-off")?)?;
+    }
+    // Nothing writes after this: a batch would renew the lease again.
+    timeout_at(term.valid_until, term.own.release(term.epoch)).await.context("releasing the lease took too long")??;
+    info!(epoch = term.epoch, last_seq = term.last_seq, "handed the lease off");
+    Ok(())
 }
 
-impl Leader<'_> {
-    fn apply(&mut self, event: Event) -> anyhow::Result<ostro_core::model::Output> {
-        let mut output = self.core.handle(event, self.clock.now());
-        // Such a core creates no run and starts no task, and its due timers would keep the loop spinning. The next epoch
-        // starts counting again. What is pending was not committed, so nothing of it has been answered or sent.
-        self.core.ids_left()?;
-        self.pending.batch.changes.append(&mut output.changes);
-        self.pending.effects.append(&mut output.effects);
-        self.touch();
-        Ok(output)
+impl Leading<'_> {
+    fn decide(&mut self, input: Input, reply: Option<Reply>) -> anyhow::Result<()> {
+        let output = self.leader.decide(input, self.clock.now());
+        if let Some(fault) = output.fault {
+            bail!("the core made a fact it cannot fold: {fault}");
+        }
+        // Such a leader creates no run. The next epoch starts counting again.
+        self.leader.ids_left()?;
+        let answer = reply.map(|reply| (reply, answer(&output)));
+        let Output { facts, effects, .. } = output;
+        self.queue(facts, Release { effects, reply: answer })
     }
 
-    fn touch(&mut self) {
-        self.pending.flush_at.get_or_insert_with(|| Instant::now() + BATCH);
+    /// Answers from the state as it will be once everything decided so far is committed.
+    fn read(&mut self, read: Read) -> anyhow::Result<()> {
+        let (reply, answer) = match read {
+            Read::Run { run, reply } => (reply, Ok(Answer::View(view(self.leader.state(), &self.recent, run)))),
+            Read::State { reply } => {
+                let json = serde_json::to_string(self.leader.state()).map_err(|e| Status::internal(e.to_string()));
+                (reply, json.map(|json| Answer::State { seq: 0, json })) // the seq is known once committed
+            }
+        };
+        self.queue(Vec::new(), Release { effects: Vec::new(), reply: Some((reply, answer)) })
     }
 
-    async fn obey(&mut self, command: Command) -> anyhow::Result<()> {
-        match command {
-            Command::Event { event, xcoms, reply } => {
-                let output = self.apply(event)?;
-                if output.accepted.is_some() {
-                    self.pending.xcom_bytes += xcoms.iter().map(|xcom| xcom.value.len()).sum::<usize>();
-                    self.pending.batch.xcoms.extend(xcoms);
-                }
-                self.pending.replies.extend(reply.map(|reply| (reply, Ok(true))));
+    fn queue(&mut self, facts: Vec<Fact>, release: Release) -> anyhow::Result<()> {
+        if facts.is_empty() && self.open.is_empty() && self.writing.is_none() {
+            // Everything it may depend on is committed.
+            let last_seq = self.last_seq;
+            return self.release(vec![release], last_seq);
+        }
+        let mut rows = Rows::default();
+        for fact in &facts {
+            self.recent.note(fact);
+            if let Fact::RunCreated { run, flow, key, .. } = fact {
+                rows.keys.push(Key { flow: flow.clone(), key: key.clone(), run: *run });
             }
-            Command::Trigger { dag_id, run_key, logical_at, conf, reply } => {
-                let answer = if run_key.starts_with(SCHEDULED) {
-                    Err(Status::invalid_argument(format!("run keys starting with {SCHEDULED} belong to the schedule")))
-                } else if !self.core.has_dag(&dag_id) {
-                    Err(Status::not_found(format!("no DAG {dag_id}")))
-                } else if self.core.has_active_run(&dag_id, &run_key) {
-                    Ok(false)
-                } else {
-                    // Only the journal knows finished runs, and only once everything before is written.
-                    self.flush().await?;
-                    let answer = self.may_create(&dag_id, &run_key, logical_at).await;
-                    if let Ok(true) = answer {
-                        self.apply(Event::Trigger { dag_id, run_key, logical_at, conf })?;
-                    }
-                    answer
-                };
-                self.pending.replies.push((reply, answer));
-                self.touch();
-            }
+            let (kind, payload) = fact::encode(fact).context("a fact cannot be encoded")?;
+            rows.facts.push(Encoded { at: fact.at(), kind, payload });
+        }
+        let (count, bytes) =
+            (rows.facts.len() + rows.keys.len(), rows.facts.iter().map(|f| f.payload.len()).sum::<usize>());
+        // Its facts must be committed together, and the journal takes no larger batch.
+        if count > MOST_ROWS || bytes > MOST_BYTES {
+            bail!("an output of {count} rows and {bytes} bytes does not fit in a batch");
+        }
+        let fits = |batch: &Batch| batch.count() + count <= MOST_ROWS && batch.bytes + bytes <= MOST_BYTES;
+        if !self.open.back().is_some_and(fits) {
+            self.open.push_back(Batch::new());
+        }
+        if let Some(batch) = self.open.back_mut() {
+            batch.rows.facts.append(&mut rows.facts);
+            batch.rows.keys.append(&mut rows.keys);
+            batch.bytes += bytes;
+            batch.releases.push(release);
         }
         Ok(())
     }
 
-    // ponytail: the core waits for about one commit and a read per trigger. Look several up at once if triggers come in
-    // hundreds per second.
-    /// True if the run is new, false if it exists.
-    async fn may_create(&self, dag_id: &str, run_key: &str, logical_at: Option<Ms>) -> Reply {
-        if self.has(dag_id, by_key(run_key)).await? {
-            return Ok(false);
+    fn write_at(&self, now: Instant) -> Option<Instant> {
+        if self.writing.is_some() {
+            return None;
         }
-        if let Some(at) = logical_at
-            && self.has(dag_id, RunFilter { logical_at: vec![at], ..RunFilter::default() }).await?
-        {
-            // As in Airflow. Sensors that wait for a run on a date count on finding one.
-            return Err(Status::already_exists(format!("{dag_id} has a run with this logical date already")));
-        }
-        Ok(true)
+        let Some(front) = self.open.front() else { return Some(self.sent + IDLE) };
+        // A batch that another one follows is full.
+        let due = if self.open.len() > 1 { now } else { front.due };
+        Some(self.retry_at.map_or(due, |retry| retry.max(due)))
     }
 
-    /// Whether there is such a run. A failed read fails the one request, not the core.
-    async fn has(&self, dag_id: &str, filter: RunFilter) -> Result<bool, Status> {
-        match self.store.find_runs(dag_id, &filter).await {
-            Ok(runs) => Ok(!runs.is_empty()),
-            Err(error) => {
-                warn!("cannot read the journal for a trigger: {error}");
-                Err(Status::unavailable("the journal cannot be read"))
-            }
-        }
-    }
-
-    /// Writes everything that is pending, and delivers what follows from it.
-    async fn flush(&mut self) -> anyhow::Result<()> {
-        while self.writing.is_some() || self.pending.flush_at.is_some() {
-            if self.writing.is_none() {
-                self.write();
-            }
-            let written = finish(&mut self.writing).await?;
-            self.writing = None;
-            self.deliver(written)?;
-        }
-        Ok(())
-    }
-
+    /// Writes the oldest batch, or an empty one that only renews the lease.
     fn write(&mut self) {
-        let pending = std::mem::take(&mut self.pending);
-        let (store, epoch) = (self.store.clone(), self.epoch);
-        self.writing = Some(tokio::spawn(async move {
-            if !pending.batch.changes.is_empty()
-                && let Err(error) = store.commit(epoch, &pending.batch).await
-            {
-                if !matches!(error, StoreError::Fenced(_)) {
-                    // The same rows come back with the next core. Ids only: values and confs may hold secrets.
-                    warn!(epoch, rows = %ids(&pending.batch), "the journal refused a batch: {error}");
-                }
-                return Err(error);
-            }
-            Ok(pending)
-        }));
+        let batch = self.open.pop_front().unwrap_or_else(Batch::new);
+        let (own, epoch, prev_seq, rows) = (self.own.clone(), self.epoch, self.last_seq, batch.rows);
+        let write = Box::pin(async move {
+            let sent = Instant::now();
+            let facts: Vec<NewFact<'_>> =
+                rows.facts.iter().map(|f| NewFact { at: f.at, kind: f.kind, payload: &f.payload }).collect();
+            let keys: Vec<NewKey<'_>> =
+                rows.keys.iter().map(|k| NewKey { flow: &k.flow, key: &k.key, run: k.run, generation: 1 }).collect();
+            let result = own.append(epoch, prev_seq, &facts, &keys, LEASE).await;
+            drop((facts, keys));
+            (sent, rows, result)
+        });
+        self.writing = Some(Writing { write, releases: batch.releases, failed: batch.failed });
     }
 
-    /// Invariant 2: the only place where messages leave, and they come out of a finished write.
-    fn deliver(&mut self, written: Pending) -> anyhow::Result<()> {
-        // A commit proves the lease only for the moment it ran, and an empty batch not at all.
-        if Instant::now() >= *self.valid_until.borrow() || self.valid_until.has_changed().is_err() {
-            bail!("the lease ran out");
+    fn written(&mut self, (sent, rows, result): (Instant, Rows, Result<i64, StoreError>)) -> anyhow::Result<()> {
+        let Some(Writing { releases, failed, .. }) = self.writing.take() else { return Ok(()) };
+        match result {
+            Ok(last_seq) => {
+                self.last_seq = last_seq;
+                self.sent = sent;
+                self.valid_until = sent + LEASE;
+                self.retry_at = None;
+                self.release(releases, last_seq)
+            }
+            // Nothing was written: the transaction cannot commit without `COMMIT`. Same epoch, same `prev_seq`.
+            Err(StoreError::Database(error)) => {
+                if !failed {
+                    // Ids only: values and params may hold secrets.
+                    warn!(epoch = self.epoch, facts = %describe(&rows), "the journal refused a batch: {error}");
+                }
+                let bytes = rows.facts.iter().map(|f| f.payload.len()).sum();
+                let batch = Batch { rows, bytes, releases, due: Instant::now(), failed: true };
+                self.open.push_front(batch);
+                self.retry_at = Some(Instant::now() + RETRY);
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
         }
-        for effect in written.effects {
-            let (worker, message) = wire::to_agent(effect);
-            self.hub.send(&worker, message);
+    }
+
+    /// Invariant 2: the only place where effects and replies leave, and only after their facts are committed.
+    fn release(&self, releases: Vec<Release>, last_seq: i64) -> anyhow::Result<()> {
+        // A commit proves the lease only for the moment it ran.
+        if Instant::now() >= self.valid_until {
+            bail!("the lease ran out before the effects could be released");
         }
-        for (reply, answer) in written.replies {
-            drop(reply.send(answer)); // the caller may have given up
+        for Release { effects, reply } in releases {
+            for effect in effects {
+                let (agent, message) = wire::to_agent(self.epoch, effect);
+                self.hub.send(&agent, message);
+            }
+            if let Some((reply, mut answer)) = reply {
+                if let Ok(Answer::State { seq, .. }) = &mut answer {
+                    *seq = last_seq;
+                }
+                drop(reply.send(answer)); // the caller may have given up
+            }
         }
         Ok(())
     }
 }
 
-/// Waits for the write in progress, or forever if there is none.
-async fn finish(writing: &mut Option<JoinHandle<Result<Pending, StoreError>>>) -> anyhow::Result<Pending> {
+fn answer(output: &Output) -> Result<Answer, Status> {
+    match output.reply {
+        CoreReply::Done => Ok(Answer::Done),
+        CoreReply::Run(run) => {
+            let created =
+                output.facts.iter().any(|fact| matches!(fact, Fact::RunCreated { run: new, .. } if *new == run));
+            Ok(Answer::Run { run, existed: !created })
+        }
+        CoreReply::Refused(Refusal::Flow) => Err(Status::not_found("no such active flow")),
+        CoreReply::Refused(Refusal::UnknownRun) => Err(Status::not_found("no unfinished run with this id")),
+        CoreReply::Refused(Refusal::IdsExhausted) => Err(Status::unavailable("the leader is out of run ids")),
+    }
+}
+
+/// Waits for the write in progress, or for ever if there is none.
+async fn written(writing: &mut Option<Writing>) -> (Instant, Rows, Result<i64, StoreError>) {
     match writing {
-        Some(writing) => Ok(writing.await.context("write task")??),
+        Some(writing) => (&mut writing.write).await,
         None => std::future::pending().await,
     }
 }
 
-/// Ends when another core has taken over, which closes the channel.
-async fn renew(store: Store, epoch: i64, renewed: watch::Sender<Instant>) {
-    loop {
-        sleep(RENEW).await;
-        let asked_at = Instant::now();
-        match store.renew_lease(epoch, LEASE).await {
-            Ok(true) => drop(renewed.send(asked_at + LEASE)),
-            Ok(false) => return,
-            Err(error) => warn!(epoch, "cannot renew the lease: {error}"),
-        }
-    }
+/// What a batch holds, without values.
+fn describe(rows: &Rows) -> String {
+    let facts = rows.facts.iter().map(|fact| fact.kind.to_owned());
+    let keys = rows.keys.iter().map(|key| format!("run {} {}/{}", key.run, key.flow, key.key));
+    facts.chain(keys).collect::<Vec<_>>().join(", ")
 }
 
-async fn upkeep(store: Store) {
+/// Tokens carry a nonce from this, so a token is never issued twice, even after lost writes.
+fn seed() -> std::io::Result<u64> {
+    let mut bytes = [0; 8];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+async fn keep_partitions(store: Store) {
     loop {
         sleep(UPKEEP).await;
-        for result in [store.keep_partitions().await, store.drop_old_partitions().await] {
+        for result in [store.keep_fact_partitions().await, store.drop_old_fact_partitions().await] {
             if let Err(error) = result {
-                warn!("journal upkeep: {error}");
+                warn!("journal partitions: {error}");
             }
         }
     }
-}
-
-fn by_key(run_key: &str) -> RunFilter {
-    RunFilter { run_keys: vec![run_key.to_owned()], ..RunFilter::default() }
-}
-
-/// What a batch holds, without values.
-fn ids(batch: &Batch) -> String {
-    let changes = batch.changes.iter().map(|change| match change {
-        Change::Version(dag) => format!("version {} of {}", dag.version, dag.graph.dag_id),
-        Change::Dag(row) => format!("dag {}", row.dag_id),
-        Change::Pool(row) => format!("pool {}", row.name),
-        Change::Run(row) => format!("run {} {} of {}", row.id, row.run_key, row.dag_id),
-        Change::Task(row) => format!("task {}/{}/{}", row.key.run, row.key.task, row.key.map),
-    });
-    let xcoms = batch
-        .xcoms
-        .iter()
-        .map(|xcom| format!("xcom {}/{}/{} {}", xcom.task.run, xcom.task.task, xcom.task.map, xcom.key));
-    changes.chain(xcoms).collect::<Vec<_>>().join(", ")
 }

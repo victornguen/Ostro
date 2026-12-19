@@ -1,94 +1,26 @@
-//! Between the messages on the wire and the types of the core.
+//! Between the messages on the wire and the types of the core, and the bounds on what comes in.
 
-use std::collections::BTreeSet;
-
-use ostro_core::graph::Mode;
-use ostro_core::model::{self, Effect, Outcome, RunKind, RunRow, RunState, TaskKey, WorkerId};
-use ostro_proto::{self as proto, finished, to_agent::Message};
-use ostro_store::MAX_XCOM_BYTES;
+use ostro_core::fact::{Data, Ref, Token, Value};
+use ostro_core::ir::{Flow, Ir, Kind};
+use ostro_core::leader::{Effect, Input, Outcome, Phase, Work};
+use ostro_proto::prost::Message as _;
+use ostro_proto::v2::{self as proto, from_agent, to_agent};
+use serde_json::Value as Json;
 use tonic::Status;
 
-pub fn to_agent(effect: Effect) -> (WorkerId, proto::ToAgent) {
-    let (worker, message) = match effect {
-        Effect::Start { worker, start } => (worker, Message::Start(to_start(*start))),
-        Effect::Stop { worker, attempt } => (worker, Message::Stop(proto::Stop { attempt })),
-        Effect::Accepted { worker, attempt } => (worker, Message::Accepted(proto::Answer { attempt })),
-        Effect::Rejected { worker, attempt } => (worker, Message::Rejected(proto::Answer { attempt })),
-        Effect::Heard { worker, seq } => (worker, Message::Heard(proto::Heard { seq })),
-        Effect::Reconnect { worker } => (worker, Message::Reconnect(proto::Empty {})),
-    };
-    (worker, proto::ToAgent { message: Some(message) })
-}
-
-fn to_start(start: model::Start) -> proto::Start {
-    let run = start.run;
-    proto::Start {
-        key: Some(proto::TaskKey { run: start.key.run, task: start.key.task.into(), map: start.key.map }),
-        attempt: start.attempt,
-        heard: start.heard,
-        task_id: start.task_id,
-        file: start.file,
-        process: start.mode == Mode::Process,
-        try_number: start.try_number,
-        max_tries: start.max_tries,
-        reschedules: start.reschedules,
-        try_started_at: start.try_started_at,
-        run: Some(to_run(run)),
-    }
-}
-
-pub fn to_run(run: RunRow) -> proto::Run {
-    proto::Run {
-        dag_id: run.dag_id,
-        version: run.version,
-        run_key: run.run_key,
-        manual: run.kind == RunKind::Manual,
-        logical_at: run.logical_at,
-        interval_start: run.interval_start,
-        interval_end: run.interval_end,
-        run_after: run.run_after,
-        started_at: run.started_at.unwrap_or(run.created_at),
-        conf_json: run.conf.to_string(),
-    }
-}
-
-pub fn run_state(state: RunState) -> &'static str {
-    match state {
-        RunState::Queued => "queued",
-        RunState::Running => "running",
-        RunState::Success => "success",
-        RunState::Failed => "failed",
-    }
-}
-
-pub fn from_key(key: Option<proto::TaskKey>) -> Result<TaskKey, Status> {
-    let key = key.ok_or_else(|| Status::invalid_argument("the task key is missing"))?;
-    let task = u16::try_from(key.task).map_err(|_| Status::invalid_argument("no such task"))?;
-    Ok(TaskKey { run: key.run, task, map: key.map })
-}
-
-pub fn from_outcome(outcome: Option<finished::Outcome>) -> Result<Outcome, Status> {
-    Ok(match outcome.ok_or_else(|| Status::invalid_argument("the outcome is missing"))? {
-        finished::Outcome::Success(success) => Outcome::Success {
-            length: success.length,
-            skip: success.skip.into_iter().map(|skip| (skip.task_id, skip.map)).collect(),
-        },
-        finished::Outcome::Skipped(_) => Outcome::Skipped,
-        finished::Outcome::Failed(failed) => Outcome::Failed { retry: failed.retry, delay_ms: failed.delay_ms },
-        finished::Outcome::Reschedule(reschedule) => Outcome::Reschedule { at: reschedule.at },
-        finished::Outcome::Lost(_) => Outcome::Lost,
-    })
-}
-
-// The checks below keep out what the journal would refuse. It refuses whole batches, so one such value would fail the
-// work of others, make the core step down, and do the same to the next one.
+// The bounds keep out what the journal would refuse or could not hold in one batch: the leader cannot commit such a
+// fact, steps down, and the next one would get the same input again.
 
 /// As in Airflow.
 const LONGEST_NAME: usize = 250;
-const LONGEST_XCOM_KEY: usize = 512;
-/// Rows per result. The size of a message bounds the bytes.
-const MOST_XCOMS: usize = 1000;
+/// A flow's IR becomes one fact.
+pub const MOST_IR_BYTES: usize = 4 * 1024 * 1024;
+pub const MOST_PARAMS_BYTES: usize = 64 * 1024;
+const MOST_OUTPUTS: usize = 256;
+/// A success becomes one fact with all its outputs.
+const MOST_RESULT_BYTES: usize = 1024 * 1024;
 
+/// Names end up in text columns, which hold no zero character.
 pub fn check_name(what: &str, name: &str) -> Result<(), Status> {
     if name.is_empty() || name.len() > LONGEST_NAME || name.contains('\0') {
         return Err(Status::invalid_argument(format!(
@@ -98,58 +30,246 @@ pub fn check_name(what: &str, name: &str) -> Result<(), Status> {
     Ok(())
 }
 
-pub fn check_json(what: &str, text: &str) -> Result<(), Status> {
-    if text.contains("\\u0000") {
-        return Err(Status::invalid_argument(format!("{what}: the journal cannot store the zero character")));
+/// A flow as the compiler wrote it, checked as the core checks it.
+pub fn flow(ir_json: &str) -> Result<Flow, Status> {
+    if ir_json.len() > MOST_IR_BYTES {
+        return Err(Status::invalid_argument(format!("the IR is larger than {MOST_IR_BYTES} bytes")));
     }
-    Ok(())
+    let invalid = |reason: String| Status::invalid_argument(format!("invalid IR: {reason}"));
+    let ir: Ir = serde_json::from_str(ir_json).map_err(|error| invalid(error.to_string()))?;
+    check_name("flow id", &ir.id)?;
+    check_name("version", &ir.version)?;
+    check_name("pool", &ir.pool)?;
+    Flow::new(ir).map_err(|error| invalid(error.to_string()))
 }
 
-pub fn check_xcoms(xcoms: &[proto::XCom]) -> Result<(), Status> {
-    if xcoms.len() > MOST_XCOMS {
-        return Err(Status::invalid_argument(format!("more than {MOST_XCOMS} XComs")));
+/// A JSON object; empty text is the empty object.
+pub fn params(params_json: &str) -> Result<Json, Status> {
+    if params_json.len() > MOST_PARAMS_BYTES {
+        return Err(Status::invalid_argument(format!("params are larger than {MOST_PARAMS_BYTES} bytes")));
     }
-    let mut keys = BTreeSet::new();
-    for proto::XCom { key, value } in xcoms {
-        let reason = if value.len() > MAX_XCOM_BYTES {
-            "is too large"
-        } else if key.is_empty() || key.len() > LONGEST_XCOM_KEY {
-            "has a key of the wrong length"
-        } else if key.contains('\0') || value.contains('\0') {
-            "contains a zero character"
-        } else if !keys.insert(key) {
-            "is there twice"
-        } else {
-            continue;
+    if params_json.is_empty() {
+        return Ok(Json::Object(Default::default()));
+    }
+    let params: Json =
+        serde_json::from_str(params_json).map_err(|error| Status::invalid_argument(format!("params: {error}")))?;
+    if !params.is_object() {
+        return Err(Status::invalid_argument("params must be a JSON object"));
+    }
+    Ok(params)
+}
+
+pub fn token(token: Option<proto::Token>) -> Result<Token, String> {
+    let token = token.ok_or("the token is missing")?;
+    let task = u16::try_from(token.task).map_err(|_| "no such task")?;
+    Ok(Token { run: token.run, task, attempt: token.attempt, nonce: token.nonce })
+}
+
+fn to_token(token: Token) -> proto::Token {
+    proto::Token { run: token.run, task: token.task.into(), attempt: token.attempt, nonce: token.nonce }
+}
+
+/// What an agent's message asks of the core, or why it cannot be used.
+pub fn input(agent: &str, message: from_agent::Message) -> Result<Input, String> {
+    let agent = agent.to_owned();
+    Ok(match message {
+        from_agent::Message::Up(up) => {
+            check_name("pool", &up.pool).map_err(|status| status.message().to_owned())?;
+            let attempts = up.attempts.into_iter().map(|attempt| {
+                // A phase this version does not know: the attempt may run, so it is not just abandoned.
+                let phase = match proto::Phase::try_from(attempt.phase) {
+                    Ok(proto::Phase::Prepared) => Phase::Prepared,
+                    Ok(proto::Phase::Finished) => Phase::Finished,
+                    _ => Phase::Running,
+                };
+                Ok((token(attempt.token)?, phase))
+            });
+            let attempts = attempts.collect::<Result<_, String>>()?;
+            Input::AgentUp { agent, pool: up.pool, capacity: up.capacity, attempts }
+        }
+        from_agent::Message::Accepted(t) => Input::Accepted { agent, token: token(Some(t))? },
+        from_agent::Message::AskStart(t) => Input::AskStart { agent, token: token(Some(t))? },
+        from_agent::Message::Renew(t) => Input::Renew { agent, token: token(Some(t))? },
+        from_agent::Message::Result(result) => {
+            let size = result.encoded_len();
+            let token = token(result.token)?;
+            // The agent repeats a result until it is settled, so one that cannot be used is counted as a failure:
+            // dropping it would make the agent send it for ever.
+            let outcome = match result.outcome {
+                Some(proto::result::Outcome::Success(success)) if size <= MOST_RESULT_BYTES => {
+                    match outputs(success.outputs) {
+                        Ok(outputs) => Outcome::Success { outputs },
+                        Err(reason) => {
+                            tracing::warn!(agent, ?token, "a success counts as a failure: {reason}");
+                            Outcome::Failure { retry: true }
+                        }
+                    }
+                }
+                Some(proto::result::Outcome::Failure(failure)) => Outcome::Failure { retry: failure.retry },
+                _ => {
+                    tracing::warn!(agent, ?token, size, "a result without a usable outcome counts as a failure");
+                    Outcome::Failure { retry: true }
+                }
+            };
+            Input::Result { agent, token, outcome }
+        }
+    })
+}
+
+fn outputs(outputs: Vec<proto::Data>) -> Result<Vec<Data>, String> {
+    if outputs.len() > MOST_OUTPUTS {
+        return Err(format!("more than {MOST_OUTPUTS} outputs"));
+    }
+    let mut names = std::collections::BTreeSet::new();
+    let data = outputs.into_iter().map(|output| {
+        check_name("output", &output.name).map_err(|status| status.message().to_owned())?;
+        if !names.insert(output.name.clone()) {
+            return Err(format!("output {:?} is there twice", output.name));
+        }
+        let json = |text: &str| serde_json::from_str::<Json>(text).map_err(|error| format!("{}: {error}", output.name));
+        let value = match output.value {
+            Some(proto::data::Value::InlineJson(text)) => Value::Inline(json(&text)?),
+            Some(proto::data::Value::Ref(r)) => Value::Ref(Ref {
+                schema: json(&r.schema_json)?,
+                uri: r.uri,
+                version_id: r.version_id,
+                checksum: r.checksum,
+                size: r.size,
+            }),
+            None => return Err(format!("output {:?} has no value", output.name)),
         };
-        return Err(Status::invalid_argument(format!("XCom {key:?} {reason}")));
+        Ok(Data { name: output.name, value })
+    });
+    data.collect()
+}
+
+fn to_data(data: Data) -> proto::Data {
+    let value = match data.value {
+        Value::Inline(json) => proto::data::Value::InlineJson(json.to_string()),
+        Value::Ref(r) => proto::data::Value::Ref(proto::Ref {
+            uri: r.uri,
+            version_id: r.version_id,
+            checksum: r.checksum,
+            size: r.size,
+            schema_json: r.schema.to_string(),
+        }),
+    };
+    proto::Data { name: data.name, value: Some(value) }
+}
+
+fn to_work(work: Work) -> proto::Work {
+    let kind = match work.kind {
+        Kind::Python => proto::Kind::Python,
+        Kind::Container => proto::Kind::Container,
+    };
+    proto::Work {
+        flow: work.flow,
+        version: work.version,
+        task: work.task,
+        kind: kind.into(),
+        entrypoint: work.entrypoint,
+        inputs: work.inputs.into_iter().map(to_data).collect(),
+        params_json: work.params.to_string(),
+        partition: work.partition,
+        attempt: work.attempt,
+        idempotency_key: work.idempotency_key,
+        lease_ms: work.lease_ms,
+        timeout_ms: work.timeout_ms,
     }
-    Ok(())
+}
+
+/// The agent the effect is for, and the message.
+pub fn to_agent(epoch: i64, effect: Effect) -> (String, proto::ToAgent) {
+    use to_agent::Message;
+    let (agent, message) = match effect {
+        Effect::Assign { agent, token, work } => {
+            (agent, Message::Assign(proto::Assign { token: Some(to_token(token)), work: Some(to_work(*work)) }))
+        }
+        Effect::Start { agent, token } => (agent, Message::Start(to_token(token))),
+        Effect::Abandon { agent, token } => (agent, Message::Abandon(to_token(token))),
+        Effect::Renewed { agent, token, lease_ms } => {
+            (agent, Message::Renewed(proto::Renewed { token: Some(to_token(token)), lease_ms }))
+        }
+        Effect::Kill { agent, token } => (agent, Message::Kill(to_token(token))),
+        Effect::Settled { agent, token } => (agent, Message::Settled(to_token(token))),
+    };
+    (agent, proto::ToAgent { epoch, message: Some(message) })
+}
+
+/// The name serde gives a state, as clients see it.
+pub fn state_name(state: impl serde::Serialize) -> String {
+    serde_json::to_value(state).ok().and_then(|value| value.as_str().map(str::to_owned)).unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn result(outcome: Option<proto::result::Outcome>) -> from_agent::Message {
+        let token = proto::Token { run: 1, task: 2, attempt: 3, nonce: 4 };
+        from_agent::Message::Result(proto::Result { token: Some(token), outcome })
+    }
+
+    fn success(outputs: Vec<proto::Data>) -> Option<proto::result::Outcome> {
+        Some(proto::result::Outcome::Success(proto::Success { outputs }))
+    }
+
+    fn inline(name: &str, json: &str) -> proto::Data {
+        proto::Data { name: name.into(), value: Some(proto::data::Value::InlineJson(json.into())) }
+    }
+
+    fn outcome(message: from_agent::Message) -> Outcome {
+        match input("agent", message) {
+            Ok(Input::Result { outcome, .. }) => outcome,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_result_that_cannot_be_used_counts_as_a_failure() {
+        let ok = outcome(result(success(vec![inline("a", "1"), inline("b", r#"{"x": [1]}"#)])));
+        assert!(matches!(ok, Outcome::Success { ref outputs } if outputs.len() == 2), "{ok:?}");
+        let failed = Outcome::Failure { retry: true };
+        for bad in [
+            success(vec![inline("a", "1"), inline("a", "2")]),
+            success(vec![inline("a", "not json")]),
+            success(vec![inline("", "1")]),
+            success(vec![proto::Data { name: "a".into(), value: None }]),
+            success((0..=MOST_OUTPUTS).map(|n| inline(&n.to_string(), "1")).collect()),
+            success(vec![inline("a", &format!("\"{}\"", "x".repeat(MOST_RESULT_BYTES)))]),
+            None,
+        ] {
+            assert_eq!(outcome(result(bad.clone())), failed, "{bad:?}");
+        }
+        let no_token = from_agent::Message::Result(proto::Result { token: None, outcome: None });
+        assert!(input("agent", no_token).is_err());
+        let wide = proto::Token { run: 1, task: 70_000, attempt: 1, nonce: 1 };
+        assert!(input("agent", from_agent::Message::Renew(wide)).is_err());
+    }
+
     #[test]
     fn what_the_journal_would_refuse_is_kept_out() {
-        let xcom = |key: &str, value: String| proto::XCom { key: key.into(), value };
-        assert!(check_xcoms(&[xcom("a", "1".into()), xcom("b", "x".repeat(MAX_XCOM_BYTES))]).is_ok());
-        let many = |n: usize| (0..n).map(|n| xcom(&n.to_string(), "1".into())).collect::<Vec<_>>();
-        assert!(check_xcoms(&many(MOST_XCOMS)).is_ok() && check_xcoms(&many(MOST_XCOMS + 1)).is_err());
-        for bad in [
-            vec![xcom("a", "1".into()), xcom("a", "2".into())],
-            vec![xcom("a", "x".repeat(MAX_XCOM_BYTES + 1))],
-            vec![xcom("", "1".into())],
-            vec![xcom(&"k".repeat(513), "1".into())],
-            vec![xcom("a\0", "1".into())],
-            vec![xcom("a", "\0".into())],
-        ] {
-            assert!(check_xcoms(&bad).is_err(), "{bad:?}");
-        }
-        assert!(check_name("run key", "manual__1").is_ok());
-        assert!(check_name("run key", "").is_err() && check_name("run key", "a\0").is_err());
-        assert!(check_json("conf", r#"{"a": "\u0001"}"#).is_ok());
-        assert!(check_json("conf", r#"{"a": "\u0000"}"#).is_err());
+        assert!(check_name("key", "manual__1").is_ok());
+        assert!(check_name("key", "").is_err() && check_name("key", "a\0").is_err());
+        assert!(check_name("key", &"k".repeat(LONGEST_NAME + 1)).is_err());
+        assert!(params("").is_ok_and(|p| p.is_object()));
+        assert!(params("[1]").is_err() && params("{").is_err());
+        assert!(params(&format!(r#"{{"a": "{}"}}"#, "x".repeat(MOST_PARAMS_BYTES))).is_err());
+        let cycle = flow(&ir_with_cycle()).unwrap_err();
+        assert!(cycle.message().contains("cycle"), "{cycle}");
+        assert!(flow("{}").is_err());
+    }
+
+    fn ir_with_cycle() -> String {
+        let task = |id: &str, after: &str| {
+            serde_json::json!({"id": id, "kind": "python", "entrypoint": "m:f", "code_hash": "h", "inputs": [],
+                "after": [after], "outputs": [], "retry": {"max_attempts": 1, "delay_ms": 0, "backoff": 1.0,
+                "max_delay_ms": 0}, "timeout_ms": null, "lease_ms": 1000, "limits": [], "resources": {},
+                "mode": "warm"})
+        };
+        serde_json::json!({"format": ostro_core::ir::FORMAT, "id": "f", "namespace": "n", "version": "v",
+            "image": "i", "pool": "p", "params": {}, "schedule": null, "catch_up": "none", "max_active_runs": 1,
+            "max_active_tasks": 1, "tasks": [task("a", "b"), task("b", "a")]})
+        .to_string()
     }
 }

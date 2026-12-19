@@ -1,95 +1,110 @@
-//! What the gateway and the core share: who is active, and which agent is on which stream.
+//! What the gateway and the node share: whether this node leads, which agent is on which stream, and the way to ask
+//! the node about its state.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use ostro_core::model::{Event, Ms, WorkerId};
-use ostro_proto::ToAgent;
-use ostro_store::XCom;
+use ostro_core::leader::Input;
+use ostro_core::model::RunId;
+use ostro_proto::v2::{GetRunReply, ToAgent};
 use tokio::sync::{mpsc, oneshot};
 use tonic::Status;
 
-pub type Reply = Result<bool, Status>;
+/// What the node answers. Sent only once everything the answer depends on is committed.
+#[derive(Debug)]
+pub enum Answer {
+    Done,
+    Run {
+        run: RunId,
+        existed: bool,
+    },
+    View(Option<GetRunReply>),
+    /// The node's state as JSON, and the seq of the journal it is the fold of.
+    State {
+        seq: i64,
+        json: String,
+    },
+}
+
+pub type Reply = oneshot::Sender<Result<Answer, Status>>;
+
+/// An input for the leader. Agents' messages wait for no answer.
+pub struct Command {
+    pub input: Input,
+    pub reply: Option<Reply>,
+}
+
+/// Questions any node answers from what it has folded.
+pub enum Read {
+    Run { run: RunId, reply: Reply },
+    State { reply: Reply },
+}
+
 type Stream = mpsc::Sender<Result<ToAgent, Status>>;
 
-pub enum Command {
-    Event {
-        event: Event,
-        xcoms: Vec<XCom>,
-        reply: Option<oneshot::Sender<Reply>>,
-    },
-    Trigger {
-        dag_id: String,
-        run_key: String,
-        logical_at: Option<Ms>,
-        conf: serde_json::Value,
-        reply: oneshot::Sender<Reply>,
-    },
-}
-
-impl From<Event> for Command {
-    fn from(event: Event) -> Self {
-        Self::Event { event, xcoms: Vec::new(), reply: None }
-    }
-}
-
-#[derive(Default)]
 pub struct Hub {
-    state: Mutex<State>,
+    inner: Mutex<Inner>,
+    /// Answered by the node, leading or not. Closed while the node has stopped following the journal.
+    pub reads: mpsc::Sender<Read>,
 }
 
 #[derive(Default)]
-struct State {
-    leader: Option<mpsc::Sender<Command>>,
-    sessions: HashMap<WorkerId, (u64, Stream)>,
+struct Inner {
+    /// The epoch and the inbox of the term this node leads.
+    leader: Option<(i64, mpsc::Sender<Command>)>,
+    sessions: HashMap<String, (u64, Stream)>,
     opened: u64,
 }
 
 impl Hub {
-    fn lock(&self) -> MutexGuard<'_, State> {
+    pub fn new(reads: mpsc::Sender<Read>) -> Self {
+        Self { inner: Mutex::default(), reads }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
         // Nothing panics while holding it, and every change is a single insert or remove.
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `None` steps down: all streams end, so the agents look for the new core.
-    pub fn set_leader(&self, leader: Option<mpsc::Sender<Command>>) {
-        let mut state = self.lock();
-        state.leader = leader;
-        state.sessions.clear();
+    /// `None` ends the term: every agent's stream ends, so the agents look for the next leader.
+    pub fn set_leader(&self, leader: Option<(i64, mpsc::Sender<Command>)>) {
+        let mut inner = self.lock();
+        inner.leader = leader;
+        inner.sessions.clear();
     }
 
-    pub fn leader(&self) -> Result<mpsc::Sender<Command>, Status> {
-        self.lock().leader.clone().ok_or_else(ostro_proto::standby)
+    pub fn leader(&self) -> Option<(i64, mpsc::Sender<Command>)> {
+        self.lock().leader.clone()
     }
 
-    /// A worker has one stream at a time. The number tells an old one from its successor. Opened together with the
-    /// core it talks to, so that a stream never belongs to a core that has stepped down.
-    pub fn open(&self, worker: &str, stream: Stream) -> Result<(u64, mpsc::Sender<Command>), Status> {
-        let mut state = self.lock();
-        let core = state.leader.clone().ok_or_else(ostro_proto::standby)?;
-        state.opened += 1;
-        let session = state.opened;
-        state.sessions.insert(worker.to_owned(), (session, stream));
-        Ok((session, core))
+    /// An agent has one stream at a time. The number tells an old one from its successor. Opened together with the
+    /// term it talks to, so that a stream never belongs to a term that has ended.
+    pub fn open(&self, agent: &str, stream: Stream) -> Option<(u64, mpsc::Sender<Command>)> {
+        let mut inner = self.lock();
+        let (_, inbox) = inner.leader.clone()?;
+        inner.opened += 1;
+        let session = inner.opened;
+        inner.sessions.insert(agent.to_owned(), (session, stream));
+        Some((session, inbox))
     }
 
-    /// True if this was the worker's current stream.
-    pub fn close(&self, worker: &str, session: u64) -> bool {
-        let mut state = self.lock();
-        let current = state.sessions.get(worker).is_some_and(|(id, _)| *id == session);
+    /// True if this was the agent's current stream.
+    pub fn close(&self, agent: &str, session: u64) -> bool {
+        let mut inner = self.lock();
+        let current = inner.sessions.get(agent).is_some_and(|(id, _)| *id == session);
         if current {
-            state.sessions.remove(worker);
+            inner.sessions.remove(agent);
         }
         current
     }
 
-    /// Never waits: an agent that does not read is cut off, and gets everything again when it reconnects.
-    pub fn send(&self, worker: &str, message: ToAgent) {
-        let mut state = self.lock();
-        if let Some((_, stream)) = state.sessions.get(worker)
+    /// Never waits: an agent that does not read is cut off, and is reconciled when it reconnects.
+    pub fn send(&self, agent: &str, message: ToAgent) {
+        let mut inner = self.lock();
+        if let Some((_, stream)) = inner.sessions.get(agent)
             && stream.try_send(Ok(message)).is_err()
         {
-            state.sessions.remove(worker);
+            inner.sessions.remove(agent);
         }
     }
 }
