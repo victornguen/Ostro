@@ -19,6 +19,10 @@ pub const MOST_PARAMS_BYTES: usize = 64 * 1024;
 const MOST_OUTPUTS: usize = 256;
 /// A success becomes one fact with all its outputs.
 const MOST_RESULT_BYTES: usize = 1024 * 1024;
+/// An agent's capacity is how many tasks one decision may assign to it, a fact each; its attempts are how many facts
+/// one `Up` may settle. Both well under the journal's batch of 5,000 rows.
+const MOST_CAPACITY: u32 = 1_000;
+const MOST_ATTEMPTS: usize = 1_000;
 
 /// Names end up in text columns, which hold no zero character.
 pub fn check_name(what: &str, name: &str) -> Result<(), Status> {
@@ -75,6 +79,9 @@ pub fn input(agent: &str, message: from_agent::Message) -> Result<Input, String>
     Ok(match message {
         from_agent::Message::Up(up) => {
             check_name("pool", &up.pool).map_err(|status| status.message().to_owned())?;
+            if up.capacity > MOST_CAPACITY || up.attempts.len() > MOST_ATTEMPTS {
+                return Err(format!("at most {MOST_CAPACITY} capacity and {MOST_ATTEMPTS} attempts"));
+            }
             let attempts = up.attempts.into_iter().map(|attempt| {
                 // A phase this version does not know: the attempt may run, so it is not just abandoned.
                 let phase = match proto::Phase::try_from(attempt.phase) {
@@ -258,6 +265,21 @@ mod tests {
         let cycle = flow(&ir_with_cycle()).unwrap_err();
         assert!(cycle.message().contains("cycle"), "{cycle}");
         assert!(flow("{}").is_err());
+    }
+
+    #[test]
+    fn an_up_cannot_ask_for_more_than_a_batch_holds() {
+        let up = |capacity: u32, attempts: usize| {
+            let attempt = |nonce| proto::Attempt {
+                token: Some(proto::Token { run: 1, task: 0, attempt: 1, nonce }),
+                phase: proto::Phase::Running.into(),
+            };
+            let attempts = (0..attempts as u64).map(attempt).collect();
+            from_agent::Message::Up(proto::Up { agent: "a".into(), pool: "p".into(), capacity, attempts })
+        };
+        assert!(input("a", up(MOST_CAPACITY, MOST_ATTEMPTS)).is_ok());
+        assert!(input("a", up(MOST_CAPACITY + 1, 0)).is_err());
+        assert!(input("a", up(1, MOST_ATTEMPTS + 1)).is_err());
     }
 
     fn ir_with_cycle() -> String {

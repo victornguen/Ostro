@@ -80,16 +80,20 @@ async fn serve() -> anyhow::Result<()> {
         bail!("there is no authentication yet, so {listen} needs OSTRO_NO_AUTH=yes");
     }
     let shard: i16 = setting("OSTRO_SHARD", "0").parse().context("OSTRO_SHARD")?;
+    // Every standby writes snapshots, so a node that runs alone writes none. Electing one writer is left for later.
     let snapshots: u64 = setting("OSTRO_SNAPSHOT_SECS", "300").parse().context("OSTRO_SNAPSHOT_SECS")?;
+    let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
+    let holder = format!("{listen}/{}/{started}", std::process::id());
+    // A name the database would refuse would keep the node from ever leading: refuse it now.
+    drop(Store::connect_as(&url, shard, &holder).await.with_context(|| format!("the holder name {holder}"))?);
     // The leader writes on a connection of its own. These are for the journal's tail, which keeps one, reads,
     // snapshots, upkeep and the gateway.
     let plain = Store::connect(&url, shard, 10).await?;
     plain.create().await?; // an existing schema is brought up to date by the next leader
-    let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
     let node = node::Node {
         url,
         shard,
-        holder: format!("{listen}/{}/{started}", std::process::id()),
+        holder,
         address: setting("OSTRO_ADDRESS", &format!("http://{listen}")),
         plain: plain.clone(),
         snapshots: Duration::from_secs(snapshots.max(1)),

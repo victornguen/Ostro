@@ -6,8 +6,11 @@ mod cluster;
 
 use std::time::Duration;
 
-use ostro_proto::v2::{self as proto, from_agent, to_agent};
-use tokio::time::{Instant, sleep};
+use ostro_core::fact::Fact;
+use ostro_proto::v2::{self as proto, FromAgent, from_agent, to_agent};
+use tokio::sync::mpsc;
+use tokio::time::{Instant, sleep, timeout};
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
 
 use crate::cluster::{Cluster, FakeAgent, TestAgent, ask, client, flow, put_flow, trigger};
@@ -51,11 +54,17 @@ async fn inv2_nothing_is_sent_before_its_facts_are_committed() {
     let Some(to_agent::Message::Assign(assign)) = assign.message else { panic!("{assign:?}") };
     assert!(!trigger.await.unwrap().existed);
     let token = assign.token.unwrap();
+    // The same for `Start`, which waits for the attempt's `TaskRunning`.
+    let mut lock = cluster.db.begin().await.unwrap();
+    sqlx::query("select from core_lease for update").execute(&mut *lock).await.unwrap();
     agent.say(from_agent::Message::Accepted(token)).await;
+    let early = agent.next(Duration::from_millis(2500)).await;
+    assert!(early.is_none(), "invariant 2: {early:?} left before its TaskRunning was committed");
+    lock.commit().await.unwrap();
     let start = agent.next(Duration::from_secs(5)).await.unwrap();
     assert_eq!(start.message, Some(to_agent::Message::Start(token)));
     let sql = "select count(*) from fact where kind = 'task_running'";
-    assert_eq!(cluster.count(sql).await, 1, "Start left before its TaskRunning was in the journal");
+    assert_eq!(cluster.count(sql).await, 1);
 }
 
 /// Messages the core cannot use are ignored, and a result it cannot use counts as a failure: ending the stream
@@ -101,6 +110,14 @@ async fn clients_get_reasons_the_leader_and_the_run_of_a_known_key() {
     let refused = refused.unwrap_err();
     assert!(refused.code() == Code::InvalidArgument && refused.message().contains("cycle"), "{refused}");
 
+    // A node that does not listen yet answers like a standby without saying so.
+    for address in &addresses {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while client(address).leader(proto::LeaderRequest {}).await.is_err() {
+            assert!(Instant::now() < deadline, "{address} does not answer");
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
     let standby = (leader + 1) % 3;
     let request = proto::TriggerRequest { flow: "f".into(), key: "k".into(), params_json: String::new() };
     let refused = client(&addresses[standby]).trigger(request).await.unwrap_err();
@@ -193,4 +210,85 @@ async fn a_starting_node_does_not_migrate_under_the_leader() {
         assert!(Instant::now() < deadline, "the next leader did not migrate");
         sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// An agent that does not read its messages is cut off, and the core assigns it nothing more: its tasks would wait
+/// for an assignment that never arrives.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_stops_reading_gets_no_more_tasks() {
+    let Some(cluster) = Cluster::start("unread", &[]).await else { return };
+    let addresses = cluster.addresses();
+    put_flow(&addresses, flow("f", &ONE, None)).await;
+    let _reads = FakeAgent::attach(&addresses, "reads", 10).await;
+    let unread = FakeAgent::attach(&addresses, "unread", 10).await;
+    // Each `Renew` of an attempt the core does not know is answered with a `Kill`, which this agent never reads.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let (leader, _) = cluster.lease().await.unwrap();
+    for nonce in 0.. {
+        let renew = proto::Token { run: 1, task: 0, attempt: 1, nonce };
+        let sent = unread.to_core.send(FromAgent { message: Some(from_agent::Message::Renew(renew)) }).await;
+        let cut = |log: String| log.lines().any(|line| line.contains("connection lost") && line.contains("unread"));
+        if sent.is_err() || (nonce % 1000 == 0 && cut(cluster.log(leader))) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the agent that does not read was never cut off");
+    }
+    sleep(Duration::from_secs(1)).await;
+    let cut_at = cluster.last_seq().await;
+    for n in 0..4 {
+        trigger(&addresses, "f", &format!("r{n}")).await;
+    }
+    let assigned: Vec<String> = cluster
+        .journal()
+        .await
+        .into_iter()
+        .filter(|(seq, _)| *seq > cut_at)
+        .filter_map(|(_, fact)| match fact {
+            Fact::TaskAssigned { agent, .. } => Some(agent),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(assigned, ["reads"; 4], "tasks were assigned to an agent whose stream was dropped");
+}
+
+/// A stream that never says `Up` holds a task and a connection; it is turned away.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_that_says_nothing_is_turned_away() {
+    let Some(cluster) = Cluster::start("silent", &[]).await else { return };
+    let addresses = cluster.addresses();
+    put_flow(&addresses, flow("f", &ONE, None)).await;
+    let (leader, _) = cluster.lease().await.unwrap();
+    let (_silent, messages) = mpsc::channel::<FromAgent>(1);
+    let mut leader = client(&addresses[leader]);
+    let attach = leader.attach(ReceiverStream::new(messages));
+    let answer = timeout(Duration::from_secs(20), attach).await.expect("still waiting for the first message");
+    assert_eq!(answer.unwrap_err().code(), Code::DeadlineExceeded);
+}
+
+/// The database cuts application names at 63 bytes, so a node whose holder name is longer could never lead.
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::disallowed_types)]
+async fn a_holder_name_the_database_would_refuse_stops_the_node_at_start() {
+    let Some(cluster) = Cluster::start("holder", &[]).await else { return };
+    // Shown in full: eight groups and a scope, over 63 bytes with the process id and the start time.
+    let listen = "[1111:2222:3333:4444:5555:6666:7777:8888%4294967295]:65535";
+    let mut node = std::process::Command::new(env!("CARGO_BIN_EXE_ostro-server"))
+        .arg("serve")
+        .env("OSTRO_DATABASE_URL", &cluster.url)
+        .env("OSTRO_LISTEN", listen)
+        .env("OSTRO_NO_AUTH", "yes")
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while node.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            node.kill().unwrap();
+            panic!("the node did not stop");
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    let output = node.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success() && said.contains("holder name"), "{said}");
 }

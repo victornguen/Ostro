@@ -111,6 +111,8 @@ struct Leading<'a> {
     recent: crate::standby::Recent,
     /// The journal ends here, as far as this term has committed.
     last_seq: i64,
+    /// The seq the last fact decided so far will have: the state is the fold of the journal up to here.
+    decided: i64,
     /// Waiting to be written, oldest first. Only the last one takes more outputs.
     open: VecDeque<Batch>,
     writing: Option<Writing>,
@@ -153,6 +155,7 @@ pub async fn lead(
         leader,
         recent: follower.recent,
         last_seq: held.last_seq,
+        decided: held.last_seq,
         open: VecDeque::new(),
         writing: None,
         retry_at: None,
@@ -216,7 +219,7 @@ impl Leading<'_> {
             Read::Run { run, reply } => (reply, Ok(Answer::View(view(self.leader.state(), &self.recent, run)))),
             Read::State { reply } => {
                 let json = serde_json::to_string(self.leader.state()).map_err(|e| Status::internal(e.to_string()));
-                (reply, json.map(|json| Answer::State { seq: 0, json })) // the seq is known once committed
+                (reply, json.map(|json| Answer::State { seq: self.decided, json }))
             }
         };
         self.queue(Vec::new(), Release { effects: Vec::new(), reply: Some((reply, answer)) })
@@ -225,8 +228,7 @@ impl Leading<'_> {
     fn queue(&mut self, facts: Vec<Fact>, release: Release) -> anyhow::Result<()> {
         if facts.is_empty() && self.open.is_empty() && self.writing.is_none() {
             // Everything it may depend on is committed.
-            let last_seq = self.last_seq;
-            return self.release(vec![release], last_seq);
+            return self.release(vec![release]);
         }
         let mut rows = Rows::default();
         for fact in &facts {
@@ -243,6 +245,7 @@ impl Leading<'_> {
         if count > MOST_ROWS || bytes > MOST_BYTES {
             bail!("an output of {count} rows and {bytes} bytes does not fit in a batch");
         }
+        self.decided += i64::try_from(rows.facts.len())?;
         let fits = |batch: &Batch| batch.count() + count <= MOST_ROWS && batch.bytes + bytes <= MOST_BYTES;
         if !self.open.back().is_some_and(fits) {
             self.open.push_back(Batch::new());
@@ -291,7 +294,7 @@ impl Leading<'_> {
                 self.sent = sent;
                 self.valid_until = sent + LEASE;
                 self.retry_at = None;
-                self.release(releases, last_seq)
+                self.release(releases)
             }
             // Nothing was written: the transaction cannot commit without `COMMIT`. Same epoch, same `prev_seq`.
             Err(StoreError::Database(error)) => {
@@ -310,7 +313,7 @@ impl Leading<'_> {
     }
 
     /// Invariant 2: the only place where effects and replies leave, and only after their facts are committed.
-    fn release(&self, releases: Vec<Release>, last_seq: i64) -> anyhow::Result<()> {
+    fn release(&self, releases: Vec<Release>) -> anyhow::Result<()> {
         // A commit proves the lease only for the moment it ran.
         if Instant::now() >= self.valid_until {
             bail!("the lease ran out before the effects could be released");
@@ -320,10 +323,7 @@ impl Leading<'_> {
                 let (agent, message) = wire::to_agent(self.epoch, effect);
                 self.hub.send(&agent, message);
             }
-            if let Some((reply, mut answer)) = reply {
-                if let Ok(Answer::State { seq, .. }) = &mut answer {
-                    *seq = last_seq;
-                }
+            if let Some((reply, answer)) = reply {
                 drop(reply.send(answer)); // the caller may have given up
             }
         }

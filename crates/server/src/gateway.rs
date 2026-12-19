@@ -2,22 +2,26 @@
 
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ostro_core::leader::Input;
 use ostro_proto::v2::control_server::Control;
 use ostro_proto::v2::{self as proto, from_agent};
 use ostro_store::Store;
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::timeout;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status, Streaming};
 use tracing::{error, info, warn};
 
-use crate::hub::{Answer, Command, Hub, Read, Reply};
+use crate::hub::{Answer, Command, Hub, Opened, Read, Reply};
 use crate::wire;
 
 /// Messages an agent may leave unread before it is cut off.
 const UNREAD: usize = 10_000;
+/// How long a new stream may stay silent before its `Up`: each one holds a task and a connection.
+const FIRST: Duration = Duration::from_secs(5);
 
 pub struct Gateway {
     /// Not the leader's connection: reads here never hold up a commit.
@@ -64,6 +68,30 @@ impl Gateway {
     }
 }
 
+/// Tells the leader that an agent's stream ended, unless a newer stream of the agent is open by then.
+struct Cut {
+    hub: Arc<Hub>,
+    agent: String,
+    session: u64,
+    inbox: mpsc::Sender<Command>,
+}
+
+impl Drop for Cut {
+    fn drop(&mut self) {
+        // Drop cannot wait for room in the inbox. Without a runtime the process is ending, and the term with it.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        let (hub, agent, session, inbox) =
+            (self.hub.clone(), std::mem::take(&mut self.agent), self.session, self.inbox.clone());
+        runtime.spawn(async move {
+            if let Ok(room) = inbox.reserve().await
+                && hub.cut(&agent, session, room)
+            {
+                info!(agent, "connection lost");
+            }
+        });
+    }
+}
+
 fn unexpected(answer: Answer) -> Status {
     error!(?answer, "an answer of the wrong kind");
     Status::internal("an answer of the wrong kind")
@@ -76,28 +104,38 @@ impl Control for Gateway {
     async fn attach(&self, request: Request<Streaming<proto::FromAgent>>) -> Answered<Self::AttachStream> {
         self.inbox().await?; // before waiting for Up
         let mut inbound = request.into_inner();
-        let Some(from_agent::Message::Up(up)) = inbound.message().await?.and_then(|first| first.message) else {
+        let first = timeout(FIRST, inbound.message())
+            .await
+            .map_err(|_| Status::deadline_exceeded(format!("no first message within {} s", FIRST.as_secs())))??;
+        let Some(from_agent::Message::Up(up)) = first.and_then(|first| first.message) else {
             return Err(Status::invalid_argument("the first message must be Up"));
         };
         let agent = up.agent.clone();
         wire::check_name("agent", &agent)?;
         let first = wire::input(&agent, from_agent::Message::Up(up)).map_err(Status::invalid_argument)?;
         let (outbound, messages) = mpsc::channel(UNREAD);
-        let (session, inbox) = self.hub.open(&agent, outbound).ok_or_else(ostro_proto::standby)?;
+        let Opened { session, inbox, mut stopped } =
+            self.hub.open(&agent, outbound).ok_or_else(ostro_proto::standby)?;
         info!(agent, "connected");
         let hub = self.hub.clone();
         tokio::spawn(async move {
+            // Also when this task panics or is dropped.
+            let _cut = Cut { hub: hub.clone(), agent: agent.clone(), session, inbox: inbox.clone() };
             let mut input = Some(first);
             loop {
-                if let Some(input) = input.take()
-                    && inbox.send(Command { input, reply: None }).await.is_err()
-                {
-                    break; // the term ended
+                if let Some(input) = input.take() {
+                    let Ok(room) = inbox.reserve().await else { break }; // the term ended
+                    if !hub.forward(&agent, session, room, input) {
+                        break; // a newer stream of the agent took over
+                    }
                 }
                 // A broken stream and one that ended mean the same: the agent may still be running tasks.
-                let message = match inbound.next().await {
-                    Some(Ok(next)) => next.message,
-                    Some(Err(_)) | None => break,
+                let message = tokio::select! {
+                    next = inbound.next() => match next {
+                        Some(Ok(next)) => next.message,
+                        Some(Err(_)) | None => break,
+                    },
+                    _ = &mut stopped => break, // the agent did not read, or its connection is gone
                 };
                 // Answering nothing is the least harm: ending the stream would make the agent send it again.
                 match message.map(|message| wire::input(&agent, message)) {
@@ -105,10 +143,6 @@ impl Control for Gateway {
                     Some(Err(reason)) => warn!(agent, "ignored a message: {reason}"),
                     None => warn!(agent, "ignored a message of a kind this version does not know"),
                 }
-            }
-            if hub.close(&agent, session) {
-                info!(agent, "connection lost");
-                drop(inbox.send(Command { input: Input::AgentCut { agent }, reply: None }).await);
             }
         });
         Ok(Response::new(Box::pin(ReceiverStream::new(messages))))

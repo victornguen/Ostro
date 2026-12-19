@@ -269,12 +269,26 @@ impl FakeAgent {
         tokio::time::timeout(within, end).await.is_ok()
     }
 
+    /// Every message until the stream ends, with when it arrived.
+    pub async fn until_end(mut self) -> Vec<(Instant, ToAgent)> {
+        let mut heard = Vec::new();
+        while let Ok(Some(message)) = self.from_core.message().await {
+            heard.push((Instant::now(), message));
+        }
+        heard
+    }
+
     /// The next message, or `None` if none comes in time. Panics when the stream ends.
     pub async fn next(&mut self, within: Duration) -> Option<ToAgent> {
         let message = tokio::time::timeout(within, self.from_core.message()).await.ok()?;
         let Some(message) = message.unwrap() else { panic!("the leader closed the stream") };
         Some(message)
     }
+}
+
+/// The test agent drops a message of an epoch older than one it has heard: it comes from a leader that was deposed.
+pub fn stale(newest: i64, message: &ToAgent) -> bool {
+    message.epoch < newest
 }
 
 /// One run of an attempt's user code, as the agent saw it.
@@ -445,7 +459,7 @@ impl Agent {
         to_core: &mpsc::Sender<FromAgent>,
         done: &mpsc::Sender<Key>,
     ) {
-        if message.epoch < *newest {
+        if stale(*newest, &message) {
             self.log.lock().unwrap().dropped += 1;
             return;
         }

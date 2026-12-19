@@ -12,11 +12,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ostro_core::fact::{Fact, RunEnd};
-use ostro_proto::v2 as proto;
+use ostro_proto::v2::{self as proto, FromAgent, from_agent};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
 
-use crate::cluster::{Cluster, TestAgent, check_executions, ends, flow, percentiles, put_flow, set_limit, trigger};
+use crate::cluster::{
+    Cluster, FakeAgent, TestAgent, check_executions, ends, flow, percentiles, put_flow, set_limit, stale, trigger,
+};
 
 /// Every task of the flow holds one slot of it.
 const LIMIT: u32 = 8;
@@ -59,13 +61,7 @@ impl Load {
     }
 
     async fn burst(&self, addresses: &[String], name: &str) {
-        let triggers: tokio::task::JoinSet<i64> = (0..BURST)
-            .map(|n| {
-                let (addresses, key) = (addresses.to_vec(), format!("{name}_{n}"));
-                async move { trigger(&addresses, "f", &key).await.run }
-            })
-            .collect();
-        let runs = triggers.join_all().await;
+        let runs = burst(addresses, name).await;
         self.runs.lock().unwrap().extend(runs);
     }
 
@@ -74,6 +70,17 @@ impl Load {
         self.task.await.unwrap();
         self.runs.lock().unwrap().clone()
     }
+}
+
+/// Triggers `BURST` runs at once.
+async fn burst(addresses: &[String], name: &str) -> Vec<i64> {
+    let triggers: tokio::task::JoinSet<i64> = (0..BURST)
+        .map(|n| {
+            let (addresses, key) = (addresses.to_vec(), format!("{name}_{n}"));
+            async move { trigger(&addresses, "f", &key).await.run }
+        })
+        .collect();
+    triggers.join_all().await
 }
 
 /// In the first run of each term one task runs longer than a takeover takes, so attempts are running while the
@@ -219,14 +226,36 @@ async fn a_commit_with_an_unknown_outcome_makes_the_leader_step_down() {
 }
 
 /// Invariant 3 at the server: a takeover that the leader does not know of (the test raises the epoch) fences its next
-/// batch. It steps down without writing, and nothing ever carries the epoch it did not take.
+/// batch. It steps down without writing, and nothing ever carries the epoch it did not take. What it still sends
+/// carries its own epoch, which agents drop once they have heard the next leader.
 #[tokio::test(flavor = "multi_thread")]
 async fn inv3_a_deposed_leader_writes_nothing_more() {
     let Some((cluster, agents)) = setup("deposed", &[]).await else { return };
     let addresses = cluster.addresses();
     let load = Load::start(&addresses, Duration::from_millis(50));
     let (node, epoch) = cluster.leader(0).await;
-    sleep(Duration::from_secs(2)).await;
+    sleep(Duration::from_secs(1)).await;
+    let mut runs = load.stop().await;
+    // Only the first run's long task is left in flight: between renewals the leader has nothing to write, so what it
+    // answers without a fact leaves at once.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while ends(&cluster.journal().await).len() + 1 < runs.len() {
+        assert!(Instant::now() < deadline, "runs are stuck, see {}", cluster.directory.display());
+        sleep(Duration::from_millis(100)).await;
+    }
+    // A `Renew` of an attempt the core does not know is answered with a `Kill` and no fact.
+    let watcher = FakeAgent::attach(&addresses, "watcher", 0).await;
+    let to_core = watcher.to_core.clone();
+    let heard = tokio::spawn(watcher.until_end());
+    let asking = tokio::spawn(async move {
+        for nonce in 0..100_000 {
+            let renew = proto::Token { run: 1, task: 0, attempt: 1, nonce };
+            drop(to_core.send(FromAgent { message: Some(from_agent::Message::Renew(renew)) }).await);
+            sleep(Duration::from_millis(5)).await;
+        }
+    });
+    sleep(Duration::from_millis(100)).await;
+
     let sql = "update core_lease set epoch = epoch + 1, expires_at = clock_timestamp() + interval '3 seconds'
                returning last_seq";
     let fenced_at: i64 = sqlx::query_scalar(sql).fetch_one(&cluster.db).await.unwrap();
@@ -238,8 +267,13 @@ async fn inv3_a_deposed_leader_writes_nothing_more() {
     let log = cluster.log(node);
     assert!(log.contains("stepped down") && log.contains(&format!("epoch {epoch} cannot write")), "{log}");
     let (_, next) = cluster.leader(epoch + 1).await;
-    load.burst(&addresses, "after").await;
-    let runs = load.stop().await;
+    let heard = heard.await.unwrap();
+    asking.abort();
+    let late: Vec<_> = heard.into_iter().filter(|(at, _)| *at > disrupted).map(|(_, message)| message).collect();
+    assert!(!late.is_empty(), "the deposed leader sent nothing after the takeover, so this shows nothing");
+    assert!(late.iter().all(|message| message.epoch == epoch && stale(next, message)), "{late:?}");
+
+    runs.extend(burst(&addresses, "after").await);
     settle(&cluster, &runs, &agents, disrupted).await;
     for agent in &agents {
         let epochs = agent.log.lock().unwrap().epochs.clone();

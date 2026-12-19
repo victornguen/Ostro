@@ -46,10 +46,13 @@ jobs:
       - name: core has no async runtime, database or network dependency
         run: |
           ! cargo tree -p ostro-core -e normal --prefix none --locked | grep -E '^(tokio|sqlx|tonic|hyper|reqwest|mio|socket2)'
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --exclude ostro-server --locked
+      # Each test starts three servers and some measure a takeover: one at a time, so they do not compete for the CPU.
+      - run: cargo test -p ostro-server --locked -- --test-threads=1
       - run: cargo run --release --locked -p ostro-sim -- 20000
 
-  # Server, agent and the real Task SDK together. Only Linux forks tasks, so this is the test of warm starts.
+  # The agent with the real Task SDK, and the compiler's graphs checked by the server. Only Linux forks tasks, so this
+  # is the test of warm starts.
   end-to-end:
     runs-on: ubuntu-latest
     timeout-minutes: 30

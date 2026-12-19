@@ -52,8 +52,24 @@ pub struct Hub {
 struct Inner {
     /// The epoch and the inbox of the term this node leads.
     leader: Option<(i64, mpsc::Sender<Command>)>,
-    sessions: HashMap<String, (u64, Stream)>,
+    sessions: HashMap<String, Session>,
     opened: u64,
+}
+
+/// An agent's current stream. It stays current after the hub stops writing to it, until its task has told the core
+/// the agent is cut off: an agent the core still counts as connected would keep getting assignments that go nowhere.
+struct Session {
+    id: u64,
+    /// `None` once a message could not be written. Dropping the sender tells the stream's task to end.
+    writer: Option<(Stream, oneshot::Sender<()>)>,
+}
+
+/// A stream the hub has accepted for an agent.
+pub struct Opened {
+    pub session: u64,
+    pub inbox: mpsc::Sender<Command>,
+    /// Resolves when the hub stops writing to the stream.
+    pub stopped: oneshot::Receiver<()>,
 }
 
 impl Hub {
@@ -79,21 +95,40 @@ impl Hub {
 
     /// An agent has one stream at a time. The number tells an old one from its successor. Opened together with the
     /// term it talks to, so that a stream never belongs to a term that has ended.
-    pub fn open(&self, agent: &str, stream: Stream) -> Option<(u64, mpsc::Sender<Command>)> {
+    pub fn open(&self, agent: &str, stream: Stream) -> Option<Opened> {
         let mut inner = self.lock();
         let (_, inbox) = inner.leader.clone()?;
         inner.opened += 1;
-        let session = inner.opened;
-        inner.sessions.insert(agent.to_owned(), (session, stream));
-        Some((session, inbox))
+        let (stop, stopped) = oneshot::channel();
+        let session = Session { id: inner.opened, writer: Some((stream, stop)) };
+        inner.sessions.insert(agent.to_owned(), session);
+        Some(Opened { session: inner.opened, inbox, stopped })
     }
 
-    /// True if this was the agent's current stream.
-    pub fn close(&self, agent: &str, session: u64) -> bool {
+    fn current(inner: &Inner, agent: &str, session: u64) -> bool {
+        inner.sessions.get(agent).is_some_and(|current| current.id == session)
+    }
+
+    // `forward` and `cut` hand over under the lock that `open` takes, with room reserved before: once a newer stream
+    // of the agent is open, nothing of an older one reaches the core, and the agent's inputs keep the streams' order.
+
+    /// Passes an agent's input to the leader if `session` is still the agent's stream. False if it is not.
+    pub fn forward(&self, agent: &str, session: u64, room: mpsc::Permit<'_, Command>, input: Input) -> bool {
+        let inner = self.lock();
+        let current = Self::current(&inner, agent, session);
+        if current {
+            room.send(Command { input, reply: None });
+        }
+        current
+    }
+
+    /// Ends the agent's stream and tells the leader it is cut off, if `session` is still its stream.
+    pub fn cut(&self, agent: &str, session: u64, room: mpsc::Permit<'_, Command>) -> bool {
         let mut inner = self.lock();
-        let current = inner.sessions.get(agent).is_some_and(|(id, _)| *id == session);
+        let current = Self::current(&inner, agent, session);
         if current {
             inner.sessions.remove(agent);
+            room.send(Command { input: Input::AgentCut { agent: agent.to_owned() }, reply: None });
         }
         current
     }
@@ -101,10 +136,65 @@ impl Hub {
     /// Never waits: an agent that does not read is cut off, and is reconciled when it reconnects.
     pub fn send(&self, agent: &str, message: ToAgent) {
         let mut inner = self.lock();
-        if let Some((_, stream)) = inner.sessions.get(agent)
-            && stream.try_send(Ok(message)).is_err()
-        {
-            inner.sessions.remove(agent);
+        if let Some(session) = inner.sessions.get_mut(agent) {
+            let failed = session.writer.as_ref().is_some_and(|(stream, _)| stream.try_send(Ok(message)).is_err());
+            if failed {
+                session.writer = None;
+            }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn hub() -> (Hub, mpsc::Receiver<Command>) {
+        let hub = Hub::new(mpsc::channel(1).0);
+        let (inbox, received) = mpsc::channel(10);
+        hub.set_leader(Some((1, inbox)));
+        (hub, received)
+    }
+
+    /// An `Up` told apart by its capacity.
+    fn up(capacity: u32) -> Input {
+        Input::AgentUp { agent: "a".into(), pool: "p".into(), capacity, attempts: vec![] }
+    }
+
+    fn stream() -> Stream {
+        mpsc::channel(1).0
+    }
+
+    fn received(inbox: &mut mpsc::Receiver<Command>) -> Vec<Input> {
+        std::iter::from_fn(|| inbox.try_recv().ok().map(|command| command.input)).collect()
+    }
+
+    #[tokio::test]
+    async fn an_older_stream_of_an_agent_reaches_the_core_no_more() {
+        let (hub, mut inbox) = hub();
+        let old = hub.open("a", stream()).unwrap();
+        assert!(hub.forward("a", old.session, old.inbox.reserve().await.unwrap(), up(1)));
+        let new = hub.open("a", stream()).unwrap();
+        // The old stream's task is late: its next input and its cut come after the new stream opened.
+        assert!(!hub.forward("a", old.session, old.inbox.reserve().await.unwrap(), up(2)));
+        assert!(!hub.cut("a", old.session, old.inbox.reserve().await.unwrap()));
+        assert!(hub.forward("a", new.session, new.inbox.reserve().await.unwrap(), up(3)));
+        // The `Up`s arrive in the order the streams opened, and the agent is not cut.
+        assert_eq!(received(&mut inbox), [up(1), up(3)]);
+    }
+
+    #[tokio::test]
+    async fn a_stream_the_hub_stopped_writing_to_still_cuts_its_agent() {
+        let (hub, mut inbox) = hub();
+        let (writer, _unread) = mpsc::channel(1);
+        let mut opened = hub.open("a", writer).unwrap();
+        let message = || ToAgent { epoch: 1, message: None };
+        hub.send("a", message());
+        assert!(opened.stopped.try_recv().is_err(), "stopped while there was room");
+        hub.send("a", message()); // no room left
+        assert!(opened.stopped.await.is_err(), "the stream's task is not told to end");
+        assert!(hub.cut("a", opened.session, opened.inbox.reserve().await.unwrap()));
+        assert_eq!(received(&mut inbox), [Input::AgentCut { agent: "a".into() }]);
     }
 }

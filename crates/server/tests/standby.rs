@@ -6,6 +6,7 @@ mod cluster;
 
 use std::time::Duration;
 
+use ostro_core::state::State;
 use ostro_proto::v2::{GetStateReply, GetStateRequest};
 use tokio::time::{Instant, sleep};
 
@@ -28,6 +29,38 @@ async fn state_at(cluster: &Cluster, node: usize, seq: i64) -> GetStateReply {
         assert!(Instant::now() < deadline, "node {node} never reached seq {seq}");
         sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// What the leader reports is the fold of the journal up to the seq it names, even while outputs decided after the
+/// question join the batch the answer waits for.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_leaders_state_is_the_fold_of_the_journal_at_the_seq_it_names() {
+    let Some(cluster) = Cluster::start("state_seq", &[]).await else { return };
+    let addresses = cluster.addresses();
+    let tasks: [(&str, &[&str]); 3] = [("a", &[]), ("b", &["a"]), ("c", &["a"])];
+    put_flow(&addresses, flow("f", &tasks, None)).await;
+    let _agent = TestAgent::start("agent", 10, addresses.clone(), |_: &_| Duration::from_millis(5), cluster.db.clone());
+    let (leader, _) = cluster.lease().await.unwrap();
+    let load = tokio::spawn(async move {
+        for number in 0..100 {
+            trigger(&addresses, "f", &format!("run{number}")).await;
+        }
+    });
+    let mut answers = Vec::new();
+    while !load.is_finished() {
+        answers.push(state(&cluster, leader).await.unwrap());
+    }
+    load.await.unwrap();
+    let journal = cluster.journal().await;
+    let (mut folded, mut facts) = (State::default(), journal.iter().peekable());
+    for answer in &answers {
+        while let Some((_, fact)) = facts.next_if(|(seq, _)| *seq <= answer.seq) {
+            folded.fold(fact).unwrap();
+        }
+        let expected = serde_json::to_string(&folded).unwrap();
+        assert_eq!(answer.state_json, expected, "the state the leader gave as of seq {} is another", answer.seq);
+    }
+    println!("{} answers checked against {} facts", answers.len(), journal.len());
 }
 
 #[tokio::test(flavor = "multi_thread")]
