@@ -1,0 +1,166 @@
+{
+  "catch_up": "none",
+  "format": 2,
+  "id": "sales_daily",
+  "image": "sha256:0000",
+  "max_active_runs": 1,
+  "max_active_tasks": 16,
+  "namespace": "sales",
+  "params": {
+    "day": {
+      "type": {
+        "kind": "date"
+      }
+    }
+  },
+  "pool": "sales-warm",
+  "schedule": null,
+  "tasks": [
+    {
+      "after": [],
+      "code_hash": "988be7f4c51018a22e2203b9da56c229014bb499be03b6578323e9f5e37af234",
+      "entrypoint": "tests.flows.sales:extract",
+      "id": "extract",
+      "inputs": [
+        {
+          "from": {
+            "param": "day"
+          },
+          "name": "day"
+        }
+      ],
+      "kind": "python",
+      "lease_ms": 300000,
+      "limits": [
+        {
+          "name": "crm-db",
+          "weight": 1
+        }
+      ],
+      "mode": "warm",
+      "outputs": [
+        {
+          "inline": false,
+          "name": "return",
+          "type": {
+            "columns": {
+              "amount": {
+                "kind": "decimal"
+              },
+              "order_id": {
+                "kind": "int"
+              }
+            },
+            "kind": "table"
+          }
+        }
+      ],
+      "resources": {},
+      "retry": {
+        "backoff": 2.0,
+        "delay_ms": 1000,
+        "max_attempts": 3,
+        "max_delay_ms": 3600000
+      },
+      "rule": "all_success",
+      "timeout_ms": null
+    },
+    {
+      "after": [],
+      "code_hash": "e3eef9bd0e55c414f67b4f041851473c82128235f40edde7645d53f2d996a380",
+      "entrypoint": "tests.flows.sales:count",
+      "id": "count",
+      "inputs": [
+        {
+          "from": {
+            "output": {
+              "name": "return",
+              "task": "extract"
+            }
+          },
+          "name": "rows"
+        }
+      ],
+      "kind": "python",
+      "lease_ms": 300000,
+      "limits": [],
+      "mode": "warm",
+      "outputs": [
+        {
+          "inline": true,
+          "name": "return",
+          "type": {
+            "kind": "int"
+          }
+        }
+      ],
+      "resources": {},
+      "retry": {
+        "backoff": 1.0,
+        "delay_ms": 60000,
+        "max_attempts": 1,
+        "max_delay_ms": 3600000
+      },
+      "rule": "all_success",
+      "timeout_ms": null
+    },
+    {
+      "after": [],
+      "code_hash": "7feffe6892849ec1ee69d5477223d43936b21904195387197cfb6878969010e7",
+      "entrypoint": "tests.flows.sales:load",
+      "id": "load",
+      "inputs": [
+        {
+          "from": {
+            "output": {
+              "name": "return",
+              "task": "extract"
+            }
+          },
+          "name": "rows"
+        },
+        {
+          "from": {
+            "param": "day"
+          },
+          "name": "day"
+        },
+        {
+          "from": {
+            "output": {
+              "name": "return",
+              "task": "count"
+            }
+          },
+          "name": "n"
+        }
+      ],
+      "kind": "python",
+      "lease_ms": 300000,
+      "limits": [],
+      "mode": "pod",
+      "outputs": [
+        {
+          "inline": true,
+          "name": "return",
+          "type": {
+            "kind": "int"
+          }
+        }
+      ],
+      "resources": {
+        "cpu": 4,
+        "memory": "8Gi"
+      },
+      "retry": {
+        "backoff": 1.0,
+        "delay_ms": 60000,
+        "max_attempts": 1,
+        "max_delay_ms": 3600000
+      },
+      "rule": "all_done",
+      "timeout_ms": 3600000
+    }
+  ],
+  "version": "3cc1bce6ecb75d0927a66010e344aac1e84f7e22bee2a0155db0d4b0d3bb06b6"
+}

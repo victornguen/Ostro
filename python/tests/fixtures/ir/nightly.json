@@ -1,0 +1,163 @@
+{
+  "catch_up": {
+    "all": {
+      "window_ms": 259200000
+    }
+  },
+  "format": 2,
+  "id": "nightly",
+  "image": "sha256:0000",
+  "max_active_runs": 16,
+  "max_active_tasks": 16,
+  "namespace": "sales",
+  "params": {
+    "day": {
+      "default": "2026-01-01",
+      "type": {
+        "kind": "date"
+      }
+    }
+  },
+  "pool": "sales-warm",
+  "schedule": {
+    "expression": "30 2 * * mon-fri",
+    "interval": false,
+    "kind": "cron",
+    "tz": "Europe/Berlin"
+  },
+  "tasks": [
+    {
+      "after": [],
+      "code_hash": "988be7f4c51018a22e2203b9da56c229014bb499be03b6578323e9f5e37af234",
+      "entrypoint": "tests.flows.sales:extract",
+      "id": "extract",
+      "inputs": [
+        {
+          "from": {
+            "param": "day"
+          },
+          "name": "day"
+        }
+      ],
+      "kind": "python",
+      "lease_ms": 300000,
+      "limits": [
+        {
+          "name": "crm-db",
+          "weight": 1
+        }
+      ],
+      "mode": "warm",
+      "outputs": [
+        {
+          "inline": false,
+          "name": "return",
+          "type": {
+            "columns": {
+              "amount": {
+                "kind": "decimal"
+              },
+              "order_id": {
+                "kind": "int"
+              }
+            },
+            "kind": "table"
+          }
+        }
+      ],
+      "resources": {},
+      "retry": {
+        "backoff": 2.0,
+        "delay_ms": 1000,
+        "max_attempts": 3,
+        "max_delay_ms": 3600000
+      },
+      "rule": "all_success",
+      "timeout_ms": null
+    },
+    {
+      "after": [
+        "announce"
+      ],
+      "code_hash": "9091f04286b130b439adfd5e26de0c0d9a4ec08754640e51c5bc301ce851e438",
+      "entrypoint": "[\"convert\", \"--from\", \"/ostro/in\", \"--to\", \"/ostro/out\"]",
+      "id": "convert",
+      "inputs": [
+        {
+          "from": {
+            "output": {
+              "name": "return",
+              "task": "extract"
+            }
+          },
+          "name": "rows"
+        },
+        {
+          "from": {
+            "constant": "parquet"
+          },
+          "name": "format"
+        }
+      ],
+      "kind": "container",
+      "lease_ms": 300000,
+      "limits": [],
+      "mode": "warm",
+      "outputs": [
+        {
+          "inline": false,
+          "name": "return",
+          "type": {
+            "columns": {
+              "amount": {
+                "kind": "decimal"
+              },
+              "order_id": {
+                "kind": "int"
+              }
+            },
+            "kind": "table"
+          }
+        }
+      ],
+      "resources": {},
+      "retry": {
+        "backoff": 1.0,
+        "delay_ms": 60000,
+        "max_attempts": 1,
+        "max_delay_ms": 3600000
+      },
+      "rule": "all_success",
+      "timeout_ms": null
+    },
+    {
+      "after": [],
+      "code_hash": "daa7aeb07058032143e8069e9a526bc608b0f2976df24f3a36e21416275cc6ea",
+      "entrypoint": "tests.flows.nightly:announce",
+      "id": "announce",
+      "inputs": [
+        {
+          "from": {
+            "param": "day"
+          },
+          "name": "day"
+        }
+      ],
+      "kind": "python",
+      "lease_ms": 300000,
+      "limits": [],
+      "mode": "warm",
+      "outputs": [],
+      "resources": {},
+      "retry": {
+        "backoff": 1.0,
+        "delay_ms": 60000,
+        "max_attempts": 1,
+        "max_delay_ms": 3600000
+      },
+      "rule": "all_success",
+      "timeout_ms": null
+    }
+  ],
+  "version": "1219bf3258071aa56ec36ec3d2aae530b1241437a5673af5996f260a898ba2ae"
+}
