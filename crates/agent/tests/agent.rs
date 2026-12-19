@@ -1,0 +1,1013 @@
+//! The real agent binary, a fake leader that speaks the real protocol, and the test playing the runner over the
+//! agent's socket with real processes, so that there are real pids to kill.
+#![expect(clippy::unwrap_used, clippy::expect_used, clippy::panic, reason = "a test stops at the first surprise")]
+
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ostro_proto::v2::control_server::{Control, ControlServer};
+use ostro_proto::v2::{self as proto, FromAgent, ToAgent, from_agent, result::Outcome, to_agent};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::{mpsc, watch};
+use tokio::time::{Instant, sleep, timeout};
+use tokio_stream::Stream;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::{Request, Response, Status, Streaming};
+
+const EPOCH: i64 = 5;
+const WAIT: Duration = Duration::from_secs(10);
+
+// The fake leader.
+
+struct Link {
+    up: proto::Up,
+    from: Streaming<FromAgent>,
+    to: mpsc::Sender<Result<ToAgent, Status>>,
+}
+
+impl Link {
+    /// The agent's next message.
+    async fn next(&mut self) -> from_agent::Message {
+        let message = timeout(WAIT, self.from.message()).await.expect("the agent said nothing");
+        message.expect("the stream failed").expect("the stream ended").message.expect("an empty message")
+    }
+
+    /// The next message `pick` takes, skipping others.
+    async fn expect<T>(&mut self, what: &str, pick: impl Fn(from_agent::Message) -> Option<T>) -> T {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let message = tokio::time::timeout_at(deadline, self.from.message()).await;
+            let message = message.unwrap_or_else(|_| panic!("no {what}")).unwrap().expect("the stream ended");
+            if let Some(found) = message.message.and_then(&pick) {
+                return found;
+            }
+        }
+    }
+
+    /// Every message within `during`.
+    async fn during(&mut self, during: Duration) -> Vec<from_agent::Message> {
+        let mut heard = Vec::new();
+        let until = Instant::now() + during;
+        while let Ok(Ok(Some(message))) = tokio::time::timeout_at(until, self.from.message()).await {
+            heard.extend(message.message);
+        }
+        heard
+    }
+
+    async fn say(&self, epoch: i64, message: to_agent::Message) {
+        self.to.send(Ok(ToAgent { epoch, message: Some(message) })).await.unwrap();
+    }
+
+    /// Ends the stream, as a leader that steps down or a broken network does.
+    fn cut(&mut self) {
+        self.to = mpsc::channel(1).0;
+    }
+
+    async fn accepted(&mut self) -> proto::Token {
+        self.expect("Accepted", |m| if let from_agent::Message::Accepted(t) = m { Some(t) } else { None }).await
+    }
+
+    async fn ask_start(&mut self) -> proto::Token {
+        self.expect("AskStart", |m| if let from_agent::Message::AskStart(t) = m { Some(t) } else { None }).await
+    }
+
+    async fn result(&mut self) -> proto::Result {
+        self.expect("a result", |m| if let from_agent::Message::Result(r) = m { Some(r) } else { None }).await
+    }
+
+    async fn renew(&mut self) -> proto::Renew {
+        self.expect("a renewal", |m| if let from_agent::Message::Renew(r) = m { Some(r) } else { None }).await
+    }
+}
+
+fn results(messages: &[from_agent::Message]) -> usize {
+    messages.iter().filter(|m| matches!(m, from_agent::Message::Result(_))).count()
+}
+
+fn phases(up: &proto::Up) -> Vec<(i64, proto::Phase)> {
+    let mut phases: Vec<_> = up.attempts.iter().map(|a| (a.token.unwrap().run, a.phase())).collect();
+    phases.sort_by_key(|(run, _)| *run);
+    phases
+}
+
+#[derive(Clone)]
+struct Fake {
+    links: mpsc::UnboundedSender<Link>,
+    /// Attach waits while this is false: the network is cut.
+    open: watch::Receiver<bool>,
+    refuse: Arc<Mutex<Option<Status>>>,
+}
+
+type Answer<T> = Result<Response<T>, Status>;
+
+#[tonic::async_trait]
+impl Control for Fake {
+    type AttachStream = Pin<Box<dyn Stream<Item = Result<ToAgent, Status>> + Send>>;
+
+    async fn attach(&self, request: Request<Streaming<FromAgent>>) -> Answer<Self::AttachStream> {
+        let refusal = self.refuse.lock().unwrap().clone();
+        if let Some(refusal) = refusal {
+            return Err(refusal);
+        }
+        drop(self.open.clone().wait_for(|open| *open).await.map(|_| ()));
+        let mut from = request.into_inner();
+        let Some(FromAgent { message: Some(from_agent::Message::Up(up)) }) = from.message().await? else {
+            return Err(Status::invalid_argument("the first message must be Up"));
+        };
+        let (to, messages) = mpsc::channel(1024);
+        drop(self.links.send(Link { up, from, to }));
+        Ok(Response::new(Box::pin(ReceiverStream::new(messages))))
+    }
+
+    async fn put_flow(&self, _: Request<proto::PutFlowRequest>) -> Answer<proto::Done> {
+        Err(Status::unimplemented("not in tests"))
+    }
+    async fn deactivate(&self, _: Request<proto::DeactivateRequest>) -> Answer<proto::Done> {
+        Err(Status::unimplemented("not in tests"))
+    }
+    async fn set_limit(&self, _: Request<proto::SetLimitRequest>) -> Answer<proto::Done> {
+        Err(Status::unimplemented("not in tests"))
+    }
+    async fn trigger(&self, _: Request<proto::TriggerRequest>) -> Answer<proto::TriggerReply> {
+        Err(Status::unimplemented("not in tests"))
+    }
+    async fn cancel(&self, _: Request<proto::CancelRequest>) -> Answer<proto::Done> {
+        Err(Status::unimplemented("not in tests"))
+    }
+    async fn agent_gone(&self, _: Request<proto::AgentGoneRequest>) -> Answer<proto::Done> {
+        Err(Status::unimplemented("not in tests"))
+    }
+    async fn get_run(&self, _: Request<proto::GetRunRequest>) -> Answer<proto::GetRunReply> {
+        Err(Status::unimplemented("not in tests"))
+    }
+    async fn leader(&self, _: Request<proto::LeaderRequest>) -> Answer<proto::LeaderReply> {
+        Err(Status::unimplemented("not in tests"))
+    }
+    async fn get_state(&self, _: Request<proto::GetStateRequest>) -> Answer<proto::GetStateReply> {
+        Err(Status::unimplemented("not in tests"))
+    }
+}
+
+struct Leader {
+    address: String,
+    links: mpsc::UnboundedReceiver<Link>,
+    open: watch::Sender<bool>,
+    refuse: Arc<Mutex<Option<Status>>>,
+}
+
+impl Leader {
+    async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let (links, linked) = mpsc::unbounded_channel();
+        let (open, opened) = watch::channel(true);
+        let refuse = Arc::new(Mutex::new(None));
+        let fake = Fake { links, open: opened, refuse: refuse.clone() };
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let server = tonic::transport::Server::builder().add_service(ControlServer::new(fake));
+        tokio::spawn(server.serve_with_incoming(incoming));
+        Self { address, links: linked, open, refuse }
+    }
+
+    async fn link(&mut self) -> Link {
+        timeout(WAIT, self.links.recv()).await.expect("the agent did not attach").unwrap()
+    }
+}
+
+// The agent.
+
+struct Agent {
+    child: Option<Child>,
+    directory: PathBuf,
+}
+
+impl Agent {
+    fn start(directory: &Path, servers: &[&str], env: &[(&str, &str)], command: &[&str]) -> Self {
+        let log = std::fs::OpenOptions::new().create(true).append(true).open(directory.join("agent.log")).unwrap();
+        let mut agent = Command::new(env!("CARGO_BIN_EXE_ostro-agent"));
+        agent.args(command).env("OSTRO_AGENT_DIR", directory.join("a")).env("OSTRO_AGENT", "a1");
+        agent.env("OSTRO_SERVERS", servers.join(","));
+        for (name, value) in [
+            ("OSTRO_AGAIN_MS", "100"),
+            ("OSTRO_ACCEPT_MS", "3000"),
+            ("OSTRO_RESEND_MS", "300"),
+            ("OSTRO_KILL_AFTER_MS", "300"),
+            ("RUST_LOG", "debug,h2=info,tower=info,hyper=info,hyper_util=info"),
+        ] {
+            agent.env(name, value);
+        }
+        agent.envs(env.iter().copied()).stdin(Stdio::null()).stderr(log);
+        Self { child: Some(agent.spawn().unwrap()), directory: directory.to_owned() }
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.directory.join("a/runner/sock")
+    }
+
+    /// SIGKILL: no cleanup.
+    fn crash(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            drop(child.kill());
+            drop(child.wait());
+        }
+    }
+
+    /// SIGTERM, and how it ended.
+    fn terminate(&mut self) -> std::process::ExitStatus {
+        let mut child = self.child.take().unwrap();
+        assert!(Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap().success());
+        let deadline = std::time::Instant::now() + WAIT;
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(std::time::Instant::now() < deadline, "the agent did not end on SIGTERM");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Agent {
+    /// SIGTERM, so that a runner host it supervises ends with it; SIGKILL if it does not end in time.
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else { return };
+        drop(Command::new("kill").args(["-TERM", &child.id().to_string()]).status());
+        let deadline = std::time::Instant::now() + WAIT;
+        while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(child.kill());
+        drop(child.wait());
+    }
+}
+
+/// A directory of the test's own, short enough for a socket path.
+fn directory(name: &str) -> PathBuf {
+    let directory = std::env::temp_dir().join(format!("oa-{name}-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&directory));
+    std::fs::create_dir_all(&directory).unwrap();
+    directory
+}
+
+// The runner, played by the test.
+
+struct Line {
+    read: Lines<BufReader<OwnedReadHalf>>,
+    write: OwnedWriteHalf,
+}
+
+impl Line {
+    async fn connect(socket: &Path) -> Self {
+        let deadline = Instant::now() + WAIT;
+        let stream = loop {
+            match UnixStream::connect(socket).await {
+                Ok(stream) => break stream,
+                Err(error) => assert!(Instant::now() < deadline, "no socket at {}: {error}", socket.display()),
+            }
+            sleep(Duration::from_millis(20)).await;
+        };
+        let (read, write) = stream.into_split();
+        Self { read: BufReader::new(read).lines(), write }
+    }
+
+    async fn say(&mut self, message: &Value) {
+        self.raw(format!("{message}\n").as_bytes()).await;
+    }
+
+    async fn raw(&mut self, bytes: &[u8]) {
+        self.write.write_all(bytes).await.unwrap();
+    }
+
+    async fn hear(&mut self) -> Value {
+        let line = timeout(WAIT, self.read.next_line()).await.expect("the agent said nothing on the socket");
+        serde_json::from_str(&line.unwrap().expect("the agent closed the connection")).unwrap()
+    }
+
+    /// The next line within `within`: `Some(None)` if the agent closed the connection.
+    async fn hear_within(&mut self, within: Duration) -> Option<Option<Value>> {
+        let line = timeout(within, self.read.next_line()).await.ok()?;
+        Some(line.ok().flatten().map(|line| serde_json::from_str(&line).unwrap()))
+    }
+
+    /// Whether the agent closes the connection within `within`, skipping what it says before.
+    async fn closed(&mut self, within: Duration) -> bool {
+        let until = Instant::now() + within;
+        loop {
+            match tokio::time::timeout_at(until, self.read.next_line()).await {
+                Err(_) => return false,
+                Ok(Ok(Some(_))) => {}
+                Ok(_) => return true,
+            }
+        }
+    }
+}
+
+async fn host(agent: &Agent) -> Line {
+    let mut host = Line::connect(&agent.socket()).await;
+    host.say(&json!({"host": {}})).await;
+    host
+}
+
+/// Processes the test started; killed when it ends, whatever happened.
+#[derive(Default)]
+struct Pids(Vec<u32>);
+
+impl Drop for Pids {
+    fn drop(&mut self) {
+        for pid in &self.0 {
+            // Most are gone already: that is the point of the tests.
+            drop(Command::new("kill").args(["-9", &pid.to_string()]).stderr(Stdio::null()).status());
+        }
+    }
+}
+
+fn alive(pid: u32) -> bool {
+    let state = Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
+    let state = String::from_utf8(state.stdout).unwrap();
+    !state.trim().is_empty() && !state.trim().starts_with('Z')
+}
+
+fn living(pids: &[u32]) -> Vec<u32> {
+    pids.iter().copied().filter(|pid| alive(*pid)).collect()
+}
+
+fn tree(root: u32) -> Vec<u32> {
+    let rows = Command::new("ps").args(["-A", "-o", "pid=,ppid="]).output().unwrap();
+    let rows: Vec<(u32, u32)> = String::from_utf8(rows.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace().map(|field| field.parse().unwrap());
+            Some((fields.next()?, fields.next()?))
+        })
+        .collect();
+    let mut found = vec![root];
+    loop {
+        let more: Vec<u32> =
+            rows.iter().filter(|(pid, ppid)| found.contains(ppid) && !found.contains(pid)).map(|r| r.0).collect();
+        if more.is_empty() {
+            return found;
+        }
+        found.extend(more);
+    }
+}
+
+/// Waits until none of `pids` lives; false if one still does after `within`.
+async fn all_dead(pids: &[u32], within: Duration) -> bool {
+    let until = Instant::now() + within;
+    while !living(pids).is_empty() {
+        if Instant::now() > until {
+            return false;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    true
+}
+
+/// A task process: a shell running `script`, waited for until it has `count` processes.
+async fn spawn(script: &str, count: usize, pids: &mut Pids) -> (u32, Vec<u32>) {
+    let child = Command::new("sh").args(["-c", script]).stdin(Stdio::null()).spawn().unwrap();
+    let deadline = Instant::now() + WAIT;
+    let found = loop {
+        let found = tree(child.id());
+        if found.len() >= count {
+            break found;
+        }
+        assert!(Instant::now() < deadline, "{script} did not start its children");
+        sleep(Duration::from_millis(20)).await;
+    };
+    pids.0.extend(&found);
+    let root = child.id();
+    // A thread reaps it, as a runner host would, so that it does not stay a zombie.
+    std::thread::spawn(move || drop({ child }.wait()));
+    (root, found)
+}
+
+/// A shell with a child through the shell and one in a session of its own.
+const FAMILY: &str = "sleep 301 & perl -MPOSIX -e 'if (!fork) { POSIX::setsid(); exec qw(sleep 302) } wait' & wait";
+
+fn token(run: i64) -> proto::Token {
+    proto::Token { run, task: 2, attempt: 1, nonce: 1000 + run.unsigned_abs() }
+}
+
+fn work(lease_ms: i64) -> proto::Work {
+    proto::Work {
+        flow: "f".into(),
+        version: "v1".into(),
+        task: "t".into(),
+        kind: proto::Kind::Python.into(),
+        entrypoint: "module:function".into(),
+        inputs: vec![proto::Data { name: "a".into(), value: Some(proto::data::Value::InlineJson("[1,2]".into())) }],
+        params_json: r#"{"p":true}"#.into(),
+        partition: Some("2026-12-19".into()),
+        attempt: 1,
+        idempotency_key: "f/k/1/t".into(),
+        lease_ms,
+        timeout_ms: None,
+    }
+}
+
+fn assign(run: i64, work: proto::Work) -> to_agent::Message {
+    to_agent::Message::Assign(proto::Assign { token: Some(token(run)), work: Some(work) })
+}
+
+struct Rig {
+    directory: PathBuf,
+    leader: Leader,
+    agent: Agent,
+    host: Line,
+    link: Link,
+    pids: Pids,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.agent.crash();
+        drop(std::fs::remove_dir_all(&self.directory));
+    }
+}
+
+async fn rig_with(name: &str, env: &[(&str, &str)], command: &[&str]) -> Rig {
+    let directory = directory(name);
+    let mut leader = Leader::start().await;
+    let agent = Agent::start(&directory, &[&leader.address], env, command);
+    let link = leader.link().await;
+    let host = host(&agent).await;
+    Rig { directory, leader, agent, host, link, pids: Pids::default() }
+}
+
+async fn rig(name: &str, env: &[(&str, &str)]) -> Rig {
+    rig_with(name, env, &[]).await
+}
+
+impl Rig {
+    /// A new stream after the old one ended: its `Up`.
+    async fn reconnect(&mut self) -> Vec<(i64, proto::Phase)> {
+        self.link.cut();
+        self.link = self.leader.link().await;
+        phases(&self.link.up)
+    }
+
+    /// Assigned and forked: the id the runner host was given.
+    async fn fork(&mut self, run: i64, work: proto::Work) -> String {
+        self.link.say(EPOCH, assign(run, work)).await;
+        let fork = self.host.hear().await;
+        assert_eq!(fork["fork"]["entrypoint"], "module:function");
+        fork["fork"]["id"].as_str().unwrap().to_owned()
+    }
+
+    /// An attempt prepared in a process running `script`: assigned, forked, connected, ready, accepted. Returns the
+    /// task's connection, its processes, and when `Accepted` arrived.
+    async fn prepare(&mut self, run: i64, work: proto::Work, script: &str, count: usize) -> (Line, Vec<u32>, Instant) {
+        let id = self.fork(run, work).await;
+        let (root, pids) = spawn(script, count, &mut self.pids).await;
+        self.host.say(&json!({"forked": {"id": id, "pid": root}})).await;
+        let mut task = Line::connect(&self.agent.socket()).await;
+        task.say(&json!({"hello": {"id": id}})).await;
+        task.say(&json!({"ready": {}})).await;
+        assert_eq!(self.link.accepted().await, token(run));
+        (task, pids, Instant::now())
+    }
+
+    async fn start(&mut self, run: i64, task: &mut Line) -> Value {
+        self.link.say(EPOCH, to_agent::Message::Start(token(run))).await;
+        task.hear().await
+    }
+
+    fn restart(&mut self) {
+        self.agent.crash();
+        self.agent = Agent::start(&self.directory, &[&self.leader.address], &[], &[]);
+    }
+}
+
+fn failure(result: &proto::Result) -> Option<bool> {
+    match &result.outcome {
+        Some(Outcome::Failure(failure)) => Some(failure.retry),
+        _ => None,
+    }
+}
+
+fn renewed(renew: &proto::Renew, lease_ms: i64) -> to_agent::Message {
+    to_agent::Message::Renewed(proto::Renewed { token: renew.token, lease_ms, seq: renew.seq })
+}
+
+// The three-step start.
+
+#[tokio::test]
+async fn inv5_user_code_starts_only_on_start_and_an_unanswered_accept_is_asked_again() {
+    let mut rig = rig("inv5", &[]).await;
+    let (mut task, _, _) = rig.prepare(1, work(60_000), "sleep 310", 1).await;
+    assert!(task.hear_within(Duration::from_millis(400)).await.is_none(), "the task heard something before Start");
+    assert_eq!(rig.link.ask_start().await, token(1));
+    let start = rig.start(1, &mut task).await;
+    let expected = json!({"start": {"inputs": [{"name": "a", "value": [1, 2]}], "params": {"p": true},
+                                    "partition": "2026-12-19", "attempt": 1, "idempotency_key": "f/k/1/t"}});
+    assert_eq!(start, expected);
+}
+
+#[tokio::test]
+async fn a_prepared_attempt_with_no_start_is_discarded_in_time_and_a_late_start_is_dropped() {
+    let mut rig = rig("discard", &[("OSTRO_ACCEPT_MS", "1000")]).await;
+    let (mut task, pids, accepted) = rig.prepare(1, work(60_000), "sleep 311", 1).await;
+    assert!(all_dead(&pids, WAIT).await, "the prepared process was not discarded");
+    assert!(accepted.elapsed() >= Duration::from_millis(900), "discarded early: {:?}", accepted.elapsed());
+    assert!(task.closed(WAIT).await, "its connection stays open");
+    rig.link.during(Duration::from_millis(200)).await; // what it asked before
+    rig.link.say(EPOCH, to_agent::Message::Start(token(1))).await;
+    let heard = rig.link.during(Duration::from_millis(400)).await;
+    assert!(heard.is_empty(), "still holds it: {heard:?}");
+    assert!(rig.reconnect().await.is_empty());
+}
+
+#[tokio::test]
+async fn an_ask_answered_by_abandon_discards_and_the_token_stays_dead() {
+    let mut rig = rig("abandon", &[("OSTRO_ACCEPT_MS", "8000")]).await;
+    let (mut task, pids, accepted) = rig.prepare(1, work(60_000), "sleep 312", 1).await;
+    rig.link.ask_start().await;
+    rig.link.say(EPOCH, to_agent::Message::Abandon(token(1))).await;
+    assert!(all_dead(&pids, Duration::from_secs(3)).await, "the abandoned process lives");
+    assert!(accepted.elapsed() < Duration::from_secs(5), "only the deadline discarded it");
+    assert!(task.closed(WAIT).await);
+    rig.link.during(Duration::from_millis(200)).await; // what it asked before
+    rig.link.say(EPOCH, to_agent::Message::Start(token(1))).await;
+    rig.link.say(EPOCH, assign(1, work(60_000))).await;
+    let heard = rig.link.during(Duration::from_millis(500)).await;
+    assert!(heard.is_empty(), "answered for an abandoned attempt: {heard:?}");
+    assert!(rig.host.hear_within(Duration::from_millis(200)).await.is_none(), "prepared it again");
+}
+
+#[tokio::test]
+async fn attempts_that_cannot_run_are_accepted_and_fail_on_start() {
+    let mut rig = rig("cannot", &[]).await;
+    let mut container = work(60_000);
+    container.kind = proto::Kind::Container.into();
+    rig.link.say(EPOCH, assign(1, container)).await;
+    assert_eq!(rig.link.accepted().await, token(1));
+    rig.link.say(EPOCH, to_agent::Message::Start(token(1))).await;
+    assert_eq!(failure(&rig.link.result().await), Some(false));
+    rig.link.say(EPOCH, to_agent::Message::Settled(token(1))).await;
+    assert!(rig.host.hear_within(Duration::from_millis(100)).await.is_none(), "forked for a container");
+
+    let id = rig.fork(2, work(60_000)).await;
+    let (root, pids) = spawn("sleep 321", 1, &mut rig.pids).await;
+    rig.host.say(&json!({"forked": {"id": id, "pid": root}})).await;
+    let mut task = Line::connect(&rig.agent.socket()).await;
+    task.say(&json!({"hello": {"id": id}})).await;
+    task.say(&json!({"broken": {"reason": "no module named module"}})).await;
+    assert_eq!(rig.link.accepted().await, token(2));
+    rig.link.say(EPOCH, to_agent::Message::Start(token(2))).await;
+    let mut result = rig.link.result().await;
+    // The first result may have been sent again before its Settled arrived.
+    while result.token == Some(token(1)) {
+        result = rig.link.result().await;
+    }
+    assert!(living(&pids).is_empty(), "reported while its process lives");
+    assert_eq!((result.token, failure(&result)), (Some(token(2)), Some(true)));
+}
+
+// Kills.
+
+#[tokio::test]
+async fn kill_ends_a_prepared_or_running_attempt_and_reports_a_failure_without_retry() {
+    let mut rig = rig("kill", &[]).await;
+    let (_prepared, first, _) = rig.prepare(1, work(60_000), "sleep 313", 1).await;
+    rig.link.say(EPOCH, to_agent::Message::Kill(token(1))).await;
+    let result = rig.link.result().await;
+    assert!(living(&first).is_empty(), "reported before its process was gone");
+    assert_eq!((result.token, failure(&result)), (Some(token(1)), Some(false)));
+    rig.link.say(EPOCH, to_agent::Message::Settled(token(1))).await;
+
+    let (mut running, second, _) = rig.prepare(2, work(60_000), FAMILY, 4).await;
+    rig.start(2, &mut running).await;
+    rig.link.say(EPOCH, to_agent::Message::Kill(token(2))).await;
+    let mut result = rig.link.result().await;
+    // The first result may have been sent again before its Settled arrived.
+    while result.token == Some(token(1)) {
+        result = rig.link.result().await;
+    }
+    assert_eq!(living(&second), Vec::<u32>::new(), "reported while these live");
+    assert_eq!((result.token, failure(&result)), (Some(token(2)), Some(false)));
+}
+
+#[tokio::test]
+async fn a_kill_for_an_attempt_it_does_not_hold_keeps_a_late_assignment_from_starting() {
+    let mut rig = rig("unknown", &[]).await;
+    rig.link.say(EPOCH, to_agent::Message::Kill(token(9))).await;
+    rig.link.say(EPOCH, assign(9, work(60_000))).await;
+    assert!(rig.host.hear_within(Duration::from_millis(500)).await.is_none(), "prepared a dead attempt");
+    let heard = rig.link.during(Duration::from_millis(300)).await;
+    assert!(heard.is_empty(), "{heard:?}");
+}
+
+#[tokio::test]
+async fn a_task_that_runs_out_of_time_is_killed_and_reported_failed() {
+    let mut rig = rig("timeout", &[]).await;
+    let mut slow = work(60_000);
+    slow.timeout_ms = Some(300);
+    let (mut task, pids, _) = rig.prepare(1, slow, "trap '' TERM; sleep 316 & wait", 2).await;
+    let started = Instant::now();
+    rig.start(1, &mut task).await;
+    let result = rig.link.result().await;
+    assert_eq!(living(&pids), Vec::<u32>::new(), "reported while these live");
+    assert_eq!(failure(&result), Some(true));
+    assert!(started.elapsed() >= Duration::from_millis(600), "the soft signal got no grace: {:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn a_task_that_ends_without_a_result_is_reported_failed() {
+    let mut rig = rig("noresult", &[]).await;
+    let (mut task, pids, _) = rig.prepare(1, work(60_000), "sleep 317", 1).await;
+    rig.start(1, &mut task).await;
+    drop(task);
+    let result = rig.link.result().await;
+    assert!(living(&pids).is_empty());
+    assert_eq!(failure(&result), Some(true));
+}
+
+// Leases.
+
+/// The lease runs from when the acknowledged renewal was sent, and only a current epoch's acknowledgement counts.
+#[tokio::test]
+async fn inv6_the_lease_is_extended_only_by_a_current_renewal_and_counted_from_its_sending() {
+    // A 4 s lease keeps the right answer and the wrong ones over a second apart, so a slow machine cannot blur them.
+    let lease = Duration::from_secs(4);
+    let mut rig = rig("lease", &[]).await;
+    let (mut task, pids, accepted) = rig.prepare(1, work(4_000), "sleep 314", 1).await;
+    rig.start(1, &mut task).await;
+    let first = rig.link.renew().await;
+    let first_sent = accepted.elapsed();
+    assert!(first_sent >= lease / 4 - Duration::from_millis(50), "renewed before a quarter lease: {first_sent:?}");
+    // Unanswered renewals are repeated. The first one is answered late, a later one by a deposed leader.
+    let mut last = first;
+    while accepted.elapsed() < lease * 4 / 5 {
+        last = rig.link.renew().await;
+    }
+    assert!(last.seq > first.seq + 3, "unanswered renewals were not repeated");
+    let answered = Instant::now();
+    rig.link.say(EPOCH - 1, renewed(&last, 4_000)).await;
+    rig.link.say(EPOCH, renewed(&first, 4_000)).await;
+    // The lease ends 4 s after the first renewal was sent: 5 s after `Accepted`, 1.8 s after the answers. Never
+    // extended, it would end 4 s after `Accepted`; credited from the answer's arrival, or from the deposed leader's
+    // answer to a renewal sent moments before, about 4 s after the answers.
+    assert!(all_dead(&pids, WAIT).await, "the task outlived its lease");
+    let died = accepted.elapsed();
+    assert!(died > lease + lease / 8, "killed before its lease ended: {died:?}");
+    let after_answers = answered.elapsed();
+    assert!(after_answers < lease * 3 / 4, "credited from the wrong renewal or epoch: {after_answers:?}");
+    // A lease self-kill reports nothing, and the attempt is gone once its processes are.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let heard = rig.link.during(Duration::from_millis(300)).await;
+        assert_eq!(results(&heard), 0, "a lease self-kill reports nothing: {heard:?}");
+        if rig.reconnect().await.is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the attempt stayed after its processes were gone");
+    }
+}
+
+#[tokio::test]
+async fn inv6_a_task_whose_lease_ran_out_is_killed_with_everything_it_started() {
+    let mut rig = rig("selfkill", &[]).await;
+    let (mut task, pids, accepted) = rig.prepare(1, work(600), FAMILY, 4).await;
+    rig.start(1, &mut task).await;
+    assert!(all_dead(&pids, WAIT).await, "outlived the lease: {:?}", living(&pids));
+    assert!(accepted.elapsed() >= Duration::from_millis(550), "killed early: {:?}", accepted.elapsed());
+    assert!(accepted.elapsed() < Duration::from_secs(3), "killed late: {:?}", accepted.elapsed());
+}
+
+/// Renewing every quarter lease, a task survives an outage up to three quarters of its lease less the retry: here
+/// 1.4 s of a 2 s lease. The cut lasts 1 s.
+#[tokio::test]
+async fn inv10_a_running_task_survives_an_outage_shorter_than_three_quarters_of_its_lease_less_a_retry() {
+    let mut rig = rig("outage", &[]).await;
+    let (mut task, pids, _) = rig.prepare(1, work(2_000), "sleep 315", 1).await;
+    rig.start(1, &mut task).await;
+    for _ in 0..3 {
+        let renew = rig.link.renew().await;
+        rig.link.say(EPOCH, renewed(&renew, 2_000)).await;
+    }
+    // The worst moment: the network fails just as the next renewal goes out, so the lease holds only from the
+    // previous one, a quarter lease earlier, and ends 1.5 s after the cut.
+    rig.link.renew().await;
+    rig.leader.open.send_replace(false);
+    rig.link.cut();
+    let cut = Instant::now();
+    sleep(Duration::from_millis(1_000)).await;
+    rig.leader.open.send_replace(true);
+    rig.link = rig.leader.link().await;
+    assert_eq!(phases(&rig.link.up), [(1, proto::Phase::Running)]);
+    let renew = rig.link.renew().await;
+    rig.link.say(EPOCH, renewed(&renew, 2_000)).await;
+    sleep(Duration::from_millis(2_500).saturating_sub(cut.elapsed())).await;
+    assert_eq!(living(&pids), pids, "the task did not survive the outage");
+}
+
+// Results.
+
+#[tokio::test]
+async fn a_result_is_sent_until_settled_after_a_kill_and_across_a_restart() {
+    let mut rig = rig("resend", &[]).await;
+    let (mut task, pids, _) = rig.prepare(1, work(60_000), FAMILY, 4).await;
+    rig.start(1, &mut task).await;
+    task.say(&json!({"result": {"outputs": [{"name": "x", "value": {"a": 1}}]}})).await;
+    let result = rig.link.result().await;
+    assert_eq!(living(&pids), Vec::<u32>::new(), "reported while the task's processes live");
+    let value = Some(proto::data::Value::InlineJson(r#"{"a":1}"#.into()));
+    let outputs = vec![proto::Data { name: "x".into(), value }];
+    let expected = proto::Result { token: Some(token(1)), outcome: Some(Outcome::Success(proto::Success { outputs })) };
+    assert_eq!(result, expected);
+    assert!(results(&rig.link.during(Duration::from_millis(700)).await) >= 2, "not sent again");
+    rig.link.say(EPOCH, to_agent::Message::Kill(token(1))).await;
+    assert!(results(&rig.link.during(Duration::from_millis(700)).await) >= 2, "not sent again after a kill");
+
+    rig.restart();
+    rig.link = rig.leader.link().await;
+    assert_eq!(phases(&rig.link.up), [(1, proto::Phase::Finished)]);
+    assert_eq!(rig.link.result().await, expected);
+    rig.link.say(EPOCH, to_agent::Message::Settled(token(1))).await;
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(results(&rig.link.during(Duration::from_millis(700)).await), 0, "sent after it was settled");
+}
+
+#[tokio::test]
+async fn up_lists_each_attempt_in_the_phase_of_what_was_said_about_it() {
+    let mut rig = rig("phases", &[]).await;
+    let (mut task, _, _) = rig.prepare(1, work(60_000), "sleep 318", 1).await;
+    assert_eq!(rig.reconnect().await, [(1, proto::Phase::Prepared)]);
+    assert_eq!(rig.link.ask_start().await, token(1));
+    rig.start(1, &mut task).await;
+    assert_eq!(rig.reconnect().await, [(1, proto::Phase::Running)]);
+    let renew = rig.link.next().await;
+    assert!(matches!(renew, from_agent::Message::Renew(_)), "no renewal at once after reconnecting: {renew:?}");
+    task.say(&json!({"failure": {"retry": false, "reason": "it had to"}})).await;
+    assert_eq!(failure(&rig.link.result().await), Some(false));
+    assert_eq!(rig.reconnect().await, [(1, proto::Phase::Finished)]);
+    rig.link.say(EPOCH, to_agent::Message::Settled(token(1))).await;
+    sleep(Duration::from_millis(200)).await;
+    assert!(rig.reconnect().await.is_empty());
+}
+
+#[tokio::test]
+async fn messages_of_an_older_epoch_are_dropped_also_after_a_restart() {
+    let mut rig = rig("epoch", &[]).await;
+    let (mut task, _, _) = rig.prepare(1, work(60_000), "sleep 319", 1).await;
+    rig.link.say(EPOCH - 1, to_agent::Message::Start(token(1))).await;
+    assert!(task.hear_within(Duration::from_millis(400)).await.is_none(), "started by a deposed leader");
+    rig.link.say(EPOCH + 1, to_agent::Message::Start(token(1))).await;
+    assert!(task.hear().await.get("start").is_some());
+    rig.restart();
+    rig.link = rig.leader.link().await;
+    rig.host = host(&rig.agent).await;
+    rig.link.say(EPOCH, assign(2, work(60_000))).await;
+    assert!(rig.host.hear_within(Duration::from_millis(500)).await.is_none(), "obeyed an epoch older than one it saw");
+}
+
+// The agent and its processes.
+
+#[tokio::test]
+async fn inv6_a_restarted_agent_ends_what_it_ran_before_it_reports_it_failed() {
+    let mut rig = rig("restart", &[]).await;
+    let (mut task, pids, _) = rig.prepare(1, work(60_000), FAMILY, 4).await;
+    rig.start(1, &mut task).await;
+    rig.agent.crash();
+    assert_eq!(living(&pids), pids, "the test needs the task alive after the agent died");
+    rig.restart();
+    rig.link = rig.leader.link().await;
+    assert_eq!(living(&pids), Vec::<u32>::new(), "the restarted agent spoke while these live");
+    assert_eq!(phases(&rig.link.up), [(1, proto::Phase::Finished)]);
+    assert_eq!(failure(&rig.link.result().await), Some(true));
+}
+
+#[tokio::test]
+async fn sigterm_leaves_no_task_process() {
+    let mut rig = rig("sigterm", &[]).await;
+    let (mut task, mut pids, _) = rig.prepare(1, work(60_000), FAMILY, 4).await;
+    rig.start(1, &mut task).await;
+    // Its connection is kept: a prepared attempt whose connection closes is discarded.
+    let (_prepared_task, prepared, _) = rig.prepare(2, work(60_000), "sleep 323", 1).await;
+    pids.extend(prepared);
+    assert_eq!(living(&pids), pids);
+    let status = rig.agent.terminate();
+    assert!(status.success(), "{status}");
+    assert_eq!(living(&pids), Vec::<u32>::new(), "outlived the agent");
+}
+
+/// A result the agent has, for a task whose processes are still being ended, is not lost to SIGTERM.
+#[tokio::test]
+async fn sigterm_keeps_a_result_whose_processes_were_still_ending() {
+    let mut rig = rig("sigtermresult", &[("OSTRO_KILL_AFTER_MS", "2000")]).await;
+    let signalled = rig.directory.join("signalled");
+    let script = format!("trap 'touch {}' TERM; while :; do sleep 0.05; done", signalled.display());
+    let (mut task, pids, _) = rig.prepare(1, work(60_000), &script, 1).await;
+    rig.start(1, &mut task).await;
+    task.say(&json!({"result": {"outputs": [{"name": "x", "value": 1}]}})).await;
+    let deadline = Instant::now() + WAIT;
+    while !signalled.exists() {
+        assert!(Instant::now() < deadline, "the agent did not start ending the task");
+        sleep(Duration::from_millis(20)).await;
+    }
+    let status = rig.agent.terminate();
+    assert!(status.success(), "{status}");
+    assert_eq!(living(&pids), Vec::<u32>::new(), "outlived the agent");
+    rig.restart();
+    rig.link = rig.leader.link().await;
+    assert_eq!(phases(&rig.link.up), [(1, proto::Phase::Finished)]);
+    let result = rig.link.result().await;
+    assert!(matches!(result.outcome, Some(Outcome::Success(_))), "the result was lost: {result:?}");
+}
+
+#[tokio::test]
+async fn sigterm_ends_the_runner_host_and_what_it_started() {
+    let directory = directory("sigtermhost");
+    let leader = Leader::start().await;
+    let started = directory.join("runner-pid");
+    let command = format!("echo $$ > {}; sleep 322 & wait", started.display());
+    let mut agent = Agent::start(&directory, &[&leader.address], &[], &["sh", "-c", &command]);
+    let deadline = Instant::now() + WAIT;
+    let runner = loop {
+        let runner = std::fs::read_to_string(&started).unwrap_or_default();
+        if let Ok(runner) = runner.trim().parse::<u32>()
+            && tree(runner).len() >= 2
+        {
+            break tree(runner);
+        }
+        assert!(Instant::now() < deadline, "the runner host did not start");
+        sleep(Duration::from_millis(20)).await;
+    };
+    let _pids = Pids(runner.clone());
+    let status = agent.terminate();
+    assert!(status.success(), "{status}");
+    assert_eq!(living(&runner), Vec::<u32>::new(), "outlived the agent");
+    drop(std::fs::remove_dir_all(directory));
+}
+
+#[tokio::test]
+async fn the_runner_host_is_started_again_when_it_ends() {
+    let directory = directory("rehost");
+    let leader = Leader::start().await;
+    let file = directory.join("starts");
+    let command = format!("echo \"$OSTRO_RUNNER_SOCKET\" >> {}", file.display());
+    let agent = Agent::start(&directory, &[&leader.address], &[], &["sh", "-c", &command]);
+    let deadline = Instant::now() + WAIT;
+    let starts = loop {
+        let starts = std::fs::read_to_string(&file).unwrap_or_default();
+        if starts.lines().count() >= 3 {
+            break starts;
+        }
+        assert!(Instant::now() < deadline, "started {} times", starts.lines().count());
+        sleep(Duration::from_millis(50)).await;
+    };
+    assert!(starts.lines().all(|line| Path::new(line) == agent.socket()), "{starts}");
+    drop(agent);
+    drop(std::fs::remove_dir_all(directory));
+}
+
+// Connecting.
+
+#[tokio::test]
+async fn a_standby_sends_the_agent_to_the_leader() {
+    let directory = directory("standby");
+    let mut leader = Leader::start().await;
+    let standby = Leader::start().await;
+    *standby.refuse.lock().unwrap() = Some(ostro_proto::standby_of(&leader.address));
+    let agent = Agent::start(&directory, &[&standby.address], &[], &[]);
+    assert_eq!(leader.link().await.up.agent, "a1");
+    drop(agent);
+    drop(std::fs::remove_dir_all(directory));
+}
+
+#[tokio::test]
+async fn a_capacity_the_server_would_refuse_is_refused_at_start() {
+    let directory = directory("capacity");
+    let mut agent = Agent::start(&directory, &["http://127.0.0.1:1"], &[("OSTRO_CAPACITY", "1001")], &[]);
+    let mut child = agent.child.take().unwrap();
+    let deadline = Instant::now() + WAIT;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            drop(child.kill());
+            panic!("started with a capacity the server refuses");
+        }
+        sleep(Duration::from_millis(20)).await;
+    };
+    assert!(!status.success());
+    let log = std::fs::read_to_string(directory.join("agent.log")).unwrap();
+    assert!(log.contains("OSTRO_CAPACITY"), "{log}");
+    drop(std::fs::remove_dir_all(directory));
+}
+
+// Who may say what on the runner socket.
+
+#[tokio::test]
+async fn a_broken_runner_line_does_not_kill_the_agent() {
+    let mut rig = rig("broken", &[]).await;
+    let long = vec![b'x'; 1024 * 1024 + 10];
+    rig.host.raw(b"not json\n").await;
+    rig.host.raw(&long).await;
+    rig.host.raw(b"\n").await;
+    let (mut task, _, _) = rig.prepare(1, work(60_000), "sleep 320", 1).await;
+    task.raw(b"{\"ready\": \n").await;
+    task.raw(&long).await;
+    task.raw(b"\n").await;
+    rig.start(1, &mut task).await;
+    task.say(&json!({"result": {"outputs": []}})).await;
+    assert!(matches!(rig.link.result().await.outcome, Some(Outcome::Success(_))));
+}
+
+#[tokio::test]
+async fn another_connection_with_an_attempts_id_gets_nothing_and_does_not_disturb_it() {
+    let mut rig = rig("hijack", &[]).await;
+    let id = rig.fork(1, work(60_000)).await;
+    let mut task = Line::connect(&rig.agent.socket()).await;
+    task.say(&json!({"hello": {"id": id}})).await;
+    // Connections are read independently: the task's hello must have been taken before the second one is sent.
+    let log = rig.directory.join("agent.log");
+    let deadline = Instant::now() + WAIT;
+    while !std::fs::read_to_string(&log).unwrap().contains("a task process connected") {
+        assert!(Instant::now() < deadline, "the task's hello was not taken");
+        sleep(Duration::from_millis(20)).await;
+    }
+    let mut thief = Line::connect(&rig.agent.socket()).await;
+    thief.say(&json!({"hello": {"id": id}})).await;
+    assert!(thief.closed(WAIT).await, "a second hello with a used id was taken");
+    let (root, _) = spawn("sleep 324", 1, &mut rig.pids).await;
+    rig.host.say(&json!({"forked": {"id": id, "pid": root}})).await;
+    task.say(&json!({"ready": {}})).await;
+    assert_eq!(rig.link.accepted().await, token(1), "the attempt was disturbed");
+    assert!(rig.start(1, &mut task).await.get("start").is_some());
+}
+
+#[tokio::test]
+async fn a_guessed_id_is_refused_and_no_id_is_logged() {
+    let mut rig = rig("guess", &[]).await;
+    let id = rig.fork(1, work(60_000)).await;
+    assert!(id.len() >= 32, "{id} has fewer than 128 bits");
+    let mut guess = Line::connect(&rig.agent.socket()).await;
+    let mut wrong = id.clone().into_bytes();
+    wrong[0] = if wrong[0] == b'0' { b'1' } else { b'0' };
+    guess.say(&json!({"hello": {"id": String::from_utf8(wrong).unwrap()}})).await;
+    assert!(guess.closed(Duration::from_millis(500)).await, "a wrong id was taken");
+    let (root, _) = spawn("sleep 328", 1, &mut rig.pids).await;
+    rig.host.say(&json!({"forked": {"id": id, "pid": root}})).await;
+    let mut task = Line::connect(&rig.agent.socket()).await;
+    task.say(&json!({"hello": {"id": id}})).await;
+    task.say(&json!({"ready": {}})).await;
+    assert_eq!(rig.link.accepted().await, token(1), "the guess took the attempt's place");
+    let log = std::fs::read_to_string(rig.directory.join("agent.log")).unwrap();
+    assert!(!log.contains(&id), "the id was logged");
+}
+
+#[tokio::test]
+async fn a_second_host_is_refused() {
+    let mut rig = rig("twohosts", &[]).await;
+    // Connections are read independently: the first host must hold its role before the second speaks.
+    rig.fork(1, work(60_000)).await;
+    let mut second = host(&rig.agent).await;
+    assert!(second.closed(WAIT).await, "a second host was taken");
+    rig.link.say(EPOCH, assign(2, work(60_000))).await;
+    assert!(rig.host.hear().await.get("fork").is_some(), "the first host lost its role");
+}
+
+#[tokio::test]
+async fn a_host_that_is_not_the_process_the_agent_started_is_refused() {
+    let directory = directory("nothost");
+    let mut leader = Leader::start().await;
+    let agent = Agent::start(&directory, &[&leader.address], &[], &["sleep", "326"]);
+    let _link = leader.link().await;
+    let mut impostor = host(&agent).await;
+    assert!(impostor.closed(WAIT).await, "a host other than the started one was taken");
+    drop(agent);
+    drop(std::fs::remove_dir_all(directory));
+}
+
+#[tokio::test]
+async fn a_message_that_does_not_fit_its_sender_closes_the_connection() {
+    let mut rig = rig("roles", &[]).await;
+    let (mut task, pids, _) = rig.prepare(1, work(60_000), "sleep 327", 1).await;
+    task.say(&json!({"forked": {"id": "x", "pid": 1}})).await;
+    assert!(task.closed(WAIT).await, "a task process was let say forked");
+    assert!(all_dead(&pids, WAIT).await, "the attempt of a task that broke the protocol was not ended");
+    rig.host.say(&json!({"result": {"outputs": []}})).await;
+    assert!(rig.host.closed(WAIT).await, "a host was let say result");
+    let mut stranger = Line::connect(&rig.agent.socket()).await;
+    stranger.say(&json!({"ready": {}})).await;
+    assert!(stranger.closed(WAIT).await, "a connection that said nothing about itself was let say ready");
+}
+
+#[tokio::test]
+async fn the_socket_is_for_the_agents_user_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let rig = rig("modes", &[]).await;
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(rig.agent.socket().parent().unwrap()), 0o700);
+    assert_eq!(mode(&rig.agent.socket()), 0o600);
+}

@@ -51,8 +51,8 @@ jobs:
       - run: cargo test -p ostro-server --locked -- --test-threads=1
       - run: cargo run --release --locked -p ostro-sim -- 20000
 
-  # The agent with the real Task SDK, and the compiler's graphs checked by the server. Only Linux forks tasks, so this
-  # is the test of warm starts.
+  # The agent's tests on Linux, where processes and their groups behave as in production, and the compiler's graphs
+  # checked by the server.
   end-to-end:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -73,10 +73,7 @@ jobs:
         working-directory: python
       # The step that checks the compiler's graphs below runs this binary.
       - run: cargo build -p ostro-server --locked
-      # The tests of the agent's Python host skip without an interpreter, as they do in the job above.
       - run: cargo test -p ostro-agent --locked
-        env:
-          OSTRO_TEST_PYTHON: ${{ github.workspace }}/python/.venv/bin/python
       # Ubuntu forbids it to processes without privileges, and without it the compiler refuses to import anything.
       - &sandbox
         name: let the compiler create a network namespace

@@ -1,4 +1,4 @@
-# One configuration for every Python file in the repository: python/, scripts/ and crates/agent/python.
+# One configuration for every Python file in the repository: python/ and scripts/.
 target-version = "py312"
 line-length = 100
 
