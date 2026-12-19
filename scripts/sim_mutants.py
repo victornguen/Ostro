@@ -150,6 +150,12 @@ MUTANTS = [
         "let end = term + attempt.lease + 60_000;",
     ),
     Mutant(
+        "a woken agent never kills what outran its lease",
+        AGENTS,
+        "            self.stats.overruns += 1;\n            self.kill(agent, token, false);\n",
+        "            self.stats.overruns += 1;\n",
+    ),
+    Mutant(
         "an agent counts a renewal from its acknowledgement's arrival",
         AGENTS,
         "*term = (*term).max(sent);",
@@ -160,6 +166,12 @@ MUTANTS = [
         LEADER,
         "pub const LEASE_MARGIN_MS: Ms = 60_000;",
         "pub const LEASE_MARGIN_MS: Ms = 0;",
+    ),
+    Mutant(
+        "the core does not extend an attempt's lease on its renewal",
+        ATTEMPTS,
+        "            self.set_lease(token.run, token.task, self.now);\n",
+        "",
     ),
     Mutant(
         "a result with a stale token is accepted",

@@ -35,6 +35,10 @@ pub struct Model {
     /// Attempts that ran user code.
     pub started: BTreeSet<Token>,
     cancelled: BTreeSet<RunId>,
+    /// Started attempts the journal gave up on as lost: an infra failure or a suspicion.
+    given_up: BTreeSet<Token>,
+    /// The plan's only fault is an outage running tasks survive, so any such loss breaks invariant 10 at once.
+    pub survivable: bool,
     suspected_tokens: BTreeSet<Token>,
     accepted: BTreeSet<Token>,
     pub finished_runs: usize,
@@ -109,12 +113,15 @@ impl Model {
         late.filter(|token| !self.accepted.contains(token)).count()
     }
 
-    /// Started attempts of runs never cancelled whose own result the journal does not hold: killed by the core,
-    /// killed by their agent, or given up as lost. `running` are those whose code still runs.
+    /// Started attempts of runs never cancelled that the core gave up on as lost, even if their success came late,
+    /// or whose own result the journal does not hold: killed by the core or by their agent. `running` are those whose
+    /// code still runs.
     pub fn cut_short(&self, running: &BTreeSet<Token>) -> Vec<Token> {
-        let started =
-            self.started.iter().filter(|token| !self.cancelled.contains(&token.run) && !running.contains(token));
-        started.filter(|token| !self.own.contains_key(token) || !self.journaled.contains_key(token)).copied().collect()
+        let started = self.started.iter().filter(|token| !self.cancelled.contains(&token.run));
+        let ended = |token: &Token| !running.contains(token);
+        let unfinished = |token: &Token| !self.own.contains_key(token) || !self.journaled.contains_key(token);
+        let cut = |token: &&Token| self.given_up.contains(token) || (ended(token) && unfinished(token));
+        started.filter(cut).copied().collect()
     }
 
     /// Unfinished runs and their tasks' states, for a failure message.
@@ -225,7 +232,9 @@ impl Model {
                 if *cause == Cause::User {
                     self.journaled.insert(token, false);
                 }
-                self.lost += usize::from(*cause == Cause::Infra && self.started.contains(&token));
+                if *cause == Cause::Infra && self.started.contains(&token) {
+                    self.give_up(token);
+                }
             }
             Fact::AttemptSuspected { run, task, retry_at, .. } => {
                 self.step(fact, *run, *task, &[Running], if retry_at.is_some() { RetryWait } else { Failed });
@@ -241,7 +250,9 @@ impl Model {
                 );
                 self.suspected_tokens.insert(token);
                 self.suspected += 1;
-                self.lost += usize::from(self.started.contains(&token));
+                if self.started.contains(&token) {
+                    self.give_up(token);
+                }
             }
             Fact::TaskSkipped { run, task, reason, .. } => {
                 let to = match reason {
@@ -282,6 +293,12 @@ impl Model {
                 .map_or(Value::Inline(Json::Null), |output| output.value.clone()),
         };
         spec.inputs.iter().map(|input| Data { name: input.name.clone(), value: value(&input.from) }).collect()
+    }
+
+    fn give_up(&mut self, token: Token) {
+        assert!(!self.survivable, "invariant 10: {token:?} ran and was given up as lost in a survivable outage");
+        self.lost += 1;
+        self.given_up.insert(token);
     }
 
     fn task_mut(&mut self, run: RunId, task: u16) -> &mut TaskModel {

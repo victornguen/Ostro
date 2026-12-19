@@ -365,7 +365,13 @@ impl World {
             world.after(first, Act::Fault);
         }
         world.after(world.plan.chaos_for, Act::Calm);
+        world.model.survivable = world.within_bound();
         world
+    }
+
+    /// The plan's outage is one running tasks must survive.
+    fn within_bound(&self) -> bool {
+        matches!((self.plan.outage, self.plan.lease), (Some((_, lasts)), Some(lease)) if lasts <= survivable(lease))
     }
 
     /// Prints every event to stderr.
@@ -390,6 +396,9 @@ impl World {
                 eprintln!("{:>10} {act:?}", at - START);
             }
             self.act(act);
+            if self.stats.overruns > 0 {
+                self.check_overruns();
+            }
             if self.done {
                 break;
             }
@@ -407,8 +416,8 @@ impl World {
         stats.journal = self.db.hash();
         // No plan makes the core fail to fold its own facts.
         assert_eq!(stats.faults, 0, "invariant 4: a leader made facts it could not fold");
-        if let (Some((_, lasts)), Some(lease)) = (self.plan.outage, self.plan.lease)
-            && lasts <= survivable(lease)
+        if let Some((_, lasts)) = self.plan.outage
+            && self.within_bound()
         {
             let running: BTreeSet<Token> = self.all_running().collect();
             let cut = self.model.cut_short(&running);

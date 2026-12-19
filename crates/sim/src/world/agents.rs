@@ -19,9 +19,11 @@ const ASK_AGAIN: Ms = 3 * SECOND;
 const RESEND: Ms = 5 * SECOND;
 /// An agent checks its connection this often.
 const CHECK: Ms = SECOND;
-/// The stated assumption the core's safety rests on: a process an agent kills is gone within this long after its
-/// lease ends. The core waits its margin of 60 s past the lease before it starts another attempt, which leaves room
-/// for clock skew. Plans draw kill times up to this and no longer.
+/// The stated assumption the core's safety rests on: a process an agent kills is gone within this long after the
+/// kill. An agent kills when the lease ends, so the process is gone 30 s after the lease, and the core waits its
+/// margin of 60 s past the lease before it starts another attempt, which leaves room for clock skew. After a freeze
+/// the agent kills when its machine wakes, so the process is gone 30 s after the wake, which may be past the margin:
+/// the overrun the design accepts. The world checks both. Plans draw kill times up to this and no longer.
 pub(super) const KILL_WITHIN: Ms = 30 * SECOND;
 
 /// What an agent says to the leadership it is connected to.
@@ -156,6 +158,19 @@ impl World {
     pub(super) fn busiest_agent(&self) -> usize {
         let load = |agent: &usize| self.agents[*agent].runs(self.now, false).count();
         (0..self.agents.len()).rev().max_by_key(load).unwrap_or_default()
+    }
+
+    /// The overrun the checks of invariants 6 and 9 leave out is bounded: no process outlives its machine's wake
+    /// by more than `KILL_WITHIN`, whatever its agent does.
+    pub(super) fn check_overruns(&self) {
+        for agent in self.agents.iter().filter(|agent| agent.alive) {
+            for (token, attempt) in &agent.attempts {
+                if let Stage::Dying { overrun: Some(woke), .. } = attempt.stage {
+                    let lasted = self.now - woke;
+                    assert!(lasted <= KILL_WITHIN, "invariant 6: {token:?} ran on {lasted} ms after its machine woke");
+                }
+            }
+        }
     }
 
     /// Every attempt whose user code runs at this instant.
@@ -353,13 +368,7 @@ impl World {
                     self.agent_act(agent, end - now, token, Timer::Deadline);
                 }
             }
-            (Timer::Dead, &Stage::Dying { report, overrun }) => {
-                if let Some(woke) = overrun {
-                    let lasted = now - woke;
-                    assert!(lasted <= KILL_WITHIN, "invariant 6: {token:?} ran on {lasted} ms after its machine woke");
-                }
-                self.dead(agent, token, report);
-            }
+            (Timer::Dead, &Stage::Dying { report, .. }) => self.dead(agent, token, report),
             (Timer::Resend, Stage::Finished(outcome)) => {
                 let outcome = outcome.clone();
                 self.say(agent, Up::Result(token, outcome));
