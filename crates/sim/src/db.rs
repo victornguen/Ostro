@@ -1,127 +1,97 @@
-//! The journal as the store keeps it: rows, a fenced commit, a unique run key. Checks every committed batch.
+//! The journal as the store keeps it: one lease row, the facts in order with the epoch that wrote each, and the
+//! run keys. A batch is appended in one fenced step, as the store's single statement does it.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hasher};
 
-use ostro_core::graph::Dag;
-use ostro_core::model::{AttemptId, Change, DagRow, Ms, PoolRow, RunId, RunRow, RunState, TaskKey, TaskRow, TaskState};
-use ostro_core::{Config, Core, Rows};
+use ostro_core::fact::{Fact, decode, encode};
+
+pub type Ms = i64;
+pub type RunId = i64;
+
+/// A leader that commits nothing for this long loses the lease.
+pub const LEASE: Ms = 5_000;
 
 #[derive(Default)]
 pub struct Db {
     pub epoch: i64,
-    pub lease_until: Ms,
-    versions: BTreeMap<(String, String), Arc<Dag>>,
-    dags: BTreeMap<String, DagRow>,
-    pools: BTreeMap<String, PoolRow>,
-    pub runs: BTreeMap<RunId, RunRow>,
-    pub tasks: BTreeMap<TaskKey, TaskRow>,
-    unfinished: BTreeSet<RunId>,
-    run_keys: BTreeSet<(String, String)>,
-    pub accepted: BTreeSet<AttemptId>,
-    /// Every attempt that a committed batch put into Running, even if a later change in the batch replaced it.
-    pub dispatched: BTreeSet<(TaskKey, AttemptId)>,
+    pub holder: Option<usize>,
+    /// By the database's own clock, the simulation's true time.
+    pub expires_at: Ms,
+    facts: Vec<Fact>,
+    writers: Vec<i64>,
+    keys: BTreeMap<(String, String), RunId>,
+    hash: DefaultHasher,
 }
 
+/// The batch's epoch or its idea of the journal's end is out of date: nothing was written.
+#[derive(Debug)]
+pub struct Fenced;
+
 impl Db {
-    /// Invariant 3: a batch from an old epoch changes nothing.
-    pub fn commit(&mut self, epoch: i64, changes: &[Change]) -> bool {
-        if epoch != self.epoch {
-            return false;
-        }
-        let mut tasks = BTreeMap::new();
-        for change in changes {
-            match change {
-                Change::Version(dag) => {
-                    self.versions.insert((dag.graph.dag_id.clone(), dag.version.clone()), dag.clone());
-                }
-                Change::Dag(row) => {
-                    self.dags.insert(row.dag_id.clone(), row.clone());
-                }
-                Change::Pool(row) => {
-                    self.pools.insert(row.name.clone(), row.clone());
-                }
-                Change::Run(row) => {
-                    if !self.runs.contains_key(&row.id) {
-                        let key = (row.dag_id.clone(), row.run_key.clone());
-                        assert!(self.run_keys.insert(key), "invariant 5: run {} was created twice", row.run_key);
-                    }
-                    if row.state.is_final() {
-                        self.unfinished.remove(&row.id);
-                    } else {
-                        self.unfinished.insert(row.id);
-                    }
-                    self.runs.insert(row.id, row.clone());
-                }
-                Change::Task(row) => {
-                    if let (TaskState::Running, Some(attempt)) = (row.state, row.attempt) {
-                        self.dispatched.insert((row.key, attempt));
-                    }
-                    tasks.insert(row.key, row);
-                }
-            }
-        }
-        for change in changes {
-            let Change::Run(row) = change else { continue };
-            let active = |id: &&RunId| self.runs[id].dag_id == row.dag_id && self.runs[id].state == RunState::Running;
-            let limit = self.dag(row.id).graph.max_active_runs as usize;
-            assert!(self.unfinished.iter().filter(active).count() <= limit, "max_active_runs: {row:?}");
-        }
-        for (key, row) in tasks {
-            let old = self.tasks.get(&key);
-            if let Some(old) = old {
-                assert!(!old.state.is_final() || old == row, "invariant 4: finished task changed: {old:?} -> {row:?}");
-            }
-            if let Some(attempt) = row.accepted.filter(|_| old.and_then(|old| old.accepted) != row.accepted) {
-                let was_running =
-                    old.is_some_and(|old| old.state == TaskState::Running && old.attempt == Some(attempt));
-                assert!(was_running, "invariant 4: accepted a result of an attempt that was not running: {row:?}");
-                assert!(self.accepted.insert(attempt), "invariant 4: accepted attempt {attempt} twice");
-            }
-            self.tasks.insert(key, row.clone());
-        }
-        true
+    pub fn len(&self) -> usize {
+        self.facts.len()
+    }
+
+    pub fn facts(&self) -> &[Fact] {
+        &self.facts
+    }
+
+    /// The epoch that wrote the fact at this position.
+    pub fn writer(&self, seq: usize) -> i64 {
+        self.writers[seq]
+    }
+
+    pub fn run_of(&self, flow: &str, key: &str) -> Option<RunId> {
+        self.keys.get(&(flow.to_owned(), key.to_owned())).copied()
     }
 
     /// Equal for two runs of the same seed.
-    pub fn fingerprint(&self) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        format!("{:?}{:?}{:?}{:?}", self.dags, self.runs, self.tasks, self.dispatched).hash(&mut hasher);
-        hasher.finish()
+    pub fn hash(&self) -> u64 {
+        self.hash.finish()
     }
 
-    /// Every DAG is on this version and expects no further scheduled run.
-    pub fn all_ended(&self, version: &str) -> bool {
-        let ended = |dag: &DagRow| dag.version == version && dag.next_run_at.is_none();
-        !self.dags.is_empty() && self.dags.values().all(ended)
+    /// Takes an expired lease: the new epoch and the journal's length.
+    pub fn take_over(&mut self, node: usize, now: Ms) -> Option<(i64, usize)> {
+        if now <= self.expires_at {
+            return None;
+        }
+        self.epoch += 1;
+        self.holder = Some(node);
+        self.expires_at = now + LEASE;
+        Some((self.epoch, self.facts.len()))
     }
 
-    pub fn idle(&self) -> bool {
-        self.unfinished.is_empty()
+    /// A planned hand-off: the lease is free at once.
+    pub fn release(&mut self, epoch: i64, now: Ms) {
+        if epoch == self.epoch {
+            self.holder = None;
+            self.expires_at = now;
+        }
     }
 
-    pub fn dag(&self, run: RunId) -> &Arc<Dag> {
-        let run = &self.runs[&run];
-        &self.versions[&(run.dag_id.clone(), run.version.clone())]
-    }
-
-    pub fn pools(&self) -> impl Iterator<Item = &PoolRow> {
-        self.pools.values()
-    }
-
-    pub fn load(&self, now: Ms) -> Core {
-        let tasks = self.unfinished.iter().flat_map(|&run| {
-            let (from, to) = (TaskKey { run, task: 0, map: -1 }, TaskKey { run, task: u16::MAX, map: i32::MAX });
-            self.tasks.range(from..=to).map(|(_, row)| row.clone())
-        });
-        let rows = Rows {
-            versions: self.versions.values().cloned().collect(),
-            dags: self.dags.values().cloned().collect(),
-            pools: self.pools.values().cloned().collect(),
-            runs: self.unfinished.iter().map(|id| self.runs[id].clone()).collect(),
-            tasks: tasks.collect(),
-        };
-        Core::restore(self.epoch, Config::default(), rows, now).expect("the journal can be restored")
+    /// Appends the facts and renews the lease, or does nothing at all.
+    pub fn append(&mut self, epoch: i64, prev: usize, facts: &[Fact], now: Ms) -> Result<(), Fenced> {
+        if epoch != self.epoch {
+            return Err(Fenced);
+        }
+        if prev != self.facts.len() {
+            return Err(Fenced);
+        }
+        for fact in facts {
+            let (kind, bytes) = encode(fact).expect("every fact can be encoded");
+            let stored = decode(kind, &bytes).expect("every encoded fact can be decoded");
+            assert_eq!(&stored, fact, "invariant 4: a fact changed in its stored form");
+            if let Fact::RunCreated { run, flow, key, .. } = &stored {
+                let other = self.keys.insert((flow.clone(), key.clone()), *run);
+                assert!(other.is_none(), "invariant 8: key {key} of flow {flow} made runs {other:?} and {run}");
+            }
+            self.hash.write(kind.as_bytes());
+            self.hash.write(&bytes);
+            self.facts.push(stored);
+            self.writers.push(epoch);
+        }
+        self.expires_at = now + LEASE;
+        Ok(())
     }
 }

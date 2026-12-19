@@ -22,7 +22,7 @@ DEFAULT_SEEDS = "100000"
 # Only the Rust workspace is needed to build and run the simulator.
 COPIED_PREFIXES = ("crates/", "Cargo", "rust")
 # Seconds one mutant may take: building the copy and running DEFAULT_SEEDS simulations. A release
-# build takes a few minutes and 100,000 simulations about half a minute on a 14-core laptop, so
+# build takes a few minutes and 100,000 simulations about 90 s on a 14-core laptop, so
 # this is several times that, for a slower machine. A mutant that takes longer loops, and that is
 # an error of the run, not a mutant that was caught.
 MUTANT_TIMEOUT = 30 * 60
@@ -31,13 +31,13 @@ SURVIVED = "SURVIVED"
 SHOWN_STDERR = 2000
 # The reason a simulation panicked with: the line after "panicked at", up to its first colon.
 PANIC_REASON = re.compile(r"panicked at [^\n]+\n(?:assertion[^:\n]+: )?([^:\n]+)")
-CORE = "crates/core/src/machine/mod.rs"
-ATTEMPTS = "crates/core/src/machine/attempts.rs"
-DAGS = "crates/core/src/machine/dags.rs"
-QUEUES = "crates/core/src/machine/queues.rs"
-WORKERS = "crates/core/src/machine/workers.rs"
+LEADER = "crates/core/src/leader.rs"
+ATTEMPTS = "crates/core/src/leader/attempts.rs"
+STATE = "crates/core/src/state.rs"
+FOLD = "crates/core/src/state/fold.rs"
 DB = "crates/sim/src/db.rs"
-WORLD = "crates/sim/src/world.rs"
+NODES = "crates/sim/src/world/nodes.rs"
+AGENTS = "crates/sim/src/world/agents.rs"
 
 
 class MutantError(Exception):
@@ -60,74 +60,78 @@ class Mutant:
 
 MUTANTS = [
     Mutant(
-        "effects of a refused commit are sent",
-        WORLD,
-        "            self.stats.refused_commits += 1;\n"
-        "            self.nodes[node].active = None;"
-        " // a fenced core forgets everything and starts over as a standby\n"
-        "            return;\n",
-        "            self.stats.refused_commits += 1;\n",
+        "an effect goes out before its batch is committed",
+        NODES,
+        "        lead.in_flight.push_back((clock, effects));\n",
+        "        lead.in_flight.push_back((clock, Vec::new()));\n        self.release(effects);\n",
     ),
     Mutant("the journal ignores the epoch", DB, "if epoch != self.epoch {", "if false {"),
     Mutant(
-        "a stale attempt may finish a task",
+        "the journal ignores the previous sequence number",
+        DB,
+        "if prev != self.facts.len() {",
+        "if false {",
+    ),
+    Mutant(
+        "an agent starts user code on its own accept",
+        AGENTS,
+        "                self.say(agent, Up::Accepted(token));\n"
+        "                self.agent_act(agent, ASK_AGAIN, token, Timer::AskStart);\n",
+        "                self.say(agent, Up::Accepted(token));\n"
+        "                self.start(agent, token, now);\n",
+    ),
+    Mutant(
+        "an agent starts an attempt after its accept deadline",
+        AGENTS,
+        "if self.now >= accepted_at + ACCEPT_DEADLINE {",
+        "if false {",
+    ),
+    Mutant(
+        "an agent prepares an attempt again after it let it go",
+        AGENTS,
+        "if !this.seen.insert(token) {",
+        "if !this.seen.insert(token) && this.attempts.contains_key(&token) {",
+    ),
+    Mutant(
+        "a repeated hello of an agent's connection is taken again",
+        NODES,
+        "attempts } if session > current => {",
+        "attempts } if session >= current => {",
+    ),
+    Mutant(
+        "an agent kills its task half a lease after the last renewal",
+        AGENTS,
+        "let end = term + attempt.lease;",
+        "let end = term + attempt.lease / 2;",
+    ),
+    Mutant(
+        "the core suspects an attempt without the margin after its lease",
+        LEADER,
+        "pub const LEASE_MARGIN_MS: Ms = 60_000;",
+        "pub const LEASE_MARGIN_MS: Ms = 0;",
+    ),
+    Mutant(
+        "a result with a stale token is accepted",
         ATTEMPTS,
-        "row.is_none_or(|row| row.attempt != Some(attempt))",
-        "row.is_none()",
+        "|entry: &&Task| entry.token == Some(token) && entry.agent",
+        "|entry: &&Task| entry.token.is_some() && entry.agent",
     ),
     Mutant(
-        "the next scheduled date is not saved",
-        DAGS,
-        ".is_none_or(|end| next <= end));\n"
-        "        self.out.changes.push(Change::Dag(entry.row.clone()));",
-        ".is_none_or(|end| next <= end));",
+        "a cancelling task gives up its slots",
+        STATE,
+        "matches!(self, Self::Assigned | Self::Running | Self::Cancelling)",
+        "matches!(self, Self::Assigned | Self::Running)",
     ),
     Mutant(
-        "a lost worker is not recorded",
-        ATTEMPTS,
-        "            row.losses += 1;\n",
-        "            row.losses += 1;\n            return;\n",
+        "the key of a finished run is forgotten at once",
+        FOLD,
+        "self.forget_keys(at.saturating_sub(RECENT_KEYS_MS));",
+        "self.forget_keys(at.saturating_add(1));",
     ),
     Mutant(
-        "a cut connection frees the slots at once",
-        CORE,
-        "self.with_worker(&worker, |w| w.connected = false)",
-        "self.worker_gone(&worker, now)",
-    ),
-    Mutant(
-        "the lease is shorter than the agent's deadline",
-        CORE,
-        "lease_ms: 12 * 60_000",
-        "lease_ms: 60_000",
-    ),
-    Mutant(
-        "the agent accepts a start that was long on its way",
-        WORLD,
-        "self.now >= sent + STOP_AFTER",
-        "self.now > sent + 1000 * STOP_AFTER",
-    ),
-    Mutant(
-        "a core without the lease confirms heartbeats",
-        WORLD,
-        "now < active.renewed_at + LEASE",
-        "true",
-    ),
-    Mutant(
-        "a pool takes one task too many",
-        QUEUES,
-        "task.pool_slots <= free",
-        "free > 0 || task.pool_slots <= 1",
-    ),
-    Mutant(
-        "max_active_tasks is off by one",
-        QUEUES,
-        "(run.dag.graph.max_active_tasks as usize)",
-        "(run.dag.graph.max_active_tasks as usize + 1)",
-    ),
-    Mutant(
-        "a restored worker is never asked to reconnect",
-        WORKERS,
-        "        self.out.effects.push(Effect::Reconnect { worker });\n",
+        "fold ignores that an attempt started",
+        FOLD,
+        "                self.set_task(*run, *task, |t| t.state = Running);\n",
         "",
     ),
 ]

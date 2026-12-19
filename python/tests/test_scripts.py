@@ -183,6 +183,12 @@ class MutantApply(unittest.TestCase):
         self.mutant().apply(source)
         self.assertEqual(source, "a b c")
 
+    def test_mutants_break_the_core_of_facts_or_the_simulator(self):
+        allowed = ("crates/core/src/leader", "crates/core/src/state", "crates/sim/src/")
+        for mutant in sim_mutants.MUTANTS:
+            with self.subTest(mutant.what):
+                self.assertTrue(mutant.file.startswith(allowed), mutant.file)
+
     def test_every_mutant_still_applies_to_the_source_exactly_once(self):
         for mutant in sim_mutants.MUTANTS:
             with self.subTest(mutant.what):

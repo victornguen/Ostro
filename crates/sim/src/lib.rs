@@ -1,13 +1,18 @@
-//! Deterministic simulator. One seed fixes the DAGs, the load, and every crash, delay, duplicate and reordering.
-//! A broken invariant panics; running the same seed again reproduces it.
+//! Deterministic simulator. One seed fixes the flows, the load, and every crash, freeze, delay, duplicate and
+//! reordering. A broken invariant panics with its number; running the same seed again reproduces it.
 
 mod db;
 mod rng;
 mod world;
 
-pub use world::{Plan, Stats, World};
+pub use world::{MINUTE, Plan, SECOND, Stats, World};
 
 /// Runs one seed to the end and returns what happened in it.
 pub fn run(seed: u64) -> Stats {
-    World::new(seed, Plan::chaos(seed)).run()
+    World::new(seed, Plan::for_seed(seed)).run()
+}
+
+/// Like [`run`], printing every event.
+pub fn trace(seed: u64) -> Stats {
+    World::new(seed, Plan::for_seed(seed)).traced().run()
 }
