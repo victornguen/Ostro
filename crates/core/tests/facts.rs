@@ -1,0 +1,450 @@
+//! The core that records facts: `decide` on the leader, `fold` everywhere else. Every test runs through the
+//! bench, which checks after each decision that a replica folding the committed facts equals the leader, that
+//! code starts only after `Running` is recorded, and that no assignment exceeds a limit.
+
+mod bench;
+
+use bench::ops::{apply, drain, ops, prelude, shapes};
+use bench::*;
+use ostro_core::fact::{CodecError, Fact, RunEnd, Value, decode, encode};
+use ostro_core::ir::{Flow, Ir, IrError};
+use ostro_core::leader::{ACCEPT_MS, Effect, INLINE_MAX, Input, LEASE_MARGIN_MS, Outcome, Refusal, Reply};
+use ostro_core::schedule::Schedule;
+use ostro_core::state::{State, TaskState};
+use proptest::prelude::*;
+use serde_json::json;
+
+const LEASE: i64 = 5 * MINUTE;
+
+fn chain() -> Flow {
+    let b = task(
+        "b",
+        json!({"inputs": [{"name": "rows", "from": {"output": {"task": "a", "name": "return"}}},
+                                        {"name": "day", "from": {"param": "day"}}]}),
+    );
+    flow(vec![task("a", json!({})), b], json!({}))
+}
+
+fn one(extra: serde_json::Value) -> Flow {
+    flow(vec![task("a", extra)], json!({}))
+}
+
+#[test]
+fn a_flow_runs_to_success_and_passes_outputs_on() {
+    let mut bench = Bench::with(chain());
+    let input = Input::Trigger { flow: "f".into(), key: "k".into(), params: json!({"day": "d"}), existing: None };
+    let Reply::Run(run) = bench.send(input).reply else { panic!() };
+    assert_eq!(bench.facts(), ["run_created", "run_started", "task_ready", "task_assigned"]);
+    bench.run("a", ok());
+    let Effect::Assign { work, .. } = &bench.out.effects[1] else { panic!("{:?}", bench.out.effects) };
+    let inputs: Vec<_> = work.inputs.iter().map(|data| (data.name.as_str(), data.value.clone())).collect();
+    assert_eq!(inputs, [("rows", Value::Inline(json!(1))), ("day", Value::Inline(json!("d")))]);
+    assert_eq!(work.idempotency_key, "f/k/1/b");
+    bench.run("b", ok());
+    assert_eq!(bench.end(run), Some(RunEnd::Succeeded));
+    assert!(bench.leader.state().runs().is_empty(), "a finished run leaves the state");
+}
+
+#[test]
+fn inv4_folding_the_journal_gives_the_leaders_state() {
+    proptest!(ProptestConfig::with_cases(256), |(shapes in shapes(), ops in ops(false))| {
+        let mut bench = Bench::new();
+        prelude(&mut bench, &shapes);
+        for op in &ops {
+            apply(&mut bench, &shapes, op);
+        }
+        bench.take_over_by_fold();
+        drain(&mut bench);
+    });
+}
+
+#[test]
+fn inv5_code_starts_only_after_running_is_recorded() {
+    let mut bench = Bench::with(one(json!({})));
+    bench.trigger("k");
+    let (agent, token) = bench.token("a");
+    bench.send(Input::AskStart { agent: agent.clone(), token });
+    assert_eq!(bench.out.effects, [Effect::Abandon { agent: agent.clone(), token }], "not running yet");
+    bench.send(Input::Accepted { agent: agent.clone(), token });
+    assert_eq!(bench.facts(), ["task_running"]);
+    assert_eq!(bench.out.effects, [Effect::Start { agent, token }]);
+    // The bench checks every output of these sequences as well.
+    proptest!(ProptestConfig::with_cases(64), |(shapes in shapes(), ops in ops(false))| {
+        let mut bench = Bench::new();
+        prelude(&mut bench, &shapes);
+        for op in &ops {
+            apply(&mut bench, &shapes, op);
+        }
+    });
+}
+
+#[test]
+fn inv6_a_new_attempt_waits_for_the_old_one_to_be_gone() {
+    for confirmed in [false, true] {
+        let mut bench = Bench::with(one(json!({"lease_ms": LEASE})));
+        let run = bench.trigger("k");
+        bench.start("a");
+        let started = bench.now;
+        bench.send(Input::AgentCut { agent: "w".into() });
+        bench.agent("x", 10);
+        if confirmed {
+            bench.send(Input::AgentGone { agent: "w".into() });
+            assert_eq!(bench.facts(), ["task_failed", "task_ready", "task_assigned"], "at once, on proof");
+            continue;
+        }
+        bench.wait_until(started + LEASE + LEASE_MARGIN_MS - 1);
+        assert_eq!(bench.state_of(run, 0), TaskState::Running, "silence is not proof");
+        bench.wait_until(started + LEASE + LEASE_MARGIN_MS);
+        assert_eq!(bench.facts(), ["attempt_suspected", "task_ready", "task_assigned"]);
+        assert_eq!(bench.token("a").0, "x");
+    }
+}
+
+#[test]
+fn inv7_one_result_is_accepted_per_task() {
+    let retries = json!({"retry": {"max_attempts": 3, "delay_ms": 0, "backoff": 1.0, "max_delay_ms": 0}});
+    let mut bench = Bench::with(one(retries.clone()));
+    let run = bench.trigger("k");
+    let (old_agent, old) = bench.start("a");
+    bench.send(Input::AgentGone { agent: "w".into() });
+    bench.agent("x", 10);
+    let (agent, current) = bench.start("a");
+    assert_ne!(old, current);
+
+    bench.send(Input::Result { agent: old_agent.clone(), token: old, outcome: ok() });
+    assert!(bench.out.facts.is_empty(), "a stale token changes nothing: {:?}", bench.out.facts);
+    assert_eq!(bench.out.effects, [Effect::Settled { agent: old_agent, token: old }]);
+    bench.send(Input::Result { agent: agent.clone(), token: current, outcome: ok() });
+    assert_eq!(bench.facts(), ["task_succeeded", "run_finished"]);
+    bench.send(Input::Result { agent: agent.clone(), token: current, outcome: ok() });
+    assert!(bench.out.facts.is_empty(), "a repeated result is harmless");
+    assert_eq!(bench.out.effects, [Effect::Settled { agent, token: current }]);
+    assert_eq!(bench.end(run), Some(RunEnd::Succeeded));
+
+    // A suspected attempt's success counts until a newer attempt is assigned, and not after.
+    for reassigned in [false, true] {
+        let mut bench = Bench::with(one(retries.clone()));
+        let run = bench.trigger("k");
+        let (agent, token) = bench.start("a");
+        bench.send(Input::AgentCut { agent: "w".into() });
+        bench.wait_until(bench.now + LEASE + LEASE_MARGIN_MS);
+        assert_eq!(bench.state_of(run, 0), TaskState::Ready);
+        if reassigned {
+            bench.agent("x", 10);
+            assert_eq!(bench.facts(), ["task_assigned"]);
+        }
+        bench.send(Input::Result { agent: agent.clone(), token, outcome: Outcome::Failure { retry: true } });
+        assert!(bench.out.facts.is_empty(), "a late failure changes nothing");
+        bench.send(Input::Result { agent, token, outcome: ok() });
+        if reassigned {
+            assert!(bench.out.facts.is_empty(), "too late: {:?}", bench.out.facts);
+        } else {
+            assert_eq!(bench.facts(), ["task_succeeded", "run_finished"]);
+        }
+    }
+}
+
+#[test]
+fn inv8_a_key_creates_one_run() {
+    let mut bench = Bench::with(one(json!({})));
+    let run = bench.trigger("k");
+    assert_eq!(bench.trigger("k"), run);
+    assert!(bench.out.facts.is_empty());
+    bench.take_over_by_fold();
+    assert!(bench.leader.knows_key("f", "k"));
+    assert_eq!(bench.trigger("k"), run, "the key survives a takeover");
+    assert!(bench.out.facts.is_empty());
+
+    assert!(!bench.leader.knows_key("f", "old"));
+    let input = Input::Trigger { flow: "f".into(), key: "old".into(), params: json!({}), existing: Some(77) };
+    assert_eq!(bench.send(input).reply, Reply::Run(77), "the store knew the key of a finished run");
+    assert!(bench.out.facts.is_empty());
+}
+
+#[test]
+fn inv9_limit_holders_never_exceed_capacity() {
+    let mut bench = Bench::with(flow(
+        (0..3).map(|i| task(&format!("t{i}"), json!({"limits": [{"name": "x", "weight": 1}]}))).collect(),
+        json!({}),
+    ));
+    bench.limit("x", 2);
+    let run = bench.trigger("k");
+    assert_eq!(bench.leader.state().limits()["x"].held, 2);
+    bench.start("t0");
+    bench.limit("x", 1);
+    assert!(bench.out.effects.is_empty(), "lowering a capacity preempts nothing: {:?}", bench.out.effects);
+    assert_eq!(bench.state_of(run, 0), TaskState::Running);
+    bench.run("t1", ok());
+    assert_eq!(bench.state_of(run, 2), TaskState::Ready, "one slot is still more than the capacity");
+    proptest!(ProptestConfig::with_cases(256), |(shapes in shapes(), ops in ops(true))| {
+        let mut bench = Bench::new();
+        prelude(&mut bench, &shapes);
+        for op in &ops {
+            apply(&mut bench, &shapes, op);
+        }
+        drain(&mut bench);
+    });
+}
+
+#[test]
+fn a_task_without_room_in_a_limit_reserves_it() {
+    let uses = |weight: u32| json!({"limits": [{"name": "x", "weight": weight}]});
+    for (heavy, passed) in [(2, false), (3, true)] {
+        let tasks = vec![task("light0", uses(1)), task("heavy", uses(heavy)), task("light1", uses(1))];
+        let mut bench = Bench::with(flow(tasks, json!({})));
+        bench.limit("x", 2);
+        let run = bench.trigger("k");
+        let light1 = if passed { TaskState::Assigned } else { TaskState::Ready };
+        assert_eq!((bench.state_of(run, 1), bench.state_of(run, 2)), (TaskState::Ready, light1), "heavy {heavy}");
+        if !passed {
+            bench.run("light0", ok());
+            assert_eq!((bench.state_of(run, 1), bench.state_of(run, 2)), (TaskState::Assigned, TaskState::Ready));
+        }
+    }
+}
+
+#[test]
+fn inv11_journaled_time_never_decreases() {
+    let mut bench = Bench::with(one(json!({})));
+    bench.now = T0 + HOUR;
+    bench.limit("x", 1);
+    bench.take_over_by_fold();
+    bench.now = T0;
+    bench.limit("x", 2);
+    assert_eq!(bench.out.facts[0].at(), T0 + HOUR, "the new leader's clock was behind");
+
+    let mut state = bench.leader.state().clone();
+    let older = Fact::LimitSet { at: T0, name: "x".into(), capacity: 3 };
+    assert!(state.fold(&older).is_err());
+    assert_eq!(state, *bench.leader.state(), "a refused fact changes nothing");
+}
+
+#[test]
+fn inv12_an_inline_value_over_the_limit_is_refused() {
+    let mut bench = Bench::with(one(json!({})));
+    let run = bench.trigger("k");
+    let large = ostro_core::fact::Data { name: "return".into(), value: Value::Inline(json!("x".repeat(INLINE_MAX))) };
+    bench.run("a", Outcome::Success { outputs: vec![large] });
+    assert_eq!(bench.facts(), ["task_failed", "run_finished"]);
+    assert_eq!(bench.end(run), Some(RunEnd::Failed));
+    assert!(bench.journal.iter().all(|fact| !matches!(fact, Fact::TaskSucceeded { .. })));
+}
+
+#[test]
+fn a_lost_accepted_abandons_the_attempt_and_its_late_acceptance() {
+    let mut bench = Bench::with(one(json!({})));
+    let run = bench.trigger("k");
+    let (agent, first) = bench.token("a");
+    bench.wait_until(bench.now + ACCEPT_MS);
+    assert_eq!(bench.facts(), ["assignment_abandoned", "task_assigned"]);
+    assert_eq!(bench.out.effects[0], Effect::Abandon { agent: agent.clone(), token: first });
+    bench.send(Input::Accepted { agent: agent.clone(), token: first });
+    assert_eq!(bench.out.effects, [Effect::Abandon { agent, token: first }]);
+    let task = bench.leader.state().task(run, 0).unwrap();
+    assert_eq!((task.attempts, task.user_failures, task.infra_failures), (2, 0, 0), "no budget was used");
+}
+
+#[test]
+fn a_lost_start_is_sent_again() {
+    let mut bench = Bench::with(one(json!({})));
+    bench.trigger("k");
+    let (agent, token) = bench.start("a");
+    for input in [Input::AskStart { agent: agent.clone(), token }, Input::Accepted { agent: agent.clone(), token }] {
+        bench.send(input);
+        assert!(bench.out.facts.is_empty());
+        assert_eq!(bench.out.effects, [Effect::Start { agent: agent.clone(), token }]);
+    }
+}
+
+#[test]
+fn lost_agents_do_not_use_the_authors_retries() {
+    let retries = json!({"retry": {"max_attempts": 2, "delay_ms": 0, "backoff": 1.0, "max_delay_ms": 0}});
+    let mut bench = Bench::with(one(retries));
+    let run = bench.trigger("k");
+    for agent in ["w", "x"] {
+        bench.start("a");
+        bench.send(Input::AgentGone { agent: agent.into() });
+        bench.agent(if agent == "w" { "x" } else { "y" }, 10);
+    }
+    bench.run("a", failed());
+    let task = bench.leader.state().task(run, 0).unwrap();
+    assert_eq!((task.state, task.user_failures, task.infra_failures), (TaskState::Assigned, 1, 2));
+    bench.start("a");
+    bench.send(Input::AgentGone { agent: "y".into() });
+    assert_eq!(bench.end(run), Some(RunEnd::Failed), "the third lost worker fails the task");
+}
+
+#[test]
+fn trigger_rules_decide_from_the_upstreams() {
+    use TaskState::*;
+    let cases = [
+        ("all_success", [true, true], Ready),
+        ("all_success", [false, true], UpstreamFailed),
+        ("all_done", [false, true], Ready),
+        ("any_failed", [false, true], Ready),
+        ("any_failed", [true, true], NotTaken),
+    ];
+    for (rule, outcomes, expected) in cases {
+        // A limit nobody created keeps the task from being assigned, so its verdict stays visible.
+        let t = task("t", json!({"after": ["u0", "u1"], "rule": rule, "limits": [{"name": "hold", "weight": 1}]}));
+        let mut bench = Bench::with(flow(vec![task("u0", json!({})), task("u1", json!({})), t], json!({})));
+        let run = bench.trigger("k");
+        for (up, success) in ["u0", "u1"].into_iter().zip(outcomes) {
+            bench.run(up, if success { ok() } else { failed() });
+        }
+        assert_eq!(bench.state_of(run, 2), expected, "{rule} after {outcomes:?}");
+    }
+    // A failure decides at once; a task not taken passes that on and does not fail the run.
+    let tasks = || {
+        vec![
+            task("u", json!({})),
+            task("slow", json!({})),
+            task("t", json!({"after": ["u", "slow"]})),
+            task("cleanup", json!({"after": ["u"], "rule": "any_failed"})),
+            task("next", json!({"after": ["cleanup"]})),
+        ]
+    };
+    let mut bench = Bench::with(flow(tasks(), json!({})));
+    let run = bench.trigger("k");
+    bench.run("u", failed());
+    assert_eq!(bench.state_of(run, 2), TaskState::UpstreamFailed, "without waiting for `slow`");
+    let mut bench = Bench::with(flow(tasks(), json!({})));
+    let run = bench.trigger("k");
+    bench.run("u", ok());
+    assert_eq!((bench.state_of(run, 3), bench.state_of(run, 4)), (TaskState::NotTaken, TaskState::NotTaken));
+    bench.run("slow", ok());
+    bench.run("t", ok());
+    assert_eq!(bench.end(run), Some(RunEnd::Succeeded));
+}
+
+#[test]
+fn cancelling_a_run_ends_each_task_by_its_state() {
+    let retry = json!({"retry": {"max_attempts": 2, "delay_ms": 600_000, "backoff": 1.0, "max_delay_ms": 600_000}});
+    let tasks = vec![
+        task("running", json!({})),
+        task("assigned", json!({})),
+        task("waiting", retry),
+        task("ready", json!({"limits": [{"name": "none", "weight": 1}]})),
+        task("pending", json!({"after": ["running"]})),
+    ];
+    let mut bench = Bench::with(flow(tasks, json!({})));
+    let run = bench.trigger("k");
+    let (agent, running) = bench.start("running");
+    bench.run("waiting", failed());
+    let (_, assigned) = bench.token("assigned");
+    let states: Vec<_> = (0..5).map(|task| bench.state_of(run, task)).collect();
+    use TaskState::*;
+    assert_eq!(states, [Running, Assigned, RetryWait, Ready, Pending]);
+
+    bench.send(Input::Cancel { run });
+    let cancelled: Vec<_> = (0..5).map(|task| bench.state_of(run, task)).collect();
+    assert_eq!(cancelled, [Cancelling, Cancelling, Cancelled, Cancelled, Cancelled]);
+    assert_eq!(bench.out.effects.len(), 2, "both live attempts are killed: {:?}", bench.out.effects);
+    bench.send(Input::Accepted { agent: agent.clone(), token: assigned });
+    assert_eq!(bench.out.effects, [Effect::Abandon { agent: agent.clone(), token: assigned }]);
+    bench.send(Input::Result { agent, token: running, outcome: ok() });
+    assert_eq!(bench.facts(), ["task_cancelled"], "the kill is confirmed");
+    bench.wait_until(bench.now + ACCEPT_MS);
+    assert_eq!(bench.facts(), ["task_cancelled", "run_finished"], "the assignment never started");
+    assert_eq!(bench.end(run), Some(RunEnd::Cancelled));
+
+    // A queued run ends at once, and a cancelling task whose agent went silent ends with its lease.
+    let mut bench = Bench::with(flow(vec![task("a", json!({"lease_ms": LEASE}))], json!({"max_active_runs": 1})));
+    let first = bench.trigger("one");
+    let second = bench.trigger("two");
+    bench.send(Input::Cancel { run: second });
+    assert_eq!(bench.end(second), Some(RunEnd::Cancelled));
+    bench.start("a");
+    bench.send(Input::Cancel { run: first });
+    bench.wait_until(bench.now + LEASE + LEASE_MARGIN_MS);
+    assert_eq!(bench.end(first), Some(RunEnd::Cancelled));
+}
+
+#[test]
+fn catch_up_policies_decide_what_a_late_schedule_creates() {
+    let hourly = Schedule::Every { ms: HOUR, anchor: T0, interval: false };
+    for (policy, keys) in [
+        ("all", vec!["2026-01-01T01:00:00Z", "2026-01-01T02:00:00Z", "2026-01-01T03:00:00Z"]),
+        ("latest", vec!["2026-01-01T03:00:00Z"]),
+        ("none", vec![]),
+    ] {
+        let mut bench = Bench::with(flow(vec![task("a", json!({}))], json!({"schedule": hourly, "catch_up": policy})));
+        bench.now = T0 + 3 * HOUR + 30 * MINUTE;
+        bench.take_over_from_snapshot();
+        bench.send(Input::Tick);
+        let created: Vec<_> = bench.leader.state().runs().values().map(|run| run.key.clone()).collect();
+        assert_eq!(created, keys, "{policy}");
+        bench.wait_until(T0 + 4 * HOUR);
+        assert!(bench.leader.knows_key("f", "2026-01-01T04:00:00Z"), "{policy}: on time is never missed");
+    }
+}
+
+#[test]
+fn runs_beyond_max_active_runs_wait_their_turn() {
+    let mut bench = Bench::with(flow(vec![task("a", json!({}))], json!({"max_active_runs": 1})));
+    let first = bench.trigger("one");
+    let second = bench.trigger("two");
+    assert_eq!(bench.facts(), ["run_created"]);
+    bench.run("a", ok());
+    assert_eq!(bench.end(first), Some(RunEnd::Succeeded));
+    assert!(bench.facts().ends_with(&["run_finished", "run_started", "task_ready", "task_assigned"]));
+    assert_eq!(bench.token("a").1.run, second);
+}
+
+#[test]
+fn a_reconnecting_agent_is_reconciled_with_the_journal() {
+    let mut bench = Bench::with(flow(vec![task("a", json!({})), task("b", json!({}))], json!({})));
+    let run = bench.trigger("k");
+    let (_, running) = bench.start("a");
+    let (_, assigned) = bench.token("b");
+    bench.take_over_from_snapshot();
+    let mut unknown = running;
+    unknown.nonce ^= 1;
+    let attempts = vec![(unknown, ostro_core::leader::Phase::Running)];
+    bench.send(Input::AgentUp { agent: "w".into(), pool: "p".into(), capacity: 10, attempts });
+    assert!(matches!(bench.out.effects[0], Effect::Kill { token, .. } if token == unknown));
+    assert!(matches!(bench.out.effects[1], Effect::Assign { token, .. } if token == assigned), "sent again");
+    let task = bench.leader.state().task(run, 0).unwrap();
+    assert_eq!((task.state, task.attempts, task.infra_failures), (TaskState::Assigned, 2, 1), "the attempt was lost");
+}
+
+#[test]
+fn facts_that_cannot_be_read_or_applied_are_refused() {
+    assert!(matches!(decode("task_teleported", b"{}"), Err(CodecError::UnknownKind(_))));
+    let fact = Fact::RunStarted { at: T0, run: 1 };
+    let (_, bytes) = encode(&fact).unwrap();
+    assert!(matches!(decode("run_finished", &bytes), Err(CodecError::KindMismatch { .. })));
+    let mut state = State::default();
+    assert!(state.fold(&fact).is_err(), "the run does not exist");
+    assert_eq!(state, State::default());
+    let with_extra = br#"{"kind": "run_started", "at": 1, "run": 1, "spare": 0}"#;
+    assert!(decode("run_started", with_extra).is_err(), "unknown fields are refused");
+}
+
+#[test]
+fn invalid_flows_are_refused() {
+    let ir = |tasks: Vec<serde_json::Value>| -> Ir {
+        let base = serde_json::to_value(flow(vec![task("a", json!({}))], json!({})).ir()).unwrap();
+        serde_json::from_value(merge(base, &json!({"tasks": tasks}))).unwrap()
+    };
+    let cycle = ir(vec![task("a", json!({"after": ["b"]})), task("b", json!({"after": ["a"]}))]);
+    assert_eq!(Flow::new(cycle), Err(IrError::Cycle("a".into())));
+    let twice = ir(vec![task("a", json!({})), task("a", json!({}))]);
+    assert_eq!(Flow::new(twice), Err(IrError::Duplicate("a".into())));
+    let output = json!({"inputs": [{"name": "x", "from": {"output": {"task": "a", "name": "missing"}}}]});
+    let missing = ir(vec![task("a", json!({})), task("b", output)]);
+    assert!(matches!(Flow::new(missing), Err(IrError::UnknownOutput { .. })));
+    let no_lease = ir(vec![task("a", json!({"lease_ms": 0}))]);
+    assert_eq!(Flow::new(no_lease), Err(IrError::NotPositive("lease_ms")));
+    let mut old = ir(vec![task("a", json!({}))]);
+    old.format = 1;
+    assert_eq!(Flow::new(old), Err(IrError::Format(1)));
+}
+
+#[test]
+fn unknown_flows_and_runs_are_refused() {
+    let mut bench = Bench::new();
+    let input = Input::Trigger { flow: "f".into(), key: "k".into(), params: json!({}), existing: None };
+    assert_eq!(bench.send(input).reply, Reply::Refused(Refusal::Flow));
+    assert_eq!(bench.send(Input::Cancel { run: 1 }).reply, Reply::Refused(Refusal::UnknownRun));
+}

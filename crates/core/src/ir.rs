@@ -1,0 +1,320 @@
+//! A flow version as the compiler publishes it. The core reads nothing else about user code.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value as Json;
+
+use crate::schedule::Schedule;
+
+pub const FORMAT: u32 = 2;
+/// Task positions are u16.
+pub const MAX_TASKS: usize = 65_535;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ir {
+    pub format: u32,
+    pub id: String,
+    pub namespace: String,
+    /// Content hash, computed by the compiler.
+    pub version: String,
+    pub image: String,
+    /// Agents of this pool run the flow's tasks.
+    pub pool: String,
+    /// Parameter schema. Only the compiler and the SDK read it.
+    pub params: Json,
+    pub schedule: Option<Schedule>,
+    pub catch_up: CatchUp,
+    pub max_active_runs: u32,
+    pub max_active_tasks: u32,
+    pub tasks: Vec<TaskIr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskIr {
+    pub id: String,
+    pub kind: Kind,
+    pub entrypoint: String,
+    pub code_hash: String,
+    pub inputs: Vec<Input>,
+    /// Order-only dependencies.
+    pub after: Vec<String>,
+    #[serde(default)]
+    pub rule: Rule,
+    pub outputs: Vec<OutputIr>,
+    pub retry: Retry,
+    pub timeout_ms: Option<i64>,
+    pub lease_ms: i64,
+    pub limits: Vec<LimitUse>,
+    pub resources: Json,
+    pub mode: Mode,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Input {
+    pub name: String,
+    pub from: Source,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Source {
+    Param(String),
+    /// Makes the task depend on `task`.
+    Output {
+        task: String,
+        name: String,
+    },
+    Constant(Json),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutputIr {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub ty: Json,
+    pub inline: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Retry {
+    /// Attempts that may fail in user code, the first included.
+    pub max_attempts: u32,
+    pub delay_ms: i64,
+    pub backoff: f64,
+    pub max_delay_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LimitUse {
+    pub name: String,
+    pub weight: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Python,
+    Container,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Rule {
+    #[default]
+    AllSuccess,
+    AllDone,
+    AnyFailed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    Warm,
+    Pod,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatchUp {
+    /// Due times missed while the core was down are dropped.
+    None,
+    /// Only the most recent missed due time gets a run.
+    Latest,
+    All,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum IrError {
+    #[error("IR format {0} is not supported")]
+    Format(u32),
+    #[error("task id `{0}` appears twice")]
+    Duplicate(String),
+    #[error("task `{task}` names limit `{limit}` twice")]
+    DuplicateLimit { task: String, limit: String },
+    #[error("task `{task}` refers to unknown task `{other}`")]
+    Unknown { task: String, other: String },
+    #[error("task `{task}` reads output `{output}`, which its task does not declare")]
+    UnknownOutput { task: String, output: String },
+    #[error("tasks depend on each other in a cycle through `{0}`")]
+    Cycle(String),
+    #[error("`{0}` must be positive")]
+    NotPositive(&'static str),
+    #[error("`backoff` must be a finite number")]
+    Backoff,
+    #[error("more than {MAX_TASKS} tasks")]
+    TooLarge,
+    #[error("{0}")]
+    Schedule(String),
+}
+
+/// A validated flow version. Cheap to clone: versions are shared by every run pinned to them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "Ir", into = "Ir")]
+pub struct Flow(Arc<Resolved>);
+
+#[derive(Debug, PartialEq)]
+struct Resolved {
+    ir: Ir,
+    upstream: Vec<Vec<u16>>,
+    downstream: Vec<Vec<u16>>,
+    roots: Vec<u16>,
+    index: BTreeMap<String, u16>,
+}
+
+impl Flow {
+    pub fn new(ir: Ir) -> Result<Self, IrError> {
+        if ir.format != FORMAT {
+            return Err(IrError::Format(ir.format));
+        }
+        if ir.max_active_runs == 0 {
+            return Err(IrError::NotPositive("max_active_runs"));
+        }
+        if ir.max_active_tasks == 0 {
+            return Err(IrError::NotPositive("max_active_tasks"));
+        }
+        if let Some(schedule) = &ir.schedule {
+            schedule.validate().map_err(IrError::Schedule)?;
+        }
+        if ir.tasks.len() > MAX_TASKS {
+            return Err(IrError::TooLarge);
+        }
+        let mut index = BTreeMap::new();
+        for (position, task) in (0u16..).zip(&ir.tasks) {
+            if index.insert(task.id.as_str(), position).is_some() {
+                return Err(IrError::Duplicate(task.id.clone()));
+            }
+            if task.retry.max_attempts == 0 {
+                return Err(IrError::NotPositive("max_attempts"));
+            }
+            if task.lease_ms <= 0 {
+                return Err(IrError::NotPositive("lease_ms"));
+            }
+            let mut names = BTreeSet::new();
+            for limit in &task.limits {
+                if limit.weight == 0 {
+                    return Err(IrError::NotPositive("weight"));
+                }
+                if !names.insert(&limit.name) {
+                    return Err(IrError::DuplicateLimit { task: task.id.clone(), limit: limit.name.clone() });
+                }
+            }
+            // A NaN would be written to JSON as null and could not be read back.
+            if !task.retry.backoff.is_finite() {
+                return Err(IrError::Backoff);
+            }
+        }
+        let mut upstream = Vec::with_capacity(ir.tasks.len());
+        for task in &ir.tasks {
+            let find = |other: &String| {
+                index
+                    .get(other.as_str())
+                    .copied()
+                    .ok_or_else(|| IrError::Unknown { task: task.id.clone(), other: other.clone() })
+            };
+            let mut up = BTreeSet::new();
+            for other in &task.after {
+                up.insert(find(other)?);
+            }
+            for input in &task.inputs {
+                if let Source::Output { task: other, name } = &input.from {
+                    let position = find(other)?;
+                    if !ir.tasks[usize::from(position)].outputs.iter().any(|output| &output.name == name) {
+                        return Err(IrError::UnknownOutput {
+                            task: task.id.clone(),
+                            output: format!("{other}.{name}"),
+                        });
+                    }
+                    up.insert(position);
+                }
+            }
+            upstream.push(up.into_iter().collect::<Vec<u16>>());
+        }
+        let mut downstream = vec![Vec::new(); ir.tasks.len()];
+        for (position, up) in (0u16..).zip(&upstream) {
+            for &from in up {
+                downstream[usize::from(from)].push(position);
+            }
+        }
+        let roots = (0u16..).zip(&upstream).filter(|(_, up)| up.is_empty()).map(|(position, _)| position).collect();
+        check_cycles(&ir, &downstream, &upstream)?;
+        let index = index.into_iter().map(|(id, position)| (id.to_owned(), position)).collect();
+        Ok(Self(Arc::new(Resolved { ir, upstream, downstream, roots, index })))
+    }
+
+    pub fn ir(&self) -> &Ir {
+        &self.0.ir
+    }
+
+    pub fn id(&self) -> &str {
+        &self.0.ir.id
+    }
+
+    pub fn version(&self) -> &str {
+        &self.0.ir.version
+    }
+
+    pub fn tasks(&self) -> &[TaskIr] {
+        &self.0.ir.tasks
+    }
+
+    pub fn task(&self, position: u16) -> Option<&TaskIr> {
+        self.0.ir.tasks.get(usize::from(position))
+    }
+
+    pub fn position(&self, task_id: &str) -> Option<u16> {
+        self.0.index.get(task_id).copied()
+    }
+
+    /// Tasks this one waits for, through data or order.
+    pub fn upstream(&self, position: u16) -> &[u16] {
+        self.0.upstream.get(usize::from(position)).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn downstream(&self, position: u16) -> &[u16] {
+        self.0.downstream.get(usize::from(position)).map_or(&[], Vec::as_slice)
+    }
+
+    /// Tasks that wait for nothing.
+    pub fn roots(&self) -> &[u16] {
+        &self.0.roots
+    }
+}
+
+impl TryFrom<Ir> for Flow {
+    type Error = IrError;
+
+    fn try_from(ir: Ir) -> Result<Self, IrError> {
+        Self::new(ir)
+    }
+}
+
+impl From<Flow> for Ir {
+    fn from(flow: Flow) -> Self {
+        flow.0.ir.clone()
+    }
+}
+
+fn check_cycles(ir: &Ir, downstream: &[Vec<u16>], upstream: &[Vec<u16>]) -> Result<(), IrError> {
+    let mut waiting: Vec<usize> = upstream.iter().map(Vec::len).collect();
+    let mut free: Vec<usize> = (0..waiting.len()).filter(|&p| waiting[p] == 0).collect();
+    while let Some(position) = free.pop() {
+        for &to in &downstream[position] {
+            waiting[usize::from(to)] -= 1;
+            if waiting[usize::from(to)] == 0 {
+                free.push(usize::from(to));
+            }
+        }
+    }
+    match waiting.iter().position(|&left| left > 0) {
+        Some(position) => Err(IrError::Cycle(ir.tasks[position].id.clone())),
+        None => Ok(()),
+    }
+}

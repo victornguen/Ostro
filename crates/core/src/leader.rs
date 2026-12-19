@@ -1,0 +1,405 @@
+//! The leader: `decide` turns an input into facts and the effects that follow from them.
+//!
+//! Journaled state changes only through `emit`, which folds each fact the moment it is made. So the leader's
+//! state is the fold of its facts by construction, and a replica that folds the same facts has the same state.
+//! What is not journaled (agents, accept deadlines, leases, timers) is rebuilt by [`Leader::take_over`].
+//!
+//! One `impl Leader` block per concern:
+//! - `runs`: creating, starting, advancing, finishing and cancelling runs, and the schedule
+//! - `attempts`: handing ready tasks to agents, and what agents say about an attempt
+//! - `agents`: agents connecting, reconciling and going away
+
+mod agents;
+mod attempts;
+mod runs;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::Value as Json;
+
+use crate::fact::{Data, Fact, Token};
+use crate::ir::{Flow, Kind};
+use crate::model::{Ms, RunId};
+use crate::state::{FoldError, State, TaskState};
+
+/// An assigned attempt that is not accepted within this time is abandoned. It never ran.
+pub const ACCEPT_MS: Ms = 10_000;
+/// How long past its lease an attempt is suspected. Covers the agent killing its task at the end of the lease.
+pub const LEASE_MARGIN_MS: Ms = 60_000;
+/// Attempts a task may lose to lost workers before it fails. Separate from the author's retries.
+pub const INFRA_ATTEMPTS: u32 = 3;
+/// Bytes of JSON text an inline value may have. Anything larger goes to storage.
+pub const INLINE_MAX: usize = 4096;
+/// A schedule that catches up on years could otherwise create everything in one batch. The rest is due at once.
+const MAX_TIMERS: usize = 1000;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Input {
+    SetLimit {
+        name: String,
+        capacity: u32,
+    },
+    /// Registers the version if it is new and makes it the one new runs use.
+    PutFlow(Flow),
+    Deactivate {
+        flow: String,
+    },
+    /// `existing` is the run the store found for a key that [`Leader::knows_key`] did not know.
+    Trigger {
+        flow: String,
+        key: String,
+        params: Json,
+        existing: Option<RunId>,
+    },
+    Cancel {
+        run: RunId,
+    },
+    /// Timers may be due. Harmless when none is.
+    Tick,
+    /// An agent (re)connected and lists every attempt it has.
+    AgentUp {
+        agent: String,
+        pool: String,
+        capacity: u32,
+        attempts: Vec<(Token, Phase)>,
+    },
+    /// The connection broke. The agent may still be running tasks.
+    AgentCut {
+        agent: String,
+    },
+    /// The agent and everything on it is confirmed dead.
+    AgentGone {
+        agent: String,
+    },
+    /// The agent prepared the attempt and waits for `Start`.
+    Accepted {
+        agent: String,
+        token: Token,
+    },
+    /// The agent accepted but heard no answer.
+    AskStart {
+        agent: String,
+        token: Token,
+    },
+    Renew {
+        agent: String,
+        token: Token,
+    },
+    Result {
+        agent: String,
+        token: Token,
+        outcome: Outcome,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Prepared,
+    Running,
+    /// The agent holds a result that is not settled yet.
+    Finished,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    Success {
+        outputs: Vec<Data>,
+    },
+    /// `retry` is false when the task asked to fail without further attempts.
+    Failure {
+        retry: bool,
+    },
+}
+
+/// Messages to agents. The caller sends them only after the facts returned with them are committed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Effect {
+    Assign {
+        agent: String,
+        token: Token,
+        work: Box<Work>,
+    },
+    Start {
+        agent: String,
+        token: Token,
+    },
+    /// Discard the prepared attempt: it must not start.
+    Abandon {
+        agent: String,
+        token: Token,
+    },
+    Renewed {
+        agent: String,
+        token: Token,
+        lease_ms: Ms,
+    },
+    Kill {
+        agent: String,
+        token: Token,
+    },
+    /// The result is recorded or will never be: the agent may forget it.
+    Settled {
+        agent: String,
+        token: Token,
+    },
+}
+
+/// Everything an agent needs to prepare an attempt.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Work {
+    pub flow: String,
+    pub version: String,
+    pub task: String,
+    pub kind: Kind,
+    pub entrypoint: String,
+    pub inputs: Vec<Data>,
+    pub params: Json,
+    pub partition: Option<String>,
+    pub attempt: u32,
+    /// The same for every attempt of the task: what the task uses to deduplicate its side effects.
+    pub idempotency_key: String,
+    pub lease_ms: Ms,
+    pub timeout_ms: Option<Ms>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum Reply {
+    #[default]
+    Done,
+    /// The run a trigger created, or the run that already had its key.
+    Run(RunId),
+    Refused(Refusal),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// Unknown, or not active.
+    Flow,
+    UnknownRun,
+    /// See [`Leader::ids_left`].
+    IdsExhausted,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Output {
+    pub facts: Vec<Fact>,
+    pub effects: Vec<Effect>,
+    pub reply: Reply,
+    /// A fact this leader made could not be folded: a bug. It is left out of `facts`, and the caller must give up
+    /// the lease without committing this output.
+    pub fault: Option<FoldError>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("this lease epoch has issued all its run ids")]
+pub struct IdsExhausted;
+
+#[derive(Debug, Clone)]
+struct Agent {
+    pool: String,
+    capacity: u32,
+    connected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Timer {
+    /// A retry, an accept deadline or a lease of this task may be due.
+    Task(RunId, u16),
+    /// The flow's schedule may be due.
+    Flow(String),
+}
+
+#[derive(Debug)]
+pub struct Leader {
+    state: State,
+    epoch: i64,
+    /// Run ids are `epoch << 32 | issued`: once this is spent, the next one would repeat an id of another epoch.
+    issued: u32,
+    /// Feeds the nonces of tokens.
+    seed: u64,
+    agents: BTreeMap<String, Agent>,
+    /// When a holding attempt is presumed gone: accept deadline, or lease plus margin.
+    deadlines: BTreeMap<(RunId, u16), Ms>,
+    /// Entries may be stale: each is checked against the state when it comes due.
+    timers: BTreeSet<(Ms, Timer)>,
+    now: Ms,
+    out: Output,
+}
+
+impl Leader {
+    /// Starts leading from a state folded from the journal. `seed` feeds the nonces: the server passes OS
+    /// randomness, the simulator its own. Every running attempt gets a full new lease from `now`, and every
+    /// assigned one a new accept deadline, because the old leader's deadlines were not journaled.
+    pub fn take_over(state: State, epoch: i64, seed: u64, now: Ms) -> Self {
+        let now = now.max(state.time());
+        let mut leader = Self {
+            state,
+            epoch,
+            issued: 0,
+            seed,
+            agents: BTreeMap::new(),
+            deadlines: BTreeMap::new(),
+            timers: BTreeSet::new(),
+            now,
+            out: Output::default(),
+        };
+        let mut due = Vec::new();
+        for (&run, row) in leader.state.runs() {
+            for (task, entry) in (0u16..).zip(&row.tasks) {
+                match entry.state {
+                    TaskState::Assigned => due.push((run, task, now + ACCEPT_MS)),
+                    TaskState::Running | TaskState::Cancelling => {
+                        let lease =
+                            leader.state.flow_of(run).and_then(|flow| flow.task(task)).map_or(0, |t| t.lease_ms);
+                        due.push((run, task, now + lease + LEASE_MARGIN_MS));
+                    }
+                    TaskState::RetryWait => {
+                        let at = entry.retry_at.unwrap_or(now);
+                        leader.timers.insert((at, Timer::Task(run, task)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (run, task, at) in due {
+            leader.set_deadline(run, task, at);
+        }
+        let flows: Vec<String> = leader.state.flows().keys().cloned().collect();
+        for flow in flows {
+            leader.arm_schedule(&flow);
+        }
+        leader
+    }
+
+    pub fn decide(&mut self, input: Input, now: Ms) -> Output {
+        self.now = now.max(self.state.time());
+        match input {
+            Input::SetLimit { name, capacity } => {
+                if self.state.limits().get(&name).is_none_or(|limit| limit.capacity != capacity) {
+                    self.emit(Fact::LimitSet { at: self.now, name, capacity });
+                }
+            }
+            Input::PutFlow(flow) => self.put_flow(flow),
+            Input::Deactivate { flow } => self.deactivate(flow),
+            Input::Trigger { flow, key, params, existing } => self.trigger(flow, key, params, existing),
+            Input::Cancel { run } => self.cancel(run),
+            Input::Tick => {}
+            Input::AgentUp { agent, pool, capacity, attempts } => self.agent_up(agent, pool, capacity, &attempts),
+            Input::AgentCut { agent } => {
+                if let Some(entry) = self.agents.get_mut(&agent) {
+                    entry.connected = false;
+                }
+            }
+            Input::AgentGone { agent } => self.agent_gone(&agent),
+            Input::Accepted { agent, token } => self.accepted(agent, token),
+            Input::AskStart { agent, token } => self.ask_start(agent, token),
+            Input::Renew { agent, token } => self.renew(agent, token),
+            Input::Result { agent, token, outcome } => self.result(agent, token, outcome),
+        }
+        self.fire_timers();
+        self.dispatch();
+        std::mem::take(&mut self.out)
+    }
+
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    pub fn epoch(&self) -> i64 {
+        self.epoch
+    }
+
+    /// When a [`Input::Tick`] has something to do next. May be early, never late.
+    pub fn next_wakeup(&self) -> Option<Ms> {
+        self.timers.first().map(|(at, _)| *at)
+    }
+
+    /// Whether an unfinished run of the flow has this key. Older keys are only in the store.
+    pub fn knows_key(&self, flow: &str, key: &str) -> bool {
+        self.state.flows().get(flow).is_some_and(|entry| entry.keys.contains_key(key))
+    }
+
+    /// Fails once this epoch has issued all its run ids. The leader then creates no runs, and the caller has to
+    /// give up the lease: the next epoch starts over.
+    pub fn ids_left(&self) -> Result<(), IdsExhausted> {
+        if self.issued == u32::MAX { Err(IdsExhausted) } else { Ok(()) }
+    }
+
+    fn emit(&mut self, fact: Fact) {
+        if let Err(error) = self.state.fold(&fact) {
+            self.out.fault.get_or_insert(error);
+            return;
+        }
+        match &fact {
+            Fact::TaskAssigned { at, token, .. } => self.set_deadline(token.run, token.task, at + ACCEPT_MS),
+            Fact::TaskRunning { at, run, task } => self.set_lease(*run, *task, *at),
+            Fact::TaskFailed { run, task, retry_at: Some(at), .. }
+            | Fact::AttemptSuspected { run, task, retry_at: Some(at), .. } => {
+                self.timers.insert((*at, Timer::Task(*run, *task)));
+            }
+            Fact::FlowActivated { flow, .. } | Fact::Fired { flow, .. } => self.arm_schedule(flow),
+            _ => {}
+        }
+        self.out.facts.push(fact);
+    }
+
+    fn effect(&mut self, effect: Effect) {
+        self.out.effects.push(effect);
+    }
+
+    fn set_deadline(&mut self, run: RunId, task: u16, at: Ms) {
+        self.deadlines.insert((run, task), at);
+        self.timers.insert((at, Timer::Task(run, task)));
+    }
+
+    /// A full lease from `from`. The attempt is suspected only after the margin as well.
+    fn set_lease(&mut self, run: RunId, task: u16, from: Ms) {
+        let lease = self.lease_ms(run, task);
+        self.set_deadline(run, task, from + lease + LEASE_MARGIN_MS);
+    }
+
+    fn lease_ms(&self, run: RunId, task: u16) -> Ms {
+        self.state.flow_of(run).and_then(|flow| flow.task(task)).map_or(0, |t| t.lease_ms)
+    }
+
+    fn fire_timers(&mut self) {
+        for _ in 0..MAX_TIMERS {
+            if self.timers.first().is_none_or(|(at, _)| *at > self.now) {
+                return;
+            }
+            let Some((_, timer)) = self.timers.pop_first() else { return };
+            match timer {
+                Timer::Task(run, task) => self.task_due(run, task),
+                Timer::Flow(flow) => self.schedule_due(&flow),
+            }
+        }
+    }
+
+    fn issue(&mut self) -> Option<RunId> {
+        self.issued = self.issued.checked_add(1)?;
+        Some((self.epoch << 32) | i64::from(self.issued))
+    }
+
+    /// splitmix64: well mixed, and the same seed gives the same tokens.
+    fn nonce(&mut self) -> u64 {
+        self.seed = self.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_epoch_never_issues_an_id_of_the_next_one() {
+        let mut leader = Leader::take_over(State::default(), 2, 0, 0);
+        leader.issued = u32::MAX - 1;
+        assert_eq!(leader.issue().map(|id| id >> 32), Some(2));
+        assert!(leader.ids_left().is_err(), "the server must give up the lease");
+        assert_eq!(leader.issue(), None);
+    }
+}

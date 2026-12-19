@@ -1,0 +1,257 @@
+//! Attempts: handing ready tasks to agents, the three-step start, leases, results, and what happens when an
+//! attempt's deadline passes.
+
+use std::collections::BTreeSet;
+use std::ops::Bound;
+
+use serde_json::Value as Json;
+
+use super::{Effect, INFRA_ATTEMPTS, INLINE_MAX, Leader, Outcome, Work};
+use crate::fact::{Cause, Data, Fact, Token, Value};
+use crate::ir::{Retry, Source};
+use crate::model::{Ms, RunId};
+use crate::state::{Place, TaskState};
+
+/// The longest a retry waits, whatever the policy says.
+const LONGEST_DELAY: Ms = 10 * 366 * 24 * 3_600_000;
+
+impl Leader {
+    /// Per pool, the longest waiting task first, to the least loaded connected agent with room.
+    ///
+    /// A task that lacks room in a limit reserves it: no task behind it takes that limit in this pass, so a heavy
+    /// task is not starved by a stream of light ones. Other tasks may pass it.
+    // ponytail: walks every ready task of a pool while agents have room, and every agent of the pool per
+    // assignment. Index blocked tasks by limit and agents by pool if queues or pools grow large.
+    pub(super) fn dispatch(&mut self) {
+        let pools: Vec<String> = self.state.ready().keys().cloned().collect();
+        let mut reserved = BTreeSet::new();
+        for pool in pools {
+            let mut from: Option<Place> = None;
+            while let Some(place) = self.next_ready(&pool, from) {
+                from = Some(place);
+                let Some(agent) = self.pick_agent(&pool) else { break };
+                let (_, run, task) = place;
+                if self.fits(run, task, &mut reserved) {
+                    self.assign(run, task, agent);
+                }
+            }
+        }
+    }
+
+    /// The first ready task of the pool after `from`.
+    fn next_ready(&self, pool: &str, from: Option<Place>) -> Option<Place> {
+        let queue = self.state.ready().get(pool)?;
+        let after = from.map_or(Bound::Unbounded, Bound::Excluded);
+        queue.range((after, Bound::Unbounded)).next().copied()
+    }
+
+    fn pick_agent(&self, pool: &str) -> Option<String> {
+        let load = |agent: &str| self.state.held_by(agent).map_or(0, BTreeSet::len);
+        let open = self.agents.iter().filter(|(_, entry)| entry.connected && entry.pool == pool);
+        let with_room = open
+            .map(|(name, entry)| (load(name), name, entry.capacity))
+            .filter(|(load, _, capacity)| u32::try_from(*load).is_ok_and(|load| load < *capacity));
+        with_room.min().map(|(_, name, _)| name.clone())
+    }
+
+    fn fits(&self, run: RunId, task: u16, reserved: &mut BTreeSet<String>) -> bool {
+        let (Some(flow), Some(row)) = (self.state.flow_of(run), self.state.run(run)) else { return false };
+        let Some(spec) = flow.task(task) else { return false };
+        if row.active >= flow.ir().max_active_tasks {
+            return false;
+        }
+        let mut fits = true;
+        for limit in &spec.limits {
+            // A limit nobody created makes the task wait, without holding up others.
+            let Some(state) = self.state.limits().get(&limit.name) else {
+                fits = false;
+                continue;
+            };
+            if reserved.contains(&limit.name) || state.capacity.saturating_sub(state.held) < limit.weight {
+                fits = false;
+                // A task that can never fit reserves nothing, or it would block the limit for good.
+                if limit.weight <= state.capacity {
+                    reserved.insert(limit.name.clone());
+                }
+            }
+        }
+        fits
+    }
+
+    fn assign(&mut self, run: RunId, task: u16, agent: String) {
+        let Some(entry) = self.state.task(run, task) else { return };
+        let token = Token { run, task, attempt: entry.attempts.saturating_add(1), nonce: self.nonce() };
+        self.emit(Fact::TaskAssigned { at: self.now, token, agent: agent.clone() });
+        self.send_assign(agent, token);
+    }
+
+    pub(super) fn send_assign(&mut self, agent: String, token: Token) {
+        if let Some(work) = self.work(token) {
+            self.effect(Effect::Assign { agent, token, work: Box::new(work) });
+        }
+    }
+
+    fn work(&self, token: Token) -> Option<Work> {
+        let run = self.state.run(token.run)?;
+        let flow = self.state.flow_of(token.run)?;
+        let spec = flow.task(token.task)?;
+        let inputs = spec.inputs.iter().map(|input| {
+            let value = match &input.from {
+                Source::Param(name) => Value::Inline(run.params.get(name).cloned().unwrap_or(Json::Null)),
+                Source::Constant(value) => Value::Inline(value.clone()),
+                // Under `all_done` or `any_failed` an upstream may have ended without its output.
+                Source::Output { task, name } => flow
+                    .position(task)
+                    .and_then(|up| self.state.task(token.run, up))
+                    .and_then(|up| up.outputs.iter().find(|output| &output.name == name))
+                    .map_or(Value::Inline(Json::Null), |output| output.value.clone()),
+            };
+            Data { name: input.name.clone(), value }
+        });
+        Some(Work {
+            flow: run.flow.clone(),
+            version: run.version.clone(),
+            task: spec.id.clone(),
+            kind: spec.kind,
+            entrypoint: spec.entrypoint.clone(),
+            inputs: inputs.collect(),
+            params: run.params.clone(),
+            partition: run.partition.clone(),
+            attempt: token.attempt,
+            idempotency_key: format!("{}/{}/{}/{}", run.flow, run.key, run.generation, spec.id),
+            lease_ms: spec.lease_ms,
+            timeout_ms: spec.timeout_ms,
+        })
+    }
+
+    /// The task's latest attempt is this one, it holds its slots, and on this agent.
+    fn holds(&self, agent: &str, token: Token, states: &[TaskState]) -> bool {
+        self.state.task(token.run, token.task).is_some_and(|entry| {
+            entry.token == Some(token) && entry.agent.as_deref() == Some(agent) && states.contains(&entry.state)
+        })
+    }
+
+    pub(super) fn accepted(&mut self, agent: String, token: Token) {
+        if self.holds(&agent, token, &[TaskState::Assigned]) {
+            self.emit(Fact::TaskRunning { at: self.now, run: token.run, task: token.task });
+            self.effect(Effect::Start { agent, token });
+        } else {
+            self.ask_start(agent, token);
+        }
+    }
+
+    pub(super) fn ask_start(&mut self, agent: String, token: Token) {
+        if self.holds(&agent, token, &[TaskState::Running]) {
+            self.effect(Effect::Start { agent, token });
+        } else {
+            self.effect(Effect::Abandon { agent, token });
+        }
+    }
+
+    pub(super) fn renew(&mut self, agent: String, token: Token) {
+        if self.holds(&agent, token, &[TaskState::Running]) {
+            self.set_lease(token.run, token.task, self.now);
+            let lease_ms = self.lease_ms(token.run, token.task);
+            self.effect(Effect::Renewed { agent, token, lease_ms });
+        } else {
+            self.effect(Effect::Kill { agent, token });
+        }
+    }
+
+    pub(super) fn result(&mut self, agent: String, token: Token, outcome: Outcome) {
+        let (run, task) = (token.run, token.task);
+        self.effect(Effect::Settled { agent, token });
+        let Some(entry) = self.state.task(run, task).filter(|entry| entry.token == Some(token)) else { return };
+        let suspected = entry.suspected && matches!(entry.state, TaskState::RetryWait | TaskState::Ready);
+        match (entry.state, outcome) {
+            (TaskState::Cancelling, _) => self.emit(Fact::TaskCancelled { at: self.now, run, task }),
+            (TaskState::Running, Outcome::Success { outputs }) if too_large(&outputs) => {
+                self.user_failure(run, task, true)
+            }
+            (TaskState::Running, Outcome::Success { outputs }) => {
+                self.emit(Fact::TaskSucceeded { at: self.now, run, task, outputs });
+            }
+            (TaskState::Running, Outcome::Failure { retry }) => self.user_failure(run, task, retry),
+            // The retry is already scheduled, so a late failure changes nothing.
+            (_, Outcome::Success { outputs }) if suspected && !too_large(&outputs) => {
+                self.emit(Fact::TaskSucceeded { at: self.now, run, task, outputs });
+            }
+            _ => return,
+        }
+        self.settled(run, task);
+    }
+
+    fn user_failure(&mut self, run: RunId, task: u16, retry: bool) {
+        let Some(entry) = self.state.task(run, task) else { return };
+        let Some(policy) = self.state.flow_of(run).and_then(|flow| flow.task(task)).map(|spec| &spec.retry) else {
+            return;
+        };
+        let failures = entry.user_failures.saturating_add(1);
+        let retry_at = (retry && failures < policy.max_attempts).then(|| self.now + delay(policy, failures));
+        self.emit(Fact::TaskFailed { at: self.now, run, task, cause: Cause::User, retry_at });
+    }
+
+    /// The attempt's worker is gone: no code of it runs any more.
+    pub(super) fn infra_failure(&mut self, run: RunId, task: u16) {
+        let retry_at = self.infra_retry(run, task);
+        self.emit(Fact::TaskFailed { at: self.now, run, task, cause: Cause::Infra, retry_at });
+        self.settled(run, task);
+    }
+
+    fn infra_retry(&self, run: RunId, task: u16) -> Option<Ms> {
+        let failures = self.state.task(run, task)?.infra_failures.saturating_add(1);
+        (failures < INFRA_ATTEMPTS).then_some(self.now)
+    }
+
+    /// A timer of this task came due: a retry wait ended, or an attempt's deadline passed.
+    pub(super) fn task_due(&mut self, run: RunId, task: u16) {
+        let Some(entry) = self.state.task(run, task) else {
+            self.deadlines.remove(&(run, task));
+            return;
+        };
+        let (state, token, agent) = (entry.state, entry.token, entry.agent.clone());
+        if state == TaskState::RetryWait {
+            if entry.retry_at.is_some_and(|at| at <= self.now) {
+                self.emit(Fact::TaskReady { at: self.now, run, task });
+            }
+            return;
+        }
+        if !state.holds() {
+            self.deadlines.remove(&(run, task));
+            return;
+        }
+        if self.deadlines.get(&(run, task)).is_none_or(|&at| at > self.now) {
+            return;
+        }
+        self.deadlines.remove(&(run, task));
+        match state {
+            TaskState::Assigned => {
+                self.emit(Fact::AssignmentAbandoned { at: self.now, run, task });
+                if let (Some(agent), Some(token)) = (agent, token) {
+                    self.effect(Effect::Abandon { agent, token });
+                }
+            }
+            TaskState::Running => {
+                let retry_at = self.infra_retry(run, task);
+                self.emit(Fact::AttemptSuspected { at: self.now, run, task, retry_at });
+            }
+            // Killed and gone, or a cancelled assignment that was never started.
+            _ => self.emit(Fact::TaskCancelled { at: self.now, run, task }),
+        }
+        self.settled(run, task);
+    }
+}
+
+fn too_large(outputs: &[Data]) -> bool {
+    outputs.iter().any(|output| match &output.value {
+        Value::Inline(json) => serde_json::to_vec(json).map_or(true, |text| text.len() > INLINE_MAX),
+        Value::Ref(_) => false,
+    })
+}
+
+/// Before the retry that follows `failures` failed attempts.
+fn delay(policy: &Retry, failures: u32) -> Ms {
+    let exponent = i32::try_from(failures.saturating_sub(1)).unwrap_or(i32::MAX);
+    let delay = policy.delay_ms as f64 * policy.backoff.max(1.0).powi(exponent);
+    (delay.min(policy.max_delay_ms as f64) as Ms).clamp(0, LONGEST_DELAY)
+}
