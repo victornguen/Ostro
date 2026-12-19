@@ -51,6 +51,7 @@ pub enum RunState {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Task {
     pub state: TaskState,
     /// Assignments so far, abandoned ones included: the attempt number of the latest token.
@@ -69,6 +70,7 @@ pub struct Task {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Run {
     pub flow: String,
     pub version: String,
@@ -89,6 +91,7 @@ pub struct Run {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FlowEntry {
     /// Every registered version: unfinished runs stay pinned to theirs.
     // ponytail: versions are never dropped; drop those that are not current and have no runs if memory grows.
@@ -113,6 +116,7 @@ impl FlowEntry {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Limit {
     pub capacity: u32,
     /// May exceed `capacity` after it was lowered: nothing is preempted.
@@ -126,7 +130,10 @@ pub const RECENT_KEYS_MS: Ms = 3_600_000;
 /// A ready task's place in its pool's queue: the longest waiting first.
 pub type Place = (Ms, RunId, u16);
 
+/// A snapshot is this, serialized. Every part of it refuses a field it does not know: a node that loaded a snapshot
+/// of a newer binary would drop what it does not understand and fold on from a state the journal never had.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct State {
     time: Ms,
     limits: BTreeMap<String, Limit>,

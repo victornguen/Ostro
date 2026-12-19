@@ -1,5 +1,5 @@
 //! Standbys fold the journal: they end up with the leader's state, a restarted one from a snapshot, and one that
-//! meets a fact it does not understand stops instead of folding past it.
+//! meets a fact or a snapshot it does not understand stops instead of folding past it.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod cluster;
@@ -145,5 +145,60 @@ async fn a_standby_that_meets_an_unknown_fact_kind_stops_and_never_leads() {
     let now: i64 = sqlx::query_scalar(sql).fetch_one(&cluster.db).await.unwrap();
     // A node that took the lease before it read the fact stops at the same fact, and never decides.
     assert!(now <= epoch + 1, "{now} takeovers after epoch {epoch}");
+    std::fs::remove_dir_all(&cluster.directory).unwrap();
+}
+
+/// The latest snapshot was written by a newer binary and holds a field this one does not know. Every node that
+/// starts from it stops and never asks for the lease: none drops the field, and none falls back to an older snapshot
+/// to fold past what it does not understand.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_meets_a_snapshot_with_an_unknown_field_stops_and_never_leads() {
+    let Some(mut cluster) = Cluster::start("unknown_snapshot_field", &[("OSTRO_SNAPSHOT_SECS", "1")]).await else {
+        return;
+    };
+    let addresses = cluster.addresses();
+    let tasks: [(&str, &[&str]); 1] = [("a", &[])];
+    put_flow(&addresses, flow("f", &tasks, None)).await;
+    let latest = "select coalesce(max(seq), 0) from snapshot";
+    let deadline = Instant::now() + Duration::from_secs(30);
+    // Two snapshots, so that an older one is there to fall back to.
+    for step in 0..2 {
+        if step == 1 {
+            trigger(&addresses, "f", "first").await;
+        }
+        while cluster.count(latest).await < cluster.last_seq().await {
+            assert!(Instant::now() < deadline, "no snapshot was written");
+            sleep(Duration::from_millis(100)).await;
+        }
+    }
+    assert!(cluster.count("select count(*) from snapshot").await >= 2);
+    for node in 0..3 {
+        cluster.servers[node].kill();
+        std::fs::remove_file(cluster.directory.join(format!("server{node}.log"))).unwrap();
+    }
+    let epoch: i64 = sqlx::query_scalar("select epoch from core_lease").fetch_one(&cluster.db).await.unwrap();
+
+    let sql = "select seq, body from snapshot order by seq desc limit 1";
+    let (seq, body): (i64, Vec<u8>) = sqlx::query_as(sql).fetch_one(&cluster.db).await.unwrap();
+    let mut newer: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    newer.as_object_mut().unwrap().insert("from_a_newer_binary".into(), serde_json::json!(true));
+    let sql = "update snapshot set body = $1 where seq = $2";
+    sqlx::query(sql).bind(serde_json::to_vec(&newer).unwrap()).bind(seq).execute(&cluster.db).await.unwrap();
+    for node in 0..3 {
+        cluster.servers[node] = cluster.server(node);
+    }
+
+    // The old lease runs out within 5 s; a node that could lead would have taken it by then.
+    sleep(Duration::from_secs(12)).await;
+    assert_eq!(cluster.lease().await, None, "someone leads from a snapshot it cannot read");
+    let now: i64 = sqlx::query_scalar("select epoch from core_lease").fetch_one(&cluster.db).await.unwrap();
+    assert_eq!(now, epoch, "a node took the lease");
+    for node in 0..3 {
+        let log = cluster.log(node);
+        let refused = format!("the snapshot at seq {seq} cannot be read");
+        assert!(log.contains("will not lead") && log.contains(&refused), "{log}");
+        assert!(log.contains("unknown field `from_a_newer_binary`"), "{log}");
+        assert!(!log.contains("took the lease") && !log.contains("loaded the snapshot"), "{log}");
+    }
     std::fs::remove_dir_all(&cluster.directory).unwrap();
 }
