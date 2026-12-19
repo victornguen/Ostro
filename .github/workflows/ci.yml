@@ -70,8 +70,11 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
       - run: uv sync --locked
         working-directory: python
-      - run: cargo build -p ostro-server --locked
       - run: cargo test -p ostro-agent --locked
+      # Flows from the Python SDK on three servers and the real agent with its runner host.
+      - run: cargo test -p ostro-server --locked --test python -- --test-threads=1
+        env:
+          OSTRO_TEST_PYTHON: ${{ github.workspace }}/python/.venv/bin/python
 
   licences:
     runs-on: ubuntu-latest

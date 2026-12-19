@@ -3,8 +3,9 @@
 // Not every suite uses everything.
 #![allow(clippy::unwrap_used, clippy::panic, clippy::disallowed_types, dead_code)]
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{BTreeSet, HashMap};
+use std::fs::OpenOptions;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -218,7 +219,12 @@ pub async fn set_limit(addresses: &[String], name: &str, capacity: u32) {
 
 /// Returns once the run is committed, so it must never get lost.
 pub async fn trigger(addresses: &[String], flow: &str, key: &str) -> proto::TriggerReply {
-    let request = proto::TriggerRequest { flow: flow.into(), key: key.into(), params_json: String::new() };
+    trigger_with(addresses, flow, key, "").await
+}
+
+/// `trigger` with the run's parameters, a JSON object.
+pub async fn trigger_with(addresses: &[String], flow: &str, key: &str, params_json: &str) -> proto::TriggerReply {
+    let request = proto::TriggerRequest { flow: flow.into(), key: key.into(), params_json: params_json.into() };
     ask(addresses, |mut c| {
         let request = request.clone();
         async move { c.trigger(request).await }
@@ -669,4 +675,215 @@ pub fn percentiles(mut values: Vec<f64>) -> String {
     values.sort_by(f64::total_cmp);
     let at = |share: f64| values[((values.len() - 1) as f64 * share) as usize];
     format!("min {:.0}, p50 {:.0}, p95 {:.0}, max {:.0}", at(0.0), at(0.5), at(0.95), at(1.0))
+}
+
+/// The repository's Python project. The runner host runs in it, so that it imports flow modules from it.
+pub fn python_project() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../python")
+}
+
+/// The interpreter named by `OSTRO_TEST_PYTHON`. `None`, after saying so, without it.
+pub fn test_python() -> Option<String> {
+    let python = std::env::var("OSTRO_TEST_PYTHON").ok();
+    if python.is_none() {
+        eprintln!("SKIPPED: OSTRO_TEST_PYTHON is not set");
+    }
+    python
+}
+
+/// Cargo hands a test only its own package's binaries: the agent is built here and found next to the server.
+fn agent_binary() -> PathBuf {
+    let mut build = Command::new(env!("CARGO"));
+    build.args(["build", "-q", "--locked", "-p", "ostro-agent"]);
+    if !cfg!(debug_assertions) {
+        build.arg("--release");
+    }
+    assert!(build.status().unwrap().success(), "cannot build the agent");
+    Path::new(env!("CARGO_BIN_EXE_ostro-server")).with_file_name("ostro-agent")
+}
+
+/// Compiles every flow of `module` with the SDK, for agents of `pool`: their IR, by flow id.
+pub fn compile(python: &str, module: &str, pool: &str, out: &Path) -> HashMap<String, String> {
+    let mut command = Command::new(python);
+    command.args(["-m", "ostro", "compile", module, "--image", "test", "--pool", pool, "--out"]).arg(out);
+    assert!(command.current_dir(python_project()).status().unwrap().success(), "cannot compile {module}");
+    let files = std::fs::read_dir(out).unwrap().map(|entry| entry.unwrap().path());
+    files
+        .filter(|path| path.file_stem().is_some_and(|stem| stem != "limits"))
+        .map(|path| (path.file_stem().unwrap().to_string_lossy().into_owned(), std::fs::read_to_string(&path).unwrap()))
+        .collect()
+}
+
+/// The first line of a task of `python/tests/flows/end_to_end.py`.
+#[derive(Debug, Clone)]
+pub struct Stamp {
+    pub what: String,
+    pub wall_ns: i128,
+    pub idempotency_key: String,
+    pub attempt: u32,
+    pub pid: u32,
+}
+
+/// The agent's binary, which starts the real runner host `python -m ostro.runner MODULE` itself.
+pub struct RealAgent {
+    child: Child,
+    pub directory: PathBuf,
+    log: PathBuf,
+    ended: bool,
+}
+
+impl RealAgent {
+    pub fn start(cluster: &Cluster, python: &str, module: &str, pool: &str, capacity: u32) -> Self {
+        // Short: the runner's socket is in it, and a Unix socket's path has at most about 104 bytes.
+        let directory = cluster.directory.join("a");
+        let log = cluster.directory.join("agent.log");
+        let output = OpenOptions::new().create(true).append(true).open(&log).unwrap();
+        let mut command = Command::new(agent_binary());
+        // No wrapper: the agent accepts the host only from the process it started.
+        command.args([python, "-m", "ostro.runner", module]).current_dir(python_project());
+        command.env("OSTRO_AGENT", "real").env("OSTRO_AGENT_DIR", &directory);
+        command.env("OSTRO_SERVERS", cluster.addresses().join(",")).env("OSTRO_POOL", pool);
+        // A short grace keeps the stop at the end of a test quick.
+        command.env("OSTRO_CAPACITY", capacity.to_string()).env("OSTRO_KILL_AFTER_MS", "1000");
+        command.stdin(Stdio::null()).stdout(output.try_clone().unwrap()).stderr(output);
+        Self { child: command.spawn().unwrap(), directory, log, ended: false }
+    }
+
+    pub fn log(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    /// What the runner host and its tasks wrote.
+    pub fn output(&self) -> String {
+        std::fs::read_to_string(self.directory.join("processes")).unwrap_or_default()
+    }
+
+    pub fn stamps(&self) -> Vec<Stamp> {
+        let output = self.output();
+        let stamps = output.lines().filter_map(|line| {
+            let mut words = line.strip_prefix("ostro-e2e ")?.split(' ');
+            Some(Stamp {
+                what: words.next()?.into(),
+                wall_ns: words.next()?.parse().ok()?,
+                idempotency_key: words.next()?.into(),
+                attempt: words.next()?.parse().ok()?,
+                pid: words.next()?.parse().ok()?,
+            })
+        });
+        stamps.collect()
+    }
+
+    /// Fails at once, with the agent's log, if the agent has exited: waiting for its work would only time out.
+    pub fn check_alive(&mut self) {
+        if let Some(status) = self.child.try_wait().unwrap() {
+            panic!("the agent exited ({status}):\n{}\n{}", self.log(), self.output());
+        }
+    }
+
+    /// The first stamp of task `what`, waiting for it.
+    pub async fn stamp(&mut self, what: &str, within: Duration) -> Stamp {
+        let deadline = Instant::now() + within;
+        loop {
+            if let Some(stamp) = self.stamps().into_iter().find(|stamp| stamp.what == what) {
+                return stamp;
+            }
+            self.check_alive();
+            assert!(Instant::now() < deadline, "no task `{what}` ran:\n{}\n{}", self.log(), self.output());
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Stops the agent as a supervisor does. Returns the processes it started that outlived it, which are killed now:
+    /// none when all is well.
+    pub fn stop(mut self) -> Vec<String> {
+        self.end()
+    }
+
+    /// Never panics: it also runs while a failed test unwinds.
+    fn end(&mut self) -> Vec<String> {
+        self.ended = true;
+        // Taken before the stop: the host's children are reparented once it ends. The stamps name tasks that may
+        // have ended since, so a pid is taken for one of ours only while it runs the runner.
+        let mut ours = descendants(self.child.id());
+        ours.extend(self.stamps().iter().map(|stamp| stamp.pid));
+        drop(Command::new("kill").args(["-TERM", &self.child.id().to_string()]).status());
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while matches!(self.child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(self.child.kill());
+        drop(self.child.wait());
+        // Every process the agent started inherits its lock on the output file, so the lock also finds a process
+        // whose pid the test never saw.
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let left: Vec<u32> = ours.iter().copied().filter(|&pid| runs_the_runner(pid)).collect();
+            let unlocked = self.output_unlocked();
+            if left.is_empty() && unlocked {
+                return vec![];
+            }
+            if std::time::Instant::now() > deadline {
+                for pid in &left {
+                    drop(Command::new("kill").args(["-KILL", &pid.to_string()]).status());
+                }
+                let mut found: Vec<String> = left.iter().map(|pid| format!("runner process {pid}")).collect();
+                if !unlocked {
+                    found.push("a process that holds the agent's output file".into());
+                }
+                return found;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn output_unlocked(&self) -> bool {
+        let Ok(file) = std::fs::File::open(self.directory.join("processes")) else { return true };
+        file.try_lock().is_ok()
+    }
+}
+
+impl Drop for RealAgent {
+    fn drop(&mut self) {
+        if !self.ended {
+            let left = self.end();
+            if !left.is_empty() {
+                eprintln!("killed what the agent left: {left:?}");
+            }
+        }
+    }
+}
+
+/// Whether `pid` lives and is a runner host or one of its task processes (forks of the host).
+pub fn runs_the_runner(pid: u32) -> bool {
+    let output = Command::new("ps").args(["-o", "stat=,command=", "-p", &pid.to_string()]).output();
+    output.is_ok_and(|output| {
+        let line = String::from_utf8_lossy(&output.stdout);
+        // A zombie has ended: only its parent has not reaped it yet.
+        output.status.success() && line.contains("ostro.runner") && !line.trim_start().starts_with('Z')
+    })
+}
+
+/// Every process below `root`, by the parent links of the moment.
+fn descendants(root: u32) -> BTreeSet<u32> {
+    let Ok(output) = Command::new("ps").args(["-A", "-o", "pid=,ppid="]).output() else { return BTreeSet::new() };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let links: Vec<(u32, u32)> = text
+        .lines()
+        .filter_map(|line| {
+            let mut numbers = line.split_whitespace().map(str::parse);
+            Some((numbers.next()?.ok()?, numbers.next()?.ok()?))
+        })
+        .collect();
+    let mut found = BTreeSet::from([root]);
+    // Bounded: each round adds a generation, and a tree is not deeper than the table is long.
+    for _ in 0..links.len() {
+        let before = found.len();
+        found
+            .extend(links.iter().filter(|(_, parent)| found.contains(parent)).map(|(pid, _)| *pid).collect::<Vec<_>>());
+        if found.len() == before {
+            break;
+        }
+    }
+    found.remove(&root);
+    found
 }
