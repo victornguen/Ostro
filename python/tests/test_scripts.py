@@ -185,20 +185,20 @@ class MutantApply(unittest.TestCase):
 
     def test_mutants_break_the_core_of_facts_or_the_simulator(self):
         allowed = ("crates/core/src/leader", "crates/core/src/state", "crates/sim/src/")
-        for mutant in sim_mutants.MUTANTS:
+        for mutant in sim_mutants.MUTANTS + sim_mutants.HARMLESS:
             for file, _, _ in mutant.edits():
                 with self.subTest(mutant.what, file=file):
                     self.assertTrue(file.startswith(allowed), file)
 
     def test_every_edit_of_every_mutant_still_applies_to_the_source_exactly_once(self):
-        for mutant in sim_mutants.MUTANTS:
+        for mutant in sim_mutants.MUTANTS + sim_mutants.HARMLESS:
             for file, old, new in mutant.edits():
                 with self.subTest(mutant.what, old=old):
                     self.assertNotEqual(old, new)
                     sim_mutants.apply_edit(mutant.what, (ROOT / file).read_text(), old, new)
 
     def test_the_names_of_the_mutants_differ(self):
-        names = [mutant.what for mutant in sim_mutants.MUTANTS]
+        names = [mutant.what for mutant in sim_mutants.MUTANTS + sim_mutants.HARMLESS]
         self.assertEqual(len(names), len(set(names)))
 
 
@@ -326,7 +326,9 @@ class SimMutantsMain(unittest.TestCase):
         self.assertEqual(self.main(return_value=0), (0, ""))
 
     def test_a_survivor_gives_a_failure(self):
-        self.assertEqual(self.main(return_value=2), (1, "2 mutants survived\n"))
+        self.assertEqual(
+            self.main(return_value=2), (1, "2 mutants survived, or harmless ones were caught\n")
+        )
 
     def test_an_error_of_the_run_gives_a_failure_with_the_message(self):
         code, err = self.main(side_effect=sim_mutants.MutantError("it broke"))

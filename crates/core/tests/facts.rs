@@ -83,6 +83,7 @@ fn inv5_code_starts_only_after_running_is_recorded() {
     bench.send(Input::AskStart { agent: agent.clone(), token });
     assert_eq!(bench.out.effects[0], Effect::Abandon { agent: agent.clone(), token }, "not running yet");
     assert!(!bench.facts().contains(&"task_running"));
+    assert!(!bench.out.effects.iter().any(|effect| matches!(effect, Effect::Start { .. })));
     let (agent, token) = bench.token("a");
     bench.send(Input::Accepted { agent: agent.clone(), token });
     assert_eq!(bench.facts(), ["task_running"]);
@@ -494,6 +495,7 @@ fn a_reconnecting_agent_is_reconciled_with_the_journal() {
     bench.send(Input::AgentUp { agent: "w".into(), pool: "p".into(), capacity: 10, attempts });
     assert!(matches!(bench.out.effects[0], Effect::Kill { token, .. } if token == unknown));
     assert!(matches!(bench.out.effects[1], Effect::Assign { token, .. } if token == assigned), "sent again");
+    assert_eq!(bench.out.effects.len(), 2);
     assert!(bench.out.facts.is_empty());
     let task = bench.leader.state().task(run, 0).unwrap();
     assert_eq!((task.state, task.token), (TaskState::Running, Some(running)), "left out is not proof of loss");
@@ -537,6 +539,26 @@ fn an_attempt_left_out_of_an_agents_list_ends_only_by_its_lease() {
     assert_eq!(bench.state_of(run, 0), TaskState::Cancelling);
     bench.wait_until(started + LEASE + LEASE_MARGIN_MS);
     assert_eq!(bench.end(run), Some(RunEnd::Cancelled));
+}
+
+/// After lost writes the journal may hold as assigned an attempt its agent runs: it keeps its slot for a lease.
+#[test]
+fn an_assigned_attempt_its_agent_reports_running_keeps_its_slot_for_a_lease() {
+    let mut bench = Bench::with(one(json!({"lease_ms": LEASE, "limits": [{"name": "x", "weight": 1}]})));
+    bench.limit("x", 1);
+    let run = bench.trigger("k");
+    let (agent, token) = bench.token("a");
+    let reported = bench.now;
+    let attempts = vec![(token, Phase::Running)];
+    bench.send(Input::AgentUp { agent: agent.clone(), pool: "p".into(), capacity: 10, attempts });
+    assert!(bench.out.facts.is_empty());
+    assert_eq!(bench.out.effects, [Effect::Kill { agent, token }]);
+    bench.wait_until(reported + LEASE + LEASE_MARGIN_MS - 1);
+    assert_eq!(bench.state_of(run, 0), TaskState::Assigned, "not freed at the accept deadline");
+    bench.wait_until(reported + LEASE + LEASE_MARGIN_MS);
+    assert_eq!(bench.facts(), ["assignment_abandoned", "task_assigned"]);
+    let task = bench.leader.state().task(run, 0).unwrap();
+    assert_eq!((task.user_failures, task.infra_failures), (0, 0), "no budget was used");
 }
 
 #[test]

@@ -18,6 +18,12 @@ impl Leader {
             let current = current.map(|entry| entry.state);
             match current {
                 Some(TaskState::Cancelling) => self.effect(Effect::Kill { agent: agent.clone(), token }),
+                // Started, though the journal lost its start: its code may run, so it keeps its slot for a lease
+                // from now and then ends as an abandoned assignment.
+                Some(TaskState::Assigned) if phase != Phase::Prepared => {
+                    self.effect(Effect::Kill { agent: agent.clone(), token });
+                    self.set_lease(token.run, token.task, self.now);
+                }
                 Some(_) => {}
                 // A prepared attempt never ran: abandoning it is enough.
                 None if phase == Phase::Prepared => self.effect(Effect::Abandon { agent: agent.clone(), token }),

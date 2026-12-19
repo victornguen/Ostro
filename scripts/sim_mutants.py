@@ -7,6 +7,13 @@ check is worthless. Mutants named "model self-test" break the simulator's own mo
 store, not the system: they show that the model's fence matters, not that the store's does.
 The harmless mutants are the other way round: each must survive, and one that fails means the
 core depends again on a rule that it no longer needs.
+
+Not listed: a gateway that takes a connection's first message again after the connection broke.
+That breaks a duty the core relies on for liveness: a stream's end is followed by the cut, and
+nothing of that stream comes after it. The core then holds an agent with no stream as connected and
+offers it a task every accept deadline, for ever. The simulator sees that only through liveness, in
+about 5 seeds of 100,000, too rarely for a mutant; the server's hub makes the rule structural and is
+tested there.
 Exits with 1 when a mutant survives or a harmless one fails.
 """
 
@@ -218,18 +225,11 @@ MUTANTS = [
     ),
 ]
 
-# The simulated gateway passes an agent's messages only on its newest connection, and a connection's
-# first message once. The core once trusted an agent's list of attempts, so that leaving one out
-# lost it, and these rules kept an old or repeated list from starting a second attempt. The core
-# now ends an attempt only on a confirmed death or its deadline: breaking them must be harmless.
-HARMLESS_WHY = "harmless since the core does not trust omission"
+# The simulated gateway passes an agent's messages only on its newest connection. What an older
+# connection says about an attempt is checked by the core against the attempt's token and agent, so
+# passing it on must be harmless.
+HARMLESS_WHY = "fenced by token and agent in the core"
 HARMLESS = [
-    Mutant(
-        "a repeated hello of an agent's connection is taken again",
-        NODES,
-        "attempts } if session > current => {",
-        "attempts } if session >= current => {",
-    ),
     Mutant(
         "messages of an older connection of an agent are taken",
         NODES,

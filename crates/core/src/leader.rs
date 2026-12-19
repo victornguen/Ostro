@@ -34,6 +34,10 @@ pub const INLINE_MAX: usize = 4096;
 const MAX_TIMERS: usize = 1000;
 /// The most facts one decision records: its output is committed as one journal batch, and the store takes 5,000
 /// rows at most. Work past it waits for the next decision, which [`Leader::next_wakeup`] asks for at once.
+///
+/// Bytes: a decision records at most one large fact, the one its input carries: a flow's IR, a result's outputs or a
+/// run's params, each bounded where it enters the server. Every other fact holds names, numbers and tokens only,
+/// well under 1 KiB each; scheduled runs have empty params.
 pub const MAX_FACTS: usize = 4_500;
 /// The most facts one step of work records: creating, starting or cancelling one run, or one task ending with
 /// every task after it skipped and its run finished. A step starts only when this much room is left.

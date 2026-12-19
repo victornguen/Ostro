@@ -6,7 +6,7 @@ mod bench;
 use bench::*;
 use ostro_core::fact::RunEnd;
 use ostro_core::ir::{Flow, IrError, MAX_TASKS};
-use ostro_core::leader::{Input, MAX_FACTS};
+use ostro_core::leader::{ACCEPT_MS, Input, MAX_FACTS};
 use ostro_core::schedule::Schedule;
 use ostro_core::state::TaskState;
 use serde_json::json;
@@ -77,6 +77,26 @@ fn an_agent_gone_with_more_than_a_batch_is_lost_over_several() {
 }
 
 #[test]
+fn losses_carried_past_a_takeover_end_at_their_deadlines() {
+    let mut bench = Bench::with(wide(MAX_TASKS, json!({})));
+    bench.send(Input::AgentCut { agent: "w".into() });
+    let runs = [bench.trigger("one"), bench.trigger("two")];
+    bench.agent("big", 2 * MAX_TASKS as u32);
+    bench.wait_until(bench.now);
+    bench.send(Input::AgentGone { agent: "big".into() });
+    let lost = bench.facts().len();
+    assert!(lost < 2 * MAX_TASKS, "some losses are carried");
+    // The new leader knows nothing of the carry: the rest wait for their accept deadlines.
+    bench.take_over_by_fold();
+    let taken = bench.now;
+    bench.wait_until(taken + ACCEPT_MS - 1);
+    let assigned: usize = runs.iter().map(|&run| count(&bench, run, TaskState::Assigned)).sum();
+    assert_eq!(assigned, 2 * MAX_TASKS - lost);
+    bench.wait_until(taken + ACCEPT_MS);
+    assert!(runs.iter().all(|&run| count(&bench, run, TaskState::Ready) == MAX_TASKS));
+}
+
+#[test]
 fn a_cancelled_run_and_the_queued_run_it_lets_start_take_two_batches() {
     for take_over in [false, true] {
         let mut bench = Bench::with(wide(MAX_TASKS, json!({"max_active_runs": 1})));
@@ -96,7 +116,8 @@ fn a_cancelled_run_and_the_queued_run_it_lets_start_take_two_batches() {
 
 #[test]
 fn a_decision_creates_a_few_hundred_runs_at_most() {
-    // The server writes a key row for each run created besides the facts, and a batch takes 5,000 rows.
+    // The server writes a key row for each run created besides the facts, and the store's batch takes 5,000 rows.
+    const KEY_ROWS: usize = 5_000 - MAX_FACTS;
     let hourly = Schedule::Every { ms: HOUR, anchor: T0, interval: false };
     let extra = json!({"schedule": hourly, "catch_up": {"all": {"window_ms": 10_000 * HOUR}}, "max_active_runs": 1});
     let mut bench = Bench::with(flow(vec![task("a", json!({}))], extra));
@@ -104,5 +125,5 @@ fn a_decision_creates_a_few_hundred_runs_at_most() {
     bench.now = T0 + 5_000 * HOUR;
     bench.send(Input::Tick);
     let created = bench.facts().iter().filter(|&&kind| kind == "run_created").count();
-    assert!(created > 100 && bench.out.facts.len() + created <= MAX_FACTS + 500, "{created} runs");
+    assert!(created > 100 && created <= KEY_ROWS, "{created} runs");
 }

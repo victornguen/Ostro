@@ -41,6 +41,8 @@ const UPKEEP: Duration = Duration::from_secs(3600);
 // One output is one batch. Besides its facts it writes a key row per run it creates, and the core starts another
 // run only while room for a whole one is left: a few hundred at most, within the difference.
 const _: () = assert!(MAX_FACTS + 500 <= MOST_ROWS, "an output must fit one batch");
+// In bytes: its one large fact, of which the IR is the largest, and every other fact under 1 KiB.
+const _: () = assert!(wire::MOST_IR_BYTES + MAX_FACTS * 1024 <= MOST_BYTES, "an output must fit one batch");
 /// Commands the gateway may queue for the leader before it has to wait.
 const INBOX: usize = 10_000;
 
