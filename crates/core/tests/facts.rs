@@ -10,7 +10,7 @@ use ostro_core::fact::Token;
 use ostro_core::fact::{CodecError, Fact, RunEnd, Value, decode, encode};
 use ostro_core::ir::{Flow, Ir, IrError};
 use ostro_core::leader::{ACCEPT_MS, Effect, INLINE_MAX, Input, LEASE_MARGIN_MS, Outcome, Phase, Refusal, Reply};
-use ostro_core::schedule::Schedule;
+use ostro_core::schedule::{Planned, Schedule};
 use ostro_core::state::{State, TaskState};
 use proptest::prelude::*;
 use serde_json::json;
@@ -380,6 +380,21 @@ fn trigger_rules_decide_from_the_upstreams() {
 }
 
 #[test]
+fn a_retry_waits_twice_as_long_each_time_up_to_the_cap() {
+    let retry = json!({"retry": {"max_attempts": 5, "delay_ms": 60_000, "backoff": 2.0, "max_delay_ms": 200_000}});
+    let mut bench = Bench::with(one(retry));
+    let run = bench.trigger("k");
+    let mut waits = Vec::new();
+    for _ in 0..4 {
+        bench.run("a", failed());
+        let at = bench.leader.state().task(run, 0).and_then(|entry| entry.retry_at).unwrap();
+        waits.push(at - bench.now);
+        bench.wait_until(at);
+    }
+    assert_eq!(waits, [60_000, 120_000, 200_000, 200_000], "delay, doubled, then capped");
+}
+
+#[test]
 fn cancelling_a_run_ends_each_task_by_its_state() {
     let retry = json!({"retry": {"max_attempts": 2, "delay_ms": 600_000, "backoff": 1.0, "max_delay_ms": 600_000}});
     let tasks = vec![
@@ -441,6 +456,32 @@ fn catch_up_policies_decide_what_a_late_schedule_creates() {
         assert_eq!(created, keys, "{policy}");
         bench.wait_until(T0 + 4 * HOUR);
         assert!(bench.leader.knows_key("f", "2026-01-01T04:00:00Z"), "{policy}: on time is never missed");
+    }
+}
+
+#[test]
+fn a_custom_timetable_creates_exactly_its_runs_in_order() {
+    let planned = |at| Planned { at, logical: at - HOUR, interval_start: at - HOUR, interval_end: at };
+    let dates = Schedule::Dates { runs: vec![planned(T0 + HOUR), planned(T0 + 2 * HOUR), planned(T0 + 5 * HOUR)] };
+    let (first, second, last) = ("2026-01-01T01:00:00Z", "2026-01-01T02:00:00Z", "2026-01-01T05:00:00Z");
+    // Three and a half hours in: the first two dates are past. The policy decides which of them still get a run, and
+    // `at_or_before` of the timetable tells it which is the latest.
+    for (policy, keys) in [
+        (json!({"all": {"window_ms": 24 * HOUR}}), vec![first, second]),
+        (json!({"all": {"window_ms": 90 * MINUTE}}), vec![second]),
+        (json!("latest"), vec![second]),
+        (json!("none"), vec![]),
+    ] {
+        let mut bench = Bench::with(flow(vec![task("a", json!({}))], json!({"schedule": dates, "catch_up": policy})));
+        bench.now = T0 + 3 * HOUR + 30 * MINUTE;
+        bench.take_over_from_snapshot();
+        bench.send(Input::Tick);
+        let created: Vec<_> = bench.leader.state().runs().values().map(|run| run.key.clone()).collect();
+        assert_eq!(created, keys, "{policy}");
+        // The last date comes on time, and after it the timetable has nothing more.
+        bench.wait_until(T0 + 30 * HOUR);
+        let all: Vec<_> = bench.leader.state().runs().values().map(|run| run.key.clone()).collect();
+        assert_eq!(all, [keys, vec![last]].concat(), "{policy}");
     }
 }
 

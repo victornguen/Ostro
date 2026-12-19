@@ -186,6 +186,14 @@ async fn a_refused_batch_is_logged_without_values() {
     assert!(!trigger(&addresses, "f", "fine").await.existed);
 }
 
+async fn applied(db: &sqlx::PgPool, version: i64) -> i64 {
+    sqlx::query_scalar("select count(*) from _sqlx_migrations where version = $1")
+        .bind(version)
+        .fetch_one(db)
+        .await
+        .unwrap()
+}
+
 /// A node that starts during a rolling upgrade must not migrate under the leader; the next leader does.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_starting_node_does_not_migrate_under_the_leader() {
@@ -193,20 +201,22 @@ async fn a_starting_node_does_not_migrate_under_the_leader() {
     let addresses = cluster.addresses();
     put_flow(&addresses, flow("f", &ONE, None)).await;
     let (leader, epoch) = cluster.lease().await.unwrap();
-    // As if the new release added the last migration, which may be run again: the schema file is written that way.
-    let last = "select count(*) from _sqlx_migrations where version = 1";
-    sqlx::query("delete from _sqlx_migrations where version = 1").execute(&cluster.db).await.unwrap();
+    // As if the new release added the last migration, which may be run again: the schema file is written that way,
+    // and so must every later one be.
+    let last: i64 =
+        sqlx::query_scalar("select max(version) from _sqlx_migrations").fetch_one(&cluster.db).await.unwrap();
+    sqlx::query("delete from _sqlx_migrations where version = $1").bind(last).execute(&cluster.db).await.unwrap();
     let standby = (leader + 1) % 3;
     cluster.servers[standby].kill();
     cluster.servers[standby] = cluster.server(standby);
     sleep(Duration::from_secs(2)).await;
-    assert_eq!(cluster.count(last).await, 0, "a standby migrated");
+    assert_eq!(applied(&cluster.db, last).await, 0, "a standby migrated");
     assert_eq!(cluster.lease().await, Some((leader, epoch)));
 
     cluster.servers[leader].kill();
     cluster.leader(epoch).await;
     let deadline = Instant::now() + Duration::from_secs(30);
-    while cluster.count(last).await == 0 {
+    while applied(&cluster.db, last).await == 0 {
         assert!(Instant::now() < deadline, "the next leader did not migrate");
         sleep(Duration::from_millis(100)).await;
     }

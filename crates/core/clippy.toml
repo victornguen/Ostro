@@ -1,4 +1,4 @@
-# The core reads time only through `now` and does no I/O (invariant 10).
+# The core reads time only through `now` and does no I/O (invariant 11).
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true

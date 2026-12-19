@@ -16,6 +16,10 @@ fn a_custom_timetable_is_followed_in_order_and_refused_out_of_order() {
     let schedule = Schedule::Dates { runs: runs.clone() };
     assert_eq!(schedule.after(T0 + HOUR), Some(T0 + 5 * HOUR));
     assert_eq!(schedule.after(T0 + 5 * HOUR), None);
+    assert_eq!(schedule.at_or_before(T0 + HOUR - 1), None, "before the first date");
+    assert_eq!(schedule.at_or_before(T0 + HOUR), Some(T0 + HOUR), "at a date");
+    assert_eq!(schedule.at_or_before(T0 + 4 * HOUR), Some(T0 + HOUR), "between two dates");
+    assert_eq!(schedule.at_or_before(T0 + 9 * HOUR), Some(T0 + 5 * HOUR), "after the last");
     assert!(Schedule::Dates { runs: runs.into_iter().rev().collect() }.validate().is_err());
 }
 

@@ -25,15 +25,17 @@ pub enum Schedule {
     Cron {
         expression: String,
         tz: String,
-        /// The run covers the period that ends when it starts, as in Airflow's data interval timetables.
+        /// Part of the format that the SDK writes. Nothing reads it: a run covers no data interval.
         interval: bool,
     },
-    /// Every `ms` milliseconds, counted from `anchor`.
+    /// Every `ms` milliseconds, counted from `anchor`. `interval` is as for `Cron`.
     Every { ms: i64, anchor: Ms, interval: bool },
     /// Runs computed in advance from a custom timetable.
     Dates { runs: Vec<Planned> },
 }
 
+/// A run of a custom timetable, as the format carries it. The core reads `at`; `validate` also checks that all four times
+/// are in range and that `at` and `logical` ascend. `interval_start` and `interval_end` are kept for the format only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Planned {

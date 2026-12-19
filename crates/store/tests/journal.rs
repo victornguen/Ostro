@@ -309,6 +309,42 @@ async fn fact_partitions_are_made_ahead_and_dropped_only_behind_a_snapshot() {
     assert_eq!(sqlx::query_scalar::<_, i64>(ahead).fetch_one(&pool).await.unwrap(), 2, "recent ones stay");
 }
 
+/// Partitions that someone else made, such as a default one, must not keep every core from starting: upkeep runs
+/// at each start.
+#[tokio::test]
+async fn partition_upkeep_leaves_other_partitions_alone() {
+    let Some(url) = database("others").await else { return };
+    let store = Store::connect(&url, 0, 1).await.unwrap();
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::raw_sql("create table fact_default partition of fact default").execute(&pool).await.unwrap();
+    store.keep_fact_partitions().await.unwrap();
+    store.drop_old_fact_partitions().await.unwrap();
+    let left = "select count(*) from pg_class where relname = 'fact_default'";
+    assert_eq!(sqlx::query_scalar::<_, i64>(left).fetch_one(&pool).await.unwrap(), 1);
+}
+
+/// A standby asks every second. While the lease is held, asking must not wait for the batch being written.
+#[tokio::test]
+async fn a_standby_does_not_wait_for_a_batch() {
+    let Some(url) = database("poll").await else { return };
+    let (a, b) = (leader(&url, "journal-poll-a").await, leader(&url, "journal-poll-b").await);
+    let held = a.take_over("journal-poll-a", "a:1", LEASE).await.unwrap().unwrap();
+    // Another session holds the lease row, so the leader's batch has to wait for it, as a batch does while it writes.
+    let observer = sqlx::PgPool::connect(&url).await.unwrap();
+    let mut row = observer.begin().await.unwrap();
+    sqlx::query("select from core_lease for update").execute(&mut *row).await.unwrap();
+    let batch = tokio::spawn({
+        let a = a.clone();
+        async move { a.append(1, 0, &[fact(held.now, b"1")], &[], LEASE).await }
+    });
+    waiting(&observer, &["journal-poll-a"]).await;
+    let asked = tokio::time::timeout(Duration::from_secs(2), b.take_over("journal-poll-b", "b:1", LEASE)).await;
+    row.rollback().await.unwrap();
+    let batch = batch.await.unwrap();
+    assert_eq!(asked.expect("the standby waited for the batch").unwrap(), None, "the lease is held");
+    assert_eq!(batch.unwrap(), 1);
+}
+
 /// A batch that writes into an old partition while it is being dropped: the drop must see the batch's facts.
 #[tokio::test]
 async fn a_partition_is_not_dropped_under_a_batch_that_writes_into_it() {
