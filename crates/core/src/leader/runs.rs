@@ -101,7 +101,13 @@ impl Leader {
         }
         let latest = schedule.at_or_before(self.now).map_or(due, |latest| latest.max(due));
         let (create, fired) = match current.ir().catch_up {
-            CatchUp::All => (Some(due), due),
+            // Due times before the window are skipped in one step; the timer then comes back for the rest.
+            CatchUp::All { window_ms } => {
+                match schedule.at_or_before(self.now.saturating_sub(window_ms).saturating_sub(1)) {
+                    Some(skipped) if skipped >= due => (None, skipped),
+                    _ => (Some(due), due),
+                }
+            }
             CatchUp::Latest => (Some(latest), latest),
             // On time is the only due time not yet handled; anything older was missed and is dropped.
             CatchUp::None => ((latest == due).then_some(due), latest),

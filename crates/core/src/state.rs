@@ -59,7 +59,7 @@ pub struct Task {
     pub infra_failures: u32,
     /// The latest attempt's token, kept after it ends: it answers repeated and late results.
     pub token: Option<Token>,
-    /// Set while the task holds its slots.
+    /// The agent of the latest attempt while it holds its slots, and while it is suspected.
     pub agent: Option<String>,
     /// The latest attempt's lease ran out. Its success is still taken until a new attempt is assigned.
     pub suspected: bool,
@@ -98,7 +98,8 @@ pub struct FlowEntry {
     pub active: bool,
     /// Every due time of the schedule up to here has been handled. Starts at registration.
     pub cursor: Ms,
-    /// Keys of unfinished runs. Finished ones live only in the store.
+    /// Keys of unfinished runs, and of runs that finished at most [`RECENT_KEYS_MS`] before the latest finish.
+    /// Older ones live only in the store.
     pub keys: BTreeMap<String, RunId>,
     pub queued: BTreeSet<RunId>,
     /// Running or cancelling: they count towards `max_active_runs`.
@@ -118,6 +119,10 @@ pub struct Limit {
     pub held: u32,
 }
 
+/// How long a finished run's key is still known to the core. The store keeps keys for good; this covers the time
+/// until the facts that finished a run are committed and the store can answer for it.
+pub const RECENT_KEYS_MS: Ms = 3_600_000;
+
 /// A ready task's place in its pool's queue: the longest waiting first.
 pub type Place = (Ms, RunId, u16);
 
@@ -130,6 +135,8 @@ pub struct State {
     ready: BTreeMap<String, BTreeSet<Place>>,
     /// Tasks holding slots, by the agent they are assigned to.
     held_by: BTreeMap<String, BTreeSet<(RunId, u16)>>,
+    /// `(finished at, flow, key)` of finished runs whose key is still in their flow's `keys`.
+    finished: BTreeSet<(Ms, String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -173,13 +180,19 @@ impl State {
         self.flows.get(&run.flow)?.versions.get(&run.version)
     }
 
+    /// `(finished at, flow, key)` of the finished runs whose keys are still known.
+    pub fn finished_keys(&self) -> &BTreeSet<(Ms, String, String)> {
+        &self.finished
+    }
+
     /// Ready tasks by pool.
     pub fn ready(&self) -> &BTreeMap<String, BTreeSet<Place>> {
         &self.ready
     }
 
-    pub fn held_by(&self, agent: &str) -> Option<&BTreeSet<(RunId, u16)>> {
-        self.held_by.get(agent)
+    /// Tasks holding slots, by the agent they are assigned to.
+    pub fn held_by(&self) -> &BTreeMap<String, BTreeSet<(RunId, u16)>> {
+        &self.held_by
     }
 
     /// The only way a task changes: the indexes leave the old state and enter the new one.

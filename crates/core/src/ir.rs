@@ -11,6 +11,8 @@ use crate::schedule::Schedule;
 pub const FORMAT: u32 = 2;
 /// Task positions are u16.
 pub const MAX_TASKS: usize = 65_535;
+/// Ten years: the longest duration the IR may give. Sums of times and durations then stay far from overflow.
+pub const LONGEST_MS: i64 = 10 * 366 * 24 * 3_600_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -122,13 +124,14 @@ pub enum Mode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum CatchUp {
     /// Due times missed while the core was down are dropped.
     None,
     /// Only the most recent missed due time gets a run.
     Latest,
-    All,
+    /// Every missed due time within the window before now gets a run.
+    All { window_ms: i64 },
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -147,6 +150,8 @@ pub enum IrError {
     Cycle(String),
     #[error("`{0}` must be positive")]
     NotPositive(&'static str),
+    #[error("`{0}` must be between {1} ms and ten years")]
+    OutOfRange(&'static str, i64),
     #[error("`backoff` must be a finite number")]
     Backoff,
     #[error("more than {MAX_TASKS} tasks")]
@@ -183,6 +188,9 @@ impl Flow {
         if let Some(schedule) = &ir.schedule {
             schedule.validate().map_err(IrError::Schedule)?;
         }
+        if let CatchUp::All { window_ms } = ir.catch_up {
+            within("window_ms", window_ms, 1)?;
+        }
         if ir.tasks.len() > MAX_TASKS {
             return Err(IrError::TooLarge);
         }
@@ -194,9 +202,12 @@ impl Flow {
             if task.retry.max_attempts == 0 {
                 return Err(IrError::NotPositive("max_attempts"));
             }
-            if task.lease_ms <= 0 {
-                return Err(IrError::NotPositive("lease_ms"));
+            within("lease_ms", task.lease_ms, 1)?;
+            if let Some(timeout) = task.timeout_ms {
+                within("timeout_ms", timeout, 1)?;
             }
+            within("delay_ms", task.retry.delay_ms, 0)?;
+            within("max_delay_ms", task.retry.max_delay_ms, 0)?;
             let mut names = BTreeSet::new();
             for limit in &task.limits {
                 if limit.weight == 0 {
@@ -300,6 +311,10 @@ impl From<Flow> for Ir {
     fn from(flow: Flow) -> Self {
         flow.0.ir.clone()
     }
+}
+
+fn within(name: &'static str, value: i64, least: i64) -> Result<(), IrError> {
+    if (least..=LONGEST_MS).contains(&value) { Ok(()) } else { Err(IrError::OutOfRange(name, least)) }
 }
 
 fn check_cycles(ir: &Ir, downstream: &[Vec<u16>], upstream: &[Vec<u16>]) -> Result<(), IrError> {

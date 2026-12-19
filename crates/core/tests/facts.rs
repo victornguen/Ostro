@@ -46,6 +46,22 @@ fn a_flow_runs_to_success_and_passes_outputs_on() {
 }
 
 #[test]
+fn floats_in_params_and_outputs_survive_the_journal_and_snapshots() {
+    let mut bench = Bench::with(chain());
+    let params = json!({"day": 0.1 + 0.2, "tiny": 2.291712365432881e-9, "x": 985.6906946328695});
+    let input = Input::Trigger { flow: "f".into(), key: "k".into(), params: params.clone(), existing: None };
+    bench.send(input);
+    let value = Value::Inline(json!([0.1 + 0.2, 2.291712365432881e-9]));
+    let output = ostro_core::fact::Data { name: "return".into(), value: value.clone() };
+    bench.run("a", Outcome::Success { outputs: vec![output] });
+    bench.take_over_from_snapshot();
+    bench.agent("w", 10);
+    let Effect::Assign { work, .. } = &bench.out.effects[0] else { panic!("{:?}", bench.out.effects) };
+    assert_eq!(work.inputs[0].value, value, "exactly the value the upstream returned");
+    assert_eq!(work.params, params);
+}
+
+#[test]
 fn inv4_folding_the_journal_gives_the_leaders_state() {
     proptest!(ProptestConfig::with_cases(256), |(shapes in shapes(), ops in ops(false))| {
         let mut bench = Bench::new();
@@ -114,6 +130,8 @@ fn inv7_one_result_is_accepted_per_task() {
     bench.send(Input::Result { agent: old_agent.clone(), token: old, outcome: ok() });
     assert!(bench.out.facts.is_empty(), "a stale token changes nothing: {:?}", bench.out.facts);
     assert_eq!(bench.out.effects, [Effect::Settled { agent: old_agent, token: old }]);
+    bench.send(Input::Result { agent: "w".into(), token: current, outcome: ok() });
+    assert!(bench.out.facts.is_empty(), "only the agent the attempt was assigned to may report it");
     bench.send(Input::Result { agent: agent.clone(), token: current, outcome: ok() });
     assert_eq!(bench.facts(), ["task_succeeded", "run_finished"]);
     bench.send(Input::Result { agent: agent.clone(), token: current, outcome: ok() });
@@ -135,6 +153,8 @@ fn inv7_one_result_is_accepted_per_task() {
         }
         bench.send(Input::Result { agent: agent.clone(), token, outcome: Outcome::Failure { retry: true } });
         assert!(bench.out.facts.is_empty(), "a late failure changes nothing");
+        bench.send(Input::Result { agent: "x".into(), token, outcome: ok() });
+        assert!(bench.out.facts.is_empty(), "nor does a success from another agent");
         bench.send(Input::Result { agent, token, outcome: ok() });
         if reassigned {
             assert!(bench.out.facts.is_empty(), "too late: {:?}", bench.out.facts);
@@ -159,6 +179,30 @@ fn inv8_a_key_creates_one_run() {
     let input = Input::Trigger { flow: "f".into(), key: "old".into(), params: json!({}), existing: Some(77) };
     assert_eq!(bench.send(input).reply, Reply::Run(77), "the store knew the key of a finished run");
     assert!(bench.out.facts.is_empty());
+
+    // A run that ends in the output that created it keeps its key: the store may not have it yet.
+    let mut bench = Bench::with(flow(vec![], json!({})));
+    let run = bench.trigger("k");
+    assert_eq!(bench.end(run), Some(RunEnd::Succeeded));
+    assert_eq!(bench.trigger("k"), run);
+    assert!(bench.out.facts.is_empty(), "{:?}", bench.facts());
+
+    let mut bench = Bench::with(flow(vec![task("a", json!({}))], json!({"max_active_runs": 1})));
+    bench.trigger("first");
+    let queued = bench.trigger("k");
+    bench.send(Input::Cancel { run: queued });
+    assert_eq!(bench.end(queued), Some(RunEnd::Cancelled));
+    assert_eq!(bench.trigger("k"), queued);
+    assert!(bench.out.facts.is_empty());
+
+    // Recent keys are forgotten an hour after their run finished, when another run finishes.
+    bench.take_over_from_snapshot();
+    assert!(bench.leader.knows_key("f", "k"), "a takeover keeps them");
+    bench.now += ostro_core::state::RECENT_KEYS_MS + 1;
+    bench.agent("w", 10);
+    bench.run("a", ok());
+    assert!(!bench.leader.knows_key("f", "k"));
+    assert!(bench.leader.knows_key("f", "first"), "its run just finished");
 }
 
 #[test]
@@ -201,6 +245,20 @@ fn a_task_without_room_in_a_limit_reserves_it() {
             assert_eq!((bench.state_of(run, 1), bench.state_of(run, 2)), (TaskState::Assigned, TaskState::Ready));
         }
     }
+}
+
+#[test]
+fn a_task_waiting_for_an_unknown_limit_reserves_nothing() {
+    let x = |weight: u32| json!({"name": "x", "weight": weight});
+    let tasks = vec![
+        task("holder", json!({"limits": [x(1)]})),
+        task("blocked", json!({"limits": [x(2), {"name": "nobody", "weight": 1}]})),
+        task("light", json!({"limits": [x(1)]})),
+    ];
+    let mut bench = Bench::with(flow(tasks, json!({})));
+    bench.limit("x", 2);
+    let run = bench.trigger("k");
+    assert_eq!((bench.state_of(run, 1), bench.state_of(run, 2)), (TaskState::Ready, TaskState::Assigned));
 }
 
 #[test]
@@ -363,10 +421,13 @@ fn cancelling_a_run_ends_each_task_by_its_state() {
 #[test]
 fn catch_up_policies_decide_what_a_late_schedule_creates() {
     let hourly = Schedule::Every { ms: HOUR, anchor: T0, interval: false };
+    let day = json!({"all": {"window_ms": 24 * HOUR}});
+    let two_hours = json!({"all": {"window_ms": 2 * HOUR}});
     for (policy, keys) in [
-        ("all", vec!["2026-01-01T01:00:00Z", "2026-01-01T02:00:00Z", "2026-01-01T03:00:00Z"]),
-        ("latest", vec!["2026-01-01T03:00:00Z"]),
-        ("none", vec![]),
+        (day, vec!["2026-01-01T01:00:00Z", "2026-01-01T02:00:00Z", "2026-01-01T03:00:00Z"]),
+        (two_hours, vec!["2026-01-01T02:00:00Z", "2026-01-01T03:00:00Z"]),
+        (json!("latest"), vec!["2026-01-01T03:00:00Z"]),
+        (json!("none"), vec![]),
     ] {
         let mut bench = Bench::with(flow(vec![task("a", json!({}))], json!({"schedule": hourly, "catch_up": policy})));
         bench.now = T0 + 3 * HOUR + 30 * MINUTE;
@@ -377,6 +438,32 @@ fn catch_up_policies_decide_what_a_late_schedule_creates() {
         bench.wait_until(T0 + 4 * HOUR);
         assert!(bench.leader.knows_key("f", "2026-01-01T04:00:00Z"), "{policy}: on time is never missed");
     }
+}
+
+#[test]
+fn a_schedule_creates_no_runs_for_time_it_was_not_active() {
+    let hourly = json!({"schedule": Schedule::Every { ms: HOUR, anchor: T0, interval: false },
+                        "catch_up": {"all": {"window_ms": 1000 * HOUR}}});
+    let scheduled =
+        |version: &str| flow(vec![task("a", json!({}))], merge(hourly.clone(), &json!({"version": version})));
+    // A schedule added to a flow that had none starts when it is added.
+    let mut bench = Bench::with(flow(vec![task("a", json!({}))], json!({})));
+    bench.now = T0 + 30 * 24 * HOUR;
+    bench.send(Input::PutFlow(scheduled("2")));
+    assert_eq!(bench.leader.state().runs().len(), 0, "no runs for the month without a schedule");
+    bench.wait_until(T0 + 30 * 24 * HOUR + HOUR);
+    assert_eq!(bench.leader.state().runs().len(), 1);
+
+    // A flow reactivated after a pause does not make up for the pause.
+    let mut bench = Bench::with(scheduled("1"));
+    bench.wait_until(T0 + HOUR + 30 * MINUTE);
+    bench.send(Input::Deactivate { flow: "f".into() });
+    bench.wait_until(T0 + 5 * HOUR + 30 * MINUTE);
+    bench.send(Input::PutFlow(scheduled("1")));
+    let keys: Vec<_> = bench.leader.state().flows()["f"].keys.keys().cloned().collect();
+    assert_eq!(keys, ["2026-01-01T01:00:00Z"], "nothing for the hours it was inactive");
+    bench.wait_until(T0 + 6 * HOUR);
+    assert!(bench.leader.knows_key("f", "2026-01-01T06:00:00Z"));
 }
 
 #[test]
@@ -435,7 +522,17 @@ fn invalid_flows_are_refused() {
     let missing = ir(vec![task("a", json!({})), task("b", output)]);
     assert!(matches!(Flow::new(missing), Err(IrError::UnknownOutput { .. })));
     let no_lease = ir(vec![task("a", json!({"lease_ms": 0}))]);
-    assert_eq!(Flow::new(no_lease), Err(IrError::NotPositive("lease_ms")));
+    assert_eq!(Flow::new(no_lease), Err(IrError::OutOfRange("lease_ms", 1)));
+    // Deadlines are sums of a time and these durations: they must not overflow.
+    let endless = ir(vec![task("a", json!({"lease_ms": i64::MAX}))]);
+    assert_eq!(Flow::new(endless), Err(IrError::OutOfRange("lease_ms", 1)));
+    let retry = json!({"retry": {"max_attempts": 2, "delay_ms": 0, "backoff": 1.0, "max_delay_ms": i64::MAX}});
+    assert_eq!(Flow::new(ir(vec![task("a", retry)])), Err(IrError::OutOfRange("max_delay_ms", 0)));
+    let timeout = ir(vec![task("a", json!({"timeout_ms": i64::MAX}))]);
+    assert_eq!(Flow::new(timeout), Err(IrError::OutOfRange("timeout_ms", 1)));
+    let mut window = ir(vec![task("a", json!({}))]);
+    window.catch_up = ostro_core::ir::CatchUp::All { window_ms: 0 };
+    assert_eq!(Flow::new(window), Err(IrError::OutOfRange("window_ms", 1)));
     let mut old = ir(vec![task("a", json!({}))]);
     old.format = 1;
     assert_eq!(Flow::new(old), Err(IrError::Format(1)));

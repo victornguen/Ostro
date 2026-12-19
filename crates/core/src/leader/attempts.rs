@@ -8,12 +8,9 @@ use serde_json::Value as Json;
 
 use super::{Effect, INFRA_ATTEMPTS, INLINE_MAX, Leader, Outcome, Work};
 use crate::fact::{Cause, Data, Fact, Token, Value};
-use crate::ir::{Retry, Source};
+use crate::ir::{LONGEST_MS, Retry, Source};
 use crate::model::{Ms, RunId};
-use crate::state::{Place, TaskState};
-
-/// The longest a retry waits, whatever the policy says.
-const LONGEST_DELAY: Ms = 10 * 366 * 24 * 3_600_000;
+use crate::state::{Place, Task, TaskState};
 
 impl Leader {
     /// Per pool, the longest waiting task first, to the least loaded connected agent with room.
@@ -46,7 +43,7 @@ impl Leader {
     }
 
     fn pick_agent(&self, pool: &str) -> Option<String> {
-        let load = |agent: &str| self.state.held_by(agent).map_or(0, BTreeSet::len);
+        let load = |agent: &str| self.state.held_by().get(agent).map_or(0, BTreeSet::len);
         let open = self.agents.iter().filter(|(_, entry)| entry.connected && entry.pool == pool);
         let with_room = open
             .map(|(name, entry)| (load(name), name, entry.capacity))
@@ -60,13 +57,13 @@ impl Leader {
         if row.active >= flow.ir().max_active_tasks {
             return false;
         }
+        // A limit nobody created makes the task wait, without holding up others: it reserves nothing.
+        if spec.limits.iter().any(|limit| !self.state.limits().contains_key(&limit.name)) {
+            return false;
+        }
         let mut fits = true;
         for limit in &spec.limits {
-            // A limit nobody created makes the task wait, without holding up others.
-            let Some(state) = self.state.limits().get(&limit.name) else {
-                fits = false;
-                continue;
-            };
+            let Some(state) = self.state.limits().get(&limit.name) else { continue };
             if reserved.contains(&limit.name) || state.capacity.saturating_sub(state.held) < limit.weight {
                 fits = false;
                 // A task that can never fit reserves nothing, or it would block the limit for good.
@@ -160,8 +157,9 @@ impl Leader {
 
     pub(super) fn result(&mut self, agent: String, token: Token, outcome: Outcome) {
         let (run, task) = (token.run, token.task);
-        self.effect(Effect::Settled { agent, token });
-        let Some(entry) = self.state.task(run, task).filter(|entry| entry.token == Some(token)) else { return };
+        self.effect(Effect::Settled { agent: agent.clone(), token });
+        let from_holder = |entry: &&Task| entry.token == Some(token) && entry.agent.as_deref() == Some(agent.as_str());
+        let Some(entry) = self.state.task(run, task).filter(from_holder) else { return };
         let suspected = entry.suspected && matches!(entry.state, TaskState::RetryWait | TaskState::Ready);
         match (entry.state, outcome) {
             (TaskState::Cancelling, _) => self.emit(Fact::TaskCancelled { at: self.now, run, task }),
@@ -187,7 +185,8 @@ impl Leader {
             return;
         };
         let failures = entry.user_failures.saturating_add(1);
-        let retry_at = (retry && failures < policy.max_attempts).then(|| self.now + delay(policy, failures));
+        let retry_at =
+            (retry && failures < policy.max_attempts).then(|| self.now.saturating_add(delay(policy, failures)));
         self.emit(Fact::TaskFailed { at: self.now, run, task, cause: Cause::User, retry_at });
     }
 
@@ -253,5 +252,5 @@ fn too_large(outputs: &[Data]) -> bool {
 fn delay(policy: &Retry, failures: u32) -> Ms {
     let exponent = i32::try_from(failures.saturating_sub(1)).unwrap_or(i32::MAX);
     let delay = policy.delay_ms as f64 * policy.backoff.max(1.0).powi(exponent);
-    (delay.min(policy.max_delay_ms as f64) as Ms).clamp(0, LONGEST_DELAY)
+    (delay.min(policy.max_delay_ms as f64) as Ms).clamp(0, LONGEST_MS)
 }

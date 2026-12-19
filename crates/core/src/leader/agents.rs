@@ -28,7 +28,7 @@ impl Leader {
                 reported.insert((token.run, token.task));
             }
         }
-        let held = self.state.held_by(&agent).cloned().unwrap_or_default();
+        let held = self.state.held_by().get(&agent).cloned().unwrap_or_default();
         for (run, task) in held.difference(&reported).copied() {
             let Some(entry) = self.state.task(run, task) else { continue };
             match (entry.state, entry.token) {
@@ -41,7 +41,7 @@ impl Leader {
 
     pub(super) fn agent_gone(&mut self, agent: &str) {
         self.agents.remove(agent);
-        let held = self.state.held_by(agent).cloned().unwrap_or_default();
+        let held = self.state.held_by().get(agent).cloned().unwrap_or_default();
         for (run, task) in held {
             self.lost(run, task);
         }

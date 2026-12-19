@@ -3,6 +3,7 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::panic)]
 
 pub mod ops;
+pub mod recount;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,6 +32,8 @@ pub struct Bench {
     /// Every assignment ever sent, in order.
     pub assigned: Vec<(String, Token)>,
     pub started: BTreeSet<Token>,
+    /// Tokens an agent sent a result for.
+    pub reported: BTreeSet<Token>,
     /// Tokens whose `TaskRunning` is committed.
     running: BTreeSet<Token>,
     latest: BTreeMap<(RunId, u16), Token>,
@@ -84,6 +87,7 @@ impl Bench {
             out: Output::default(),
             assigned: Vec::new(),
             started: BTreeSet::new(),
+            reported: BTreeSet::new(),
             running: BTreeSet::new(),
             latest: BTreeMap::new(),
             terms: BTreeMap::new(),
@@ -100,6 +104,9 @@ impl Bench {
     }
 
     pub fn send(&mut self, input: Input) -> &Output {
+        if let Input::Result { token, .. } = &input {
+            self.reported.insert(*token);
+        }
         let out = self.leader.decide(input, self.now);
         assert_eq!(out.fault, None, "the leader made a fact it cannot fold");
         for fact in &out.facts {
@@ -120,6 +127,7 @@ impl Bench {
             self.journal.push(stored);
         }
         assert!(self.replica == *self.leader.state(), "the replica differs from the leader");
+        recount::check(&self.replica);
         let assigned: BTreeSet<Token> = out.effects.iter().filter_map(assign_token).collect();
         for effect in &out.effects {
             match effect {
@@ -137,16 +145,18 @@ impl Bench {
         &self.out
     }
 
-    /// Before an assignment is folded, every limit it names has room for it, and so does its run.
+    /// Before an assignment is folded, every limit it names has room for it, and so does its run. Holders are
+    /// counted from the tasks, not read from the counters dispatch uses.
     fn check_room(&self, fact: &Fact) {
         let Fact::TaskAssigned { token, .. } = fact else { return };
+        let derived = recount::recount(&self.replica);
         let flow = self.replica.flow_of(token.run).unwrap();
         let spec = flow.task(token.task).unwrap();
         for limit in &spec.limits {
-            let state = self.replica.limits()[&limit.name];
-            assert!(state.capacity.saturating_sub(state.held) >= limit.weight, "{} is full: {state:?}", limit.name);
+            let (capacity, held) = (self.replica.limits()[&limit.name].capacity, derived.held[&limit.name]);
+            assert!(capacity.saturating_sub(held) >= limit.weight, "{} is full: {held} of {capacity}", limit.name);
         }
-        assert!(self.replica.run(token.run).unwrap().active < flow.ir().max_active_tasks);
+        assert!(derived.runs[&token.run].1 < flow.ir().max_active_tasks);
     }
 
     /// An attempt is suspected only after a full lease and the margin passed without a renewal.
@@ -288,11 +298,15 @@ impl Bench {
         })
     }
 
-    /// What an agent that has these attempts reports on reconnecting.
+    /// What an agent that has these attempts reports on reconnecting: finished once it sent a result.
     pub fn phases(&self, agent: &str) -> Vec<(Token, Phase)> {
         let mine = self.assigned.iter().filter(|(name, _)| name == agent);
-        mine.map(|(_, token)| (*token, if self.started.contains(token) { Phase::Running } else { Phase::Prepared }))
-            .collect()
+        let phase = |token: &Token| match () {
+            _ if self.reported.contains(token) => Phase::Finished,
+            _ if self.started.contains(token) => Phase::Running,
+            _ => Phase::Prepared,
+        };
+        mine.map(|(_, token)| (*token, phase(token))).collect()
     }
 }
 

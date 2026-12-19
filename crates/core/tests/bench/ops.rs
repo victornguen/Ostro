@@ -39,7 +39,7 @@ pub enum Op {
     Limit(u8, u32),
     Put(u8, u8),
     Deactivate(u8),
-    Trigger(u8, u8),
+    Trigger(u8, u8, f64),
     Cancel(Index),
     Tick(i64),
     Up(u8, u32, u16),
@@ -48,7 +48,7 @@ pub enum Op {
     Accept(Index),
     AskStart(Index),
     Renew(Index),
-    Finish(Index, u8),
+    Finish(Index, u8, f64),
     TakeOver(bool),
 }
 
@@ -78,7 +78,7 @@ pub fn ops(scarce: bool) -> impl Strategy<Value = Vec<Op>> {
         2 => (0..2u8, capacity).prop_map(|(limit, capacity)| Op::Limit(limit, capacity)),
         2 => (0..3u8, 0..2u8).prop_map(|(flow, variant)| Op::Put(flow, variant)),
         1 => (0..3u8).prop_map(Op::Deactivate),
-        4 => (0..3u8, 0..4u8).prop_map(|(flow, key)| Op::Trigger(flow, key)),
+        4 => (0..3u8, 0..4u8, number()).prop_map(|(flow, key, x)| Op::Trigger(flow, key, x)),
         1 => any::<Index>().prop_map(Op::Cancel),
         4 => tick.prop_map(Op::Tick),
         2 => (0..3u8, 1..4u32, any::<u16>()).prop_map(|(agent, capacity, mask)| Op::Up(agent, capacity, mask)),
@@ -87,7 +87,7 @@ pub fn ops(scarce: bool) -> impl Strategy<Value = Vec<Op>> {
         5 => any::<Index>().prop_map(Op::Accept),
         1 => any::<Index>().prop_map(Op::AskStart),
         2 => any::<Index>().prop_map(Op::Renew),
-        5 => (any::<Index>(), 0..6u8).prop_map(|(token, how)| Op::Finish(token, how)),
+        5 => (any::<Index>(), 0..6u8, number()).prop_map(|(token, how, x)| Op::Finish(token, how, x)),
         1 => any::<bool>().prop_map(Op::TakeOver),
     ];
     prop::collection::vec(op, 1..80)
@@ -114,7 +114,8 @@ fn build(shape: &Shape, id: usize, variant: u8) -> ostro_core::ir::Flow {
         )
     });
     let schedule = shape.scheduled.map(|_| Schedule::Every { ms: HOUR, anchor: T0, interval: false });
-    let catch_up = ["none", "latest", "all"][usize::from(shape.scheduled.unwrap_or(0))];
+    let catch_up = [json!("none"), json!("latest"), json!({"all": {"window_ms": 3 * HOUR}})];
+    let catch_up = &catch_up[usize::from(shape.scheduled.unwrap_or(0))];
     flow(
         tasks.collect(),
         json!({"id": format!("f{id}"), "version": format!("v{variant}"), "pool": if shape.pool_q { "q" } else { "p" },
@@ -151,8 +152,9 @@ pub fn apply(bench: &mut Bench, shapes: &[Shape], op: &Op) {
             Input::PutFlow(build(&shapes[id], id, *variant))
         }
         Op::Deactivate(id) => Input::Deactivate { flow: format!("f{id}") },
-        Op::Trigger(id, key) => {
-            Input::Trigger { flow: format!("f{id}"), key: format!("k{key}"), params: json!({}), existing: None }
+        Op::Trigger(id, key, x) => {
+            let params = json!({"x": x, "sum": 0.1 + 0.2});
+            Input::Trigger { flow: format!("f{id}"), key: format!("k{key}"), params, existing: None }
         }
         Op::Cancel(index) => {
             let runs: Vec<_> = bench.leader.state().runs().keys().copied().collect();
@@ -171,13 +173,13 @@ pub fn apply(bench: &mut Bench, shapes: &[Shape], op: &Op) {
         }
         Op::Cut(i) => Input::AgentCut { agent: agent(*i).0.into() },
         Op::Gone(i) => Input::AgentGone { agent: agent(*i).0.into() },
-        Op::Accept(index) | Op::AskStart(index) | Op::Renew(index) | Op::Finish(index, _) => {
+        Op::Accept(index) | Op::AskStart(index) | Op::Renew(index) | Op::Finish(index, ..) => {
             let Some((agent, token)) = pick(bench, index) else { return };
             match op {
                 Op::Accept(_) => Input::Accepted { agent, token },
                 Op::AskStart(_) => Input::AskStart { agent, token },
                 Op::Renew(_) => Input::Renew { agent, token },
-                Op::Finish(_, how) => Input::Result { agent, token, outcome: outcome(*how) },
+                Op::Finish(_, how, x) => Input::Result { agent, token, outcome: outcome(*how, *x) },
                 _ => return,
             }
         }
@@ -194,12 +196,18 @@ pub fn apply(bench: &mut Bench, shapes: &[Shape], op: &Op) {
     bench.send(input);
 }
 
-fn outcome(how: u8) -> Outcome {
+/// Finite floats of every magnitude: JSON has no NaN or infinity.
+fn number() -> impl Strategy<Value = f64> {
+    prop_oneof![prop::num::f64::NORMAL, prop::num::f64::SUBNORMAL, -1e3..1e3f64]
+}
+
+/// Every success carries a float, so the codec and the snapshot must keep it exact.
+fn outcome(how: u8, x: f64) -> Outcome {
     let value = match how {
         0 => return Outcome::Failure { retry: true },
         1 => return Outcome::Failure { retry: false },
         2 => json!("x".repeat(5000)),
-        _ => json!(1),
+        _ => json!([x, 0.1 + 0.2]),
     };
     Outcome::Success { outputs: vec![Data { name: "return".into(), value: Value::Inline(value) }] }
 }
@@ -237,7 +245,7 @@ pub fn drain(bench: &mut Bench) {
                     pending.push(Input::Accepted { agent: agent.clone(), token: *token });
                 }
                 ostro_core::leader::Effect::Start { agent, token } if agent.starts_with("drain") => {
-                    pending.push(Input::Result { agent: agent.clone(), token: *token, outcome: outcome(3) });
+                    pending.push(Input::Result { agent: agent.clone(), token: *token, outcome: outcome(3, 0.1) });
                 }
                 _ => {}
             }

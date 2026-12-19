@@ -6,9 +6,6 @@ use serde_json::Value as Json;
 use crate::ir::Flow;
 use crate::model::{Ms, RunId};
 
-/// Format of the encoded facts. A replica refuses facts of a format it does not know.
-pub const FORMAT: u32 = 1;
-
 /// Fences every message about one attempt. The nonce makes a token unique even if journal writes were lost and
 /// an attempt number is issued twice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

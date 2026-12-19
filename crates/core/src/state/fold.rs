@@ -1,7 +1,7 @@
 //! Applying one fact. Every check comes before the first change, so a fact that cannot apply changes nothing.
 //! Fold decides nothing: which task becomes ready, skipped or cancelled is always a fact of its own.
 
-use super::{FlowEntry, FoldError, Limit, Run, RunState, State, Task, TaskState};
+use super::{FlowEntry, FoldError, Limit, RECENT_KEYS_MS, Run, RunState, State, Task, TaskState};
 use crate::fact::{Cause, Fact, SkipReason};
 use crate::model::{Ms, RunId};
 
@@ -38,10 +38,13 @@ impl State {
                 }
                 entry.versions.insert(flow.version().to_owned(), flow.clone());
             }
-            Fact::FlowActivated { flow, version, .. } => {
+            Fact::FlowActivated { at, flow, version } => {
                 let entry = self.flow_mut(flow)?;
-                if !entry.versions.contains_key(version) {
-                    return Err(format!("version {version} is not registered"));
+                let next = entry.versions.get(version).ok_or_else(|| format!("version {version} is not registered"))?;
+                // A schedule only covers time in which it was active: no runs for the time before.
+                let previous = entry.current().filter(|_| entry.active).map(|current| &current.ir().schedule);
+                if previous != Some(&next.ir().schedule) {
+                    entry.cursor = *at;
                 }
                 entry.current = Some(version.clone());
                 entry.active = true;
@@ -87,15 +90,17 @@ impl State {
             Fact::RunStarted { at, run } => {
                 let count = self.flow_of(*run).map(|flow| flow.tasks().len()).ok_or("its run or version is unknown")?;
                 let open = u32::try_from(count).map_err(|_| "too many tasks")?;
-                let row = self.run_in(*run, &[RunState::Queued])?;
-                row.state = RunState::Running;
-                row.started_at = Some(*at);
-                row.tasks = vec![Task::new(); count];
-                row.open = open;
-                let flow = row.flow.clone();
-                let entry = self.flow_mut(&flow)?;
-                entry.queued.remove(run);
-                entry.running.insert(*run);
+                let flow = self.run_in(*run, &[RunState::Queued])?.flow.clone();
+                if let Some(row) = self.runs.get_mut(run) {
+                    row.state = RunState::Running;
+                    row.started_at = Some(*at);
+                    row.tasks = vec![Task::new(); count];
+                    row.open = open;
+                }
+                if let Some(entry) = self.flows.get_mut(&flow) {
+                    entry.queued.remove(run);
+                    entry.running.insert(*run);
+                }
             }
             Fact::TaskReady { at, run, task } => {
                 self.run_in(*run, &[RunState::Running])?;
@@ -152,6 +157,7 @@ impl State {
                         Cause::User => t.user_failures = t.user_failures.saturating_add(1),
                         Cause::Infra => t.infra_failures = t.infra_failures.saturating_add(1),
                     }
+                    t.agent = None;
                     t.retry(*retry_at);
                 });
             }
@@ -160,6 +166,7 @@ impl State {
                 self.set_task(*run, *task, |t| {
                     t.infra_failures = t.infra_failures.saturating_add(1);
                     t.suspected = true;
+                    // Kept: only this agent may still deliver the suspected attempt's success.
                     t.retry(*retry_at);
                 });
             }
@@ -187,23 +194,29 @@ impl State {
                 });
             }
             Fact::RunCancelling { run, .. } => {
-                let row = self.run_in(*run, &[RunState::Queued, RunState::Running])?;
-                row.state = RunState::Cancelling;
+                let flow = self.run_in(*run, &[RunState::Queued, RunState::Running])?.flow.clone();
+                if let Some(row) = self.runs.get_mut(run) {
+                    row.state = RunState::Cancelling;
+                }
                 // A queued run that is cancelled never starts.
-                let flow = row.flow.clone();
-                self.flow_mut(&flow)?.queued.remove(run);
+                if let Some(entry) = self.flows.get_mut(&flow) {
+                    entry.queued.remove(run);
+                }
             }
-            Fact::RunFinished { run, .. } => {
+            Fact::RunFinished { at, run, .. } => {
                 let row = self.run_in(*run, &[RunState::Running, RunState::Cancelling])?;
                 if row.open > 0 {
                     return Err(format!("{} of its tasks are not finished", row.open));
                 }
                 let (flow, key) = (row.flow.clone(), row.key.clone());
                 self.runs.remove(run);
-                let entry = self.flow_mut(&flow)?;
-                entry.keys.remove(&key);
-                entry.queued.remove(run);
-                entry.running.remove(run);
+                if let Some(entry) = self.flows.get_mut(&flow) {
+                    entry.queued.remove(run);
+                    entry.running.remove(run);
+                }
+                // The key stays: the run may end before the store knows it, and a repeated trigger must find it.
+                self.finished.insert((*at, flow, key));
+                self.forget_keys(at.saturating_sub(RECENT_KEYS_MS));
             }
         }
         Ok(())
@@ -213,12 +226,31 @@ impl State {
         self.flows.get_mut(flow).ok_or_else(|| format!("flow {flow} is unknown"))
     }
 
-    fn run_in(&mut self, run: RunId, states: &[RunState]) -> Result<&mut Run, String> {
-        let row = self.runs.get_mut(&run).ok_or_else(|| format!("run {run} is unknown"))?;
+    /// The run, in one of these states, of a flow that exists.
+    fn run_in(&self, run: RunId, states: &[RunState]) -> Result<&Run, String> {
+        let row = self.runs.get(&run).ok_or_else(|| format!("run {run} is unknown"))?;
         if !states.contains(&row.state) {
             return Err(format!("run {run} is {:?}", row.state));
         }
+        if !self.flows.contains_key(&row.flow) {
+            return Err(format!("flow {} is unknown", row.flow));
+        }
         Ok(row)
+    }
+
+    /// Keys of runs that finished before `before`. Only finished runs' keys are here, so no active key goes.
+    fn forget_keys(&mut self, before: Ms) {
+        while let Some((at, flow, key)) = self.finished.first().cloned() {
+            if at >= before {
+                return;
+            }
+            self.finished.pop_first();
+            if let Some(entry) = self.flows.get_mut(&flow)
+                && entry.keys.get(&key).is_some_and(|run| !self.runs.contains_key(run))
+            {
+                entry.keys.remove(&key);
+            }
+        }
     }
 
     fn task_in(&self, run: RunId, task: u16, states: &[TaskState]) -> Result<&Task, String> {
@@ -248,7 +280,6 @@ impl Task {
 
     /// The attempt is over without success: wait for the next one, or fail when none is left.
     fn retry(&mut self, retry_at: Option<Ms>) {
-        self.agent = None;
         self.retry_at = retry_at;
         self.state = if retry_at.is_some() { RetryWait } else { Failed };
     }

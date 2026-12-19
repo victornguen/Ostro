@@ -111,7 +111,9 @@ pub enum Outcome {
     },
 }
 
-/// Messages to agents. The caller sends them only after the facts returned with them are committed.
+/// Messages to agents. The caller releases them in order, and only after the facts of their output and of every
+/// earlier output are committed: an output without facts may still answer from facts that are not durable yet,
+/// such as a `Start` sent again before its `TaskRunning` is committed.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
     Assign {
@@ -180,6 +182,7 @@ pub enum Refusal {
     IdsExhausted,
 }
 
+/// The facts to commit, atomically and in order, and the effects to release after them (see [`Effect`]).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Output {
     pub facts: Vec<Fact>,
@@ -247,11 +250,11 @@ impl Leader {
         for (&run, row) in leader.state.runs() {
             for (task, entry) in (0u16..).zip(&row.tasks) {
                 match entry.state {
-                    TaskState::Assigned => due.push((run, task, now + ACCEPT_MS)),
+                    TaskState::Assigned => due.push((run, task, now.saturating_add(ACCEPT_MS))),
                     TaskState::Running | TaskState::Cancelling => {
                         let lease =
                             leader.state.flow_of(run).and_then(|flow| flow.task(task)).map_or(0, |t| t.lease_ms);
-                        due.push((run, task, now + lease + LEASE_MARGIN_MS));
+                        due.push((run, task, now.saturating_add(lease).saturating_add(LEASE_MARGIN_MS)));
                     }
                     TaskState::RetryWait => {
                         let at = entry.retry_at.unwrap_or(now);
@@ -314,7 +317,8 @@ impl Leader {
         self.timers.first().map(|(at, _)| *at)
     }
 
-    /// Whether an unfinished run of the flow has this key. Older keys are only in the store.
+    /// Whether a run of the flow that is unfinished or finished recently has this key. Older keys are only in the
+    /// store.
     pub fn knows_key(&self, flow: &str, key: &str) -> bool {
         self.state.flows().get(flow).is_some_and(|entry| entry.keys.contains_key(key))
     }
@@ -331,7 +335,9 @@ impl Leader {
             return;
         }
         match &fact {
-            Fact::TaskAssigned { at, token, .. } => self.set_deadline(token.run, token.task, at + ACCEPT_MS),
+            Fact::TaskAssigned { at, token, .. } => {
+                self.set_deadline(token.run, token.task, at.saturating_add(ACCEPT_MS));
+            }
             Fact::TaskRunning { at, run, task } => self.set_lease(*run, *task, *at),
             Fact::TaskFailed { run, task, retry_at: Some(at), .. }
             | Fact::AttemptSuspected { run, task, retry_at: Some(at), .. } => {
@@ -355,7 +361,7 @@ impl Leader {
     /// A full lease from `from`. The attempt is suspected only after the margin as well.
     fn set_lease(&mut self, run: RunId, task: u16, from: Ms) {
         let lease = self.lease_ms(run, task);
-        self.set_deadline(run, task, from + lease + LEASE_MARGIN_MS);
+        self.set_deadline(run, task, from.saturating_add(lease).saturating_add(LEASE_MARGIN_MS));
     }
 
     fn lease_ms(&self, run: RunId, task: u16) -> Ms {
