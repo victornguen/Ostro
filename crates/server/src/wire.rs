@@ -2,7 +2,7 @@
 
 use ostro_core::fact::{Data, Ref, Token, Value};
 use ostro_core::ir::{Flow, Ir, Kind};
-use ostro_core::leader::{Effect, Input, Outcome, Phase, Work};
+use ostro_core::leader::{Effect, Input, MAX_FACTS, Outcome, Phase, Work};
 use ostro_proto::prost::Message as _;
 use ostro_proto::v2::{self as proto, from_agent, to_agent};
 use serde_json::Value as Json;
@@ -19,9 +19,13 @@ pub const MOST_PARAMS_BYTES: usize = 64 * 1024;
 const MOST_OUTPUTS: usize = 256;
 /// A success becomes one fact with all its outputs.
 const MOST_RESULT_BYTES: usize = 1024 * 1024;
-/// An agent's capacity and the attempts it lists bound the work one `Up` makes; the core bounds the facts.
+/// How many tasks one decision may assign to one agent, a fact each.
 const MOST_CAPACITY: u32 = 1_000;
-const MOST_ATTEMPTS: usize = 1_000;
+/// The attempts an `Up` lists: up to its capacity running, and as many finished whose results are not settled yet.
+/// The core answers each with at most an effect, so this bounds the effects one `Up` makes.
+const MOST_ATTEMPTS: usize = 2 * MOST_CAPACITY as usize;
+// What one agent's `Up` can bring to one decision stays within what a decision may record.
+const _: () = assert!(MOST_CAPACITY as usize + MOST_ATTEMPTS <= MAX_FACTS, "an agent must fit one decision");
 
 /// Names end up in text columns, which hold no zero character.
 pub fn check_name(what: &str, name: &str) -> Result<(), Status> {
@@ -277,6 +281,8 @@ mod tests {
             let attempts = (0..attempts as u64).map(attempt).collect();
             from_agent::Message::Up(proto::Up { agent: "a".into(), pool: "p".into(), capacity, attempts })
         };
+        // Full, with results still to settle: it must be let back in after a reconnect.
+        assert!(input("a", up(MOST_CAPACITY, MOST_CAPACITY as usize + 1)).is_ok());
         assert!(input("a", up(MOST_CAPACITY, MOST_ATTEMPTS)).is_ok());
         assert!(input("a", up(MOST_CAPACITY + 1, 0)).is_err());
         assert!(input("a", up(1, MOST_ATTEMPTS + 1)).is_err());

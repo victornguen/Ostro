@@ -292,3 +292,33 @@ async fn a_holder_name_the_database_would_refuse_stops_the_node_at_start() {
     let said = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success() && said.contains("holder name"), "{said}");
 }
+
+/// Once a newer stream of an agent is open, nothing more of the older one reaches the leader, and the older one's end
+/// does not cut the agent off.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_stream_of_an_agent_is_fenced_off_by_a_newer_one() {
+    let Some(cluster) = Cluster::start("streams", &[]).await else { return };
+    let addresses = cluster.addresses();
+    put_flow(&addresses, flow("f", &ONE, None)).await;
+    let older = FakeAgent::attach(&addresses, "twice", 10).await;
+    let mut newer = FakeAgent::attach(&addresses, "twice", 10).await;
+    // A `Renew` of an attempt the core does not know is answered with a `Kill` on the agent's current stream.
+    let renew = |nonce| {
+        let token = proto::Token { run: 1, task: 0, attempt: 1, nonce };
+        FromAgent { message: Some(from_agent::Message::Renew(proto::Renew { token: Some(token), seq: nonce })) }
+    };
+    drop(older.to_core.send(renew(1)).await); // the server may have closed it already
+    let heard = newer.next(Duration::from_secs(2)).await;
+    assert!(heard.is_none(), "a message of the older stream reached the leader: {heard:?}");
+    drop(older);
+    sleep(Duration::from_millis(500)).await;
+    trigger(&addresses, "f", "r").await;
+    let assign = newer.next(Duration::from_secs(5)).await;
+    let assigned = matches!(&assign, Some(proto::ToAgent { message: Some(to_agent::Message::Assign(_)), .. }));
+    assert!(assigned, "the end of the older stream cut the agent off: {assign:?}");
+    // The same message on the current stream does reach the leader.
+    newer.to_core.send(renew(2)).await.unwrap();
+    let kill = newer.next(Duration::from_secs(5)).await.unwrap();
+    let token = proto::Token { run: 1, task: 0, attempt: 1, nonce: 2 };
+    assert_eq!(kill.message, Some(to_agent::Message::Kill(token)));
+}

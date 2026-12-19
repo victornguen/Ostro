@@ -15,9 +15,10 @@ use ostro_core::fact::{Fact, RunEnd};
 use ostro_proto::v2::{self as proto, FromAgent, from_agent};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
+use tonic::Code;
 
 use crate::cluster::{
-    Cluster, FakeAgent, TestAgent, check_executions, ends, flow, percentiles, put_flow, set_limit, stale, trigger,
+    Cluster, FakeAgent, TestAgent, check_executions, client, ends, flow, percentiles, put_flow, set_limit, trigger,
 };
 
 /// Every task of the flow holds one slot of it.
@@ -225,9 +226,9 @@ async fn a_commit_with_an_unknown_outcome_makes_the_leader_step_down() {
     std::fs::remove_dir_all(&cluster.directory).unwrap();
 }
 
-/// Invariant 3 at the server: a takeover that the leader does not know of (the test raises the epoch) fences its next
-/// batch. It steps down without writing, and nothing ever carries the epoch it did not take. What it still sends
-/// carries its own epoch, which agents drop once they have heard the next leader.
+/// Invariant 3 at the server: a takeover that the leader does not know of (the test raises the epoch) fences the
+/// batch it is writing. It steps down without writing, what waited behind that batch never leaves, and nothing ever
+/// carries the epoch it did not take.
 #[tokio::test(flavor = "multi_thread")]
 async fn inv3_a_deposed_leader_writes_nothing_more() {
     let Some((cluster, agents)) = setup("deposed", &[]).await else { return };
@@ -236,29 +237,34 @@ async fn inv3_a_deposed_leader_writes_nothing_more() {
     let (node, epoch) = cluster.leader(0).await;
     sleep(Duration::from_secs(1)).await;
     let mut runs = load.stop().await;
-    // Only the first run's long task is left in flight: between renewals the leader has nothing to write, so what it
-    // answers without a fact leaves at once.
+    // Only the first run's long task is left in flight, across the takeover.
     let deadline = Instant::now() + Duration::from_secs(30);
     while ends(&cluster.journal().await).len() + 1 < runs.len() {
         assert!(Instant::now() < deadline, "runs are stuck, see {}", cluster.directory.display());
         sleep(Duration::from_millis(100)).await;
     }
-    // A `Renew` of an attempt the core does not know is answered with a `Kill` and no fact.
     let watcher = FakeAgent::attach(&addresses, "watcher", 0).await;
     let to_core = watcher.to_core.clone();
     let heard = tokio::spawn(watcher.until_end());
-    let asking = tokio::spawn(async move {
-        for nonce in 0..100_000 {
-            let renew = proto::Renew { token: Some(proto::Token { run: 1, task: 0, attempt: 1, nonce }), seq: nonce };
-            drop(to_core.send(FromAgent { message: Some(from_agent::Message::Renew(renew)) }).await);
-            sleep(Duration::from_millis(5)).await;
-        }
-    });
-    sleep(Duration::from_millis(100)).await;
 
+    // While the test holds the lease row, the leader's next batch waits for it, and every output decided after waits
+    // behind that batch.
+    let mut lock = cluster.db.begin().await.unwrap();
+    sqlx::query("select from core_lease for update").execute(&mut *lock).await.unwrap();
+    // A run with facts and a key to write, decided by the leader that is about to be deposed.
+    let request = proto::TriggerRequest { flow: "f".into(), key: "deposed".into(), params_json: String::new() };
+    let mut deposed = client(&addresses[node]);
+    let triggered = tokio::spawn(async move { deposed.trigger(request).await });
+    sleep(Duration::from_millis(200)).await;
+    // A `Renew` of an attempt the core does not know: its `Kill` writes nothing, but it was decided after the run.
+    let token = proto::Token { run: 1, task: 0, attempt: 1, nonce: 1 };
+    let renew = from_agent::Message::Renew(proto::Renew { token: Some(token), seq: 1 });
+    to_core.send(FromAgent { message: Some(renew) }).await.unwrap();
+    sleep(Duration::from_millis(200)).await;
     let sql = "update core_lease set epoch = epoch + 1, expires_at = clock_timestamp() + interval '3 seconds'
                returning last_seq";
-    let fenced_at: i64 = sqlx::query_scalar(sql).fetch_one(&cluster.db).await.unwrap();
+    let fenced_at: i64 = sqlx::query_scalar(sql).fetch_one(&mut *lock).await.unwrap();
+    lock.commit().await.unwrap();
     let disrupted = Instant::now();
     while disrupted.elapsed() < Duration::from_millis(2500) {
         assert_eq!(cluster.last_seq().await, fenced_at, "invariant 3: the deposed leader wrote");
@@ -267,14 +273,15 @@ async fn inv3_a_deposed_leader_writes_nothing_more() {
     let log = cluster.log(node);
     assert!(log.contains("stepped down") && log.contains(&format!("epoch {epoch} cannot write")), "{log}");
     let (_, next) = cluster.leader(epoch + 1).await;
+    let refused = triggered.await.unwrap().unwrap_err();
+    assert!(refused.code() == Code::Unavailable && refused.message().contains("may or may not"), "{refused}");
     let heard = heard.await.unwrap();
-    asking.abort();
-    let late: Vec<_> = heard.into_iter().filter(|(at, _)| *at > disrupted).map(|(_, message)| message).collect();
-    assert!(!late.is_empty(), "the deposed leader sent nothing after the takeover, so this shows nothing");
-    assert!(late.iter().all(|message| message.epoch == epoch && stale(next, message)), "{late:?}");
+    assert!(heard.is_empty(), "invariant 3: the deposed leader sent what waited behind its fenced batch: {heard:?}");
 
     runs.extend(burst(&addresses, "after").await);
     settle(&cluster, &runs, &agents, disrupted).await;
+    let key = "select count(*) from run_key where run_key = 'deposed'";
+    assert_eq!(cluster.count(key).await, 0, "invariant 3: the deposed leader's run got a key");
     for agent in &agents {
         let epochs = agent.log.lock().unwrap().epochs.clone();
         assert!(!epochs.contains(&(epoch + 1)), "a message carried the epoch nobody took: {epochs:?}");
