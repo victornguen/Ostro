@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde_json::Value as Json;
 
-use crate::fact::{Data, Fact, Token};
+use crate::fact::{Data, Fact, Feature, Token};
 use crate::ir::{Flow, Kind, MAX_TASKS};
 use crate::model::{Ms, RunId};
 use crate::state::{FoldError, State, TaskState};
@@ -64,6 +64,11 @@ pub enum Input {
     },
     Cancel {
         run: RunId,
+    },
+    /// Records that every node can read what the feature writes. Once only; refused for a name this binary does
+    /// not know.
+    EnableFeature {
+        name: String,
     },
     /// Timers may be due. Harmless when none is.
     Tick,
@@ -118,9 +123,13 @@ pub enum Outcome {
     Success {
         outputs: Vec<Data>,
     },
-    /// `retry` is false when the task asked to fail without further attempts.
+    /// `retry` is false when the task asked to fail without further attempts. `infra`: the agent failed it for a
+    /// reason that is not the task's; such a failure spends the platform's budget and ignores `retry`. `reason` is
+    /// text for people, empty when there is none. Both count only once [`Feature::FailureCause`] is enabled.
     Failure {
         retry: bool,
+        infra: bool,
+        reason: String,
     },
 }
 
@@ -195,6 +204,8 @@ pub enum Refusal {
     UnknownRun,
     /// See [`Leader::ids_left`].
     IdsExhausted,
+    /// A feature this binary does not know.
+    Feature,
 }
 
 /// The facts to commit, atomically and in order, and the effects to release after them (see [`Effect`]).
@@ -319,6 +330,13 @@ impl Leader {
             Input::Deactivate { flow } => self.deactivate(flow),
             Input::Trigger { flow, key, params, existing } => self.trigger(flow, key, params, existing),
             Input::Cancel { run } => self.cancel(run),
+            Input::EnableFeature { name } => match Feature::named(&name) {
+                None => self.out.reply = Reply::Refused(Refusal::Feature),
+                Some(feature) if !self.state.enabled(feature) => {
+                    self.emit(Fact::FeatureEnabled { at: self.now, feature });
+                }
+                Some(_) => {}
+            },
             Input::Tick => {}
             Input::AgentUp { agent, pool, capacity, attempts } => self.agent_up(agent, pool, capacity, &attempts),
             Input::AgentCut { agent } => {

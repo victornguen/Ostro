@@ -84,5 +84,5 @@ there, and checks that no process outlives the wake by more than 30 s.
 
 ## Not built
 
-`container` tasks (0011). A failure that says whose it is: a failure has only `retry`, so a failure the agent reports
-for an infrastructure reason is charged to the task's own retries (0010).
+`container` tasks (0011). Until the `failure-cause` feature is enabled (0012), a failure the agent reports for an
+infrastructure reason is charged to the task's own retries, as before that feature existed.

@@ -7,7 +7,7 @@ pub mod recount;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ostro_core::fact::{Cause, Data, Fact, SkipReason, Token, Value, decode, encode};
+use ostro_core::fact::{Cause, Data, Fact, Feature, SkipReason, Token, Value, decode, encode};
 use ostro_core::ir::{Flow, Ir};
 use ostro_core::leader::{Effect, Input, LEASE_MARGIN_MS, Leader, MAX_FACTS, Outcome, Output, Phase};
 use ostro_core::model::{Ms, RunId};
@@ -34,6 +34,8 @@ pub struct Bench {
     pub started: BTreeSet<Token>,
     /// Tokens an agent sent a result for.
     pub reported: BTreeSet<Token>,
+    /// Tokens an agent reported failed for a reason that is not the task's.
+    infra: BTreeSet<Token>,
     /// Tokens whose `TaskRunning` is committed.
     running: BTreeSet<Token>,
     /// Attempts held by an agent when it was confirmed gone: the only ones that may be lost without a deadline.
@@ -76,7 +78,11 @@ pub fn ok() -> Outcome {
 }
 
 pub fn failed() -> Outcome {
-    Outcome::Failure { retry: true }
+    fail(true, false, "")
+}
+
+pub fn fail(retry: bool, infra: bool, reason: &str) -> Outcome {
+    Outcome::Failure { retry, infra, reason: reason.into() }
 }
 
 impl Bench {
@@ -93,6 +99,7 @@ impl Bench {
             assigned: Vec::new(),
             started: BTreeSet::new(),
             reported: BTreeSet::new(),
+            infra: BTreeSet::new(),
             running: BTreeSet::new(),
             gone: BTreeSet::new(),
             latest: BTreeMap::new(),
@@ -111,8 +118,11 @@ impl Bench {
     }
 
     pub fn send(&mut self, input: Input) -> &Output {
-        if let Input::Result { token, .. } = &input {
+        if let Input::Result { token, outcome, .. } = &input {
             self.reported.insert(*token);
+            if matches!(outcome, Outcome::Failure { infra: true, .. }) {
+                self.infra.insert(*token);
+            }
         }
         if let Input::AgentGone { agent } = &input {
             let held = self.leader.state().held_by().get(agent).cloned().unwrap_or_default();
@@ -134,7 +144,11 @@ impl Bench {
             self.check_suspicion(&stored);
             if let Fact::TaskFailed { run, task, cause: Cause::Infra, .. } = stored {
                 let token = self.latest[&(run, task)];
-                assert!(self.gone.contains(&token), "{token:?} was lost, but its agent was not confirmed gone");
+                let reported = self.infra.contains(&token) && self.replica.enabled(Feature::FailureCause);
+                assert!(
+                    self.gone.contains(&token) || reported,
+                    "{token:?} was lost, but its agent was not confirmed gone and did not report it so"
+                );
             }
             self.replica.fold(&stored).unwrap_or_else(|error| panic!("the replica cannot fold: {error}"));
             match stored {

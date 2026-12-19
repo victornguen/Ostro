@@ -1,0 +1,29 @@
+{"kind":"flow_registered","body":{"kind":"flow_registered","at":1767225600000,"flow":{"format":2,"id":"h","namespace":"n","version":"h1","image":"sha256:0","pool":"p","params":{},"schedule":null,"catch_up":"none","max_active_runs":16,"max_active_tasks":16,"tasks":[{"id":"a","kind":"python","entrypoint":"pkg.mod:a","code_hash":"h","inputs":[],"after":[],"rule":"all_success","outputs":[{"name":"return","type":{},"inline":true}],"retry":{"max_attempts":3,"delay_ms":1000,"backoff":1.0,"max_delay_ms":1000},"timeout_ms":null,"lease_ms":300000,"limits":[],"resources":{},"mode":"warm"}]}}}
+{"kind":"flow_activated","body":{"kind":"flow_activated","at":1767225600000,"flow":"h","version":"h1"}}
+{"kind":"run_created","body":{"kind":"run_created","at":1767225600000,"run":4294967297,"flow":"h","version":"h1","key":"before","partition":null,"generation":1,"params":{},"trigger":"manual"}}
+{"kind":"run_started","body":{"kind":"run_started","at":1767225600000,"run":4294967297}}
+{"kind":"task_ready","body":{"kind":"task_ready","at":1767225600000,"run":4294967297,"task":0}}
+{"kind":"task_assigned","body":{"kind":"task_assigned","at":1767225600000,"token":{"run":4294967297,"task":0,"attempt":1,"nonce":10451216379200822465},"agent":"w"}}
+{"kind":"task_running","body":{"kind":"task_running","at":1767225600000,"run":4294967297,"task":0}}
+{"kind":"task_failed","body":{"kind":"task_failed","at":1767225600000,"run":4294967297,"task":0,"cause":"user","retry_at":1767225601000}}
+{"kind":"feature_enabled","body":{"kind":"feature_enabled","at":1767225600000,"feature":"failure-cause"}}
+{"kind":"task_ready","body":{"kind":"task_ready","at":1767225601000,"run":4294967297,"task":0}}
+{"kind":"task_assigned","body":{"kind":"task_assigned","at":1767225601000,"token":{"run":4294967297,"task":0,"attempt":2,"nonce":13757245211066428519},"agent":"w"}}
+{"kind":"task_running","body":{"kind":"task_running","at":1767225601000,"run":4294967297,"task":0}}
+{"kind":"task_failed","body":{"kind":"task_failed","at":1767225601000,"run":4294967297,"task":0,"cause":"user","retry_at":1767225602000,"reason":"ValueError: \"é\"\n"}}
+{"kind":"task_ready","body":{"kind":"task_ready","at":1767225602000,"run":4294967297,"task":0}}
+{"kind":"task_assigned","body":{"kind":"task_assigned","at":1767225602000,"token":{"run":4294967297,"task":0,"attempt":3,"nonce":17911839290282890590},"agent":"w"}}
+{"kind":"task_running","body":{"kind":"task_running","at":1767225602000,"run":4294967297,"task":0}}
+{"kind":"task_succeeded","body":{"kind":"task_succeeded","at":1767225602000,"token":{"run":4294967297,"task":0,"attempt":3,"nonce":17911839290282890590},"outputs":[{"name":"return","value":{"inline":1}}]}}
+{"kind":"run_finished","body":{"kind":"run_finished","at":1767225602000,"run":4294967297,"end":"succeeded"}}
+{"kind":"run_created","body":{"kind":"run_created","at":1767225602000,"run":4294967298,"flow":"h","version":"h1","key":"after","partition":null,"generation":1,"params":{},"trigger":"manual"}}
+{"kind":"run_started","body":{"kind":"run_started","at":1767225602000,"run":4294967298}}
+{"kind":"task_ready","body":{"kind":"task_ready","at":1767225602000,"run":4294967298,"task":0}}
+{"kind":"task_assigned","body":{"kind":"task_assigned","at":1767225602000,"token":{"run":4294967298,"task":0,"attempt":1,"nonce":8196980753821780235},"agent":"w"}}
+{"kind":"task_running","body":{"kind":"task_running","at":1767225602000,"run":4294967298,"task":0}}
+{"kind":"task_failed","body":{"kind":"task_failed","at":1767225602000,"run":4294967298,"task":0,"cause":"infra","retry_at":1767225602000,"reason":"the runner host was lost"}}
+{"kind":"task_ready","body":{"kind":"task_ready","at":1767225602000,"run":4294967298,"task":0}}
+{"kind":"task_assigned","body":{"kind":"task_assigned","at":1767225602000,"token":{"run":4294967298,"task":0,"attempt":2,"nonce":8195237237126968761},"agent":"w"}}
+{"kind":"task_running","body":{"kind":"task_running","at":1767225602000,"run":4294967298,"task":0}}
+{"kind":"task_failed","body":{"kind":"task_failed","at":1767225602000,"run":4294967298,"task":0,"cause":"infra","retry_at":1767225602000}}
+{"kind":"task_ready","body":{"kind":"task_ready","at":1767225602000,"run":4294967298,"task":0}}

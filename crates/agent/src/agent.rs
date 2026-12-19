@@ -74,6 +74,8 @@ pub struct Settings {
 struct Refusal {
     reason: String,
     retry: bool,
+    /// Not the task's doing: the agent could not prepare it.
+    infra: bool,
 }
 
 enum Stage {
@@ -175,8 +177,11 @@ fn ms(value: i64) -> Duration {
     Duration::from_millis(u64::try_from(value).unwrap_or(0))
 }
 
-fn failure(retry: bool) -> Outcome {
-    Outcome::Failure(proto::Failure { retry })
+/// `infra`: the agent fails the attempt for a reason that is not the task's. The core then spends the platform's
+/// budget, not the task's retries. A task process ending by itself is the task's doing while the runner host is
+/// connected: otherwise user code could pick its budget by exiting.
+fn failure(retry: bool, infra: bool, reason: impl Into<String>) -> Outcome {
+    Outcome::Failure(proto::Failure { retry, infra, reason: reason.into() })
 }
 
 impl Agent {
@@ -496,17 +501,18 @@ impl Agent {
         }
         let work = assign.work.unwrap_or_default();
         let now = self.now();
-        let refusal = |reason: String, retry| Refusal { reason, retry };
+        let refusal = |reason: String, retry, infra| Refusal { reason, retry, infra };
         let (id, start, refusal) = match (work.kind(), secret()) {
             (proto::Kind::Python, Ok(id)) => match start_line(&work) {
                 Ok(start) => (id, Some(start), None),
-                Err(reason) => (id, None, Some(refusal(reason, false))),
+                Err(reason) => (id, None, Some(refusal(reason, false, false))),
             },
             (proto::Kind::Python, Err(error)) => {
-                (String::new(), None, Some(refusal(format!("no random id for it: {error}"), true)))
+                (String::new(), None, Some(refusal(format!("no random id for it: {error}"), true, true)))
             }
             (kind, _) => {
-                (String::new(), None, Some(refusal(format!("tasks of kind {kind:?} are not run by this agent"), false)))
+                let reason = format!("tasks of kind {kind:?} are not run by this agent");
+                (String::new(), None, Some(refusal(reason, false, false)))
             }
         };
         let stage = if refusal.is_some() {
@@ -549,14 +555,17 @@ impl Agent {
             (Some(refusal), process, writer, _) => Err((refusal, process, writer)),
             (None, Some(process), Some(writer), Some(_)) => Ok((process, writer)),
             (None, process, writer, _) => {
-                Err((Refusal { reason: "it was never prepared".into(), retry: true }, process, writer))
+                let refusal = Refusal { reason: "the agent never prepared it".into(), retry: true, infra: true };
+                Err((refusal, process, writer))
             }
         };
         let (process, writer) = match ready {
             Ok(ready) => ready,
             Err((refusal, process, writer)) => {
-                warn!(?key, "the attempt fails: {}", refusal.reason);
-                attempt.stage = Stage::Dying { report: Some(failure(refusal.retry)) };
+                // The reason may quote the task's own error, which may quote its data.
+                warn!(?key, infra = refusal.infra, "the attempt fails");
+                debug!(?key, "the attempt fails: {}", refusal.reason);
+                attempt.stage = Stage::Dying { report: Some(failure(refusal.retry, refusal.infra, refusal.reason)) };
                 return self.end(Some(key), process, writer);
             }
         };
@@ -596,7 +605,7 @@ impl Agent {
                     }
                     Err(error) => {
                         error!(?key, "cannot record the attempt, so it does not start: {error}");
-                        self.die(key, Some(failure(true)));
+                        self.die(key, Some(failure(true, true, format!("the agent cannot record it: {error}"))));
                     }
                 }
             }
@@ -633,7 +642,7 @@ impl Agent {
         match self.attempts.get(&key).map(|attempt| &attempt.stage) {
             Some(Stage::Preparing { .. } | Stage::Prepared { .. } | Stage::Running { .. }) => {
                 info!(?key, "killed on the core's order");
-                self.die(key, Some(failure(false)));
+                self.die(key, Some(failure(false, false, "killed on the core's order")));
             }
             Some(_) => {}
             None => self.forget(key),
@@ -764,8 +773,9 @@ impl Agent {
             }
             (&Role::Task(key), FromRunner::Failure { retry, reason }) => {
                 if matches!(self.attempts.get(&key).map(|a| &a.stage), Some(Stage::Running { recorded: true, .. })) {
-                    info!(?key, retry, "the task failed: {reason}");
-                    self.die(key, Some(failure(retry)));
+                    info!(?key, retry, "the task failed");
+                    debug!(?key, "the task failed: {reason}");
+                    self.die(key, Some(failure(retry, false, reason)));
                 }
             }
             (role, message) => {
@@ -828,7 +838,7 @@ impl Agent {
         };
         // An entrypoint that cannot be loaded fails like a task, on `Start`: dropping the attempt instead would have
         // it assigned again and again at no cost to its retries.
-        let refusal = ready.err().map(|reason| Refusal { reason, retry: true });
+        let refusal = ready.err().map(|reason| Refusal { reason, retry: true, infra: false });
         attempt.stage = Stage::Prepared { accepted: now, asked: now, process, writer, refusal };
         let token = attempt.token;
         self.say(from_agent::Message::Accepted(token));
@@ -839,8 +849,10 @@ impl Agent {
         match self.attempts.get(&key).map(|attempt| &attempt.stage) {
             Some(Stage::Preparing { .. } | Stage::Prepared { .. }) => self.discard(key, why),
             Some(Stage::Running { .. }) => {
-                warn!(?key, "the task ended without a result: {why}");
-                self.die(key, Some(failure(true)));
+                let infra = self.host.is_none();
+                warn!(?key, infra, "the task ended without a result: {why}");
+                let host = if infra { ", and the runner host was lost" } else { "" };
+                self.die(key, Some(failure(true, infra, format!("the task ended without a result: {why}{host}"))));
             }
             _ => {}
         }
@@ -995,7 +1007,8 @@ impl Agent {
                 }
                 Stage::Running { started, .. } if attempt.timeout.is_some_and(|timeout| now >= *started + timeout) => {
                     warn!(?key, "it ran out of time: killing it");
-                    self.die(key, Some(failure(true)));
+                    let limit = attempt.timeout.map_or(0, |timeout| timeout.as_millis());
+                    self.die(key, Some(failure(true, false, format!("it ran out of time: {limit} ms"))));
                 }
                 Stage::Running { recorded: false, credited, .. } if now >= *credited + accept => {
                     info!(?key, "its record was not written within the accept window: discarding it");
@@ -1272,7 +1285,10 @@ mod tests {
         let Some(Stage::Running { process, .. }) = agent.attempts.get(&key).map(|a| &a.stage) else { unreachable!() };
         let process = process.clone();
         agent.write(Write::Record(Record { key, process }));
-        let failed = matches!(agent.attempts[&key].stage, Stage::Dying { report: Some(Outcome::Failure(_)) });
+        let failed = matches!(
+            agent.attempts[&key].stage,
+            Stage::Dying { report: Some(Outcome::Failure(proto::Failure { infra: true, .. })) }
+        );
         let ended = timeout(Duration::from_secs(10), agent.ending.join_next()).await.unwrap().unwrap().unwrap();
         agent.dead(ended.unwrap());
         let reported = matches!(agent.attempts[&key].stage, Stage::Finished { .. });

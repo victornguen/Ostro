@@ -19,6 +19,8 @@ pub const MOST_PARAMS_BYTES: usize = 64 * 1024;
 const MOST_OUTPUTS: usize = 256;
 /// A success becomes one fact with all its outputs.
 const MOST_RESULT_BYTES: usize = 1024 * 1024;
+/// The longest reason of a failure the journal keeps, in bytes: it is text for people, kept in the state per task.
+const MOST_REASON_BYTES: usize = 1000;
 /// How many tasks one decision may assign to one agent, a fact each.
 const MOST_CAPACITY: u32 = 1_000;
 /// The attempts an `Up` lists: up to its capacity running, and as many finished whose results are not settled yet.
@@ -111,19 +113,32 @@ pub fn input(agent: &str, message: from_agent::Message) -> Result<Input, String>
                         Ok(outputs) => Outcome::Success { outputs },
                         Err(reason) => {
                             tracing::warn!(agent, ?token, "a success counts as a failure: {reason}");
-                            Outcome::Failure { retry: true }
+                            let reason = format!("its result cannot be used: {reason}");
+                            Outcome::Failure { retry: true, infra: false, reason: cut(reason) }
                         }
                     }
                 }
-                Some(proto::result::Outcome::Failure(failure)) => Outcome::Failure { retry: failure.retry },
+                Some(proto::result::Outcome::Failure(failure)) => {
+                    Outcome::Failure { retry: failure.retry, infra: failure.infra, reason: cut(failure.reason) }
+                }
                 _ => {
                     tracing::warn!(agent, ?token, size, "a result without a usable outcome counts as a failure");
-                    Outcome::Failure { retry: true }
+                    let reason = format!("its result has no outcome or is larger than {MOST_RESULT_BYTES} bytes");
+                    Outcome::Failure { retry: true, infra: false, reason }
                 }
             };
             Input::Result { agent, token, outcome }
         }
     })
+}
+
+/// At most `MOST_REASON_BYTES`, cut between characters.
+fn cut(mut reason: String) -> String {
+    if reason.len() > MOST_REASON_BYTES {
+        let end = (0..=MOST_REASON_BYTES).rev().find(|&end| reason.is_char_boundary(end)).unwrap_or(0);
+        reason.truncate(end);
+    }
+    reason
 }
 
 fn outputs(outputs: Vec<proto::Data>) -> Result<Vec<Data>, String> {
@@ -239,7 +254,6 @@ mod tests {
     fn a_result_that_cannot_be_used_counts_as_a_failure() {
         let ok = outcome(result(success(vec![inline("a", "1"), inline("b", r#"{"x": [1]}"#)])));
         assert!(matches!(ok, Outcome::Success { ref outputs } if outputs.len() == 2), "{ok:?}");
-        let failed = Outcome::Failure { retry: true };
         for bad in [
             success(vec![inline("a", "1"), inline("a", "2")]),
             success(vec![inline("a", "not json")]),
@@ -249,13 +263,37 @@ mod tests {
             success(vec![inline("a", &format!("\"{}\"", "x".repeat(MOST_RESULT_BYTES)))]),
             None,
         ] {
-            assert_eq!(outcome(result(bad.clone())), failed, "{bad:?}");
+            let failed = outcome(result(bad.clone()));
+            assert!(matches!(failed, Outcome::Failure { retry: true, infra: false, .. }), "{bad:?}: {failed:?}");
         }
         let no_token = from_agent::Message::Result(proto::Result { token: None, outcome: None });
         assert!(input("agent", no_token).is_err());
         let wide = proto::Token { run: 1, task: 70_000, attempt: 1, nonce: 1 };
         let renew = proto::Renew { token: Some(wide), seq: 1 };
         assert!(input("agent", from_agent::Message::Renew(renew)).is_err());
+    }
+
+    #[test]
+    fn a_failure_keeps_its_cause_and_at_most_a_thousand_bytes_of_its_reason() {
+        let failure = |infra, reason: &str| {
+            let failure = proto::Failure { retry: false, infra, reason: reason.into() };
+            outcome(result(Some(proto::result::Outcome::Failure(failure))))
+        };
+        let reason = |outcome: Outcome| match outcome {
+            Outcome::Failure { reason, .. } => reason,
+            other => panic!("{other:?}"),
+        };
+        let infra = failure(true, "its agent restarted under it");
+        assert_eq!(
+            infra,
+            Outcome::Failure { retry: false, infra: true, reason: "its agent restarted under it".into() }
+        );
+        assert_eq!(failure(false, ""), Outcome::Failure { retry: false, infra: false, reason: String::new() });
+        assert_eq!(reason(failure(false, &"a".repeat(MOST_REASON_BYTES))).len(), MOST_REASON_BYTES);
+        assert_eq!(reason(failure(false, &"a".repeat(5000))).len(), MOST_REASON_BYTES);
+        // `é` takes two bytes: 999 of them end a whole character, the 1,000th would split one.
+        let cut_short = reason(failure(false, &format!("a{}", "é".repeat(1000))));
+        assert_eq!((cut_short.len(), cut_short.chars().last()), (MOST_REASON_BYTES - 1, Some('é')));
     }
 
     #[test]

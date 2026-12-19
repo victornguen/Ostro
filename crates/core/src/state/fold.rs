@@ -154,7 +154,7 @@ impl State {
                     t.outputs = outputs.clone();
                 });
             }
-            Fact::TaskFailed { run, task, cause, retry_at, .. } => {
+            Fact::TaskFailed { run, task, cause, retry_at, reason, .. } => {
                 self.task_in(*run, *task, &[Running])?;
                 self.set_task(*run, *task, |t| {
                     match cause {
@@ -162,6 +162,9 @@ impl State {
                         Cause::Infra => t.infra_failures = t.infra_failures.saturating_add(1),
                     }
                     t.agent = None;
+                    if reason.is_some() {
+                        t.reason = reason.clone();
+                    }
                     t.retry(*retry_at);
                 });
             }
@@ -222,6 +225,11 @@ impl State {
                 self.finished.insert((*at, flow, key));
                 self.forget_keys(at.saturating_sub(RECENT_KEYS_MS));
             }
+            Fact::FeatureEnabled { feature, .. } => {
+                if !self.features.insert(*feature) {
+                    return Err(format!("{} is enabled already", feature.name()));
+                }
+            }
         }
         Ok(())
     }
@@ -279,6 +287,7 @@ impl Task {
             ready_at: None,
             retry_at: None,
             outputs: Vec::new(),
+            reason: None,
         }
     }
 

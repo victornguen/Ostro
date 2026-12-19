@@ -347,6 +347,7 @@ fn answer(output: &Output) -> Result<Answer, Status> {
         CoreReply::Refused(Refusal::Flow) => Err(Status::not_found("no such active flow")),
         CoreReply::Refused(Refusal::UnknownRun) => Err(Status::not_found("no unfinished run with this id")),
         CoreReply::Refused(Refusal::IdsExhausted) => Err(Status::unavailable("the leader is out of run ids")),
+        CoreReply::Refused(Refusal::Feature) => Err(Status::invalid_argument("the leader does not know this feature")),
     }
 }
 

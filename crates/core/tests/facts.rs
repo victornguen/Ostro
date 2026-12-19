@@ -7,7 +7,7 @@ mod bench;
 use bench::ops::{apply, drain, ops, prelude, shapes};
 use bench::*;
 use ostro_core::fact::Token;
-use ostro_core::fact::{CodecError, Fact, RunEnd, Value, decode, encode};
+use ostro_core::fact::{Cause, CodecError, Fact, Feature, RunEnd, Value, decode, encode};
 use ostro_core::ir::{Flow, Ir, IrError};
 use ostro_core::leader::{ACCEPT_MS, Effect, INLINE_MAX, Input, LEASE_MARGIN_MS, Outcome, Phase, Refusal, Reply};
 use ostro_core::schedule::{Planned, Schedule};
@@ -155,7 +155,7 @@ fn inv7_one_result_is_accepted_per_task() {
             bench.agent("x", 10);
             assert_eq!(bench.facts(), ["task_assigned"]);
         }
-        bench.send(Input::Result { agent: agent.clone(), token, outcome: Outcome::Failure { retry: true } });
+        bench.send(Input::Result { agent: agent.clone(), token, outcome: failed() });
         assert!(bench.out.facts.is_empty(), "a late failure changes nothing");
         bench.send(Input::Result { agent: "x".into(), token, outcome: ok() });
         assert!(bench.out.facts.is_empty(), "nor does a success from another agent");
@@ -334,6 +334,87 @@ fn lost_agents_do_not_use_the_authors_retries() {
     bench.start("a");
     bench.send(Input::AgentGone { agent: "y".into() });
     assert_eq!(bench.end(run), Some(RunEnd::Failed), "the third lost worker fails the task");
+}
+
+fn enable(bench: &mut Bench) {
+    bench.send(Input::EnableFeature { name: Feature::FailureCause.name().into() });
+}
+
+/// The cause and the reason of each failure the journal holds.
+fn failures(bench: &Bench) -> Vec<(Cause, Option<i64>, Option<String>)> {
+    let failed = bench.journal.iter().filter_map(|fact| match fact {
+        Fact::TaskFailed { cause, retry_at, reason, .. } => Some((*cause, *retry_at, reason.clone())),
+        _ => None,
+    });
+    failed.collect()
+}
+
+#[test]
+fn an_infrastructure_failure_spends_no_retry_of_the_task_and_three_end_it() {
+    let mut bench = Bench::with(one(json!({})));
+    enable(&mut bench);
+    let run = bench.trigger("k");
+    // One attempt allowed, and `retry` false: neither counts for a failure that was not the task's.
+    bench.run("a", fail(false, true, "its agent restarted under it"));
+    let task = bench.leader.state().task(run, 0).unwrap();
+    assert_eq!((task.state, task.user_failures, task.infra_failures), (TaskState::Assigned, 0, 1));
+    assert_eq!(task.reason.as_deref(), Some("its agent restarted under it"));
+    bench.run("a", fail(true, true, ""));
+    bench.run("a", fail(true, true, "the runner host was lost"));
+    assert_eq!(bench.end(run), Some(RunEnd::Failed), "the third infrastructure failure ends the task");
+    let causes: Vec<_> = failures(&bench).into_iter().map(|(cause, retry_at, _)| (cause, retry_at.is_some())).collect();
+    assert_eq!(causes, [(Cause::Infra, true), (Cause::Infra, true), (Cause::Infra, false)]);
+    assert_eq!(failures(&bench)[1].2, None, "an empty reason is no reason");
+}
+
+#[test]
+fn before_the_feature_every_failure_is_the_tasks_own_and_has_no_reason() {
+    let mut bench = Bench::with(one(json!({})));
+    let run = bench.trigger("k");
+    bench.run("a", fail(true, true, "its agent restarted under it"));
+    assert_eq!(bench.end(run), Some(RunEnd::Failed), "one attempt, spent");
+    assert_eq!(failures(&bench), [(Cause::User, None, None)]);
+    let (_, bytes) = encode(&bench.journal[bench.journal.len() - 2]).unwrap();
+    let old =
+        format!(r#"{{"kind":"task_failed","at":{},"run":{run},"task":0,"cause":"user","retry_at":null}}"#, bench.now);
+    assert_eq!(String::from_utf8(bytes).unwrap(), old, "the form the binaries before the feature write");
+}
+
+#[test]
+fn a_late_infrastructure_failure_of_a_suspected_attempt_changes_nothing() {
+    let mut bench = Bench::with(one(json!({})));
+    enable(&mut bench);
+    let run = bench.trigger("k");
+    let (agent, token) = bench.start("a");
+    bench.send(Input::AgentCut { agent: "w".into() });
+    bench.wait_until(bench.now + LEASE + LEASE_MARGIN_MS);
+    assert_eq!(bench.state_of(run, 0), TaskState::Ready);
+    let before = bench.leader.state().clone();
+    bench.send(Input::Result { agent, token, outcome: fail(true, true, "its agent restarted under it") });
+    assert!(bench.out.facts.is_empty(), "{:?}", bench.out.facts);
+    assert!(*bench.leader.state() == before);
+}
+
+#[test]
+fn a_feature_is_enabled_once_and_an_unknown_one_is_refused() {
+    let mut bench = Bench::new();
+    let fact = Fact::FeatureEnabled { at: T0, feature: Feature::FailureCause };
+    enable(&mut bench);
+    assert_eq!(bench.out.facts, std::slice::from_ref(&fact));
+    enable(&mut bench);
+    assert!(bench.out.facts.is_empty() && bench.out.reply == Reply::Done, "enabled twice");
+    let unknown = Input::EnableFeature { name: "from-a-newer-binary".into() };
+    assert_eq!(bench.send(unknown).reply, Reply::Refused(Refusal::Feature));
+    assert!(bench.out.facts.is_empty());
+    // A journal of a newer binary: its fact is refused where it is read, as a fact of an unknown kind is.
+    let (kind, bytes) = encode(&fact).unwrap();
+    assert!(decode(kind, &bytes).is_ok());
+    let newer = String::from_utf8(bytes).unwrap().replace("failure-cause", "from-a-newer-binary");
+    let refused = decode(kind, newer.as_bytes()).unwrap_err();
+    assert!(refused.to_string().contains("from-a-newer-binary"), "{refused}");
+    let mut state = bench.replica.clone();
+    assert!(state.fold(&fact).is_err(), "enabled twice");
+    assert!(state == bench.replica);
 }
 
 #[test]

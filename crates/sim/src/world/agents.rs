@@ -463,7 +463,6 @@ impl World {
         this.life += 1;
         this.conn = None;
         this.frozen_until = 0;
-        this.attempts.retain(|_, a| matches!(a.stage, Stage::Finished(_)));
         this.unanswered.clear();
         if self.rng.chance(50) {
             let this = &mut self.agents[agent];
@@ -476,6 +475,16 @@ impl World {
                 let noticed = self.rng.range(1, 300) * SECOND;
                 self.after(noticed, Act::Gone(name.clone()));
             }
+        } else {
+            // Its records survive on disk: an attempt that was running is reported failed once it is back, and not
+            // as the task's doing.
+            for (token, attempt) in &mut self.agents[agent].attempts {
+                if matches!(attempt.stage, Stage::Running { .. } | Stage::Dying { .. }) {
+                    attempt.stage = Stage::Finished(restarted());
+                    self.model.reported.insert(*token, restarted());
+                }
+            }
+            self.agents[agent].attempts.retain(|_, a| matches!(a.stage, Stage::Finished(_)));
         }
         self.broke(name, conn, session);
         let back = self.rng.range(1, 300) * SECOND;
@@ -560,5 +569,10 @@ fn renew_check(lease: Ms) -> Ms {
 
 /// A killed attempt reports this, so a cancelling task learns that it stopped.
 fn failed() -> Outcome {
-    Outcome::Failure { retry: false }
+    Outcome::Failure { retry: false, infra: false, reason: "killed on the core's order".into() }
+}
+
+/// What a restarted agent reports for an attempt that was running when it stopped.
+fn restarted() -> Outcome {
+    Outcome::Failure { retry: true, infra: true, reason: "its agent ended while it ran".into() }
 }

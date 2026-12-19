@@ -18,6 +18,9 @@ service Control {
   // Confirms that an agent and everything it ran are gone, so its tasks can start elsewhere at once. Only for whoever
   // can prove it.
   rpc AgentGone(AgentGoneRequest) returns (Done);
+  // Lets the leader write what the feature adds to the journal, once every node runs a binary that reads it. Recorded
+  // once; INVALID_ARGUMENT for a feature the leader does not know. It cannot be undone.
+  rpc EnableFeature(EnableFeatureRequest) returns (Done);
 
   // Any node answers these, from what it has folded.
   rpc GetRun(GetRunRequest) returns (GetRunReply);
@@ -90,6 +93,13 @@ message Success { repeated Data outputs = 1; }
 message Failure {
   // False when the task asked to fail without further attempts.
   bool retry = 1;
+  // The agent failed the attempt for a reason that is not the task's (it restarted under it, its runner host was lost,
+  // it could not prepare it). Only the agent sets it. Such a failure spends the platform's budget, not the task's
+  // retries, and `retry` is ignored for it.
+  bool infra = 2;
+  // Why, for people: the task's exception type and message, or the agent's own words. The server keeps at most 1,000
+  // bytes of it.
+  string reason = 3;
 }
 
 message Data {
@@ -187,6 +197,8 @@ message CancelRequest { int64 run = 1; }
 
 message AgentGoneRequest { string agent = 1; }
 
+message EnableFeatureRequest { string name = 1; }
+
 message GetRunRequest { int64 run = 1; }
 
 // An unfinished run in full; a recently finished one only with its end state.
@@ -202,6 +214,8 @@ message TaskView {
   string id = 1;
   string state = 2;
   uint32 attempts = 3;
+  // The reason of its latest failure that gave one; empty if none did.
+  string reason = 4;
 }
 
 message LeaderRequest {}

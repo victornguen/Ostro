@@ -214,6 +214,18 @@ MUTANTS = [
         "Cause::User => t.infra_failures = t.infra_failures.saturating_add(1),",
     ),
     Mutant(
+        "a failure its agent reports as not the task's is charged to the task's retries",
+        ATTEMPTS,
+        "if self.state.enabled(Feature::FailureCause) =>",
+        "if false =>",
+    ),
+    Mutant(
+        "a failure's reason is written before its feature is enabled",
+        ATTEMPTS,
+        "!reason.is_empty() && self.state.enabled(Feature::FailureCause)",
+        "!reason.is_empty()",
+    ),
+    Mutant(
         "time may go back: no clamp in the core and no check in fold",
         LEADER,
         "self.now = now.max(self.state.time());",

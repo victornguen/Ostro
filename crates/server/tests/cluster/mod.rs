@@ -217,6 +217,15 @@ pub async fn set_limit(addresses: &[String], name: &str, capacity: u32) {
     .await;
 }
 
+pub async fn enable_feature(addresses: &[String], name: &str) {
+    let request = proto::EnableFeatureRequest { name: name.into() };
+    ask(addresses, |mut c| {
+        let request = request.clone();
+        async move { c.enable_feature(request).await }
+    })
+    .await;
+}
+
 /// Returns once the run is committed, so it must never get lost.
 pub async fn trigger(addresses: &[String], flow: &str, key: &str) -> proto::TriggerReply {
     trigger_with(addresses, flow, key, "").await
@@ -536,7 +545,7 @@ impl Agent {
             }
             to_agent::Message::Kill(token) => match self.attempts.get(&key(&token)).map(|attempt| attempt.phase) {
                 Some(Phase::Running) => {
-                    let outcome = proto::result::Outcome::Failure(proto::Failure { retry: true });
+                    let outcome = proto::result::Outcome::Failure(proto::Failure { retry: true, ..Default::default() });
                     self.finish(key(&token), outcome, to_core).await;
                 }
                 Some(Phase::Prepared) => drop(self.attempts.remove(&key(&token))),
@@ -599,7 +608,12 @@ impl Agent {
         }
         for key in expired {
             self.log.lock().unwrap().self_kills += 1;
-            self.finish(key, proto::result::Outcome::Failure(proto::Failure { retry: true }), to_core).await;
+            self.finish(
+                key,
+                proto::result::Outcome::Failure(proto::Failure { retry: true, ..Default::default() }),
+                to_core,
+            )
+            .await;
         }
     }
 }

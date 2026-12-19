@@ -316,3 +316,17 @@ async fn end(host: Option<Proc>, grace: Duration) {
         sleep(Duration::from_secs(1)).await;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only the agent says whose a failure is: a task process that claims otherwise is not heard.
+    #[test]
+    fn a_task_process_cannot_say_its_failure_is_not_its_own() {
+        let own = r#"{"failure": {"retry": true, "reason": "ValueError: x"}}"#;
+        assert!(serde_json::from_str::<FromRunner>(own).is_ok());
+        let claim = r#"{"failure": {"retry": true, "reason": "ValueError: x", "infra": true}}"#;
+        assert!(serde_json::from_str::<FromRunner>(claim).is_err());
+    }
+}

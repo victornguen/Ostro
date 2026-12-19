@@ -47,6 +47,10 @@ pub struct Model {
     pub late_accepted: usize,
     /// Attempts the journal gave up on as lost although they had run user code.
     pub lost: usize,
+    /// The journal position of the fact that enabled recording a failure's cause and reason.
+    pub enabled_at: Option<usize>,
+    /// Failures an agent reported as not the task's that the journal charged to the platform's budget.
+    pub infra_reported: usize,
 }
 
 struct RunModel {
@@ -202,8 +206,9 @@ impl Model {
                 self.journaled.insert(token, true);
                 self.late_accepted += usize::from(late);
             }
-            Fact::TaskFailed { run, task, cause, retry_at, .. } => {
+            Fact::TaskFailed { run, task, cause, retry_at, reason, .. } => {
                 let token = self.task_mut(*run, *task).token.expect("a running task has a token");
+                self.check_cause(token, *cause, reason.as_deref());
                 self.step(fact, *run, *task, &[Running], if retry_at.is_some() { RetryWait } else { Failed });
                 let max_attempts = self.spec(token).retry.max_attempts;
                 let reported = self.reported.get(&token).cloned();
@@ -213,7 +218,7 @@ impl Model {
                         entry.user += 1;
                         // A success fails in user code only when its outputs are too large, and that may be retried.
                         let asked = match reported {
-                            Some(Outcome::Failure { retry }) => retry,
+                            Some(Outcome::Failure { retry, .. }) => retry,
                             Some(Outcome::Success { .. }) => true,
                             None => panic!("invariant 7: {token:?} failed in user code without reporting a result"),
                         };
@@ -275,6 +280,35 @@ impl Model {
                 assert!(row.tasks.iter().all(|t| final_state(t.state)), "invariant 4: run {run} finished too early");
                 self.finished_runs += 1;
             }
+            Fact::FeatureEnabled { .. } => {
+                assert!(self.enabled_at.is_none(), "invariant 4: a feature was enabled twice");
+                self.enabled_at = Some(seq);
+            }
+        }
+    }
+
+    /// Before the feature that records it is enabled, a failure is written as binaries without it write it, with
+    /// no reason, so that those binaries can follow the journal. After, an agent's word on whose failure it is decides
+    /// the budget, and its reason is kept as it was sent. A failure its agent did not report (lost with the agent, or a
+    /// success too large to keep) has the core's own cause.
+    fn check_cause(&mut self, token: Token, cause: Cause, reason: Option<&str>) {
+        if self.enabled_at.is_none() {
+            assert!(reason.is_none(), "invariant 4: {token:?} failed with a reason before its feature");
+            return;
+        }
+        let Some(Outcome::Failure { infra, reason: said, .. }) = self.reported.get(&token) else { return };
+        let said = Some(said.as_str()).filter(|said| !said.is_empty());
+        if *infra {
+            assert!(cause == Cause::Infra, "invariant 4: {token:?} failed for its agent, and its task paid for it");
+        }
+        // Lost with its agent before the report arrived: no reason.
+        if cause == Cause::User || reason.is_some() {
+            assert_eq!(reason, said, "invariant 4: the reason of {token:?} is not what its agent sent");
+        }
+        // Made from the agent's report: its budget is the one the agent named.
+        if reason.is_some() {
+            assert_eq!(cause == Cause::Infra, *infra, "invariant 4: the cause of {token:?} is not what its agent said");
+            self.infra_reported += usize::from(*infra);
         }
     }
 

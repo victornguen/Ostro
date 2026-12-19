@@ -39,6 +39,7 @@ const USAGE: &str = "usage:
   ostro-server cancel RUN
   ostro-server get-run RUN
   ostro-server agent-gone AGENT
+  ostro-server enable-feature NAME          once every node runs a binary that knows it; cannot be undone
   ostro-server leader
 The others talk to the nodes in OSTRO_SERVERS (http://127.0.0.1:7400), separated by commas.";
 
@@ -182,6 +183,9 @@ async fn ask(mut client: ControlClient<Channel>, command: &str, arguments: &[&st
         }
         ("agent-gone", [agent]) => {
             client.agent_gone(proto::AgentGoneRequest { agent: (*agent).into() }).await?;
+        }
+        ("enable-feature", [name]) => {
+            client.enable_feature(proto::EnableFeatureRequest { name: (*name).into() }).await?;
         }
         ("leader", []) => {
             let reply = client.leader(proto::LeaderRequest {}).await?.into_inner();

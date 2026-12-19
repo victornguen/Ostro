@@ -115,10 +115,10 @@ async fn inv4_standbys_and_a_restarted_node_fold_to_the_leaders_state() {
     std::fs::remove_dir_all(&cluster.directory).unwrap();
 }
 
-/// A fact kind of a newer binary appears in the journal. Every node stops folding there and none leads after it.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_standby_that_meets_an_unknown_fact_kind_stops_and_never_leads() {
-    let Some(cluster) = Cluster::start("unknown_kind", &[]).await else { return };
+/// A fact of a newer binary appears in the journal: every node stops folding there and none leads after it. Each
+/// fact is `(kind, payload)`, and the log must say `why`.
+async fn a_standby_stops_at(name: &str, kind: &str, payload: &str, why: &str) {
+    let Some(cluster) = Cluster::start(name, &[]).await else { return };
     let addresses = cluster.addresses();
     let tasks: [(&str, &[&str]); 1] = [("a", &[])];
     put_flow(&addresses, flow("f", &tasks, None)).await;
@@ -128,8 +128,8 @@ async fn a_standby_that_meets_an_unknown_fact_kind_stops_and_never_leads() {
     let mut batch = cluster.db.begin().await.unwrap();
     let sql = "update core_lease set last_seq = last_seq + 1 returning last_seq";
     let seq: i64 = sqlx::query_scalar(sql).fetch_one(&mut *batch).await.unwrap();
-    let sql = "insert into fact (shard, seq, at, kind, payload) values (0, $1, now(), 'from_a_newer_binary', '{}')";
-    sqlx::query(sql).bind(seq).execute(&mut *batch).await.unwrap();
+    let sql = "insert into fact (shard, seq, at, kind, payload) values (0, $1, now(), $2, $3)";
+    sqlx::query(sql).bind(seq).bind(kind).bind(payload.as_bytes()).execute(&mut *batch).await.unwrap();
     batch.commit().await.unwrap();
 
     // The leader's next batch finds the journal moved, it steps down and rebuilds; the lease ends within 5 s.
@@ -137,7 +137,7 @@ async fn a_standby_that_meets_an_unknown_fact_kind_stops_and_never_leads() {
     assert_eq!(cluster.lease().await, None, "someone leads past a fact it cannot fold");
     for node in 0..3 {
         let log = cluster.log(node);
-        assert!(log.contains("will not lead") && log.contains("unknown fact kind `from_a_newer_binary`"), "{log}");
+        assert!(log.contains("will not lead") && log.contains(why), "{log}");
         let after = log.rsplit_once("will not lead").unwrap().1;
         assert!(!after.contains("leading"), "node {node} led after the fault: {log}");
     }
@@ -148,12 +148,24 @@ async fn a_standby_that_meets_an_unknown_fact_kind_stops_and_never_leads() {
     std::fs::remove_dir_all(&cluster.directory).unwrap();
 }
 
-/// The latest snapshot was written by a newer binary and holds a field this one does not know. Every node that
-/// starts from it stops and never asks for the lease: none drops the field, and none falls back to an older snapshot
-/// to fold past what it does not understand.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_node_that_meets_a_snapshot_with_an_unknown_field_stops_and_never_leads() {
-    let Some(mut cluster) = Cluster::start("unknown_snapshot_field", &[("OSTRO_SNAPSHOT_SECS", "1")]).await else {
+async fn a_standby_that_meets_an_unknown_fact_kind_stops_and_never_leads() {
+    a_standby_stops_at("unknown_kind", "from_a_newer_binary", "{}", "unknown fact kind `from_a_newer_binary`").await;
+}
+
+/// A newer binary enabled a feature this one does not know: what follows may be written in a form it cannot read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_standby_that_meets_an_unknown_feature_stops_and_never_leads() {
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() + 60_000;
+    let payload = format!(r#"{{"kind":"feature_enabled","at":{at},"feature":"from-a-newer-binary"}}"#);
+    a_standby_stops_at("unknown_feature", "feature_enabled", &payload, "unknown variant `from-a-newer-binary`").await;
+}
+
+/// The latest snapshot was written by a newer binary and holds what this one does not know. Every node that starts
+/// from it stops and never asks for the lease: none drops what it does not know, and none falls back to an older
+/// snapshot to fold past it. `change` makes the newer snapshot, and the log must say `why`.
+async fn a_node_stops_at_a_snapshot(name: &str, change: impl Fn(&mut serde_json::Value), why: &str) {
+    let Some(mut cluster) = Cluster::start(name, &[("OSTRO_SNAPSHOT_SECS", "1")]).await else {
         return;
     };
     let addresses = cluster.addresses();
@@ -181,7 +193,7 @@ async fn a_node_that_meets_a_snapshot_with_an_unknown_field_stops_and_never_lead
     let sql = "select seq, body from snapshot order by seq desc limit 1";
     let (seq, body): (i64, Vec<u8>) = sqlx::query_as(sql).fetch_one(&cluster.db).await.unwrap();
     let mut newer: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    newer.as_object_mut().unwrap().insert("from_a_newer_binary".into(), serde_json::json!(true));
+    change(&mut newer);
     let sql = "update snapshot set body = $1 where seq = $2";
     sqlx::query(sql).bind(serde_json::to_vec(&newer).unwrap()).bind(seq).execute(&cluster.db).await.unwrap();
     for node in 0..3 {
@@ -197,8 +209,25 @@ async fn a_node_that_meets_a_snapshot_with_an_unknown_field_stops_and_never_lead
         let log = cluster.log(node);
         let refused = format!("the snapshot at seq {seq} cannot be read");
         assert!(log.contains("will not lead") && log.contains(&refused), "{log}");
-        assert!(log.contains("unknown field `from_a_newer_binary`"), "{log}");
+        assert!(log.contains(why), "{log}");
         assert!(!log.contains("took the lease") && !log.contains("loaded the snapshot"), "{log}");
     }
     std::fs::remove_dir_all(&cluster.directory).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_meets_a_snapshot_with_an_unknown_field_stops_and_never_leads() {
+    let change = |snapshot: &mut serde_json::Value| {
+        snapshot.as_object_mut().unwrap().insert("from_a_newer_binary".into(), serde_json::json!(true));
+    };
+    a_node_stops_at_a_snapshot("unknown_snapshot_field", change, "unknown field `from_a_newer_binary`").await;
+}
+
+/// The snapshot of a newer binary that enabled a feature this one does not know.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_meets_a_snapshot_with_an_unknown_feature_stops_and_never_leads() {
+    let change = |snapshot: &mut serde_json::Value| {
+        snapshot.as_object_mut().unwrap().insert("features".into(), serde_json::json!(["from-a-newer-binary"]));
+    };
+    a_node_stops_at_a_snapshot("unknown_snapshot_feature", change, "unknown variant `from-a-newer-binary`").await;
 }

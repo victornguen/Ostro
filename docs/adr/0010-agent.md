@@ -68,8 +68,12 @@ would no longer be counted.
   second, and nothing is signalled meanwhile.
 - No privilege separation: tasks run as the agent's user.
 - Task output goes to one file in the agent's directory, with no size bound and no shipping.
-- A failure has only `retry`: the failure of an attempt that was lost to a restart is charged to the task's own retries,
-  and the runner's reason for a failure reaches only the agent's log.
+- A failure says whose it is and why (0012), but the core counts that only once the `failure-cause` feature is enabled:
+  before, the failure of an attempt that was lost to a restart is charged to the task's own retries, and its reason is
+  dropped. The agent logs a reason the task gave only at debug level: it may quote the task's data.
+- "The runner host was lost" is told by whether the host's connection is closed when a task's connection closes. The
+  two close in either order when the host dies, so a task that dies with its host may still be charged to its own
+  retries.
 - A deposed leader can still send `Renewed` before the agent has heard the new epoch.
 - No authentication on the runner socket beyond its mode (0600, in a 0700 directory) and a random id per attempt,
   compared in constant time; the runner host is accepted only if it is the process the agent started.

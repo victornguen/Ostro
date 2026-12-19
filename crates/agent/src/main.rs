@@ -105,10 +105,11 @@ async fn main() -> anyhow::Result<()> {
             spool.unrecord(record.key);
             continue;
         }
-        // The core waits for a lease before it retries an attempt it does not hear of. Its user code ran, so this
-        // costs a retry of the task's own.
+        // The core waits for a lease before it retries an attempt it does not hear of. The task did not end it,
+        // so it spends the platform's budget once the core counts causes, and a retry of the task's own before.
         warn!(key = ?record.key, "its agent ended while it ran: reported as failed");
-        let outcome = proto::result::Outcome::Failure(proto::Failure { retry: true });
+        let reason = "its agent ended while it ran".to_owned();
+        let outcome = proto::result::Outcome::Failure(proto::Failure { retry: true, infra: true, reason });
         let result = proto::Result { token: Some(spool::token(record.key)), outcome: Some(outcome) };
         if let Err(error) = spool.finish(&result) {
             warn!(key = ?record.key, "cannot keep the failure on disk, only in memory: {error}");

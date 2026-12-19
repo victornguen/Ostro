@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
-use crate::fact::{Data, Token, Trigger};
+use crate::fact::{Data, Feature, Token, Trigger};
 use crate::ir::Flow;
 use crate::model::{Ms, RunId};
 
@@ -67,6 +67,10 @@ pub struct Task {
     pub ready_at: Option<Ms>,
     pub retry_at: Option<Ms>,
     pub outputs: Vec<Data>,
+    /// Why the latest failure that gave a reason failed. Text for people: nothing in the core reads it. Left out of a
+    /// snapshot while there is none, which is always so before [`Feature::FailureCause`] is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -144,6 +148,10 @@ pub struct State {
     held_by: BTreeMap<String, BTreeSet<(RunId, u16)>>,
     /// `(finished at, flow, key)` of finished runs whose key is still in their flow's `keys`.
     finished: BTreeSet<(Ms, String, String)>,
+    /// Left out of a snapshot while empty, so that a binary that knows no features reads it until one is enabled,
+    /// and refuses it after.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    features: BTreeSet<Feature>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -190,6 +198,10 @@ impl State {
     /// `(finished at, flow, key)` of the finished runs whose keys are still known.
     pub fn finished_keys(&self) -> &BTreeSet<(Ms, String, String)> {
         &self.finished
+    }
+
+    pub fn enabled(&self, feature: Feature) -> bool {
+        self.features.contains(&feature)
     }
 
     /// Ready tasks by pool.

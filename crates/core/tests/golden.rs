@@ -8,6 +8,9 @@
 //! unchanged, and say so in the commit: `OSTRO_WRITE_GOLDEN=1 cargo test -p ostro-core --test golden`, which writes
 //! them and fails, then once more without the variable. A script that grows should only append facts.
 //! The nonces come from the leader's generator with a fixed seed, so it is pinned too.
+//!
+//! A second pair, `feature-*`, is written by a script that enables a feature: it pins the new content and the kind
+//! that enables it. It is written the same way with `OSTRO_WRITE_GOLDEN=feature`, which never touches the first pair.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod bench;
@@ -15,7 +18,7 @@ mod bench;
 use std::path::PathBuf;
 
 use bench::*;
-use ostro_core::fact::{Data, KINDS, Ref, Value, decode, encode};
+use ostro_core::fact::{Data, Feature, KINDS, Ref, Value, decode, encode};
 use ostro_core::leader::{Input, LEASE_MARGIN_MS, Outcome};
 use ostro_core::schedule::Schedule;
 use ostro_core::state::State;
@@ -108,7 +111,8 @@ fn script() -> Bench {
     bench.start("a");
     bench.wait_until(bench.now + LEASE + LEASE_MARGIN_MS); // silent: suspected
     bench.run("a", by_ref()); // `c` is not taken
-    bench.run("b", Outcome::Failure { retry: false }); // `d` fails upstream
+    // `d` fails upstream. What the agent says of the cause is not recorded while the feature is off.
+    bench.run("b", fail(false, true, "its agent restarted under it"));
     bench.run("e", ok());
 
     // Run `two` is cancelled while `a` runs.
@@ -138,7 +142,7 @@ fn script() -> Bench {
     bench.run("a", failed());
     trigger(&mut bench, "assigned", json!({}));
     trigger(&mut bench, "failing", json!({}));
-    bench.run("a", Outcome::Failure { retry: false });
+    bench.run("a", fail(false, false, "ValueError: no reason is recorded while the feature is off"));
     trigger(&mut bench, "later", json!({}));
 
     // Added later, so that the snapshot also holds the counts of lost and suspected attempts; everything above
@@ -168,6 +172,38 @@ fn script() -> Bench {
     bench
 }
 
+/// Kinds that only a script that enables a feature records.
+const GATED: [&str; 1] = ["feature_enabled"];
+
+/// Flow `h`: one task with three attempts and a second between them.
+fn retrying_flow() -> ostro_core::ir::Flow {
+    let a = json!({"retry": {"max_attempts": 3, "delay_ms": SECOND, "backoff": 1.0, "max_delay_ms": SECOND}});
+    flow(vec![task("a", a)], json!({"id": "h", "version": "h1"}))
+}
+
+/// A failure before the feature in the old form, then the feature, then failures in the new form: a reason, and an
+/// infrastructure failure that the agent reported, which spends the platform's budget whatever `retry` says. Ends
+/// with a task waiting for its retry with a reason, so that the snapshot holds the new state.
+fn feature_script() -> Bench {
+    let mut bench = Bench::new();
+    bench.send(Input::PutFlow(retrying_flow()));
+    bench.agent("w", 10);
+    // `before`: fails once before the feature and once after, then succeeds.
+    trigger_in(&mut bench, "h", "before", json!({}));
+    bench.run("a", fail(true, true, "its agent restarted under it"));
+    bench.send(Input::EnableFeature { name: Feature::FailureCause.name().into() });
+    bench.wait_until(bench.now + SECOND);
+    bench.run("a", fail(true, false, "ValueError: \"é\"\n"));
+    bench.wait_until(bench.now + SECOND);
+    bench.run("a", ok());
+    // `after`: its agent reports an infrastructure failure, then the agent is lost; no agent is left to retry it.
+    trigger_in(&mut bench, "h", "after", json!({}));
+    bench.run("a", fail(false, true, "the runner host was lost"));
+    bench.start("a");
+    bench.send(Input::AgentGone { agent: "w".into() });
+    bench
+}
+
 /// One line per fact: its kind and the encoder's exact bytes, which are JSON without a line break.
 fn journal(bench: &Bench) -> String {
     let mut text = String::new();
@@ -184,8 +220,8 @@ fn parse_line(line: &str) -> (&str, &str) {
     parsed.unwrap_or_else(|| panic!("not a journal line: {line}"))
 }
 
-fn compare_journal(actual: &str) {
-    let golden = std::fs::read_to_string(fixture("journal.jsonl")).unwrap();
+fn compare_journal(name: &str, actual: &str) {
+    let golden = std::fs::read_to_string(fixture(name)).unwrap();
     for (number, (want, got)) in golden.lines().zip(actual.lines()).enumerate() {
         let kind = parse_line(got).0;
         assert!(want == got, "fact {} ({kind}) is not the golden one\ngolden: {want}\nnow:    {got}", number + 1);
@@ -206,42 +242,64 @@ fn compare_snapshot(golden: &[u8], actual: &[u8]) {
     panic!("the snapshot differs from the golden one at byte {at}\ngolden: …{golden}…\nnow:    …{actual}…");
 }
 
-#[test]
-fn the_script_records_the_golden_journal_and_snapshot() {
-    let bench = script();
+/// The script's journal and snapshot against the pair `{prefix}journal.jsonl` and `{prefix}snapshot.json`, which
+/// `OSTRO_WRITE_GOLDEN={write}` writes instead.
+fn check_pair(bench: &Bench, prefix: &str, write: &str) {
     let snapshot = serde_json::to_vec(&bench.replica).unwrap();
     assert_eq!(snapshot, serde_json::to_vec(bench.leader.state()).unwrap(), "the leader and the replica differ");
-    let journal = journal(&bench);
-    // Only `1`, and a run that writes fails: it compared nothing, and must never pass for a check.
-    if std::env::var_os("OSTRO_WRITE_GOLDEN").is_some_and(|value| value == "1") {
-        std::fs::write(fixture("journal.jsonl"), journal).unwrap();
-        std::fs::write(fixture("snapshot.json"), &snapshot).unwrap();
+    let journal = journal(bench);
+    let (journal_name, snapshot_name) = (format!("{prefix}journal.jsonl"), format!("{prefix}snapshot.json"));
+    // Only this value, and a run that writes fails: it compared nothing, and must never pass for a check.
+    if std::env::var_os("OSTRO_WRITE_GOLDEN").is_some_and(|value| value == write) {
+        std::fs::write(fixture(&journal_name), journal).unwrap();
+        std::fs::write(fixture(&snapshot_name), &snapshot).unwrap();
         panic!("wrote the golden files: run the tests again without OSTRO_WRITE_GOLDEN");
     }
-    compare_journal(&journal);
-    compare_snapshot(&std::fs::read(fixture("snapshot.json")).unwrap(), &snapshot);
+    compare_journal(&journal_name, &journal);
+    compare_snapshot(&std::fs::read(fixture(&snapshot_name)).unwrap(), &snapshot);
 }
 
-#[test]
-fn folding_the_golden_journal_gives_the_golden_snapshot() {
-    let journal = std::fs::read_to_string(fixture("journal.jsonl")).unwrap();
-    let golden = std::fs::read(fixture("snapshot.json")).unwrap();
+/// Folds the pair's journal, compares the state with its snapshot, and returns the kinds the journal holds.
+fn fold_pair(prefix: &str) -> Vec<String> {
+    let journal = std::fs::read_to_string(fixture(&format!("{prefix}journal.jsonl"))).unwrap();
+    let golden = std::fs::read(fixture(&format!("{prefix}snapshot.json"))).unwrap();
     let mut state = State::default();
     let mut kinds = Vec::new();
     for (number, line) in journal.lines().enumerate() {
         let (kind, body) = parse_line(line);
         let fact = decode(kind, body.as_bytes()).unwrap_or_else(|error| panic!("fact {}: {error}", number + 1));
         state.fold(&fact).unwrap_or_else(|error| panic!("fact {}: {error}", number + 1));
-        kinds.push(kind);
+        kinds.push(kind.to_owned());
     }
     kinds.sort_unstable();
     kinds.dedup();
-    let mut every = KINDS.to_vec();
-    every.sort_unstable();
-    assert_eq!(kinds, every, "the golden journal must hold every kind of fact");
     compare_snapshot(&golden, &serde_json::to_vec(&state).unwrap());
     let read: State = serde_json::from_slice(&golden).unwrap();
     assert!(read == state, "the golden snapshot reads back as another state");
+    kinds
+}
+
+/// With no feature enabled, a binary writes what the binaries before every feature write, whatever its agents say.
+#[test]
+fn the_script_records_the_golden_journal_and_snapshot() {
+    check_pair(&script(), "", "1");
+}
+
+#[test]
+fn the_feature_script_records_the_feature_journal_and_snapshot() {
+    check_pair(&feature_script(), "feature-", "feature");
+}
+
+#[test]
+fn folding_the_golden_journal_gives_the_golden_snapshot() {
+    let ungated: Vec<&str> = KINDS.into_iter().filter(|kind| !GATED.contains(kind)).collect();
+    let mut ungated = ungated.into_iter().map(str::to_owned).collect::<Vec<_>>();
+    ungated.sort_unstable();
+    assert_eq!(fold_pair(""), ungated, "the golden journal must hold every kind of fact but the gated ones");
+    let with_feature = fold_pair("feature-");
+    for kind in GATED {
+        assert!(with_feature.iter().any(|known| known == kind), "the feature journal lacks {kind}");
+    }
 }
 
 /// A snapshot written by a newer binary may hold what this one does not know. Loading it would drop that, and the
@@ -278,4 +336,18 @@ fn a_snapshot_with_an_unknown_field_at_any_level_is_refused() {
         let read = serde_json::from_slice::<State>(&serde_json::to_vec(&snapshot).unwrap());
         assert!(read.is_err(), "a snapshot with an unknown field at `{level}` was read");
     }
+}
+
+/// A newer binary may know a feature this one does not. Its snapshot then names that feature, and this binary must
+/// not load it and write as if the feature were off.
+#[test]
+fn a_snapshot_with_an_unknown_feature_is_refused() {
+    let golden: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fixture("feature-snapshot.json")).unwrap()).unwrap();
+    assert!(serde_json::from_value::<State>(golden.clone()).is_ok(), "the feature snapshot itself cannot be read");
+    assert_eq!(golden["features"], json!(["failure-cause"]));
+    let mut newer = golden;
+    newer["features"] = json!(["failure-cause", "from-a-newer-binary"]);
+    let read = serde_json::from_value::<State>(newer);
+    assert!(read.is_err_and(|error| error.to_string().contains("from-a-newer-binary")), "an unknown feature was read");
 }

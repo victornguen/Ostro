@@ -69,7 +69,10 @@ impl Leader {
         self.deadlines.remove(&(run, task));
         match state {
             TaskState::Assigned => self.emit(Fact::AssignmentAbandoned { at: self.now, run, task }),
-            TaskState::Running => self.infra_failure(run, task),
+            TaskState::Running => {
+                self.infra_failure(run, task, String::new());
+                self.settled(run, task);
+            }
             TaskState::Cancelling => {
                 self.emit(Fact::TaskCancelled { at: self.now, run, task });
                 self.settled(run, task);

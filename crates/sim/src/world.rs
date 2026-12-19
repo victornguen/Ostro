@@ -66,6 +66,8 @@ pub struct Plan {
     pub lease: Option<Ms>,
     /// All cores go down at this moment for this long.
     pub outage: Option<(Ms, Ms)>,
+    /// When the operator enables the feature that records a failure's cause, after the start; never if none.
+    pub feature_at: Option<Ms>,
 }
 
 impl Plan {
@@ -99,6 +101,8 @@ impl Plan {
             longest_kill: rng.range(0, KILL_WITHIN / SECOND) * SECOND,
             lease: None,
             outage: None,
+            // Drawn last, so that the draws above stay those of each seed before there was a feature.
+            feature_at: rng.chance(75).then(|| rng.range(0, 90) * MINUTE),
         }
     }
 
@@ -137,6 +141,7 @@ impl Plan {
             lease: Some(lease),
             outage: Some((at, lasts)),
             chaos_for: at + lasts + 10 * MINUTE,
+            feature_at: None,
             ..Self::chaos(seed)
         }
     }
@@ -162,6 +167,10 @@ pub struct Stats {
     pub overruns: usize,
     /// Facts a leader made and could not fold; it then stepped down.
     pub faults: usize,
+    /// Simulations in which the feature that records a failure's cause was enabled.
+    pub enabled: usize,
+    /// Failures an agent reported as not the task's that the journal charged to the platform's budget.
+    pub infra_reported: usize,
     /// A hash of the journal, so two runs of one seed can be compared; over many seeds, their XOR.
     pub journal: u64,
 }
@@ -181,6 +190,8 @@ impl Stats {
         self.lost += other.lost;
         self.overruns += other.overruns;
         self.faults += other.faults;
+        self.enabled += other.enabled;
+        self.infra_reported += other.infra_reported;
         self.journal ^= other.journal;
     }
 }
@@ -412,6 +423,8 @@ impl World {
         stats.late_rejected = self.model.late_rejected();
         stats.started = self.model.started.len();
         stats.lost = self.model.lost;
+        stats.enabled = usize::from(self.model.enabled_at.is_some());
+        stats.infra_reported = self.model.infra_reported;
         stats.journal = self.db.hash();
         // No plan makes the core fail to fold its own facts.
         assert_eq!(stats.faults, 0, "invariant 4: a leader made facts it could not fold");

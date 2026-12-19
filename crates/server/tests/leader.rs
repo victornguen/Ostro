@@ -6,14 +6,14 @@ mod cluster;
 
 use std::time::Duration;
 
-use ostro_core::fact::Fact;
+use ostro_core::fact::{Cause, Fact};
 use ostro_proto::v2::{self as proto, FromAgent, from_agent, to_agent};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
 
-use crate::cluster::{Cluster, FakeAgent, TestAgent, ask, client, flow, put_flow, trigger};
+use crate::cluster::{Cluster, FakeAgent, TestAgent, ask, client, enable_feature, flow, put_flow, trigger};
 
 const ONE: [(&str, &[&str]); 1] = [("only", &[])];
 
@@ -93,6 +93,59 @@ async fn a_malformed_message_from_an_agent_is_ignored_or_counted_as_a_failure() 
     while get_run(&addresses, run).await.map(|r| r.state).ok().as_deref() != Some("failed") {
         assert!(Instant::now() < deadline, "the run did not fail");
         sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Once the feature is enabled, an agent's failure says whose it is and why: the journal and `GetRun` keep at most
+/// 1,000 bytes of the reason, an infrastructure failure spends the platform's budget, and no server logs the reason.
+/// A standby answers `EnableFeature` like a standby, and the leader refuses a feature it does not know.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_enabled_failure_cause_reaches_the_journal_and_get_run() {
+    let Some(cluster) = Cluster::start("failure_cause", &[]).await else { return };
+    let addresses = cluster.addresses();
+    put_flow(&addresses, flow("f", &ONE, None)).await;
+    let (leader, _) = cluster.lease().await.unwrap();
+    let enable = |name: &str| proto::EnableFeatureRequest { name: name.into() };
+    let standby = client(&addresses[(leader + 1) % 3]).enable_feature(enable("failure-cause")).await.unwrap_err();
+    assert!(ostro_proto::is_standby(&standby), "{standby}");
+    let unknown = client(&addresses[leader]).enable_feature(enable("from-a-newer-binary")).await.unwrap_err();
+    assert_eq!(unknown.code(), Code::InvalidArgument, "{unknown}");
+    enable_feature(&addresses, "failure-cause").await;
+    enable_feature(&addresses, "failure-cause").await;
+    assert_eq!(cluster.count("select count(*) from fact where kind = 'feature_enabled'").await, 1);
+
+    let mut agent = FakeAgent::attach(&addresses, "fake", 1).await;
+    let run = trigger(&addresses, "f", "r").await.run;
+    let start = async |agent: &mut FakeAgent| {
+        let assign = agent.next(Duration::from_secs(10)).await.unwrap();
+        let Some(to_agent::Message::Assign(assign)) = assign.message else { panic!("{assign:?}") };
+        let token = assign.token.unwrap();
+        agent.say(from_agent::Message::Accepted(token)).await;
+        assert_eq!(agent.next(Duration::from_secs(10)).await.unwrap().message, Some(to_agent::Message::Start(token)));
+        token
+    };
+    let token = start(&mut agent).await;
+    // One attempt allowed and no retry asked for: the task runs again all the same.
+    let reason = format!("secret-in-reason {}", "é".repeat(600));
+    let failure = proto::Failure { retry: false, infra: true, reason: reason.clone() };
+    let outcome = Some(proto::result::Outcome::Failure(failure));
+    agent.say(from_agent::Message::Result(proto::Result { token: Some(token), outcome })).await;
+    assert_eq!(agent.next(Duration::from_secs(10)).await.unwrap().message, Some(to_agent::Message::Settled(token)));
+    start(&mut agent).await;
+
+    let kept = &reason[..reason.char_indices().map(|(at, _)| at).take_while(|&at| at <= 1000).last().unwrap()];
+    assert_eq!(kept.len(), 999, "cut between characters");
+    let failed = cluster.journal().await.into_iter().find_map(|(_, fact)| match fact {
+        Fact::TaskFailed { cause, retry_at, reason, .. } => Some((cause, retry_at.is_some(), reason)),
+        _ => None,
+    });
+    assert_eq!(failed, Some((Cause::Infra, true, Some(kept.to_owned()))));
+    for address in &addresses {
+        let view = client(address).get_run(proto::GetRunRequest { run }).await.unwrap().into_inner();
+        assert_eq!(view.tasks[0].reason, kept, "{address}");
+    }
+    for node in 0..3 {
+        assert!(!cluster.log(node).contains("secret-in-reason"), "server {node} logged the reason");
     }
 }
 

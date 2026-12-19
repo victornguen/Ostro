@@ -147,6 +147,9 @@ impl Control for Fake {
     async fn agent_gone(&self, _: Request<proto::AgentGoneRequest>) -> Answer<proto::Done> {
         Err(Status::unimplemented("not in tests"))
     }
+    async fn enable_feature(&self, _: Request<proto::EnableFeatureRequest>) -> Answer<proto::Done> {
+        Err(Status::unimplemented("not in tests"))
+    }
     async fn get_run(&self, _: Request<proto::GetRunRequest>) -> Answer<proto::GetRunReply> {
         Err(Status::unimplemented("not in tests"))
     }
@@ -502,10 +505,18 @@ impl Rig {
     }
 }
 
-fn failure(result: &proto::Result) -> Option<bool> {
+/// `retry` and `infra` of a failure.
+fn failure(result: &proto::Result) -> Option<(bool, bool)> {
     match &result.outcome {
-        Some(Outcome::Failure(failure)) => Some(failure.retry),
+        Some(Outcome::Failure(failure)) => Some((failure.retry, failure.infra)),
         _ => None,
+    }
+}
+
+fn reason(result: &proto::Result) -> &str {
+    match &result.outcome {
+        Some(Outcome::Failure(failure)) => &failure.reason,
+        _ => "",
     }
 }
 
@@ -566,7 +577,7 @@ async fn attempts_that_cannot_run_are_accepted_and_fail_on_start() {
     rig.link.say(EPOCH, assign(1, container)).await;
     assert_eq!(rig.link.accepted().await, token(1));
     rig.link.say(EPOCH, to_agent::Message::Start(token(1))).await;
-    assert_eq!(failure(&rig.link.result().await), Some(false));
+    assert_eq!(failure(&rig.link.result().await), Some((false, false)), "cannot be run as declared: the task's");
     rig.link.say(EPOCH, to_agent::Message::Settled(token(1))).await;
     assert!(rig.host.hear_within(Duration::from_millis(100)).await.is_none(), "forked for a container");
 
@@ -584,7 +595,8 @@ async fn attempts_that_cannot_run_are_accepted_and_fail_on_start() {
         result = rig.link.result().await;
     }
     assert!(living(&pids).is_empty(), "reported while its process lives");
-    assert_eq!((result.token, failure(&result)), (Some(token(2)), Some(true)));
+    assert_eq!((result.token, failure(&result)), (Some(token(2)), Some((true, false))));
+    assert_eq!(reason(&result), "no module named module");
 }
 
 // Kills.
@@ -596,7 +608,7 @@ async fn kill_ends_a_prepared_or_running_attempt_and_reports_a_failure_without_r
     rig.link.say(EPOCH, to_agent::Message::Kill(token(1))).await;
     let result = rig.link.result().await;
     assert!(living(&first).is_empty(), "reported before its process was gone");
-    assert_eq!((result.token, failure(&result)), (Some(token(1)), Some(false)));
+    assert_eq!((result.token, failure(&result)), (Some(token(1)), Some((false, false))));
     rig.link.say(EPOCH, to_agent::Message::Settled(token(1))).await;
 
     let (mut running, second, _) = rig.prepare(2, work(60_000), FAMILY, 4).await;
@@ -608,7 +620,7 @@ async fn kill_ends_a_prepared_or_running_attempt_and_reports_a_failure_without_r
         result = rig.link.result().await;
     }
     assert_eq!(living(&second), Vec::<u32>::new(), "reported while these live");
-    assert_eq!((result.token, failure(&result)), (Some(token(2)), Some(false)));
+    assert_eq!((result.token, failure(&result)), (Some(token(2)), Some((false, false))));
 }
 
 #[tokio::test]
@@ -631,7 +643,8 @@ async fn a_task_that_runs_out_of_time_is_killed_and_reported_failed() {
     rig.start(1, &mut task).await;
     let result = rig.link.result().await;
     assert_eq!(living(&pids), Vec::<u32>::new(), "reported while these live");
-    assert_eq!(failure(&result), Some(true));
+    assert_eq!(failure(&result), Some((true, false)), "its timeout is the task's");
+    assert_eq!(reason(&result), "it ran out of time: 300 ms");
     assert!(started.elapsed() >= Duration::from_millis(600), "the soft signal got no grace: {:?}", started.elapsed());
 }
 
@@ -643,7 +656,24 @@ async fn a_task_that_ends_without_a_result_is_reported_failed() {
     drop(task);
     let result = rig.link.result().await;
     assert!(living(&pids).is_empty());
-    assert_eq!(failure(&result), Some(true));
+    assert_eq!(failure(&result), Some((true, false)), "an exit while the runner host is there is the task's doing");
+    assert_eq!(reason(&result), "the task ended without a result: its connection closed");
+}
+
+#[tokio::test]
+async fn a_task_that_ends_without_a_result_after_its_runner_host_was_lost_is_not_the_tasks_failure() {
+    let mut rig = rig("hostlost", &[]).await;
+    let (mut task, pids, _) = rig.prepare(1, work(60_000), "sleep 345", 1).await;
+    rig.start(1, &mut task).await;
+    // The host's connection closes; the rig keeps one that never says `host`.
+    let silent = Line::connect(&rig.agent.socket()).await;
+    drop(std::mem::replace(&mut rig.host, silent));
+    sleep(Duration::from_millis(300)).await;
+    drop(task);
+    let result = rig.link.result().await;
+    assert!(living(&pids).is_empty());
+    assert_eq!(failure(&result), Some((true, true)));
+    assert_eq!(reason(&result), "the task ended without a result: its connection closed, and the runner host was lost");
 }
 
 // Leases.
@@ -765,7 +795,8 @@ async fn up_lists_each_attempt_in_the_phase_of_what_was_said_about_it() {
     let renew = rig.link.next().await;
     assert!(matches!(renew, from_agent::Message::Renew(_)), "no renewal at once after reconnecting: {renew:?}");
     task.say(&json!({"failure": {"retry": false, "reason": "it had to"}})).await;
-    assert_eq!(failure(&rig.link.result().await), Some(false));
+    let result = rig.link.result().await;
+    assert_eq!((failure(&result), reason(&result)), (Some((false, false)), "it had to"));
     assert_eq!(rig.reconnect().await, [(1, proto::Phase::Finished)]);
     rig.link.say(EPOCH, to_agent::Message::Settled(token(1))).await;
     sleep(Duration::from_millis(200)).await;
@@ -800,7 +831,9 @@ async fn inv6_a_restarted_agent_ends_what_it_ran_before_it_reports_it_failed() {
     rig.link = rig.leader.link().await;
     assert_eq!(living(&pids), Vec::<u32>::new(), "the restarted agent spoke while these live");
     assert_eq!(phases(&rig.link.up), [(1, proto::Phase::Finished)]);
-    assert_eq!(failure(&rig.link.result().await), Some(true));
+    let result = rig.link.result().await;
+    assert_eq!(failure(&result), Some((true, true)), "a restart under it is not the task's doing");
+    assert_eq!(reason(&result), "its agent ended while it ran");
 }
 
 #[tokio::test]
@@ -1117,7 +1150,7 @@ async fn a_hung_disk_holds_up_no_kill_and_no_renewal() {
     }
     assert!(matches!(results[&1], Outcome::Success(_)), "{results:?}");
     assert!(
-        matches!(results[&3], Outcome::Failure(proto::Failure { retry: true })),
+        matches!(results[&3], Outcome::Failure(proto::Failure { retry: true, infra: false, .. })),
         "the timeout's failure: {results:?}"
     );
     // Both were written: a join would hang the test, and its fake leader with it, if one never was.
@@ -1185,7 +1218,7 @@ async fn an_attempt_killed_while_its_record_is_written_never_starts_and_leaves_n
     let reader = std::thread::spawn(move || std::fs::read(fifo));
     let result = rig.link.result().await;
     assert!(reader.is_finished(), "a result was sent before the write ahead of it was done");
-    assert_eq!((result.token, failure(&result)), (Some(token(1)), Some(false)));
+    assert_eq!((result.token, failure(&result)), (Some(token(1)), Some((false, false))));
     let line = timeout(WAIT, task.read.next_line()).await.expect("its connection is closed");
     assert!(!matches!(line, Ok(Some(_))), "user code started after the kill: {line:?}");
     rig.link.say(EPOCH, to_agent::Message::Settled(token(1))).await;

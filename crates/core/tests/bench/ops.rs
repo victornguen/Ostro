@@ -2,7 +2,7 @@
 //! and vanish, ticks, cancels, limits that change, and takeovers.
 #![allow(clippy::unwrap_used)]
 
-use ostro_core::fact::{Data, Token, Value};
+use ostro_core::fact::{Data, Feature, Token, Value};
 use ostro_core::leader::{Input, Outcome};
 use ostro_core::schedule::Schedule;
 use proptest::prelude::*;
@@ -50,6 +50,7 @@ pub enum Op {
     Renew(Index),
     Finish(Index, u8, f64),
     TakeOver(bool),
+    Enable,
 }
 
 fn task_shape() -> impl Strategy<Value = TaskShape> {
@@ -87,8 +88,9 @@ pub fn ops(scarce: bool) -> impl Strategy<Value = Vec<Op>> {
         5 => any::<Index>().prop_map(Op::Accept),
         1 => any::<Index>().prop_map(Op::AskStart),
         2 => any::<Index>().prop_map(Op::Renew),
-        5 => (any::<Index>(), 0..6u8, number()).prop_map(|(token, how, x)| Op::Finish(token, how, x)),
+        5 => (any::<Index>(), 0..8u8, number()).prop_map(|(token, how, x)| Op::Finish(token, how, x)),
         1 => any::<bool>().prop_map(Op::TakeOver),
+        1 => Just(Op::Enable),
     ];
     prop::collection::vec(op, 1..80)
 }
@@ -192,6 +194,7 @@ pub fn apply(bench: &mut Bench, shapes: &[Shape], op: &Op) {
             bench.snapshot();
             return;
         }
+        Op::Enable => Input::EnableFeature { name: Feature::FailureCause.name().into() },
     };
     bench.send(input);
 }
@@ -204,8 +207,10 @@ fn number() -> impl Strategy<Value = f64> {
 /// Every success carries a float, so the codec and the snapshot must keep it exact.
 fn outcome(how: u8, x: f64) -> Outcome {
     let value = match how {
-        0 => return Outcome::Failure { retry: true },
-        1 => return Outcome::Failure { retry: false },
+        0 => return super::fail(true, false, "ValueError: é"),
+        1 => return super::fail(false, false, ""),
+        6 => return super::fail(true, true, "its agent restarted under it"),
+        7 => return super::fail(false, true, ""),
         2 => json!("x".repeat(5000)),
         _ => json!([x, 0.1 + 0.2]),
     };

@@ -69,6 +69,7 @@ pub fn view(state: &State, recent: &Recent, run: RunId) -> Option<GetRunReply> {
         id: flow.and_then(|flow| flow.task(position)).map(|spec| spec.id.clone()).unwrap_or_default(),
         state: state_name(task.state),
         attempts: task.attempts,
+        reason: task.reason.clone().unwrap_or_default(),
     });
     Some(GetRunReply {
         run,

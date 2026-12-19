@@ -1,9 +1,10 @@
 //! What happens to the world from outside: the workload, the faults, and the calm after them.
 
+use ostro_core::fact::Feature;
 use ostro_core::leader::Input;
 use serde_json::json;
 
-use super::{Act, CALM_CAPACITY, LIMITS, MINUTE, NODES, SECOND, World, flows};
+use super::{Act, CALM_CAPACITY, LIMITS, MINUTE, NODES, SECOND, START, World, flows};
 
 impl World {
     pub(super) fn work(&mut self) {
@@ -14,6 +15,9 @@ impl World {
         self.after(next, Act::Work);
         let Some(node) = self.leader() else { return };
         // What the workload wants, again: inputs that change nothing make no facts.
+        if self.plan.feature_at.is_some_and(|at| self.now >= START + at) {
+            self.feed(node, Input::EnableFeature { name: Feature::FailureCause.name().into() });
+        }
         for flow in self.flows.clone() {
             self.feed(node, Input::PutFlow(flow));
         }

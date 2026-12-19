@@ -125,8 +125,10 @@ fn catch_up(rng: &mut Rng) -> CatchUp {
 /// the journal accepted.
 pub fn outcome(rng: &mut Rng, token: Token, task: &TaskIr) -> Outcome {
     match rng.range(0, 99) {
-        0..=14 => Outcome::Failure { retry: true },
-        15..=19 => Outcome::Failure { retry: false },
+        0..=14 => {
+            Outcome::Failure { retry: true, infra: false, reason: format!("ValueError: attempt {}", token.attempt) }
+        }
+        15..=19 => Outcome::Failure { retry: false, infra: false, reason: String::new() },
         // Too large to keep inline: the core must not store it.
         20..=22 => Outcome::Success {
             outputs: vec![Data { name: "return".into(), value: Value::Inline(Json::String("x".repeat(INLINE_MAX))) }],

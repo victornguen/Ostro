@@ -193,6 +193,12 @@ impl Control for Gateway {
         self.done(Input::AgentGone { agent }).await
     }
 
+    async fn enable_feature(&self, request: Request<proto::EnableFeatureRequest>) -> Answered<proto::Done> {
+        let name = request.into_inner().name;
+        wire::check_name("feature", &name)?;
+        self.done(Input::EnableFeature { name }).await
+    }
+
     async fn get_run(&self, request: Request<proto::GetRunRequest>) -> Answered<proto::GetRunReply> {
         let run = request.into_inner().run;
         match self.read(|reply| Read::Run { run, reply }).await? {

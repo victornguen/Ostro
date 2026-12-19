@@ -7,7 +7,7 @@ use std::ops::Bound;
 use serde_json::Value as Json;
 
 use super::{Effect, INFRA_ATTEMPTS, INLINE_MAX, Leader, MAX_FACTS, Outcome, Work};
-use crate::fact::{Cause, Data, Fact, Token, Value};
+use crate::fact::{Cause, Data, Fact, Feature, Token, Value};
 use crate::ir::{LONGEST_MS, Retry, Source};
 use crate::model::{Ms, RunId};
 use crate::state::{Place, Task, TaskState};
@@ -173,12 +173,19 @@ impl Leader {
         match (entry.state, outcome) {
             (TaskState::Cancelling, _) => self.emit(Fact::TaskCancelled { at: self.now, run, task }),
             (TaskState::Running, Outcome::Success { outputs }) if too_large(&outputs) => {
-                self.user_failure(run, task, true)
+                let reason = format!("an inline output is larger than {INLINE_MAX} bytes of JSON");
+                self.user_failure(run, task, true, reason);
             }
             (TaskState::Running, Outcome::Success { outputs }) => {
                 self.emit(Fact::TaskSucceeded { at: self.now, token, outputs });
             }
-            (TaskState::Running, Outcome::Failure { retry }) => self.user_failure(run, task, retry),
+            // Before the feature, every failure is the task's own, recorded as the binaries before it record it.
+            (TaskState::Running, Outcome::Failure { infra: true, reason, .. })
+                if self.state.enabled(Feature::FailureCause) =>
+            {
+                self.infra_failure(run, task, reason);
+            }
+            (TaskState::Running, Outcome::Failure { retry, reason, .. }) => self.user_failure(run, task, retry, reason),
             // The retry is already scheduled, so a late failure changes nothing.
             (_, Outcome::Success { outputs }) if suspected && !too_large(&outputs) => {
                 self.emit(Fact::TaskSucceeded { at: self.now, token, outputs });
@@ -188,7 +195,7 @@ impl Leader {
         self.settled(run, task);
     }
 
-    fn user_failure(&mut self, run: RunId, task: u16, retry: bool) {
+    fn user_failure(&mut self, run: RunId, task: u16, retry: bool, reason: String) {
         let Some(entry) = self.state.task(run, task) else { return };
         let Some(policy) = self.state.flow_of(run).and_then(|flow| flow.task(task)).map(|spec| &spec.retry) else {
             return;
@@ -196,14 +203,21 @@ impl Leader {
         let failures = entry.user_failures.saturating_add(1);
         let retry_at =
             (retry && failures < policy.max_attempts).then(|| self.now.saturating_add(delay(policy, failures)));
-        self.emit(Fact::TaskFailed { at: self.now, run, task, cause: Cause::User, retry_at });
+        let reason = self.reason(reason);
+        self.emit(Fact::TaskFailed { at: self.now, run, task, cause: Cause::User, retry_at, reason });
     }
 
-    /// The attempt's worker is gone: no code of it runs any more.
-    pub(super) fn infra_failure(&mut self, run: RunId, task: u16) {
+    /// The attempt's worker is gone, or its agent failed it for a reason that is not the task's: no code of it runs
+    /// any more.
+    pub(super) fn infra_failure(&mut self, run: RunId, task: u16, reason: String) {
         let retry_at = self.infra_retry(run, task);
-        self.emit(Fact::TaskFailed { at: self.now, run, task, cause: Cause::Infra, retry_at });
-        self.settled(run, task);
+        let reason = self.reason(reason);
+        self.emit(Fact::TaskFailed { at: self.now, run, task, cause: Cause::Infra, retry_at, reason });
+    }
+
+    /// What a failure's fact may carry: nothing before the feature that lets every node read it.
+    fn reason(&self, reason: String) -> Option<String> {
+        Some(reason).filter(|reason| !reason.is_empty() && self.state.enabled(Feature::FailureCause))
     }
 
     fn infra_retry(&self, run: RunId, task: u16) -> Option<Ms> {

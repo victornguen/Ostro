@@ -263,7 +263,7 @@ mod tests {
     }
 
     fn result(key: Key) -> proto::Result {
-        let outcome = proto::result::Outcome::Failure(proto::Failure { retry: true });
+        let outcome = proto::result::Outcome::Failure(proto::Failure { retry: true, ..Default::default() });
         proto::Result { token: Some(token(key)), outcome: Some(outcome) }
     }
 
@@ -326,6 +326,27 @@ mod tests {
         fs::set_permissions(&results, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(record_kept, "the record went while its result was only in memory");
         assert_eq!(fs::read_dir(directory.join("running")).unwrap().count(), 0, "the record outlived the settling");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A failure keeps its cause and reason across a restart, and a result written before failures had them is still
+    /// read, as a failure of the task's own without a reason: protobuf leaves fields that are not there at their
+    /// defaults.
+    #[test]
+    fn a_failure_keeps_its_cause_and_a_result_of_an_older_agent_is_read() {
+        let directory = directory("cause");
+        let (spool, _) = Spool::open(&directory).unwrap();
+        let failure = proto::Failure { retry: true, infra: true, reason: "its agent ended while it ran".into() };
+        let new =
+            proto::Result { token: Some(token((1, 0, 1, 9))), outcome: Some(proto::result::Outcome::Failure(failure)) };
+        spool.finish(&new).unwrap();
+        drop(spool);
+        // `Result { token: (2, 0, 1, 9), failure: { retry: true } }` as the agent before these fields wrote it.
+        let old = [0x0a, 0x06, 0x08, 0x02, 0x18, 0x01, 0x20, 0x09, 0x1a, 0x02, 0x08, 0x01];
+        fs::write(directory.join("results/2_0_1_9"), old).unwrap();
+
+        let (_reopened, earlier) = reopen(&directory);
+        assert_eq!(earlier.results, [new, result((2, 0, 1, 9))]);
         fs::remove_dir_all(directory).unwrap();
     }
 

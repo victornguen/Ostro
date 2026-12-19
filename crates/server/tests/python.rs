@@ -14,8 +14,8 @@ use serde_json::{Value as Json, json};
 use tokio::time::{Instant, sleep};
 
 use crate::cluster::{
-    Cluster, RealAgent, Stamp, compile, ends, percentiles, put_flow, runs_the_runner, set_limit, skip, test_python,
-    trigger_with,
+    Cluster, RealAgent, Stamp, compile, enable_feature, ends, percentiles, put_flow, runs_the_runner, set_limit, skip,
+    test_python, trigger_with,
 };
 
 const MODULE: &str = "tests.flows.end_to_end";
@@ -95,11 +95,11 @@ fn results(journal: &[(i64, Fact)], flow: &Flow, run: i64) -> HashMap<String, (u
     results
 }
 
-fn failures(journal: &[(i64, Fact)], flow: &Flow, run: i64, id: &str) -> Vec<(Cause, Option<i64>)> {
+fn failures(journal: &[(i64, Fact)], flow: &Flow, run: i64, id: &str) -> Vec<(Cause, Option<i64>, Option<String>)> {
     let position = flow.position(id).unwrap();
     let failed = journal.iter().filter_map(|(_, fact)| match fact {
-        Fact::TaskFailed { run: r, task, cause, retry_at, .. } if *r == run && *task == position => {
-            Some((*cause, *retry_at))
+        Fact::TaskFailed { run: r, task, cause, retry_at, reason, .. } if *r == run && *task == position => {
+            Some((*cause, *retry_at, reason.clone()))
         }
         _ => None,
     });
@@ -114,6 +114,8 @@ fn stamps_of(agent: &RealAgent, what: &str) -> Vec<Stamp> {
 async fn sdk_flow_passes_values_retries_and_outlives_its_leader() {
     let Some((mut cluster, mut agent)) = start("py_chain", 4, GRACE).await else { return };
     let addresses = cluster.addresses();
+    // The other tests here run with the feature off, so that both forms of a failure run end to end.
+    enable_feature(&addresses, "failure-cause").await;
     let run = trigger_with(&addresses, "chain", "one", r#"{"n": 3}"#).await.run;
 
     // The leader dies while `slow` runs: its result must reach the next leader, and it must not run again.
@@ -143,18 +145,15 @@ async fn sdk_flow_passes_values_retries_and_outlives_its_leader() {
     ]);
     assert_eq!(values, expected);
 
-    // The failing first attempt counts against the author's retries and is retried, under the same key.
+    // The failing first attempt counts against the author's retries and is retried, under the same key. The journal
+    // says why, in the runner's words.
     let failed = failures(&journal, &flow, run, "flaky");
-    assert!(matches!(failed[..], [(Cause::User, Some(_))]), "{failed:?}");
+    assert!(matches!(failed[..], [(Cause::User, Some(_), _)]), "{failed:?}");
+    assert_eq!(failed[0].2.as_deref(), Some("RuntimeError: the first attempt fails on purpose"));
     let flaky = stamps_of(&agent, "flaky");
     assert_eq!(flaky.iter().map(|stamp| stamp.attempt).collect::<Vec<_>>(), [1, 2]);
     let key = format!("chain/one/{generation}/flaky");
     assert!(flaky.iter().all(|stamp| stamp.idempotency_key == key), "{flaky:?}");
-    assert!(
-        agent.output().contains("RuntimeError: the first attempt fails on purpose")
-            || agent.log().contains("RuntimeError: the first attempt fails on purpose"),
-        "the agent never heard why the first attempt failed"
-    );
     for what in ["double", "slow", "total"] {
         assert_eq!(stamps_of(&agent, what).len(), 1, "{what} ran more than once:\n{}", agent.output());
     }
@@ -239,7 +238,8 @@ async fn sdk_tasks_past_their_timeout_end_on_the_soft_signal_or_the_kill() {
         // Its process is gone before its failure is decided.
         assert!(database(last_seen) <= failed + clocks, "`{task}` still ran when it was failed");
         // One attempt each, so the run fails.
-        assert_eq!(failures(&journal, &flow, run, task), [(Cause::User, None)], "{task}");
+        // With the feature off, recorded as before it: no reason.
+        assert_eq!(failures(&journal, &flow, run, task), [(Cause::User, None, None)], "{task}");
         assert_eq!(stamps_of(&agent, task).len(), 1, "{task}");
     }
     assert!(agent.log().contains("it ran out of time"), "{}", agent.log());

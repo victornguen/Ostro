@@ -52,6 +52,32 @@ pub enum Cause {
     Infra,
 }
 
+/// New journal content waits for its feature: a binary writes it only once a committed `FeatureEnabled` says that
+/// every node can read it. A name this binary does not know is refused where it is read, from a fact or a snapshot,
+/// as an unknown kind is: the node stops instead of folding past it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Feature {
+    /// A failure reported by an agent says whose it is and why: an infrastructure failure spends the platform's
+    /// budget, and `TaskFailed` carries the reason.
+    FailureCause,
+}
+
+/// Every feature this binary knows.
+pub const FEATURES: [Feature; 1] = [Feature::FailureCause];
+
+impl Feature {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::FailureCause => "failure-cause",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<Self> {
+        FEATURES.into_iter().find(|feature| feature.name() == name)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkipReason {
@@ -143,13 +169,16 @@ pub enum Fact {
         token: Token,
         outputs: Vec<Data>,
     },
-    /// `retry_at` is None when no attempts are left.
+    /// `retry_at` is None when no attempts are left. `reason` is text for people, written only once
+    /// [`Feature::FailureCause`] is enabled: left out, the fact has the bytes it had before that feature.
     TaskFailed {
         at: Ms,
         run: RunId,
         task: u16,
         cause: Cause,
         retry_at: Option<Ms>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// The lease and its margin ran out. The attempt may still deliver a success until a new one is assigned.
     AttemptSuspected {
@@ -183,10 +212,14 @@ pub enum Fact {
         run: RunId,
         end: RunEnd,
     },
+    FeatureEnabled {
+        at: Ms,
+        feature: Feature,
+    },
 }
 
 /// Every kind this binary understands.
-pub const KINDS: [&str; 19] = [
+pub const KINDS: [&str; 20] = [
     "limit_set",
     "flow_registered",
     "flow_activated",
@@ -206,6 +239,7 @@ pub const KINDS: [&str; 19] = [
     "task_cancelled",
     "run_cancelling",
     "run_finished",
+    "feature_enabled",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -241,6 +275,7 @@ impl Fact {
             Self::TaskCancelled { .. } => 16,
             Self::RunCancelling { .. } => 17,
             Self::RunFinished { .. } => 18,
+            Self::FeatureEnabled { .. } => 19,
         };
         KINDS[index]
     }
@@ -265,7 +300,8 @@ impl Fact {
             | Self::TaskCancelling { at, .. }
             | Self::TaskCancelled { at, .. }
             | Self::RunCancelling { at, .. }
-            | Self::RunFinished { at, .. } => *at,
+            | Self::RunFinished { at, .. }
+            | Self::FeatureEnabled { at, .. } => *at,
         }
     }
 }
