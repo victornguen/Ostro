@@ -1,5 +1,7 @@
 # Step 6: proof
 
+Measured on the earlier design; kept for the record. It is not a statement about the current code.
+
 **Result: partly shown.** The comparison was run on 2026-12-18 with commit `ee40adf`, the load on 2026-12-17.
 
 | Goal | Result |

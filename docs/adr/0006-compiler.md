@@ -1,6 +1,7 @@
 # 0006. The compiler imports a DAG file twice, without network
 
-Status: accepted, 2026-12-17.
+Status: describes the earlier design; replaced by 0011. Its code is still in the tree, and nothing in the new path uses
+it. It stood as: accepted, 2026-12-17.
 
 ## Decision
 

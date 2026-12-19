@@ -1,5 +1,7 @@
 # Step 3: no task is lost when the active core is killed
 
+Measured on the earlier design; kept for the record. It is not a statement about the current code.
+
 **Result: passed.** Measured on 2026-12-18 with commit `ee40adf`.
 
 | | Core kills | Agent kills |

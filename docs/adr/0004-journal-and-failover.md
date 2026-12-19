@@ -1,6 +1,7 @@
 # 0004. One statement per batch, fenced by the lease
 
-Status: accepted, 2026-12-17.
+Status: describes the earlier design; replaced by 0008 (leader, fence, takeover) and 0007 (batches and limits). It stood
+as: accepted, 2026-12-17.
 
 ## Decision
 

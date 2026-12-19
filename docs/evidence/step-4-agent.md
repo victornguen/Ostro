@@ -1,5 +1,7 @@
 # Step 4: the real Task SDK under the agent
 
+Measured on the earlier design; kept for the record. It is not a statement about the current code.
+
 **Result: passed.** Measured on 2026-12-17.
 
 `crates/server/tests/python.rs` runs server, agent and the unmodified Task SDK 1.4.1 together, on macOS (fresh

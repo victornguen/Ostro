@@ -1,6 +1,7 @@
 # 0005. The agent answers the Execution API and forks for every task
 
-Status: accepted, 2026-12-17.
+Status: describes the earlier design; replaced by 0010 (the agent), 0009 (leases) and 0011 (the runner). It stood as:
+accepted, 2026-12-17.
 
 ## Decision
 

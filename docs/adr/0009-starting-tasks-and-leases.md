@@ -1,0 +1,88 @@
+# 0009. Starting a task in three steps, and leases
+
+Status: accepted, 2026-12-19. Three points marked provisional below are not yet confirmed by the owner.
+
+## Decision
+
+**Three steps.** An agent never starts user code on an assignment alone.
+
+1. The core records `TaskAssigned` and, once it is committed, sends `Assign`. The agent prepares the attempt (a process
+   forked, its entrypoint resolved) and answers `Accepted`.
+2. The core records `TaskRunning` for a token that is `Assigned` to that agent, and once it is committed sends `Start`.
+3. The agent writes its record of the attempt to disk and only then sends the start line to the task process. User code
+   runs after that.
+
+So user code never runs for a task whose running state is not in the journal. `Accepted` for anything but the current
+`Assigned` attempt is answered like `AskStart`: `Start` if the attempt is running, `Abandon` otherwise. A `Start` that
+arrives more than the accept window after `Accepted` was sent is dropped by the agent. Every message about an attempt
+carries its token and the agent's name; a message from another agent, or for an older attempt, changes nothing.
+
+**One attempt at a time.** A new attempt of a task is assigned only when the old one is confirmed gone, or when its
+lease plus the margin has passed:
+
+- the agent failed it, which it does only after the processes of the task and everything they started are dead; or
+- `AgentGone` named the agent (a confirmed death; see below); or
+- `AttemptSuspected`: no renewal arrived for the lease plus `LEASE_MARGIN_MS`.
+
+**Leases.** A task has a lease, `lease_ms` in the flow (the SDK defaults to 5 minutes). The agent renews every quarter
+of it. A renewal carries a number; the core answers `Renewed` with the same number once the earlier batches are
+committed. The agent counts the lease from when it sent exactly that renewal, never from when the answer came, and the
+first term from when it sent `Accepted`. A message of an older epoch extends nothing. A task whose lease ran out is
+killed with everything it started. Renewals are not journaled: the core keeps the deadline in memory, and after a
+takeover every running attempt gets a full new lease and margin from the takeover's time.
+
+| Constant | Value | Where |
+| --- | --- | --- |
+| `ACCEPT_MS` | 10 s | `crates/core/src/leader.rs`; the agent's `OSTRO_ACCEPT_MS` has the same default |
+| `LEASE_MARGIN_MS` | 60 s | same file |
+| `INFRA_ATTEMPTS` | 3 | same file: a task loses at most this many attempts to lost workers |
+| `AskStart` and renewal retries | every 3 s | the agent's `OSTRO_AGAIN_MS` |
+
+An attempt that is lost with its worker (a confirmed death or a passed margin) spends the infrastructure budget, never
+the author's retries; the third such loss fails the task. The author's retries (`max_attempts`, delay, backoff) are
+spent only by a failure of the task's own code.
+
+## Semantics chosen for the odd cases
+
+- **A late success of a suspected attempt is accepted** until a newer attempt is assigned, because it did the work and
+  its outputs are real. Not after the task has failed on a spent infrastructure budget: its run may have ended.
+- **A late failure of a suspected attempt is answered and changes nothing**: the retry is already scheduled.
+- **An abandoned assignment** (never accepted within `ACCEPT_MS`, or an `AskStart` for an attempt still `Assigned`)
+  records `AssignmentAbandoned`. The task is `Ready` again at the back of its pool's queue and its slots are free at
+  once. No user code ran, so it spends neither budget; its attempt number is still used.
+- **A repeated result** for the accepted token records nothing and is answered `Settled`. A stale token changes nothing.
+- **An agent's silence is never proof of death.** When an agent connects, `Up` lists the attempts it holds. An attempt
+  of that agent that the list leaves out is not taken as lost: the list may be older than the attempt, or a copy. Only a
+  confirmed death or the attempt's own lease ends a running attempt. An `Assigned` one is sent again. (Provisional. If
+  reversed: after an agent process restarts without being reported dead, its running tasks restart at once and not after
+  a lease and margin. Today the restarted agent reports its own attempts as failed itself, see 0010.)
+- `AgentGone` is the only fast path. Nothing sends it yet except tests and operators; a watcher that confirms the end of
+  a pod is not built.
+
+## Provisional: what an outage of the control plane may last
+
+Running tasks survive an outage of the whole control plane of up to **three quarters of their lease less the renewal
+retry** (3 s by default), election time included. At the SDK's default lease of 5 minutes that is under 225 s, not the
+10 minutes that `AGENTS.md` still states for the earlier design.
+
+- Why three quarters and not the whole lease: the outage may start just after the leader received a renewal and before
+  the agent heard the answer. The agent then counts from the previous renewal, a quarter lease older. Witnesses:
+  `inv10_a_running_task_survives_an_outage_…` (agent) and the simulator's outage seeds.
+- If reversed: renewing more often (every eighth of the lease would give seven eighths) raises the bound and costs
+  messages, not journal rows. A task that must survive longer declares a longer lease.
+
+## Provisional: the kill assumption
+
+The agent kills a task when its lease ends (soft signal, then stop and kill after at most 10 s; the agent refuses a
+longer `OSTRO_KILL_AFTER_MS`). The design **assumes the process is gone within 30 s of the lease end**, while the core
+waits 60 s before it suspects the attempt. The 30 s is not measured; the 10 s cap on the grace is all that bounds it. If
+it is wrong, two attempts of one task can run at once. The simulator draws kill times up to 30 s and no longer.
+
+A machine that is frozen or suspended is the same case: the agent counts the suspended time once it wakes (0010) and
+kills then, which may be later than the margin. The simulator models this as an overrun after a freeze, accepts it only
+there, and checks that no process outlives the wake by more than 30 s.
+
+## Not built
+
+`container` tasks (0011). A failure that says whose it is: a failure has only `retry`, so a failure the agent reports
+for an infrastructure reason is charged to the task's own retries (0010).

@@ -1,5 +1,7 @@
 # Step 0: analyzer and baseline
 
+Measured on the earlier design; kept for the record. It is not a statement about the current code.
+
 Status: **works, not done.** "Done" needs a run over the real DAG repository and 20 classifications
 checked by the owner. Neither is possible without access to that repository.
 

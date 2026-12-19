@@ -1,7 +1,8 @@
 # 0002. The Task SDK runs without an Airflow server
 
-Status: proven for Task SDK 1.4.1 / Airflow core 3.4.1, 2026-12-17. The version is provisional: the production
-version is not known. It is pinned only in `python/pyproject.toml`.
+Status: describes the earlier design; replaced by 0011, in which the project's own SDK and runner run tasks and the Task
+SDK does not. It stood as: proven for Task SDK 1.4.1 / Airflow core 3.4.1, 2026-12-17. The version is provisional: the
+production version is not known. It is pinned only in `python/pyproject.toml`.
 
 ## Question
 

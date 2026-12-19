@@ -1,5 +1,7 @@
 # Step 5: compiler
 
+Measured on the earlier design; kept for the record. It is not a statement about the current code.
+
 Run on 2026-12-17 over the example DAGs shipped with Airflow 3.4.1, because the real DAG repository is not available.
 Apple M4 Pro, 14 cores, macOS 27.2.
 

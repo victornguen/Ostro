@@ -1,5 +1,7 @@
 # Step 2: core and simulator
 
+Measured on the earlier design; kept for the record. It is not a statement about the current code.
+
 Goal: 100,000 simulated runs with faults break no invariant.
 
 **Result: 1,000,000 simulations, no invariant broken.** Each one has its own DAGs, load and faults, all fixed by its
