@@ -555,6 +555,9 @@ fn an_assigned_attempt_its_agent_reports_running_keeps_its_slot_for_a_lease() {
     assert_eq!(bench.out.effects, [Effect::Kill { agent, token }]);
     bench.wait_until(reported + LEASE + LEASE_MARGIN_MS - 1);
     assert_eq!(bench.state_of(run, 0), TaskState::Assigned, "not freed at the accept deadline");
+    // The state alone cannot tell: an attempt reassigned every accept deadline is `Assigned` at this instant too.
+    let held = bench.leader.state().task(run, 0).and_then(|task| task.token);
+    assert_eq!(held, Some(token), "the same attempt holds the slot for the whole lease");
     bench.wait_until(reported + LEASE + LEASE_MARGIN_MS);
     assert_eq!(bench.facts(), ["assignment_abandoned", "task_assigned"]);
     let task = bench.leader.state().task(run, 0).unwrap();
