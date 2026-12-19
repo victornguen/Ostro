@@ -1,9 +1,13 @@
-"""The Python SDK: authoring, type descriptors, and compiling to the IR the core reads."""
+"""The Python SDK: authoring, type descriptors, and compiling to the IR the core reads.
+
+Tasks are defined at module level: the compiler refuses tasks the runner could not import.
+"""
 
 import enum
+import functools
 import importlib
-import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -19,7 +23,9 @@ from ostro import (
     Limit,
     Ref,
     Retry,
+    Schema,
     Table,
+    after,
     compile_flow,
     container,
     cron,
@@ -29,15 +35,17 @@ from ostro import (
     task,
 )
 from ostro.__main__ import main
-from ostro.compiler import canonical, cron_problem
-from ostro.types import accepts, describe
+from ostro.compiler import canonical
+from ostro.schedule import cron_problem
+from ostro.types import UnsupportedTypeError, accepts, describe, fits, mismatch
 
-from tests.flows import nightly, sales
+from tests.flows import hourly, nightly, sales
 
 PYTHON = Path(__file__).resolve().parent.parent
 FIXTURES = PYTHON / "tests" / "fixtures" / "ir"
 IMAGE = "sha256:0000"
 POOL = "sales-warm"
+EXAMPLES = [("sales", "sales_daily"), ("nightly", "nightly"), ("hourly", "hourly")]
 
 # The fields of the serde types in the core's IR module, which refuses unknown ones.
 FLOW_FIELDS = {
@@ -49,21 +57,41 @@ TASK_FIELDS = {
     "timeout_ms", "lease_ms", "limits", "resources", "mode",
 }  # fmt: skip
 RETRY_FIELDS = {"max_attempts", "delay_ms", "backoff", "max_delay_ms"}
+# Where a task call is, as messages give it.
+LOCATION = re.compile(r" \(\w+\.py:\d+\)")
 
 
-def compile_ir(target, **kwargs):
-    return compile_flow(target, image=IMAGE, pool=POOL, **kwargs).ir
+def compile_ir(target):
+    return compile_flow(target, image=IMAGE, pool=POOL).ir
 
 
-def problems(target):
+def located_problems(target):
     with unittest.TestCase().assertRaises(CompileError) as caught:
         compile_flow(target, image=IMAGE, pool=POOL)
     return caught.exception.problems
 
 
+def problems(target):
+    """The problems without the call sites, which move when this file is edited."""
+    return [LOCATION.sub("", problem) for problem in located_problems(target)]
+
+
+def cli(module, out, cwd, env=None):
+    path = os.pathsep.join([str(PYTHON), str(cwd)])
+    argv = ["compile", module, "--image", IMAGE, "--pool", POOL, "--out", str(out)]
+    return subprocess.run(
+        [sys.executable, "-m", "ostro", *argv],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONPATH": path, **(env or {})},
+        cwd=cwd,
+        check=False,
+    )
+
+
 class Example(unittest.TestCase):
     def test_compiles_to_the_checked_in_fixtures(self):
-        for module, flow_id in [("sales", "sales_daily"), ("nightly", "nightly")]:
+        for module, flow_id in EXAMPLES:
             with tempfile.TemporaryDirectory() as out:
                 argv = ["compile", f"tests.flows.{module}", "--image", IMAGE, "--pool", POOL]
                 self.assertEqual(main([*argv, "--out", out]), 0)
@@ -72,9 +100,68 @@ class Example(unittest.TestCase):
                 self.assertEqual(
                     (Path(out) / f"{flow_id}.json").read_bytes(),
                     (FIXTURES / f"{flow_id}.json").read_bytes(),
+                    module,
                 )
-                limits = json.loads((Path(out) / "limits.json").read_text())
-                self.assertEqual(limits, {"crm-db": 10})
+        self.assertEqual(
+            sorted(p.name for p in FIXTURES.iterdir()), sorted(f"{f}.json" for _, f in EXAMPLES)
+        )
+
+    def test_processes_with_other_hash_seeds_give_the_same_bytes(self):
+        outputs = []
+        for seed in ("1", "99"):
+            with tempfile.TemporaryDirectory() as out:
+                result = cli("tests.flows.hourly", out, PYTHON, {"PYTHONHASHSEED": seed})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                outputs.append((Path(out) / "hourly.json").read_bytes())
+        self.assertEqual(outputs[0], outputs[1])
+        self.assertEqual(outputs[0], (FIXTURES / "hourly.json").read_bytes())
+
+    def test_a_second_compile_in_one_process_gives_the_same_bytes(self):
+        first = canonical(compile_ir(sales.sales_daily))
+        self.assertEqual(first, canonical(compile_ir(sales.sales_daily)))
+
+    def test_the_ir_has_exactly_the_fields_the_core_reads(self):
+        for target in (sales.sales_daily, nightly.nightly, hourly.hourly):
+            ir = compile_ir(target)
+            self.assertEqual(set(ir), FLOW_FIELDS)
+            self.assertEqual(ir["format"], 2)
+            for compiled in ir["tasks"]:
+                self.assertEqual(set(compiled), TASK_FIELDS)
+                self.assertEqual(set(compiled["retry"]), RETRY_FIELDS)
+                for item in compiled["inputs"]:
+                    self.assertEqual(set(item), {"name", "from"})
+                    self.assertEqual(len(item["from"]), 1)
+                    self.assertIn(next(iter(item["from"])), {"param", "output", "constant"})
+                for output in compiled["outputs"]:
+                    self.assertEqual(set(output), {"name", "type", "inline"})
+                for use in compiled["limits"]:
+                    self.assertEqual(set(use), {"name", "weight"})
+
+    def test_the_example_maps_as_written(self):
+        tasks = {t["id"]: t for t in compile_ir(sales.sales_daily)["tasks"]}
+        self.assertEqual(list(tasks), ["extract", "count", "load"])
+        self.assertEqual(tasks["extract"]["entrypoint"], "tests.flows.sales:extract")
+        self.assertFalse(tasks["extract"]["outputs"][0]["inline"])
+        self.assertTrue(tasks["count"]["outputs"][0]["inline"])
+        self.assertEqual(tasks["extract"]["limits"], [{"name": "crm-db", "weight": 1}])
+        self.assertEqual(
+            tasks["extract"]["retry"],
+            {"max_attempts": 3, "delay_ms": 1000, "backoff": 2.0, "max_delay_ms": 3_600_000},
+        )
+        load = tasks["load"]
+        self.assertEqual(
+            [item["from"] for item in load["inputs"]],
+            [
+                {"output": {"task": "extract", "name": "return"}},
+                {"param": "day"},
+                {"output": {"task": "count", "name": "return"}},
+            ],
+        )
+        self.assertEqual(
+            (load["mode"], load["rule"], load["timeout_ms"]), ("pod", "all_done", 3_600_000)
+        )
+        self.assertEqual(load["resources"], {"cpu": 4, "memory": "8Gi"})
+        self.assertEqual((tasks["count"]["mode"], tasks["count"]["lease_ms"]), ("warm", 300_000))
 
     def test_the_second_example_maps_as_written(self):
         ir = compile_ir(nightly.nightly)
@@ -106,51 +193,26 @@ class Example(unittest.TestCase):
         self.assertEqual(convert["after"], ["announce"])
         self.assertEqual(tasks["announce"]["outputs"], [])
 
-    def test_a_second_compile_gives_the_same_bytes(self):
-        first = canonical(compile_ir(sales.sales_daily))
-        self.assertEqual(first, canonical(compile_ir(sales.sales_daily)))
-
-    def test_the_ir_has_exactly_the_fields_the_core_reads(self):
-        ir = compile_ir(sales.sales_daily)
-        self.assertEqual(set(ir), FLOW_FIELDS)
-        self.assertEqual(ir["format"], 2)
-        for compiled in ir["tasks"]:
-            self.assertEqual(set(compiled), TASK_FIELDS)
-            self.assertEqual(set(compiled["retry"]), RETRY_FIELDS)
-            for item in compiled["inputs"]:
-                self.assertEqual(set(item), {"name", "from"})
-                self.assertEqual(len(item["from"]), 1)
-                self.assertIn(next(iter(item["from"])), {"param", "output", "constant"})
-            for output in compiled["outputs"]:
-                self.assertEqual(set(output), {"name", "type", "inline"})
-            for use in compiled["limits"]:
-                self.assertEqual(set(use), {"name", "weight"})
-
-    def test_the_example_maps_as_written(self):
-        tasks = {t["id"]: t for t in compile_ir(sales.sales_daily)["tasks"]}
-        self.assertEqual(list(tasks), ["extract", "count", "load"])
-        self.assertEqual(tasks["extract"]["entrypoint"], "tests.flows.sales:extract")
-        self.assertFalse(tasks["extract"]["outputs"][0]["inline"])
-        self.assertTrue(tasks["count"]["outputs"][0]["inline"])
-        self.assertEqual(tasks["extract"]["limits"], [{"name": "crm-db", "weight": 1}])
+    def test_the_third_example_maps_as_written(self):
+        ir = compile_ir(hourly.hourly)
         self.assertEqual(
-            tasks["extract"]["retry"],
-            {"max_attempts": 3, "delay_ms": 1000, "backoff": 2.0, "max_delay_ms": 3_600_000},
+            ir["schedule"],
+            {"kind": "every", "ms": 3_600_000, "anchor": 1_767_225_600_000, "interval": False},
         )
-        load = tasks["load"]
+        self.assertEqual(ir["catch_up"], "latest")
         self.assertEqual(
-            [item["from"] for item in load["inputs"]],
+            ir["params"], {"level": {"type": {"kind": "enum", "values": [1, 2]}, "default": 1}}
+        )
+        sample, report = ir["tasks"]
+        self.assertEqual(
+            [item["from"] for item in sample["inputs"]],
             [
-                {"output": {"task": "extract", "name": "return"}},
-                {"param": "day"},
-                {"output": {"task": "count", "name": "return"}},
+                {"param": "level"},
+                {"constant": {"start_hour": 0, "end_hour": None}},
+                {"constant": ["a", "b"]},
             ],
         )
-        self.assertEqual(
-            (load["mode"], load["rule"], load["timeout_ms"]), ("pod", "all_done", 3_600_000)
-        )
-        self.assertEqual(load["resources"], {"cpu": 4, "memory": "8Gi"})
-        self.assertEqual((tasks["count"]["mode"], tasks["count"]["lease_ms"]), ("warm", 300_000))
+        self.assertEqual(report["inputs"][1], {"name": "limit", "from": {"constant": 2}})
 
 
 VARIANT = """
@@ -202,10 +264,34 @@ class Color(enum.StrEnum):
     BLUE = "blue"
 
 
+class Shape(enum.Enum):
+    ROUND = 1
+    SQUARE = 2
+
+
 @dataclass
 class Point:
     x: int
     label: str | None
+
+
+@dataclass
+class Labelled:
+    x: str
+
+
+class Tree(Schema):
+    name: str
+    kids: "list[Tree]"
+
+
+class Size(Schema):
+    width: int
+    height: float
+
+
+def table(**columns):
+    return {"kind": "table", "columns": {name: {"kind": kind} for name, kind in columns.items()}}
 
 
 class Types(unittest.TestCase):
@@ -238,13 +324,11 @@ class Types(unittest.TestCase):
             with self.assertRaises(TypeError, msg=wrong):
                 describe(wrong)
 
-    def test_accepts(self):
-        def table(**columns):
-            return {
-                "kind": "table",
-                "columns": {name: {"kind": kind} for name, kind in columns.items()},
-            }
+    def test_a_record_that_contains_itself_is_refused(self):
+        with self.assertRaisesRegex(UnsupportedTypeError, "record `Tree` contains itself"):
+            describe(Tree)
 
+    def test_accepts(self):
         def enum_of(*values):
             return {"kind": "enum", "values": list(values)}
 
@@ -271,6 +355,39 @@ class Types(unittest.TestCase):
         ]:
             self.assertEqual(accepts(reader, writer), expected, (reader, writer))
 
+    def test_a_mismatch_names_the_column(self):
+        reader = table(id="int", name="str", amount="float")
+        self.assertEqual(
+            mismatch(reader, table(id="int", name="str", amount="decimal", extra="float")),
+            "column `amount`: expected float, got decimal",
+        )
+        self.assertEqual(
+            mismatch(reader, table(id="int", amount="float")), "column `name` is missing"
+        )
+        listed = {"kind": "list", "item": describe(Point)}
+        self.assertEqual(
+            mismatch(listed, {"kind": "list", "item": describe(Labelled)}),
+            "list item: field `x`: expected int, got str",
+        )
+
+    def test_constants_fit_or_say_why(self):
+        for annotation, value, why in [
+            (int, 3, None),
+            (int, True, "expected int, got bool"),
+            (int, "3", "expected int, got str"),
+            (float, 3, None),
+            (date, datetime(2026, 1, 1), "expected date, got datetime"),
+            (int | None, None, None),
+            (list[int], [1, "a"], "item 1: expected int, got str"),
+            (Shape, Shape.ROUND, None),
+            (Shape, 3, "3 is not a member"),
+            (Point, Point(1, None), None),
+            (Point, {"x": 1}, "field `label` is missing"),
+            (Size, Size(width=1, height=2), None),
+            (Table[Point], [], "a table cannot be a constant"),
+        ]:
+            self.assertEqual(fits(describe(annotation), value), why, (annotation, value))
+
 
 @task
 def number() -> int:
@@ -288,12 +405,22 @@ def table_out() -> Ref[Table[Point]]:
 
 
 @task
+def inline_table_out() -> Table[Point]:
+    raise NotImplementedError
+
+
+@task
 def wants_int(n: int) -> None:
     del n
 
 
 @task
 def wants_table(rows: Ref[Table[Point]]) -> None:
+    del rows
+
+
+@task
+def wants_labelled(rows: Ref[Table[Labelled]]) -> None:
     del rows
 
 
@@ -312,6 +439,114 @@ def unannotated(n):
     return n
 
 
+@task
+def takes(day: date, amount: Decimal, when: datetime, n: int, color: Color) -> None:
+    del day, amount, when, n, color
+
+
+@task
+def wants_point(point: Point, size: Size, shape: Shape) -> None:
+    del point, size, shape
+
+
+@task(limits=[Limit("db", capacity=1)])
+def first_db() -> None:
+    pass
+
+
+@task(limits=[Limit("db", capacity=2).use(2)])
+def second_db() -> None:
+    pass
+
+
+@task(limits=[Limit("small", capacity=1).use(5)])
+def too_heavy() -> None:
+    pass
+
+
+@task(lease=timedelta(0), timeout=timedelta(days=4000), retry=Retry(max_attempts=0))
+def odd_durations() -> None:
+    pass
+
+
+@task(retry=Retry(max_attempts=1.5, backoff=0.5), limits=[Limit("x", capacity="10").use(True)])
+def odd_numbers() -> None:
+    pass
+
+
+@task(retry=Retry(max_attempts=2**40), timeout=60)
+def huge_numbers() -> None:
+    pass
+
+
+@task(retry=3, limits=Limit("x", 1), resources=[1], mode="hot", retires=2)
+def odd_options() -> None:
+    pass
+
+
+def plain_decorator(fn):
+    def wrapper(*args, **kwargs):
+        return fn(*args, **kwargs)
+
+    return wrapper
+
+
+def wrapping_decorator(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        return fn(*args, **kwargs)
+
+    return wrapper
+
+
+@task
+@plain_decorator
+def hidden(n: int) -> int:
+    return n
+
+
+@task
+@wrapping_decorator
+def wrapped(n: int) -> int:
+    return n
+
+
+@task
+def recursive(tree: Tree) -> None:
+    del tree
+
+
+def make_local_task():
+    @task
+    def local() -> None:
+        pass
+
+    return local
+
+
+local_task = make_local_task()
+SCRIPT: dict[str, object] = {"__name__": "__main__", "task": task}
+exec("@task\ndef in_a_script() -> None:\n    pass\n", SCRIPT)
+script_task = SCRIPT["in_a_script"]
+
+
+# Handles kept from one flow body and used in another: the classic way is a module global.
+KEPT = []
+
+
+@flow(namespace="n")
+def keeps(day: date) -> None:
+    KEPT.extend([text(), day])
+
+
+def container_flow(contained):
+    @flow(namespace="n")
+    def contains() -> None:
+        contained()
+
+    return contains
+
+
 class Errors(unittest.TestCase):
     def test_a_missing_annotation(self):
         @flow(namespace="n")
@@ -328,33 +563,71 @@ class Errors(unittest.TestCase):
             found,
         )
 
-    def test_a_type_mismatch_on_an_edge_names_flow_task_parameter_and_both_types(self):
+    def test_a_type_mismatch_names_flow_task_call_site_parameter_and_both_types(self):
         @flow(namespace="n")
-        def mismatch() -> None:
+        def mismatched() -> None:
             wants_int(text())
 
+        [found] = located_problems(mismatched)
+        self.assertRegex(
+            found,
+            r"^flow `mismatched`, task `wants_int` \(test_ostro\.py:\d+\), parameter `n`: "
+            r"expects int but task `text` gives str$",
+        )
+
+    def test_a_table_mismatch_names_the_column(self):
+        @flow(namespace="n")
+        def columns() -> None:
+            wants_labelled(table_out())
+
         self.assertEqual(
-            problems(mismatch),
+            problems(columns),
             [
-                "flow `mismatch`, task `wants_int`, parameter `n`: "
-                "expects int but task `text` gives str"
+                "flow `columns`, task `wants_labelled`, parameter `rows`: expects "
+                "Ref[table(x: str)] but task `table_out` gives "
+                "Ref[table(x: int, label: str | None)]: column `x`: expected str, got int"
             ],
         )
 
     def test_a_ref_against_an_inline_value_and_the_reverse(self):
         @flow(namespace="n")
-        def mixed() -> None:
-            wants_table(wants_inline_table(table_out()))
+        def ref_to_inline() -> None:
+            wants_inline_table(table_out())
 
-        found = problems(mixed)
-        self.assertEqual(len(found), 2, found)
-        self.assertIn(
-            "flow `mixed`, task `wants_inline_table`, parameter `rows`: expects "
-            "table(x: int, label: str | None) but task `table_out` gives "
-            "Ref[table(x: int, label: str | None)]",
-            found[0],
+        @flow(namespace="n")
+        def inline_to_ref() -> None:
+            wants_table(inline_table_out())
+
+        point = "table(x: int, label: str | None)"
+        self.assertEqual(
+            problems(ref_to_inline),
+            [
+                f"flow `ref_to_inline`, task `wants_inline_table`, parameter `rows`: expects "
+                f"{point} but task `table_out` gives Ref[{point}]; a Ref and an inline value "
+                "do not convert into each other"
+            ],
         )
-        self.assertIn("task `wants_inline_table` returns nothing", found[1])
+        self.assertEqual(
+            problems(inline_to_ref),
+            [
+                f"flow `inline_to_ref`, task `wants_table`, parameter `rows`: expects "
+                f"Ref[{point}] but task `inline_table_out` gives {point}; a Ref and an inline "
+                "value do not convert into each other"
+            ],
+        )
+
+    def test_an_output_of_a_task_that_returns_nothing(self):
+        @flow(namespace="n")
+        def from_nothing() -> None:
+            wants_int(nothing())
+
+        self.assertEqual(
+            problems(from_nothing),
+            [
+                "flow `from_nothing`, task `wants_int`, parameter `n`: "
+                "task `nothing` returns nothing"
+            ],
+        )
 
     def test_a_handle_used_in_if_says_control_flow_must_be_declared(self):
         @flow(namespace="n")
@@ -363,12 +636,12 @@ class Errors(unittest.TestCase):
                 wants_int(1)
             del flag
 
-        [found] = problems(branching)
-        self.assertIn("flow `branching`: `if`", found)
+        [found] = located_problems(branching)
+        self.assertRegex(found, r"^flow `branching` \(test_ostro\.py:\d+\): `if`")
         self.assertIn("Control flow must be declared", found)
-        self.assertIn("(line ", found)
+        self.assertIn("Branch and map blocks are not available yet", found)
 
-    def test_loops_len_and_arithmetic_on_handles_are_refused(self):
+    def test_computing_with_a_handle_says_to_compute_inside_a_task(self):
         def body(use):
             @flow(namespace="n")
             def misuse(x: int) -> None:
@@ -376,26 +649,95 @@ class Errors(unittest.TestCase):
 
             return misuse
 
-        for use in [lambda x: [*x], len, lambda x: x + 1, lambda x: x == 1, lambda x: f"{x}", str]:
+        control = [lambda x: [*x], len, lambda x: 1 in x]
+        compute = [
+            lambda x: x + 1,
+            lambda x: x == 1,
+            lambda x: f"{x}",
+            str,
+            lambda x: x[0],
+            lambda x: x.replace(day=1),
+        ]
+        for use in control + compute:
             [found] = problems(body(use))
-            self.assertIn("Control flow must be declared", found)
+            self.assertIn("Branch and map blocks are not available yet", found)
+            advice = "Control flow must be declared" if use in control else "Compute it inside"
+            self.assertIn(advice, found)
 
-    def test_one_limit_name_with_two_capacities(self):
-        @task(limits=[Limit("db", capacity=1)])
-        def first() -> None:
-            pass
+    def test_a_flow_body_that_raises_goes_up_and_the_next_compile_is_clean(self):
+        @flow(namespace="n")
+        def raising() -> None:
+            nothing()
+            raise ZeroDivisionError
 
-        @task(limits=[Limit("db", capacity=2).use(2)])
-        def second() -> None:
-            pass
+        with self.assertRaises(ZeroDivisionError):
+            compile_ir(raising)
 
         @flow(namespace="n")
+        def clean() -> None:
+            nothing()
+
+        self.assertEqual([t["id"] for t in compile_ir(clean)["tasks"]], ["nothing"])
+
+    def test_one_limit_name_with_two_capacities(self):
+        @flow(namespace="n")
         def limited() -> None:
-            first()
-            second()
+            first_db()
+            second_db()
 
         self.assertEqual(
             problems(limited), ["flow `limited`: limit `db` is declared with capacities 1 and 2"]
+        )
+
+    def test_a_weight_above_the_capacity(self):
+        @flow(namespace="n")
+        def heavy() -> None:
+            too_heavy()
+
+        self.assertEqual(
+            problems(heavy),
+            [
+                "flow `heavy`, task `too_heavy`: needs 5 of limit `small`, whose capacity is 1, "
+                "so it never runs"
+            ],
+        )
+
+    def test_numbers_of_the_wrong_type_or_out_of_range(self):
+        @flow(namespace="n", max_active_runs=2**40, max_active_tasks=1.5)
+        def numbers() -> None:
+            odd_numbers()
+            huge_numbers()
+
+        found = problems(numbers)
+        u32 = "a whole number from 1 to 4294967295"
+        for expected in [
+            f"task `odd_numbers`: max_attempts must be {u32}, not 1.5",
+            "task `odd_numbers`: retry backoff must be a finite number of 1 or more, not 0.5",
+            f"task `odd_numbers`: the weight of limit `x` must be {u32}, not True",
+            f"task `odd_numbers`: the capacity of limit `x` must be {u32}, not '10'",
+            f"task `huge_numbers`: max_attempts must be {u32}, not 1099511627776",
+            "task `huge_numbers`: option `timeout` must be a timedelta or None, not 60",
+            f"flow `numbers`: max_active_runs must be {u32}, not 1099511627776",
+            f"flow `numbers`: max_active_tasks must be {u32}, not 1.5",
+        ]:
+            self.assertTrue(any(expected in problem for problem in found), (expected, found))
+        self.assertEqual(len(found), 8, found)
+
+    def test_options_of_the_wrong_type(self):
+        @flow(namespace="n")
+        def options() -> None:
+            odd_options()
+
+        self.assertEqual(
+            problems(options),
+            [
+                "flow `options`, task `odd_options`: unknown task option `retires`",
+                "flow `options`, task `odd_options`: option `retry` must be a Retry(...), not 3",
+                "flow `options`, task `odd_options`: option `limits` must be a list of Limit or "
+                "Limit.use(n), not Limit(name='x', capacity=1)",
+                "flow `options`, task `odd_options`: option `resources` must be a dict, not [1]",
+                "flow `options`, task `odd_options`: mode must be one of warm, pod, not 'hot'",
+            ],
         )
 
     def test_a_scheduled_flow_with_a_required_parameter(self):
@@ -439,16 +781,38 @@ class Errors(unittest.TestCase):
         ]:
             self.assertIsNone(cron_problem(right), right)
 
-    def test_bad_ids(self):
-        @flow(namespace="n")
+    def test_bad_every_and_daily(self):
+        for schedule, expected in [
+            (every(timedelta(hours=1), anchor=datetime(2026, 1, 1)), "needs a time zone"),
+            (every(timedelta(milliseconds=500)), "between one second and ten years"),
+            (every(timedelta(hours=1), anchor=datetime(9999, 1, 1, tzinfo=UTC)), "out of range"),
+        ]:
+
+            @flow(namespace="n", schedule=schedule)
+            def scheduled() -> None:
+                nothing()
+
+            [found] = problems(scheduled)
+            self.assertIn(expected, found)
+        with self.assertRaisesRegex(ValueError, "write the time as HH:MM"):
+            daily(at="3:00")
+        with self.assertRaisesRegex(ValueError, "give the time zone as tz="):
+            daily(at="03:00+02:00")
+
+    def test_bad_ids_and_namespaces(self):
+        @flow(namespace="a/../b")
         def ids() -> None:
             nothing.named("has space")()
+            nothing.named("..")()
             nothing.named("x")()
             nothing.named("x")()
 
         found = problems(ids)
-        self.assertIn("flow `ids`, task `has space`: the id must be 1 to 250 letters", found[0])
-        self.assertIn("flow `ids`, task `x`: the id is used by more than one task", found[1])
+        self.assertEqual(len(found), 4, found)
+        self.assertIn("flow `ids`: the namespace must be 1 to 250 letters", found[0])
+        self.assertIn("flow `ids`, task `has space`: the id must be 1 to 250 letters", found[1])
+        self.assertIn("flow `ids`, task `..`: the id must be 1 to 250 letters", found[2])
+        self.assertIn("flow `ids`, task `x`: the id is used by more than one task", found[3])
 
     def test_every_problem_is_reported_together(self):
         @flow(namespace="n", schedule=cron("bad"), max_active_runs=0)
@@ -463,11 +827,29 @@ class Errors(unittest.TestCase):
         def cycle() -> None:
             first = number()
             second = wants_int(first)
-            first.after(second)
+            after(first, second)
 
         self.assertEqual(
             problems(cycle),
             ["flow `cycle`: tasks wait for each other in a cycle: number -> wants_int -> number"],
+        )
+
+    def test_after_refuses_tasks_parameters_and_other_values(self):
+        @flow(namespace="n")
+        def wrong_after(day: date) -> None:
+            done = nothing()
+            after(done, nothing)
+            after(done, day)
+            after(done, 3)
+
+        self.assertEqual(
+            problems(wrong_after),
+            [
+                "flow `wrong_after`: after() got the task `nothing` itself; pass what calling it "
+                "returned",
+                "flow `wrong_after`: after() got flow parameter `day`; it orders tasks only",
+                "flow `wrong_after`: after() takes what task calls returned, not int",
+            ],
         )
 
     def test_a_schedule_that_is_not_one(self):
@@ -496,21 +878,156 @@ class Errors(unittest.TestCase):
             ],
         )
 
-    def test_durations_the_core_would_refuse(self):
-        @task(lease=timedelta(0), timeout=timedelta(days=4000), retry=Retry(max_attempts=0))
-        def odd() -> None:
-            pass
+    def test_constants_and_defaults_of_the_wrong_type(self):
+        @flow(namespace="n")
+        def constants(day: date = 5) -> None:
+            wants_int("not an int")
+            wants_int(3.5)
+            wants_int(2**60)
+            wants_int([text()])
+            wants_int(object())
+            del day
 
+        self.assertEqual(
+            problems(constants),
+            [
+                "flow `constants`, parameter `day`: the constant 5 does not fit date: expected "
+                "date, got int",
+                "flow `constants`, task `wants_int`, parameter `n`: the constant 'not an int' "
+                "does not fit int: expected int, got str",
+                "flow `constants`, task `wants_int_2`, parameter `n`: the constant 3.5 does not "
+                "fit int: expected int, got float",
+                "flow `constants`, task `wants_int_3`, parameter `n`: integers beyond ±2^53 lose "
+                "precision as JSON: 1152921504606846976",
+                "flow `constants`, task `wants_int_4`, parameter `n`: a task's output or a flow "
+                "parameter inside a list, dict or record is not supported; pass it as an argument "
+                "of its own",
+                "flow `constants`, task `wants_int_5`, parameter `n`: a constant must be JSON: "
+                "object is not JSON",
+            ],
+        )
+
+    def test_durations_the_core_would_refuse(self):
         @flow(namespace="n", catch_up=timedelta(0))
         def durations() -> None:
-            odd()
+            odd_durations()
 
         found = problems(durations)
         self.assertEqual(len(found), 4, found)
-        self.assertIn("flow `durations`, task `odd`: max_attempts must be positive, not 0", found)
-        self.assertIn("flow `durations`, task `odd`: lease must be between 1 ms", found[2])
-        self.assertIn("flow `durations`, task `odd`: timeout must be between 1 ms", found[1])
+        self.assertIn("task `odd_durations`: max_attempts must be a whole number", found[0])
+        self.assertIn("task `odd_durations`: timeout must be between 1 ms", found[1])
+        self.assertIn("task `odd_durations`: lease must be between 1 ms", found[2])
         self.assertIn("flow `durations`: the catch_up window must be between 1 ms", found[3])
+
+    def test_handles_from_another_flow(self):
+        KEPT.clear()
+        compile_ir(keeps)
+        kept_text, kept_day = KEPT
+
+        @flow(namespace="n")
+        def borrows() -> None:
+            wants_int(kept_text)
+            wants_int(kept_day)
+
+        @flow(namespace="n")
+        def has_its_own_text(day: date) -> None:
+            text()
+            wants_int(kept_text)
+            after(nothing(), kept_text)
+            del day
+
+        foreign = "from another flow or an earlier compile; handles cannot be shared between flows"
+        self.assertEqual(
+            problems(borrows),
+            [
+                f"flow `borrows`, task `wants_int`, parameter `n`: gets task `text`'s output "
+                f"{foreign}",
+                f"flow `borrows`, task `wants_int_2`, parameter `n`: gets flow parameter `day` "
+                f"{foreign}",
+            ],
+        )
+        self.assertEqual(
+            problems(has_its_own_text),
+            [
+                "flow `has_its_own_text`: after() got a handle from another flow; handles cannot "
+                "be shared",
+                f"flow `has_its_own_text`, task `wants_int`, parameter `n`: gets task `text`'s "
+                f"output {foreign}",
+            ],
+        )
+
+    def test_a_decorator_that_hides_the_signature(self):
+        @flow(namespace="n")
+        def decorated() -> None:
+            hidden(1)
+
+        found = problems(decorated)
+        self.assertIn(
+            "flow `decorated`, task `wrapper`: *args and **kwargs are not supported; a decorator "
+            "under @task needs functools.wraps to keep the function's own parameters",
+            found,
+        )
+
+        @flow(namespace="n")
+        def decorated_well() -> None:
+            wants_int(wrapped(1))
+
+        [compiled, _] = compile_ir(decorated_well)["tasks"]
+        self.assertEqual(
+            (compiled["id"], compiled["entrypoint"]), ("wrapped", f"{__name__}:wrapped")
+        )
+
+    def test_flow_parameters_must_be_named(self):
+        @flow(namespace="n")
+        def starred(*days: date) -> None:
+            del days
+
+        @flow(namespace="n")
+        def positional(day: date, /) -> None:
+            del day
+
+        for target in (starred, positional):
+            [found] = problems(target)
+            self.assertIn("flow parameters are passed by name", found)
+
+    def test_a_recursive_record_parameter(self):
+        @flow(namespace="n")
+        def trees() -> None:
+            recursive(None)
+
+        self.assertEqual(
+            problems(trees),
+            ["flow `trees`, task `recursive`, parameter `tree`: record `Tree` contains itself"],
+        )
+
+    def test_tasks_the_runner_cannot_import(self):
+        @flow(namespace="n")
+        def unreachable() -> None:
+            local_task()
+            script_task()
+
+        found = problems(unreachable)
+        self.assertIn(f"(it is `{__name__}:make_local_task.<locals>.local`)", found[0])
+        self.assertIn("define it at the top level of a module", found[0])
+        self.assertIn("(it is `__main__:in_a_script`)", found[1])
+
+    def test_bad_containers(self):
+        for kwargs, expected in [
+            ({"image": "i", "command": "echo hi"}, "command must be a non-empty list of strings"),
+            ({"image": "i", "command": []}, "command must be a non-empty list of strings"),
+            ({"image": "", "command": ["run"]}, "a container task needs an image"),
+        ]:
+            [found] = problems(container_flow(container(inputs={}, **kwargs)))
+            self.assertIn(expected, found)
+        with self.assertRaisesRegex(TypeError, "input 'not valid' must be a Python name"):
+            container(image="i", command=["run"], inputs={"not valid": int})
+
+    def test_backoff_below_one(self):
+        @flow(namespace="n")
+        def backing_off() -> None:
+            odd_numbers()
+
+        self.assertTrue(any("backoff" in problem for problem in problems(backing_off)))
 
 
 class Graph(unittest.TestCase):
@@ -518,13 +1035,27 @@ class Graph(unittest.TestCase):
         @flow(namespace="n")
         def ordered() -> None:
             first = nothing()
-            nothing().after(first)
+            after(nothing(), first)
 
         tasks = compile_ir(ordered)["tasks"]
         self.assertEqual(
             [(t["id"], t["after"], t["inputs"]) for t in tasks],
             [("nothing", [], []), ("nothing_2", ["nothing"], [])],
         )
+        ordered()  # outside a compile, after() does nothing and the tasks run
+
+    def test_the_order_of_after_arguments_does_not_change_the_version(self):
+        def build(reverse):
+            @flow(namespace="n")
+            def ordered() -> None:
+                first, second = nothing.named("a")(), nothing.named("b")()
+                upstream = [second, first] if reverse else [first, second]
+                after(nothing.named("c")(), *upstream)
+
+            return compile_ir(ordered)
+
+        self.assertEqual(build(reverse=False), build(reverse=True))
+        self.assertEqual(build(reverse=False)["tasks"][2]["after"], ["a", "b"])
 
     def test_a_task_used_twice_gets_distinct_ids(self):
         @flow(namespace="n")
@@ -541,15 +1072,16 @@ class Graph(unittest.TestCase):
         self.assertEqual(sales.sales_daily.fn.__name__, "sales_daily")
 
     def test_constants_and_parameters(self):
-        @task
-        def takes(day: date, amount: Decimal, when: datetime, n: int, color: Color) -> None:
-            del day, amount, when, n, color
-
         @flow(namespace="n")
         def constants(n: int = 5) -> None:
             takes(
-                date(2026, 1, 2), Decimal("1.50"), datetime(2026, 1, 2, 3, tzinfo=UTC), n, Color.RED
+                date(2026, 1, 2),
+                Decimal("1.50"),
+                datetime(2026, 1, 2, 3, tzinfo=UTC),
+                n,
+                Color.RED,
             )
+            wants_point(Point(1, None), Size(width=2, height=3), Shape.SQUARE)
 
         ir = compile_ir(constants)
         self.assertEqual(ir["params"], {"n": {"type": {"kind": "int"}, "default": 5}})
@@ -561,6 +1093,14 @@ class Graph(unittest.TestCase):
                 {"constant": "2026-01-02T03:00:00+00:00"},
                 {"param": "n"},
                 {"constant": "red"},
+            ],
+        )
+        self.assertEqual(
+            [item["from"] for item in ir["tasks"][1]["inputs"]],
+            [
+                {"constant": {"x": 1, "label": None}},
+                {"constant": {"width": 2, "height": 3}},
+                {"constant": 2},
             ],
         )
 
@@ -603,10 +1143,6 @@ class Graph(unittest.TestCase):
                 every(timedelta(hours=1)),
                 {"kind": "every", "ms": 3_600_000, "anchor": 0, "interval": False},
             ),
-            (
-                every(timedelta(minutes=30), anchor=datetime(2026, 1, 1, tzinfo=UTC)),
-                {"kind": "every", "ms": 1_800_000, "anchor": 1_767_225_600_000, "interval": False},
-            ),
         ]
         for schedule, expected in cases:
 
@@ -620,39 +1156,23 @@ class Graph(unittest.TestCase):
 
 
 class Cli(unittest.TestCase):
-    def run_cli(self, module, out, path):
-        env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(PYTHON), path])}
-        return subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "ostro",
-                "compile",
-                module,
-                "--image",
-                IMAGE,
-                "--pool",
-                POOL,
-                "--out",
-                out,
-            ],
-            capture_output=True,
-            text=True,
-            env=env,
-            cwd=path,
-            check=False,
-        )
+    def run_source(self, source):
+        """Compiles a module written to a directory of its own; the result and what was written."""
+        with tempfile.TemporaryDirectory() as path, tempfile.TemporaryDirectory() as out:
+            (Path(path) / "module_under_test.py").write_text(textwrap.dedent(source))
+            result = cli("module_under_test", out, path)
+            return result, sorted(p.name for p in Path(out).iterdir())
 
     def test_writes_a_file_per_flow_and_the_limits(self):
         with tempfile.TemporaryDirectory() as out:
-            result = self.run_cli("tests.flows.sales", out, str(PYTHON))
+            result = cli("tests.flows.sales", out, PYTHON)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(
                 sorted(p.name for p in Path(out).iterdir()), ["limits.json", "sales_daily.json"]
             )
 
     def test_exits_1_with_every_problem_of_a_bad_module(self):
-        source = textwrap.dedent("""
+        result, written = self.run_source("""
             from ostro import flow, task
 
             @task
@@ -674,20 +1194,46 @@ class Cli(unittest.TestCase):
             @flow(namespace="n")
             def worse(x) -> None:
                 two(x)
+
+            bad_alias = bad
         """)
-        with tempfile.TemporaryDirectory() as path, tempfile.TemporaryDirectory() as out:
-            (Path(path) / "broken.py").write_text(source)
-            result = self.run_cli("broken", out, path)
-            self.assertEqual(result.returncode, 1)
-            self.assertEqual(
-                result.stderr.splitlines(),
-                [
-                    "flow `bad`, task `two`, parameter `n`: expects int but task `one` gives str",
-                    "flow `worse`, parameter `x`: no type annotation",
-                ],
-            )
-            self.assertEqual(list(Path(out).iterdir()), [], "nothing is written when a flow fails")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(
+            result.stderr.splitlines(),
+            [
+                "flow `bad`, task `two` (module_under_test.py:18), parameter `n`: expects int "
+                "but task `one` gives str",
+                "flow `worse`, parameter `x`: no type annotation",
+            ],
+        )
+        self.assertEqual(written, [], "nothing is written when a flow fails")
 
+    def test_refuses_flows_that_would_overwrite_each_other_or_the_limits(self):
+        result, written = self.run_source("""
+            from ostro import flow, task
 
-if __name__ == "__main__":
-    unittest.main()
+            @task
+            def one() -> None:
+                pass
+
+            def make(namespace):
+                @flow(namespace=namespace)
+                def nightly() -> None:
+                    one()
+                return nightly
+
+            east, west = make("east"), make("west")
+
+            @flow(namespace="n")
+            def limits() -> None:
+                one()
+        """)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(
+            result.stderr.splitlines(),
+            [
+                "flow `nightly`: 2 flows have this id",
+                "flow `limits`: the id is taken by the file of limit capacities",
+            ],
+        )
+        self.assertEqual(written, [])

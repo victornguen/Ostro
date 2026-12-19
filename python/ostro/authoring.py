@@ -1,4 +1,4 @@
-"""What flows are written with: tasks, flows, limits, retries and schedules.
+"""What flows are written with: tasks, flows, limits, retries and order-only dependencies.
 
 A flow body is ordinary Python that runs once at compile time. Tasks called inside it add nodes to
 the graph and return handles instead of values, so edges come from the data passed between tasks.
@@ -6,11 +6,19 @@ the graph and return handles instead of values, so edges come from the data pass
 
 import contextvars
 import inspect
+import keyword
+import sys
 import traceback
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime, time, timedelta
-from typing import Literal, NoReturn, TypedDict, Unpack, cast, overload
+from datetime import timedelta
+from pathlib import Path
+from types import FrameType
+from typing import Any, Literal, NamedTuple, NoReturn, TypedDict, Unpack, cast, overload
+
+from .schedule import Schedule
+
+type CatchUp = Literal["none", "latest"] | timedelta
 
 
 @dataclass(frozen=True)
@@ -36,48 +44,13 @@ class Retry:
 
     max_attempts: int = 1
     delay: timedelta = timedelta(minutes=1)
-    backoff: float = 1.0  # each delay is the one before times this
+    backoff: float = 1.0  # each delay is the one before times this; 1 or more
     max_delay: timedelta = timedelta(hours=1)
 
 
-@dataclass(frozen=True)
-class Cron:
-    expression: str
-    tz: str
-
-
-@dataclass(frozen=True)
-class Every:
-    interval: timedelta
-    anchor: datetime
-
-
-type Schedule = Cron | Every
-type CatchUp = Literal["none", "latest"] | timedelta
-
-EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
-
-
-def cron(expression: str, *, tz: str = "UTC") -> Cron:
-    """Five-field cron in the time zone `tz`. Checked when the flow is compiled."""
-    return Cron(expression, tz)
-
-
-def daily(*, at: str = "00:00", tz: str = "UTC") -> Cron:
-    """Every day at `at`, written `HH:MM`."""
-    clock = time.fromisoformat(at)
-    if clock.second or clock.microsecond:
-        raise ValueError(f"daily(at={at!r}): runs start on whole minutes")
-    return Cron(f"{clock.minute} {clock.hour} * * *", tz)
-
-
-def every(interval: timedelta, *, anchor: datetime = EPOCH) -> Every:
-    """Every `interval`, counted from `anchor`. The default anchor aligns runs to whole UTC hours
-    and days."""
-    return Every(interval, anchor)
-
-
 class TaskOptions(TypedDict, total=False):
+    """Checked when the flow is compiled, so every wrong option is reported with the others."""
+
     retry: Retry
     limits: Sequence[Limit | LimitUse]
     resources: Mapping[str, object]
@@ -89,8 +62,8 @@ class TaskOptions(TypedDict, total=False):
 
 @dataclass(frozen=True)
 class ContainerSpec:
-    image: str
-    command: Sequence[str]
+    image: object  # checked when the flow is compiled
+    command: object
 
 
 @dataclass(frozen=True)
@@ -108,13 +81,17 @@ class Task[**P, R]:
         trace = _TRACE.get()
         if trace is not None:
             # The flow body sees a handle where its annotations promise a value: that is the point.
-            return cast(R, trace.add(self, args, kwargs))
+            return cast(R, trace.add(self, args, kwargs, _caller(sys._getframe(1))))
         if self.fn is None:
             raise TypeError(f"container task `{self.id}` runs only inside a flow")
         return self.fn(*args, **kwargs)
 
     def named(self, task_id: str) -> "Task[P, R]":
-        """The same task under the id `task_id` in the flow."""
+        """The same task under the id `task_id` in the flow.
+
+        A task used more than once is otherwise `name`, `name_2`, ... in call order, so adding a
+        call renames the ones after it; named() is the stable way to tell the uses apart.
+        """
         return replace(self, id=task_id, named_by_user=True)
 
 
@@ -127,7 +104,6 @@ def task[**P, R](
 ) -> Task[P, R] | Callable[[Callable[P, R]], Task[P, R]]:
     """`@task` or `@task(retry=..., limits=..., ...)`. Defaults: one attempt, a five-minute lease,
     warm mode, `all_success`, no timeout."""
-    _check_options(options)
 
     def wrap(fn: Callable[P, R]) -> Task[P, R]:
         return Task(fn.__name__, fn, inspect.signature(fn), options)
@@ -143,23 +119,21 @@ def container(
     output: object = None,
     name: str = "container",
     **options: Unpack[TaskOptions],
-) -> Task[..., object]:
+) -> Task[..., Any]:
     """A task that runs `command` in `image`. `inputs` maps each input to its type, `output` is the
-    type of its one output, None for none. Its id is `name`, `name_2`, ... unless named()."""
-    _check_options(options)
+    type of its one output, None for none. Its id is `name`, `name_2`, ... unless named().
+
+    Typed `Any` because its inputs are only known at run time: flow bodies type-check either way.
+    """
+    for input_name in inputs:
+        if not str(input_name).isidentifier() or keyword.iskeyword(input_name):
+            raise TypeError(f"container `{name}`: input {input_name!r} must be a Python name")
     parameters = [
         inspect.Parameter(input_name, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=kind)
         for input_name, kind in inputs.items()
     ]
     signature = inspect.Signature(parameters, return_annotation=output)
-    spec = ContainerSpec(image, list(command))
-    return Task(name, None, signature, options, spec)
-
-
-def _check_options(options: Mapping[str, object]) -> None:
-    unknown = sorted(options.keys() - TaskOptions.__annotations__.keys())
-    if unknown:
-        raise TypeError(f"unknown task options: {', '.join(unknown)}")
+    return Task(name, None, signature, options, ContainerSpec(image, command))
 
 
 @dataclass(frozen=True)
@@ -198,6 +172,21 @@ def flow[**P, R](
     return wrap
 
 
+def after(downstream: object, *upstream: object) -> None:
+    """Run `downstream`'s task only after the tasks of `upstream` are done, without passing data.
+
+    Arguments are what task calls returned in this flow body. Outside a flow body it does
+    nothing, so a flow called as plain Python still runs.
+    """
+    trace = _TRACE.get()
+    if trace is None:
+        return
+    at = _caller(sys._getframe(1))
+    nodes = [trace.node_of(value, at) for value in (downstream, *upstream)]
+    if all(node is not None for node in nodes):
+        cast(Node, nodes[0]).after.extend(cast(list[Node], nodes[1:]))
+
+
 class FlowBodyError(Exception):
     """The flow body did something that cannot be turned into a graph."""
 
@@ -209,17 +198,33 @@ class Node:
     task: Task[..., object]
     id: str
     arguments: dict[str, object]  # values are handles or constants
+    at: str  # where the call is, `file.py:12`
     after: list["Node"] = field(default_factory=list)
 
 
-def _refuse(what: str) -> Callable[..., NoReturn]:
+class Problem(NamedTuple):
+    """Something wrong found while the flow body ran."""
+
+    message: str
+    task: str | None = None
+    at: str | None = None
+
+
+NO_VALUE = (
+    " on a task's output or a flow parameter: it has no value while the flow is compiled. "
+    "Branch and map blocks are not available yet."
+)
+
+
+def _refuse(what: str, advice: str) -> Callable[..., NoReturn]:
     def method(_self: object, *_args: object) -> NoReturn:
-        raise FlowBodyError(
-            f"{what} on a task's output or a flow parameter: they have no value while the flow is "
-            "compiled. Control flow must be declared in the graph, not computed at compile time"
-        )
+        raise FlowBodyError(f"{what}{NO_VALUE} {advice}")
 
     return method
+
+
+CONTROL = "Control flow must be declared in the graph, not computed at compile time."
+COMPUTE = "Compute it inside a task, which gets the value."
 
 
 @dataclass(eq=False)
@@ -227,41 +232,40 @@ class Handle:
     """A task's output or a flow parameter, as the flow body sees it."""
 
     source: Node | str  # a node, or the name of a flow parameter
+    trace: "Trace"  # the flow body that made it; a handle is good only there
 
-    def after(self, *handles: "Handle") -> "Handle":
-        """Run this task only after `handles`' tasks are done, without passing their data."""
-        if not isinstance(self.source, Node) or not all(
-            isinstance(other.source, Node) for other in handles
-        ):
-            raise FlowBodyError("after() orders tasks; a flow parameter is not a task")
-        self.source.after.extend(cast(Node, other.source) for other in handles)
-        return self
+    def __getattr__(self, name: str) -> NoReturn:
+        if name.startswith("__"):
+            raise AttributeError(name)
+        raise FlowBodyError(f"`.{name}`{NO_VALUE} {COMPUTE}")
 
-    __bool__ = _refuse("`if`, `while`, `and`, `or` or `not`")
-    __iter__ = _refuse("a `for` loop or unpacking")
-    __len__ = _refuse("len()")
-    __contains__ = _refuse("`in`")
-    __getitem__ = _refuse("indexing")
-    __format__ = __str__ = _refuse("an f-string, format() or str()")
-    __index__ = __int__ = __float__ = _refuse("a conversion to a number")
-    __eq__ = __ne__ = __lt__ = __le__ = __gt__ = __ge__ = _refuse("a comparison")
-    __add__ = __radd__ = __sub__ = __rsub__ = __mul__ = __rmul__ = _refuse("arithmetic")
-    __truediv__ = __rtruediv__ = __floordiv__ = __rfloordiv__ = __mod__ = __pow__ = _refuse(
-        "arithmetic"
-    )
-    __neg__ = __pos__ = __abs__ = _refuse("arithmetic")
+    __bool__ = _refuse("`if`, `while`, `and`, `or` or `not`", CONTROL)
+    __iter__ = _refuse("a `for` loop or unpacking", CONTROL)
+    __len__ = _refuse("len()", CONTROL)
+    __contains__ = _refuse("`in`", CONTROL)
+    __getitem__ = _refuse("indexing", COMPUTE)
+    __format__ = __str__ = _refuse("an f-string, format() or str()", COMPUTE)
+    __index__ = __int__ = __float__ = _refuse("a conversion to a number", COMPUTE)
+    __eq__ = __ne__ = __lt__ = __le__ = __gt__ = __ge__ = _refuse("a comparison", COMPUTE)
+    __add__ = __radd__ = __sub__ = __rsub__ = __mul__ = __rmul__ = _refuse("arithmetic", COMPUTE)
+    __truediv__ = __rtruediv__ = __floordiv__ = __rfloordiv__ = _refuse("arithmetic", COMPUTE)
+    __mod__ = __pow__ = __neg__ = __pos__ = __abs__ = _refuse("arithmetic", COMPUTE)
     __hash__ = object.__hash__
 
 
-@dataclass
+@dataclass(eq=False)
 class Trace:
     """What one run of a flow body produced."""
 
     nodes: list[Node] = field(default_factory=list)
-    problems: list[str] = field(default_factory=list)
+    problems: list[Problem] = field(default_factory=list)
 
     def add(
-        self, called: Task[..., object], args: tuple[object, ...], kwargs: dict[str, object]
+        self,
+        called: Task[..., object],
+        args: tuple[object, ...],
+        kwargs: dict[str, object],
+        at: str,
     ) -> Handle:
         taken = {node.id for node in self.nodes}
         task_id, n = called.id, 1
@@ -269,37 +273,70 @@ class Trace:
         while not called.named_by_user and task_id in taken:
             n += 1
             task_id = f"{called.id}_{n}"
-        try:
-            arguments = dict(called.signature.bind(*args, **kwargs).arguments)
-        except TypeError as error:
-            self.problems.append(f"task `{task_id}`: {error}")
-            arguments = {}
-        node = Node(called, task_id, arguments)
+        arguments: dict[str, object] = {}
+        kinds = {parameter.kind for parameter in called.signature.parameters.values()}
+        if kinds & {inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD}:
+            self.problems.append(
+                Problem(
+                    "*args and **kwargs are not supported; a decorator under @task needs "
+                    "functools.wraps to keep the function's own parameters",
+                    task_id,
+                    at,
+                )
+            )
+        else:
+            try:
+                arguments = dict(called.signature.bind(*args, **kwargs).arguments)
+            except TypeError as error:
+                self.problems.append(Problem(str(error), task_id, at))
+        node = Node(called, task_id, arguments, at)
         self.nodes.append(node)
-        return Handle(node)
+        return Handle(node, self)
+
+    def node_of(self, value: object, at: str) -> Node | None:
+        """The node behind a value given to after(), or None after recording what is wrong."""
+        problem = None
+        if isinstance(value, Task):
+            problem = f"after() got the task `{value.id}` itself; pass what calling it returned"
+        elif not isinstance(value, Handle):
+            problem = f"after() takes what task calls returned, not {type(value).__name__}"
+        elif value.trace is not self:
+            problem = "after() got a handle from another flow; handles cannot be shared"
+        elif not isinstance(value.source, Node):
+            problem = f"after() got flow parameter `{value.source}`; it orders tasks only"
+        else:
+            return value.source
+        self.problems.append(Problem(problem, at=at))
+        return None
 
 
 _TRACE: contextvars.ContextVar[Trace | None] = contextvars.ContextVar("trace", default=None)
+_PLAIN = {inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY}
 
 
 def trace(target: Flow[..., object]) -> Trace:
     """Runs the flow body with a handle for each parameter, recording the tasks it calls."""
     result = Trace()
-    params = {name: Handle(name) for name in inspect.signature(target.fn).parameters}
+    parameters = inspect.signature(target.fn).parameters
+    if any(parameter.kind not in _PLAIN for parameter in parameters.values()):
+        return result  # the compiler reports the parameters; the body cannot be called by name
+    params = {name: Handle(name, result) for name in parameters}
     token = _TRACE.set(result)
     try:
         target.fn(**params)
     # Any other exception is a bug in the flow body: it goes up with its traceback.
     except FlowBodyError as error:
-        result.problems.append(f"{error}{_line(error, target)}")
+        # The last line outside this module is the one in user code that did it.
+        user = [
+            f"{Path(frame.f_code.co_filename).name}:{line}"
+            for frame, line in traceback.walk_tb(error.__traceback__)
+            if frame.f_code.co_filename != __file__
+        ]
+        result.problems.append(Problem(str(error), at=user[-1] if user else None))
     finally:
         _TRACE.reset(token)
     return result
 
 
-def _line(error: BaseException, target: Flow[..., object]) -> str:
-    """Where in the flow's file the error was raised, as ` (line N)`."""
-    file = inspect.getsourcefile(target.fn)
-    walk = traceback.walk_tb(error.__traceback__)
-    lines = [line for frame, line in walk if frame.f_code.co_filename == file]
-    return f" (line {lines[-1]})" if lines else ""
+def _caller(frame: FrameType) -> str:
+    return f"{Path(frame.f_code.co_filename).name}:{frame.f_lineno}"

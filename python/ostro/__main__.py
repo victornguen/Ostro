@@ -9,6 +9,8 @@ from pathlib import Path
 from .authoring import Flow
 from .compiler import Compiled, CompileError, compile_flow
 
+LIMITS = "limits"  # DIR/limits.json, next to DIR/<flow id>.json
+
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m ostro")
@@ -22,15 +24,8 @@ def main(argv: list[str] | None = None) -> int:
     compile_command.add_argument("--out", required=True, type=Path)
     args = parser.parse_args(argv)
 
-    module = importlib.import_module(args.module)
-    # A flow imported from another module is compiled with that module, not here.
-    flows = [
-        value
-        for value in vars(module).values()
-        if isinstance(value, Flow) and value.fn.__module__ == module.__name__
-    ]
+    flows, problems = find_flows(args.module)
     compiled: list[Compiled] = []
-    problems: list[str] = []
     limits: dict[str, int] = {}
     for found in flows:
         try:
@@ -44,8 +39,6 @@ def main(argv: list[str] | None = None) -> int:
                 problems.append(
                     f"limit `{name}` is declared with capacities {limits[name]} and {capacity}"
                 )
-    if not flows:
-        problems.append(f"module `{args.module}` defines no flow")
     if problems:
         # Nothing is written: a set of flows is published whole or not at all.
         print("\n".join(problems), file=sys.stderr)
@@ -53,8 +46,33 @@ def main(argv: list[str] | None = None) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     for result in compiled:
         write(args.out / f"{result.ir['id']}.json", result.ir)
-    write(args.out / "limits.json", limits)
+    write(args.out / f"{LIMITS}.json", limits)
     return 0
+
+
+def find_flows(name: str) -> tuple[list[Flow[..., object]], list[str]]:
+    """The module's flows, and why they cannot be written side by side."""
+    module = importlib.import_module(name)
+    # A flow imported from another module is compiled with that module, not here; one bound to
+    # two names is compiled once.
+    flows = list(
+        dict.fromkeys(
+            value
+            for value in vars(module).values()
+            if isinstance(value, Flow) and value.fn.__module__ == module.__name__
+        )
+    )
+    ids = [found.id for found in flows]
+    problems = [
+        f"flow `{flow_id}`: {ids.count(flow_id)} flows have this id"
+        for flow_id in sorted(set(ids))
+        if ids.count(flow_id) > 1
+    ]
+    if LIMITS in ids:
+        problems.append(f"flow `{LIMITS}`: the id is taken by the file of limit capacities")
+    if not flows:
+        problems.append(f"module `{name}` defines no flow")
+    return flows, problems
 
 
 def write(path: Path, value: object) -> None:

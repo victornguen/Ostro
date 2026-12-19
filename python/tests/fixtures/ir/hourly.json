@@ -1,0 +1,122 @@
+{
+  "catch_up": "latest",
+  "format": 2,
+  "id": "hourly",
+  "image": "sha256:0000",
+  "max_active_runs": 16,
+  "max_active_tasks": 16,
+  "namespace": "ops",
+  "params": {
+    "level": {
+      "default": 1,
+      "type": {
+        "kind": "enum",
+        "values": [
+          1,
+          2
+        ]
+      }
+    }
+  },
+  "pool": "sales-warm",
+  "schedule": {
+    "anchor": 1767225600000,
+    "interval": false,
+    "kind": "every",
+    "ms": 3600000
+  },
+  "tasks": [
+    {
+      "after": [],
+      "code_hash": "08dbecda6bac34a3a197ec3af7f2544c8e23a9eec771402e64ae867610ceeb56",
+      "entrypoint": "tests.flows.hourly:sample",
+      "id": "sample",
+      "inputs": [
+        {
+          "from": {
+            "param": "level"
+          },
+          "name": "level"
+        },
+        {
+          "from": {
+            "constant": {
+              "end_hour": null,
+              "start_hour": 0
+            }
+          },
+          "name": "window"
+        },
+        {
+          "from": {
+            "constant": [
+              "a",
+              "b"
+            ]
+          },
+          "name": "tags"
+        }
+      ],
+      "kind": "python",
+      "lease_ms": 300000,
+      "limits": [],
+      "mode": "warm",
+      "outputs": [
+        {
+          "inline": true,
+          "name": "return",
+          "type": {
+            "kind": "float"
+          }
+        }
+      ],
+      "resources": {},
+      "retry": {
+        "backoff": 1.0,
+        "delay_ms": 60000,
+        "max_attempts": 1,
+        "max_delay_ms": 3600000
+      },
+      "rule": "all_success",
+      "timeout_ms": null
+    },
+    {
+      "after": [],
+      "code_hash": "9be2d4082bfe74fdad81b5ba09fe205a6b7ef28f68f4c20fe4cf6f2f055c80b0",
+      "entrypoint": "tests.flows.hourly:report",
+      "id": "report",
+      "inputs": [
+        {
+          "from": {
+            "output": {
+              "name": "return",
+              "task": "sample"
+            }
+          },
+          "name": "value"
+        },
+        {
+          "from": {
+            "constant": 2
+          },
+          "name": "limit"
+        }
+      ],
+      "kind": "python",
+      "lease_ms": 300000,
+      "limits": [],
+      "mode": "warm",
+      "outputs": [],
+      "resources": {},
+      "retry": {
+        "backoff": 1.0,
+        "delay_ms": 60000,
+        "max_attempts": 1,
+        "max_delay_ms": 3600000
+      },
+      "rule": "all_success",
+      "timeout_ms": null
+    }
+  ],
+  "version": "4e5c51d71dcd8e99ec462d1dc14746c1594e0f1b6ea4f3b41d60f378731fda8e"
+}

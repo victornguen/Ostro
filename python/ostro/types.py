@@ -8,6 +8,7 @@ import dataclasses
 import enum
 import types
 import typing
+from collections.abc import Mapping
 from datetime import date, datetime
 from decimal import Decimal
 
@@ -25,8 +26,16 @@ class Table[T]:
     """`Table[Row]`: rows with the columns of `Row`, a `Schema` subclass or a dataclass."""
 
 
+@typing.dataclass_transform()
 class Schema:
-    """Base class of records and table rows: the annotated class attributes are the fields."""
+    """Base class of records and table rows: the annotated class attributes are the fields.
+
+    Subclasses are dataclasses, so a record can be written as a constant: `Row(order_id=1)`.
+    """
+
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        super().__init_subclass__(**kwargs)
+        dataclasses.dataclass(cls)
 
 
 class UnsupportedTypeError(TypeError):
@@ -44,6 +53,7 @@ SCALARS: dict[object, str] = {
     datetime: "datetime",
     Decimal: "decimal",
 }
+SCALAR_TYPES = {kind: scalar for scalar, kind in SCALARS.items()}
 
 
 def unref(annotation: object) -> tuple[object, bool]:
@@ -53,22 +63,23 @@ def unref(annotation: object) -> tuple[object, bool]:
     return annotation, True
 
 
-def describe(annotation: object) -> Descriptor:
-    """The descriptor of an annotation that `unref` has already stripped."""
+def describe(annotation: object, inside: tuple[type, ...] = ()) -> Descriptor:
+    """The descriptor of an annotation that `unref` has already stripped. `inside` holds the
+    records being described, to refuse one that contains itself."""
     if annotation in SCALARS:
         return {"kind": SCALARS[annotation]}
     if isinstance(annotation, type):
-        return _class(annotation)
+        return _class(annotation, inside)
     origin, args = typing.get_origin(annotation), typing.get_args(annotation)
     if origin is dict:
         return {"kind": "json"}
     if origin is list and len(args) == 1:
-        return {"kind": "list", "item": describe(args[0])}
+        return {"kind": "list", "item": describe(args[0], inside)}
     rest = [arg for arg in args if arg is not types.NoneType]
     if origin in (typing.Union, types.UnionType) and len(rest) == 1 < len(args):
-        return {"kind": "optional", "of": describe(rest[0])}
+        return {"kind": "optional", "of": describe(rest[0], inside)}
     if origin is Table and len(args) == 1:
-        return {"kind": "table", "columns": _fields(args[0])}
+        return {"kind": "table", "columns": _fields(args[0], inside)}
     if origin is Ref:
         raise UnsupportedTypeError(
             f"`{render_annotation(annotation)}`: Ref is allowed only outermost"
@@ -76,48 +87,125 @@ def describe(annotation: object) -> Descriptor:
     raise UnsupportedTypeError(f"`{render_annotation(annotation)}` is not a supported type")
 
 
-def _class(annotation: type) -> Descriptor:
+def _class(annotation: type, inside: tuple[type, ...]) -> Descriptor:
     if issubclass(annotation, enum.Enum):
         return {"kind": "enum", "values": [member.value for member in annotation]}
     if annotation is dict:
         return {"kind": "json"}
     if issubclass(annotation, Schema) or dataclasses.is_dataclass(annotation):
-        return {"kind": "record", "fields": _fields(annotation)}
+        return {"kind": "record", "fields": _fields(annotation, inside)}
     raise UnsupportedTypeError(f"`{render_annotation(annotation)}` is not a supported type")
 
 
-def _fields(row: object) -> dict[str, object]:
+def _fields(row: object, inside: tuple[type, ...]) -> dict[str, object]:
     if not isinstance(row, type) or not (issubclass(row, Schema) or dataclasses.is_dataclass(row)):
         raise UnsupportedTypeError(
             f"`{render_annotation(row)}`: rows must be a Schema subclass or a dataclass"
         )
-    # ponytail: a recursive record recurses forever; refuse it when records may nest themselves.
-    return {name: describe(hint) for name, hint in typing.get_type_hints(row).items()}
+    if row in inside:
+        raise UnsupportedTypeError(f"record `{row.__qualname__}` contains itself")
+    try:
+        hints = typing.get_type_hints(row)
+    except (NameError, TypeError) as error:
+        raise UnsupportedTypeError(
+            f"the fields of `{row.__qualname__}` cannot be read: {error}"
+        ) from error
+    return {name: describe(hint, (*inside, row)) for name, hint in hints.items()}
 
 
 def accepts(reader: Descriptor, writer: Descriptor) -> bool:
-    """Whether a value of type `writer` may be passed where `reader` is expected.
+    """Whether a value of type `writer` may be passed where `reader` is expected."""
+    return mismatch(reader, writer) is None
+
+
+def mismatch(reader: Descriptor, writer: Descriptor) -> str | None:
+    """Why a value of type `writer` may not be passed where `reader` is expected, or None.
 
     Structural: a reader needs only what it names, so writers may add fields and enum values may
-    shrink. `int` to `float` is the one conversion.
+    shrink. `int` to `float` is the one conversion. The answer names the first field that differs.
     """
     kind, other = reader["kind"], writer["kind"]
     if kind == "optional":
-        return accepts(_sub(reader, "of"), _sub(writer, "of") if other == "optional" else writer)
-    if kind != other:
-        return kind == "json" or (kind == "float" and other == "int")
-    match kind:
+        return mismatch(_sub(reader, "of"), _sub(writer, "of") if other == "optional" else writer)
+    if kind == other:
+        return _mismatch_inside(reader, writer)
+    if kind == "json" or (kind == "float" and other == "int"):
+        return None
+    return f"expected {render(reader)}, got {render(writer)}"
+
+
+def _mismatch_inside(reader: Descriptor, writer: Descriptor) -> str | None:
+    match reader["kind"]:
         case "list":
-            return accepts(_sub(reader, "item"), _sub(writer, "item"))
+            inner = mismatch(_sub(reader, "item"), _sub(writer, "item"))
+            return None if inner is None else f"list item: {inner}"
         case "enum":
-            return all(value in _list(reader, "values") for value in _list(writer, "values"))
+            extra = [v for v in _list(writer, "values") if v not in _list(reader, "values")]
+            return f"value {extra[0]!r} is not one of the expected values" if extra else None
         case "record" | "table":
-            key = "fields" if kind == "record" else "columns"
-            wanted, given = _sub(reader, key), _sub(writer, key)
-            return all(
-                name in given and accepts(_sub(wanted, name), _sub(given, name)) for name in wanted
-            )
-    return True
+            return _mismatch_fields(reader, writer)
+    return None
+
+
+def _mismatch_fields(reader: Descriptor, writer: Descriptor) -> str | None:
+    noun, key = ("field", "fields") if reader["kind"] == "record" else ("column", "columns")
+    wanted, given = _sub(reader, key), _sub(writer, key)
+    for name in wanted:
+        if name not in given:
+            return f"{noun} `{name}` is missing"
+        inner = mismatch(_sub(wanted, name), _sub(given, name))
+        if inner is not None:
+            return f"{noun} `{name}`: {inner}"
+    return None
+
+
+def fits(descriptor: Descriptor, value: object) -> str | None:
+    """Why a Python value may not be passed as a constant of this type, or None."""
+    kind = descriptor["kind"]
+    if kind == "json" or (kind == "optional" and value is None):
+        return None
+    if kind == "optional":
+        return fits(_sub(descriptor, "of"), value)
+    if kind in ("list", "enum", "record", "table"):
+        return _fits_composite(descriptor, value)
+    expected = SCALAR_TYPES.get(str(kind))
+    if type(value) is expected or (kind == "float" and type(value) is int):
+        return None
+    return f"expected {render(descriptor)}, got {type(value).__name__}"
+
+
+def _fits_composite(descriptor: Descriptor, value: object) -> str | None:
+    kind = descriptor["kind"]
+    if kind == "table":
+        return "a table cannot be a constant"
+    if kind == "enum":
+        plain = value.value if isinstance(value, enum.Enum) else value
+        return None if plain in _list(descriptor, "values") else f"{value!r} is not a member"
+    if kind == "list" and isinstance(value, list | tuple):
+        item = _sub(descriptor, "item")
+        wrong = ((index, fits(item, element)) for index, element in enumerate(value))
+        return next((f"item {index}: {why}" for index, why in wrong if why is not None), None)
+    if kind == "record" and (dataclasses.is_dataclass(value) or isinstance(value, Mapping)):
+        return _fits_fields(_sub(descriptor, "fields"), value)
+    return f"expected {render(descriptor)}, got {type(value).__name__}"
+
+
+def _fits_fields(fields: Descriptor, value: object) -> str | None:
+    for name in fields:
+        if isinstance(value, Mapping):
+            if name not in value:
+                return f"field `{name}` is missing"
+            item = value[name]
+        else:
+            item = getattr(value, name, _MISSING)
+            if item is _MISSING:
+                return f"field `{name}` is missing"
+        if (inner := fits(_sub(fields, name), item)) is not None:
+            return f"field `{name}`: {inner}"
+    return None
+
+
+_MISSING = object()
 
 
 def render(descriptor: Descriptor) -> str:

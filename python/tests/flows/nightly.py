@@ -3,7 +3,7 @@ order-only dependency, a catch-up window and a parameter default."""
 
 from datetime import date, timedelta
 
-from ostro import Ref, Table, container, cron, flow, task
+from ostro import Ref, Table, after, container, cron, flow, task
 
 from tests.flows.sales import OrderRow, extract
 
@@ -28,4 +28,4 @@ def announce(day: date) -> None:
 )
 def nightly(day: date = date(2026, 1, 1)) -> None:
     converted = convert(extract(day), "parquet")
-    converted.after(announce(day))
+    after(converted, announce(day))
