@@ -178,8 +178,8 @@ fn ms(value: i64) -> Duration {
 }
 
 /// `infra`: the agent fails the attempt for a reason that is not the task's. The core then spends the platform's
-/// budget, not the task's retries. A task process ending by itself is the task's doing while the runner host is
-/// connected: otherwise user code could pick its budget by exiting.
+/// budget, not the task's retries. A task process ending by itself is always the task's doing: otherwise user code
+/// could pick its budget by exiting.
 fn failure(retry: bool, infra: bool, reason: impl Into<String>) -> Outcome {
     Outcome::Failure(proto::Failure { retry, infra, reason: reason.into() })
 }
@@ -849,10 +849,11 @@ impl Agent {
         match self.attempts.get(&key).map(|attempt| &attempt.stage) {
             Some(Stage::Preparing { .. } | Stage::Prepared { .. }) => self.discard(key, why),
             Some(Stage::Running { .. }) => {
-                let infra = self.host.is_none();
-                warn!(?key, infra, "the task ended without a result: {why}");
-                let host = if infra { ", and the runner host was lost" } else { "" };
-                self.die(key, Some(failure(true, infra, format!("the task ended without a result: {why}{host}"))));
+                // The task's own even while the runner host is down: a task can end its host, so the host's
+                // state is no proof that the end was not the task's doing.
+                warn!(?key, "the task ended without a result: {why}");
+                let host = if self.host.is_none() { ", and the runner host was lost" } else { "" };
+                self.die(key, Some(failure(true, false, format!("the task ended without a result: {why}{host}"))));
             }
             _ => {}
         }

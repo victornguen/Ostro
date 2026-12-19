@@ -30,6 +30,8 @@ pub struct Model {
     pub own: BTreeMap<Token, Outcome>,
     /// What each agent reported for an attempt: its own outcome, or a failure after a kill.
     pub reported: BTreeMap<Token, Outcome>,
+    /// Attempts an agent held when its machine was replaced: the core may fail them as lost with it.
+    pub replaced: BTreeSet<Token>,
     /// The result the journal took for an attempt: true for a success, false for a failure in user code.
     journaled: BTreeMap<Token, bool>,
     /// Attempts that ran user code.
@@ -288,12 +290,19 @@ impl Model {
     }
 
     /// Before the feature that records it is enabled, a failure is written as binaries without it write it, with
-    /// no reason, so that those binaries can follow the journal. After, an agent's word on whose failure it is decides
-    /// the budget, and its reason is kept as it was sent. A failure its agent did not report (lost with the agent, or a
-    /// success too large to keep) has the core's own cause.
+    /// no reason and, when its agent reported it, as the task's own, so that those binaries can follow the journal.
+    /// After, an agent's word on whose failure it is decides the budget, and its reason is kept as it was sent. A
+    /// failure its agent did not report (lost with the agent, or a success too large to keep) has the core's own cause.
     fn check_cause(&mut self, token: Token, cause: Cause, reason: Option<&str>) {
         if self.enabled_at.is_none() {
             assert!(reason.is_none(), "invariant 4: {token:?} failed with a reason before its feature");
+            let reported = matches!(self.reported.get(&token), Some(Outcome::Failure { .. }));
+            if reported && !self.replaced.contains(&token) {
+                assert!(
+                    cause == Cause::User,
+                    "invariant 4: {token:?} failed for its agent before its feature, not as before"
+                );
+            }
             return;
         }
         let Some(Outcome::Failure { infra, reason: said, .. }) = self.reported.get(&token) else { return };

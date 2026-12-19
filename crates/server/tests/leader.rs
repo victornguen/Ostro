@@ -96,8 +96,9 @@ async fn a_malformed_message_from_an_agent_is_ignored_or_counted_as_a_failure() 
     }
 }
 
-/// Once the feature is enabled, an agent's failure says whose it is and why: the journal and `GetRun` keep at most
-/// 1,000 bytes of the reason, an infrastructure failure spends the platform's budget, and no server logs the reason.
+/// Once the feature is enabled, an agent's failure says whose it is and why: the journal, and `GetRun` while the run
+/// lasts, keep at most 1,000 bytes of the reason, an infrastructure failure spends the platform's budget, and no
+/// server logs the reason.
 /// A standby answers `EnableFeature` like a standby, and the leader refuses a feature it does not know.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_enabled_failure_cause_reaches_the_journal_and_get_run() {
@@ -131,7 +132,7 @@ async fn an_enabled_failure_cause_reaches_the_journal_and_get_run() {
     let outcome = Some(proto::result::Outcome::Failure(failure));
     agent.say(from_agent::Message::Result(proto::Result { token: Some(token), outcome })).await;
     assert_eq!(agent.next(Duration::from_secs(10)).await.unwrap().message, Some(to_agent::Message::Settled(token)));
-    start(&mut agent).await;
+    let token = start(&mut agent).await;
 
     let kept = &reason[..reason.char_indices().map(|(at, _)| at).take_while(|&at| at <= 1000).last().unwrap()];
     assert_eq!(kept.len(), 999, "cut between characters");
@@ -144,6 +145,21 @@ async fn an_enabled_failure_cause_reaches_the_journal_and_get_run() {
         let view = client(address).get_run(proto::GetRunRequest { run }).await.unwrap().into_inner();
         assert_eq!(view.tasks[0].reason, kept, "{address}");
     }
+    // Once its run has ended, only the journal keeps the reason of the task's last failure.
+    let last = "secret-in-reason, the last one";
+    let failure = proto::Failure { retry: false, infra: false, reason: last.into() };
+    let outcome = Some(proto::result::Outcome::Failure(failure));
+    agent.say(from_agent::Message::Result(proto::Result { token: Some(token), outcome })).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while get_run(&addresses, run).await.map(|r| r.state).ok().as_deref() != Some("failed") {
+        assert!(Instant::now() < deadline, "the run did not fail");
+        sleep(Duration::from_millis(50)).await;
+    }
+    let failed = cluster.journal().await.into_iter().rev().find_map(|(_, fact)| match fact {
+        Fact::TaskFailed { cause, retry_at, reason, .. } => Some((cause, retry_at.is_some(), reason)),
+        _ => None,
+    });
+    assert_eq!(failed, Some((Cause::User, false, Some(last.to_owned()))));
     for node in 0..3 {
         assert!(!cluster.log(node).contains("secret-in-reason"), "server {node} logged the reason");
     }

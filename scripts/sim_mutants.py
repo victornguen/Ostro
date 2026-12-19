@@ -220,6 +220,12 @@ MUTANTS = [
         "if false =>",
     ),
     Mutant(
+        "before its feature, a failure its agent calls not the task's is charged to the platform",
+        ATTEMPTS,
+        "if self.state.enabled(Feature::FailureCause) =>",
+        "if true =>",
+    ),
+    Mutant(
         "a failure's reason is written before its feature is enabled",
         ATTEMPTS,
         "!reason.is_empty() && self.state.enabled(Feature::FailureCause)",

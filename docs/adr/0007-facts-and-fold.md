@@ -32,10 +32,10 @@ This record and 0008 to 0011 describe the design on the `decide-fold` branch. Th
 
 There are 20 kinds (`fact::KINDS`): limits, flow registration, activation and deactivation, schedule cursor, run
 created, started, cancelling and finished, for a task ready, assigned, assignment abandoned, running, succeeded,
-failed, attempt suspected, skipped, cancelling and cancelled, and a feature enabled (0012). A fact is stored as its kind and its bytes. `fact::decode`
-refuses a kind it does not know, so a standby stops instead of folding past it; it then never asks for the lease
-(`a_standby_that_meets_an_unknown_fact_kind_stops_and_never_leads`). A fact has no version number. New content is
-written only once a committed fact enables its feature (0012).
+failed, attempt suspected, skipped, cancelling and cancelled, and a feature enabled (0012). A fact is stored as its
+kind and its bytes. `fact::decode` refuses a kind it does not know, so a standby stops instead of folding past it; it
+then never asks for the lease (`a_standby_that_meets_an_unknown_fact_kind_stops_and_never_leads`). A fact has no
+version number. New content is written only once a committed fact enables its feature (0012).
 
 ## Provisional: JSON for facts and for the flow format
 

@@ -467,6 +467,7 @@ impl World {
         if self.rng.chance(50) {
             let this = &mut self.agents[agent];
             this.generation += 1;
+            self.model.replaced.extend(this.attempts.keys().copied());
             this.attempts.clear();
             this.seen.clear();
             this.max_epoch = 0;

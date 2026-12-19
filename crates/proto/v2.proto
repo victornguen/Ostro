@@ -93,9 +93,12 @@ message Success { repeated Data outputs = 1; }
 message Failure {
   // False when the task asked to fail without further attempts.
   bool retry = 1;
-  // The agent failed the attempt for a reason that is not the task's (it restarted under it, its runner host was lost,
-  // it could not prepare it). Only the agent sets it. Such a failure spends the platform's budget, not the task's
-  // retries, and `retry` is ignored for it.
+  // The agent failed the attempt for a reason that is not the task's (it restarted under it, it could not prepare it
+  // or record its start). Only the agent sets it; a task process that ends without an answer is the task's. Once the
+  // `failure-cause` feature is enabled, such a failure spends the platform's budget, not the task's retries, and
+  // `retry` is ignored for it: a task that declared one attempt is run again, up to the platform's budget, whatever
+  // `retry` and its own attempts say, so a task that finished its side effects before its agent died repeats them.
+  // Before, such a failure spent the task's own retries.
   bool infra = 2;
   // Why, for people: the task's exception type and message, or the agent's own words. The server keeps at most 1,000
   // bytes of it.
@@ -214,7 +217,8 @@ message TaskView {
   string id = 1;
   string state = 2;
   uint32 attempts = 3;
-  // The reason of its latest failure that gave one; empty if none did.
+  // The reason of its latest failure that gave one; empty if none did. Shown while the run is in the state: once the
+  // run ends, only the journal has it.
   string reason = 4;
 }
 

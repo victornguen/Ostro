@@ -198,7 +198,7 @@ fn feature_script() -> Bench {
     bench.run("a", ok());
     // `after`: its agent reports an infrastructure failure, then the agent is lost; no agent is left to retry it.
     trigger_in(&mut bench, "h", "after", json!({}));
-    bench.run("a", fail(false, true, "the runner host was lost"));
+    bench.run("a", fail(false, true, "the agent cannot record it: no space left on device"));
     bench.start("a");
     bench.send(Input::AgentGone { agent: "w".into() });
     bench

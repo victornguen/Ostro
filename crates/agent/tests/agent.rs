@@ -599,6 +599,31 @@ async fn attempts_that_cannot_run_are_accepted_and_fail_on_start() {
     assert_eq!(reason(&result), "no module named module");
 }
 
+/// Params that are not JSON, or an input without a value, are the task's own: it fails without retry and without
+/// a process.
+#[tokio::test]
+async fn an_attempt_whose_params_or_inputs_cannot_be_given_fails_as_the_tasks_own_on_start() {
+    let mut rig = rig("badwork", &[]).await;
+    let mut params = work(60_000);
+    params.params_json = "{".into();
+    let mut input = work(60_000);
+    input.inputs[0].value = None;
+    for (run, work, said) in [(1, params, "params: "), (2, input, "input a has no value")] {
+        rig.link.say(EPOCH, assign(run, work)).await;
+        assert_eq!(rig.link.accepted().await, token(run));
+        rig.link.say(EPOCH, to_agent::Message::Start(token(run))).await;
+        let mut result = rig.link.result().await;
+        // The first result may have been sent again before its Settled arrived.
+        while result.token != Some(token(run)) {
+            result = rig.link.result().await;
+        }
+        assert_eq!(failure(&result), Some((false, false)), "cannot be given its data: the task's");
+        assert!(reason(&result).starts_with(said), "reason {:?}", reason(&result));
+        rig.link.say(EPOCH, to_agent::Message::Settled(token(run))).await;
+    }
+    assert!(rig.host.hear_within(Duration::from_millis(100)).await.is_none(), "forked for unusable work");
+}
+
 // Kills.
 
 #[tokio::test]
@@ -660,8 +685,9 @@ async fn a_task_that_ends_without_a_result_is_reported_failed() {
     assert_eq!(reason(&result), "the task ended without a result: its connection closed");
 }
 
+/// A task can end its own runner host, so the host's loss does not make the task's end the platform's.
 #[tokio::test]
-async fn a_task_that_ends_without_a_result_after_its_runner_host_was_lost_is_not_the_tasks_failure() {
+async fn a_task_that_ends_without_a_result_after_its_runner_host_was_lost_is_still_the_tasks_failure() {
     let mut rig = rig("hostlost", &[]).await;
     let (mut task, pids, _) = rig.prepare(1, work(60_000), "sleep 345", 1).await;
     rig.start(1, &mut task).await;
@@ -672,7 +698,7 @@ async fn a_task_that_ends_without_a_result_after_its_runner_host_was_lost_is_not
     drop(task);
     let result = rig.link.result().await;
     assert!(living(&pids).is_empty());
-    assert_eq!(failure(&result), Some((true, true)));
+    assert_eq!(failure(&result), Some((true, false)), "an exit after the runner host was lost is the task's doing");
     assert_eq!(reason(&result), "the task ended without a result: its connection closed, and the runner host was lost");
 }
 

@@ -360,7 +360,7 @@ fn an_infrastructure_failure_spends_no_retry_of_the_task_and_three_end_it() {
     assert_eq!((task.state, task.user_failures, task.infra_failures), (TaskState::Assigned, 0, 1));
     assert_eq!(task.reason.as_deref(), Some("its agent restarted under it"));
     bench.run("a", fail(true, true, ""));
-    bench.run("a", fail(true, true, "the runner host was lost"));
+    bench.run("a", fail(true, true, "the agent cannot record it: no space left on device"));
     assert_eq!(bench.end(run), Some(RunEnd::Failed), "the third infrastructure failure ends the task");
     let causes: Vec<_> = failures(&bench).into_iter().map(|(cause, retry_at, _)| (cause, retry_at.is_some())).collect();
     assert_eq!(causes, [(Cause::Infra, true), (Cause::Infra, true), (Cause::Infra, false)]);

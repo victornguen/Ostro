@@ -1,6 +1,6 @@
 # 0012. New journal content behind a feature, and a failure's cause
 
-Status: accepted, 2026-12-19. Two points marked provisional below are not yet confirmed by the owner.
+Status: accepted, 2026-12-19. One point marked provisional below is not yet confirmed by the owner.
 
 ## Decision
 
@@ -21,25 +21,40 @@ safe until the feature is enabled, and not after.
 - The state's features, and any other new state, are left out of a snapshot while empty. A binary that knows no
   feature refuses a snapshot with a field it does not know, so it stops at a newer snapshot too.
 - A feature cannot be disabled. Enabling one twice records one fact.
+- Enabled while nodes of the version before still run, it stops those nodes: the cluster has no failover until they
+  are upgraded.
 - Upcasters for old facts are not built: no fact has changed its form.
 
 **The first feature, `failure-cause`.** A failure an agent reports carries `infra` and `reason`.
 
-- `infra` is set by the agent only, never by a task process: when it failed the attempt for a reason that is not the
-  task's (it restarted under the attempt, its runner host was lost, it could not prepare the attempt or record its
-  start, it had no random id for it). Provisional: "the runner host was lost" means its connection is closed when the
-  task's closes. The two close in either order when the host dies, and a task, which runs as the agent's user, could
-  end the host before it exits. A task's own failure, its timeout, a task that cannot run as declared, and a
-  task process that ends without an answer while the runner host is connected are the task's: otherwise user code
-  could choose its budget by exiting.
+- `infra` is set by the agent only: when it failed the attempt for a reason that is not the task's (it restarted
+  under the attempt, it could not prepare the attempt or record its start, it had no random id for it). A task's own
+  failure, its timeout, a task that cannot run as declared, and a task process that ends without an answer are the
+  task's, whether or not the runner host is connected: otherwise user code could choose its budget by exiting, and a
+  task can end its own runner host first. The reason of a task that ends while its host is down says so, for people.
+  The loss of the runner host is the platform's only where user code has not started: an attempt being prepared
+  whose process goes, or whose preparing deadline passes, is discarded without a report, and the core ends it as any
+  attempt that never started (assigned again if it was not accepted, suspected at its deadline if it was).
+- Nothing a task process sends can set `infra`; what a task does can. A task runs as the agent's user, so it can end
+  its agent or change its spool, and the restarted agent then reports the platform's failure for it. The lever is
+  bounded by the platform's budget, and it is closed only by running tasks as another user or in a container, which
+  is not built.
 - An infrastructure failure of a running attempt is recorded as `TaskFailed { cause: infra }`, the fact an attempt
   lost with its agent already writes, so `fold` did not change for it and no kind was added for it. It spends the
-  platform's budget (`INFRA_ATTEMPTS`), never the task's retries, and `retry` is ignored for it. A late one for a
-  suspected attempt changes nothing.
+  platform's budget, never the task's retries, and `retry` is ignored for it. The budget is `INFRA_ATTEMPTS` = 3
+  platform failures per task, shared with attempts lost with their agent and suspected ones: the task runs again
+  after the first two and fails at the third, so the platform adds at most two runs to the task's own. A late one for
+  a suspected attempt changes nothing.
+- It is retried at once, like an attempt lost with its agent, and may be assigned to the same agent again.
+- Once the feature is enabled, a task that declared one attempt is run again after a platform failure, up to the
+  platform's budget, whatever `retry` and its own attempts say. A task that finished its side effects before its
+  agent died repeats them. Before, such a failure spent the task's own retries.
 - `reason` is text for people: the task's exception type and message, or the agent's own words. The server keeps at
-  most 1,000 bytes, cut between characters; `TaskFailed` carries it (`reason`, left out when empty) and the state
-  keeps the latest of each task, which `GetRun` shows. Nothing in the core reads it, and no server logs a reason an agent sent.
-- Before the feature, every failure is the task's own and has no reason, as before.
+  most 1,000 bytes, cut between characters; `TaskFailed` carries it (`reason`, left out when empty). The state keeps
+  the latest of each task while its run is in the state, and `GetRun` shows it then; once the run ends, only the
+  journal has it. A task's reason stays in its run's status after a later attempt of it succeeds. Nothing in the core
+  reads it, and no server logs a reason an agent sent.
+- Before the feature, every failure an agent reports is the task's own and has no reason, as before.
 
 ## Not built
 
