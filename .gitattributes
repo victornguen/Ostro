@@ -1,0 +1,2 @@
+# The golden files are compared byte for byte: never convert their line endings.
+crates/core/tests/fixtures/golden/* -text

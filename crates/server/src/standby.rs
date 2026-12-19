@@ -96,7 +96,9 @@ pub enum Next {
 }
 
 impl Follower {
-    /// From the latest snapshot; the journal from its start if there is none.
+    /// From the latest snapshot; the journal from its start if there is none. A latest snapshot that cannot be read
+    /// stops the node, and no older one is tried: a newer binary may have written them too, after journal content
+    /// this binary does not understand, and starting from one would skip that content instead of stopping at it.
     pub async fn load(store: &Store) -> Result<Self, Stop> {
         let (state, applied) = match store.latest_snapshot().await? {
             Some((seq, body)) => {

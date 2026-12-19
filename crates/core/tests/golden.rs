@@ -5,8 +5,9 @@
 //!
 //! Do not regenerate the files to make a failure go away: a difference means this binary writes something an older
 //! one may not read. Regenerate them only when the script itself changes, with encoders whose output is known to be
-//! unchanged, and say so in the commit: `OSTRO_WRITE_GOLDEN=1 cargo test -p ostro-core --test golden`, then once
-//! more without the variable (the other tests read the files while they are written).
+//! unchanged, and say so in the commit: `OSTRO_WRITE_GOLDEN=1 cargo test -p ostro-core --test golden`, which writes
+//! them and fails, then once more without the variable. A script that grows should only append facts.
+//! The nonces come from the leader's generator with a fixed seed, so it is pinned too.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod bench;
@@ -48,6 +49,13 @@ fn scheduled_flow() -> ostro_core::ir::Flow {
     flow(vec![task("t", json!({}))], json!({"id": "s", "version": "s1", "schedule": schedule}))
 }
 
+/// Flow `g`, in pool `q`: one task with a one-second lease, and an hour between retries.
+fn short_lease_flow() -> ostro_core::ir::Flow {
+    let q = json!({"lease_ms": SECOND,
+                   "retry": {"max_attempts": 3, "delay_ms": HOUR, "backoff": 1.0, "max_delay_ms": HOUR}});
+    flow(vec![task("q", q)], json!({"id": "g", "version": "g1", "pool": "q"}))
+}
+
 fn by_ref() -> Outcome {
     let stored = Ref {
         uri: "s3://bucket/n/f/a/return".into(),
@@ -60,7 +68,23 @@ fn by_ref() -> Outcome {
 }
 
 fn trigger(bench: &mut Bench, key: &str, params: serde_json::Value) {
-    bench.send(Input::Trigger { flow: "f".into(), key: key.into(), params, existing: None });
+    trigger_in(bench, "f", key, params);
+}
+
+fn trigger_in(bench: &mut Bench, flow: &str, key: &str, params: serde_json::Value) {
+    bench.send(Input::Trigger { flow: flow.into(), key: key.into(), params, existing: None });
+}
+
+/// Accepts the current attempt of a task of the run with this key in flow `f`, which starts it.
+fn accept(bench: &mut Bench, key: &str, task: u16) {
+    let state = bench.leader.state();
+    let entry = state.task(state.flows()["f"].keys[key], task).unwrap();
+    let (agent, token) = (entry.agent.clone().unwrap(), entry.token.unwrap());
+    bench.send(Input::Accepted { agent, token });
+}
+
+fn agent_in_q(bench: &mut Bench, agent: &str, capacity: u32) {
+    bench.send(Input::AgentUp { agent: agent.into(), pool: "q".into(), capacity, attempts: vec![] });
 }
 
 /// Records every fact kind, and ends with unfinished runs whose tasks are in most of the states a task can rest in,
@@ -109,13 +133,38 @@ fn script() -> Bench {
     // A second version; the runs above stay on the first.
     bench.send(Input::PutFlow(main_flow("f2")));
     // `retrying`: `a` waits for its retry. `assigned`: `a` is not accepted yet. `failing`: `a` failed, `b`, `d` and
-    // `e` failed upstream, `c` is assigned. `later`: queued behind five.
+    // `e` failed upstream, `c` is assigned. `later`: queued behind five. (The first three move on below.)
     trigger(&mut bench, "retrying", json!({}));
     bench.run("a", failed());
     trigger(&mut bench, "assigned", json!({}));
     trigger(&mut bench, "failing", json!({}));
     bench.run("a", Outcome::Failure { retry: false });
     trigger(&mut bench, "later", json!({}));
+
+    // Added later, so that the snapshot also holds the counts of lost and suspected attempts; everything above
+    // records the same facts as before. No accept deadline may pass in the wait below: `retrying`'s `a` is assigned
+    // again and starts, and `assigned`'s `a` and `failing`'s `c` start.
+    bench.wait_until(bench.now + SECOND);
+    accept(&mut bench, "retrying", 0);
+    accept(&mut bench, "assigned", 0);
+    accept(&mut bench, "failing", 2);
+    bench.send(Input::PutFlow(short_lease_flow()));
+    agent_in_q(&mut bench, "z", 10);
+    // `lost`: its first attempt is lost with its agent, the second is abandoned in the wait, the third is assigned.
+    trigger_in(&mut bench, "g", "lost", json!({"day": "2026-01-01", "rows": [1, 2]}));
+    bench.start("q");
+    bench.send(Input::AgentGone { agent: "z".into() });
+    agent_in_q(&mut bench, "z2", 10);
+    // `retry`: waits an hour for its retry.
+    trigger_in(&mut bench, "g", "retry", json!({}));
+    bench.run("q", failed());
+    // `suspected`: its agent goes silent and the lease runs out; no agent of `q` is left to take it again.
+    trigger_in(&mut bench, "g", "suspected", json!({}));
+    bench.start("q");
+    bench.send(Input::AgentCut { agent: "z2".into() });
+    bench.wait_until(bench.now + SECOND + LEASE_MARGIN_MS);
+    // Room for one: the longest waiting, `lost`, is assigned; `suspected` stays suspected.
+    agent_in_q(&mut bench, "z3", 1);
     bench
 }
 
@@ -135,10 +184,7 @@ fn parse_line(line: &str) -> (&str, &str) {
     parsed.unwrap_or_else(|| panic!("not a journal line: {line}"))
 }
 
-fn write_or_compare_journal(actual: &str) {
-    if std::env::var_os("OSTRO_WRITE_GOLDEN").is_some() {
-        return std::fs::write(fixture("journal.jsonl"), actual).unwrap();
-    }
+fn compare_journal(actual: &str) {
     let golden = std::fs::read_to_string(fixture("journal.jsonl")).unwrap();
     for (number, (want, got)) in golden.lines().zip(actual.lines()).enumerate() {
         let kind = parse_line(got).0;
@@ -147,13 +193,6 @@ fn write_or_compare_journal(actual: &str) {
     let (want, got) = (golden.lines().count(), actual.lines().count());
     assert_eq!(want, got, "the golden journal has {want} facts, the script now records {got}");
     assert!(golden == actual, "the journals differ outside the facts");
-}
-
-fn write_or_compare_snapshot(actual: &[u8]) {
-    if std::env::var_os("OSTRO_WRITE_GOLDEN").is_some() {
-        return std::fs::write(fixture("snapshot.json"), actual).unwrap();
-    }
-    compare_snapshot(&std::fs::read(fixture("snapshot.json")).unwrap(), actual);
 }
 
 fn compare_snapshot(golden: &[u8], actual: &[u8]) {
@@ -172,8 +211,15 @@ fn the_script_records_the_golden_journal_and_snapshot() {
     let bench = script();
     let snapshot = serde_json::to_vec(&bench.replica).unwrap();
     assert_eq!(snapshot, serde_json::to_vec(bench.leader.state()).unwrap(), "the leader and the replica differ");
-    write_or_compare_journal(&journal(&bench));
-    write_or_compare_snapshot(&snapshot);
+    let journal = journal(&bench);
+    // Only `1`, and a run that writes fails: it compared nothing, and must never pass for a check.
+    if std::env::var_os("OSTRO_WRITE_GOLDEN").is_some_and(|value| value == "1") {
+        std::fs::write(fixture("journal.jsonl"), journal).unwrap();
+        std::fs::write(fixture("snapshot.json"), &snapshot).unwrap();
+        panic!("wrote the golden files: run the tests again without OSTRO_WRITE_GOLDEN");
+    }
+    compare_journal(&journal);
+    compare_snapshot(&std::fs::read(fixture("snapshot.json")).unwrap(), &snapshot);
 }
 
 #[test]
