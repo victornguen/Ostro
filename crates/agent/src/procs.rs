@@ -97,10 +97,18 @@ pub async fn identify(pid: u32, parent: Option<u32>) -> io::Result<Option<Proc>>
 /// Those of `known` that still live, and every live process they or the groups in `groups` started. Adds the groups
 /// that new members lead. A group is kept with its leader's start: once its id belongs to a live process that started
 /// otherwise, the group is gone (the kernel does not reuse the id of a group that has members) and is dropped.
+///
+/// Never the agent's own group, the group of pid 1, nor the ids 0 and 1, whatever a record says: `kill` takes `-0` for
+/// its own group and `-1` for every process it may signal.
 fn members(rows: &[Row], known: &[Proc], groups: &mut HashMap<u32, String>) -> Vec<Proc> {
     let me = std::process::id();
     let usable = |row: &&Row| row.pid > 1 && row.pid != me;
-    groups.retain(|group, started| rows.iter().find(|row| row.pid == *group).is_none_or(|row| row.started == *started));
+    let group_of = |pid: u32| rows.iter().find(|row| row.pid == pid).map(|row| row.pgid);
+    let forbidden = [Some(0), Some(1), group_of(me), group_of(1)];
+    groups.retain(|group, started| {
+        !forbidden.contains(&Some(*group))
+            && rows.iter().find(|row| row.pid == *group).is_none_or(|row| row.started == *started)
+    });
     let mut found: HashMap<u32, Proc> = rows
         .iter()
         .filter(usable)
@@ -113,7 +121,7 @@ fn members(rows: &[Row], known: &[Proc], groups: &mut HashMap<u32, String>) -> V
         for row in rows.iter().filter(usable) {
             if !found.contains_key(&row.pid) && (found.contains_key(&row.ppid) || groups.contains_key(&row.pgid)) {
                 let leads_group = row.pid == row.pgid;
-                if leads_group {
+                if leads_group && !forbidden.contains(&Some(row.pid)) {
                     groups.insert(row.pid, row.started.clone());
                 }
                 found.insert(row.pid, Proc { pid: row.pid, started: row.started.clone(), leads_group });
@@ -182,12 +190,16 @@ pub async fn end(roots: &[Proc], grace: Duration) -> io::Result<()> {
         if stopped.is_empty() {
             return Ok(());
         }
-        // Only groups that have members now: an empty group's id may soon be another process's.
-        let live = groups.keys().filter(|group| rows.iter().any(|row| row.pgid == **group)).map(|g| format!("-{g}"));
-        let live: Vec<String> = live.collect();
-        signal("KILL", live.into_iter().chain(pids(&stopped))).await;
+        signal("KILL", kill_targets(&rows, &groups, &stopped)).await;
         sleep(POLL).await;
     }
+}
+
+/// The groups that have members in this read, then the processes. An empty group's id may soon be another
+/// process's.
+fn kill_targets(rows: &[Row], groups: &HashMap<u32, String>, stopped: &[Proc]) -> Vec<String> {
+    let live = groups.keys().filter(|group| rows.iter().any(|row| row.pgid == **group)).map(|g| format!("-{g}"));
+    live.chain(pids(stopped)).collect()
 }
 
 #[cfg(target_os = "linux")]
@@ -201,22 +213,50 @@ mod linux {
         Ok(fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim().to_owned())
     }
 
+    /// No such process: the error a read of its `/proc` file gives once it has ended.
+    const ESRCH: i32 = 3;
+
     /// From `/proc/<pid>/stat`: the state, the parent, the group and the start ticks. The command name, in
-    /// parentheses, may hold anything, so the fields are counted from the last `)`.
-    pub fn parse(stat: &str) -> Option<(char, u32, u32, u64)> {
-        let fields: Vec<&str> = stat.get(stat.rfind(')')? + 1..)?.split_whitespace().collect();
+    /// parentheses, may hold any bytes, not only UTF-8 (the kernel cuts it at 15 bytes, inside a letter too), so the
+    /// fields are counted from the last `)`; what follows it is ASCII.
+    pub fn parse(stat: &[u8]) -> Option<(char, u32, u32, u64)> {
+        let tail = std::str::from_utf8(stat.get(stat.iter().rposition(|byte| *byte == b')')? + 1..)?).ok()?;
+        let fields: Vec<&str> = tail.split_whitespace().collect();
         let state = fields.first()?.chars().next()?;
         Some((state, fields.get(1)?.parse().ok()?, fields.get(2)?.parse().ok()?, fields.get(19)?.parse().ok()?))
     }
 
+    /// None once the process has ended. A stat that does not parse was seen once on Linux, not again in many runs:
+    /// it is read again before the read is given up.
+    fn read_stat(pid: u32) -> io::Result<Option<(char, u32, u32, u64)>> {
+        let path = format!("/proc/{pid}/stat");
+        let mut length = 0;
+        for _ in 0..3 {
+            let stat = match fs::read(&path) {
+                Ok(stat) => stat,
+                // It ended between the listing and the read.
+                Err(error) if error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(ESRCH) => {
+                    return Ok(None);
+                }
+                Err(error) => return Err(io::Error::new(error.kind(), format!("{path}: {error}"))),
+            };
+            if let Some(parsed) = parse(&stat) {
+                return Ok(Some(parsed));
+            }
+            length = stat.len();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        Err(io::Error::other(format!("{path} does not parse ({length} bytes)")))
+    }
+
+    /// Only a process that has ended is left out. One that cannot be read for another reason fails the whole read:
+    /// left out, it would count as gone while it may run.
     pub fn table() -> io::Result<Vec<Row>> {
         let boot = boot()?;
         let mut rows = Vec::new();
         for entry in fs::read_dir("/proc")? {
             let Some(pid) = entry?.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else { continue };
-            // A process may end between the listing and the read.
-            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
-            let Some((state, ppid, pgid, ticks)) = parse(&stat) else { continue };
+            let Some((state, ppid, pgid, ticks)) = read_stat(pid)? else { continue };
             if state != 'Z' && state != 'X' {
                 rows.push(Row { pid, ppid, pgid, started: format!("{boot}/{ticks}") });
             }
@@ -341,6 +381,37 @@ mod tests {
         assert!(other.is_none(), "found under another parent");
     }
 
+    fn row(pid: u32, ppid: u32, pgid: u32) -> Row {
+        Row { pid, ppid, pgid, started: format!("s{pid}") }
+    }
+
+    /// A record may name any group: one that is ours or pid 1's is never taken, nor are the ids that `kill` reads
+    /// as "my group" and "everybody". Rows only: nothing is signalled.
+    #[test]
+    fn the_agents_own_group_and_that_of_pid_1_are_never_taken() {
+        let (me, ours, theirs) = (std::process::id(), 4_000_000_001, 4_000_000_010);
+        let rows = [
+            Row { pid: me, ppid: 4_000_000_000, pgid: ours, started: "me".into() },
+            row(4_000_000_002, 4_000_000_000, ours),
+            row(1, 0, 1),
+            row(2, 0, 0),
+            row(4_000_000_011, 1, theirs),
+        ];
+        let mut groups: HashMap<u32, String> =
+            [(0, "x".into()), (1, "s1".into()), (ours, "gone".into()), (theirs, "gone".into())].into();
+        let found = members(&rows, &[], &mut groups);
+        let found: Vec<u32> = found.iter().map(|proc| proc.pid).collect();
+        assert_eq!(found, [4_000_000_011], "took a process of a group that is not the task's");
+        assert_eq!(groups.keys().copied().collect::<Vec<_>>(), [theirs]);
+    }
+
+    #[test]
+    fn only_groups_with_members_in_the_latest_read_are_killed() {
+        let rows = [row(4_000_000_021, 1, 4_000_000_020)];
+        let groups: HashMap<u32, String> = [(4_000_000_020, "a".into()), (4_000_000_030, "b".into())].into();
+        assert_eq!(kill_targets(&rows, &groups, &[]), ["-4000000020"]);
+    }
+
     #[cfg(target_os = "linux")]
     mod on_linux {
         use super::*;
@@ -348,8 +419,8 @@ mod tests {
         #[test]
         fn the_start_is_read_after_the_last_parenthesis() {
             let stat = "42 (a) b (c) d) S 7 9 9 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 123456 8 9";
-            assert_eq!(linux::parse(stat), Some(('S', 7, 9, 123_456)));
-            assert_eq!(linux::parse("42 (no end"), None);
+            assert_eq!(linux::parse(stat.as_bytes()), Some(('S', 7, 9, 123_456)));
+            assert_eq!(linux::parse(b"42 (no end"), None);
         }
 
         /// The kernel's own count since boot, with the boot's id: not a date, so a step of the wall clock cannot move
@@ -386,6 +457,41 @@ mod tests {
             let survived = alive(member);
             signal("KILL", [member.to_string()]).await;
             assert!(survived, "a record of another boot killed a live process");
+        }
+
+        /// The kernel cuts the name at 15 bytes, here inside a two-byte letter: such a process is still seen, and
+        /// ended.
+        #[tokio::test]
+        async fn a_process_whose_name_is_not_utf8_is_found_and_ended() {
+            let directory = std::env::temp_dir().join(format!("ostro-agent-name-{}", std::process::id()));
+            std::fs::create_dir_all(&directory).unwrap();
+            let program = directory.join("сон_сон_сон");
+            // A link, not a copy: a copy still open for writing when another test forks cannot be run. The kernel
+            // takes the name from the path that is run.
+            drop(std::fs::remove_file(&program));
+            std::os::unix::fs::symlink("/bin/sleep", &program).unwrap();
+            let mut child = Command::new(&program).arg("341").process_group(0).spawn().unwrap();
+            let pid = child.id().unwrap();
+            let comm = format!("/proc/{pid}/comm");
+            for _ in 0..500 {
+                if std::fs::read(&comm).unwrap().starts_with("сон_сон_".as_bytes()) {
+                    break;
+                }
+                sleep(POLL).await;
+            }
+            assert!(
+                std::str::from_utf8(&std::fs::read(&comm).unwrap()).is_err(),
+                "the test needs a name cut in a letter"
+            );
+            let found = identify(pid, None).await.unwrap();
+            if let Some(found) = &found {
+                ended_within(std::slice::from_ref(found), Duration::from_secs(5)).await;
+            }
+            let survived = alive(pid);
+            drop(child.kill().await);
+            std::fs::remove_dir_all(directory).unwrap();
+            assert!(found.is_some(), "a process whose name is not UTF-8 is not seen");
+            assert!(!survived, "a process whose name is not UTF-8 outlived its end");
         }
     }
 }

@@ -9,6 +9,7 @@
 //! Every deadline counts time the machine spent suspended, which the monotonic clock leaves out (see
 //! `check_clock`).
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, SystemTime};
 
@@ -65,6 +66,9 @@ pub struct Settings {
     pub resend: Duration,
     /// How long a task's processes get between the soft signal and the kill.
     pub grace: Duration,
+    /// How long a stopping agent waits for the writes it has asked of the disk. Only a hung disk takes this long:
+    /// a result not written by then is lost, and the next agent reports its attempt failed.
+    pub disk_wait: Duration,
 }
 
 struct Refusal {
@@ -135,11 +139,11 @@ pub struct Agent {
     written: mpsc::UnboundedReceiver<Written>,
     writing: Option<std::thread::JoinHandle<()>>,
     /// Time the monotonic clock left out, such as a suspend. Only grows; added to every instant the agent takes.
-    lost: Duration,
+    lost: Cell<Duration>,
     /// The wall clock, replaceable in tests.
     wall: Box<dyn Fn() -> SystemTime + Send>,
     /// Both clocks at the latest check.
-    checked: (SystemTime, Instant),
+    checked: Cell<(SystemTime, Instant)>,
     attempts: HashMap<Key, Attempt>,
     gone: BTreeSet<Key>,
     epoch: i64,
@@ -157,7 +161,10 @@ pub struct Agent {
     conns: HashMap<Conn, (Role, Option<u32>)>,
     /// Ending processes; the key when a report waits for it.
     ending: JoinSet<Option<Key>>,
-    identifying: JoinSet<(Key, Option<Proc>)>,
+    /// The pid a runner host gave, looked up; an error is not "gone".
+    identifying: JoinSet<(Key, std::io::Result<Option<Proc>>)>,
+    /// The spool's writer ended: nothing can be recorded any more.
+    writer_gone: bool,
 }
 
 fn finished(stage: &Stage) -> bool {
@@ -204,9 +211,9 @@ impl Agent {
             disk: disk.writes,
             written: disk.written,
             writing: Some(disk.thread),
-            lost: Duration::ZERO,
+            lost: Cell::new(Duration::ZERO),
             wall: Box::new(SystemTime::now),
-            checked: (SystemTime::now(), now),
+            checked: Cell::new((SystemTime::now(), now)),
             attempts,
             gone: BTreeSet::new(),
             epoch,
@@ -220,37 +227,55 @@ impl Agent {
             conns: HashMap::new(),
             ending: JoinSet::new(),
             identifying: JoinSet::new(),
+            writer_gone: false,
         })
     }
 
-    /// The monotonic clock, plus the time it left out.
+    /// The monotonic clock, plus the time it left out. Every decision that reads a deadline takes the time here, so
+    /// the first one after a wake already counts the sleep.
     fn now(&self) -> Instant {
-        Instant::now() + self.lost
+        self.check_clock() + self.lost.get()
     }
 
     /// When the timer must fire for one of the agent's instants.
     fn real(&self, instant: Instant) -> Instant {
-        instant.checked_sub(self.lost).unwrap_or_else(Instant::now)
+        instant.checked_sub(self.lost.get()).unwrap_or_else(Instant::now)
     }
 
     /// The monotonic clock stops while the machine is suspended, and the core's does not: what the wall clock
     /// counted beyond it is added to every deadline. A forward step of the wall clock (a correction, or somebody
     /// setting it) is taken the same way and only makes the agent kill early, which is safe; a backward step is
     /// ignored.
-    fn check_clock(&mut self) {
+    fn check_clock(&self) -> Instant {
         let (wall, mono) = ((self.wall)(), Instant::now());
-        let walked = wall.duration_since(self.checked.0).unwrap_or_default();
-        let counted = mono.saturating_duration_since(self.checked.1);
+        let (checked_wall, checked_mono) = self.checked.get();
+        let walked = wall.duration_since(checked_wall).unwrap_or_default();
+        let counted = mono.saturating_duration_since(checked_mono);
         if let Some(excess) = walked.checked_sub(counted).filter(|excess| *excess > JITTER) {
             warn!(seconds = excess.as_secs_f64(), "the machine was suspended, or its clock stepped: counted as passed");
-            self.lost += excess;
+            self.lost.set(self.lost.get() + excess);
         }
-        self.checked = (wall, mono);
+        self.checked.set((wall, mono));
+        mono
     }
 
-    fn write(&self, write: Write) {
-        // The writer ends only with the agent.
-        drop(self.disk.send(write));
+    /// Once the writer has ended, a write is refused here: a start is then never recorded, so it fails, and a
+    /// result is sent from memory, as when the disk refuses it.
+    fn write(&mut self, write: Write) {
+        let Err(mpsc::error::SendError(write)) = self.disk.send(write) else { return };
+        self.writer_ended();
+        match write {
+            Write::Record(record) => self.wrote(Written::Recorded(record.key, Err("the spool's writer ended".into()))),
+            Write::Finish(result) => self.wrote(Written::Finished(result)),
+            Write::Unrecord(_) | Write::Forget(_) | Write::Epoch(_) => {}
+        }
+    }
+
+    fn writer_ended(&mut self) {
+        if !self.writer_gone {
+            self.writer_gone = true;
+            error!("the spool's writer ended: this agent takes no more assignments, as it cannot record a start");
+        }
     }
 
     /// Until `stop`; then ends every process it started and returns once they are gone.
@@ -268,11 +293,13 @@ impl Agent {
                 let address = redirect.take().or_else(|| servers.get(server % servers.len().max(1)).cloned());
                 connecting = Some(self.connect(address.unwrap_or_default()));
             }
-            let wake = self.next_due().into_iter().chain(inbound.is_none().then_some(retry_at)).min();
+            let reconnect = (inbound.is_none() && connecting.is_none()).then_some(retry_at);
+            let wake = self.next_due().into_iter().chain(reconnect).min();
             let wake = wake.map(|wake| self.real(wake));
             tokio::select! {
                 () = &mut stop => break,
-                _ = clock.tick() => self.check_clock(),
+                // A timer fires late after a suspend: this wakes the loop in time for `now` to see it.
+                _ = clock.tick() => {}
                 message = receive(&mut inbound) => match message {
                     Some(message) => self.heard(message),
                     None => {
@@ -308,7 +335,10 @@ impl Agent {
                         self.identified(key, process);
                     }
                 }
-                Some(done) = self.written.recv() => self.wrote(done),
+                done = self.written.recv(), if !self.writer_gone => match done {
+                    Some(done) => self.wrote(done),
+                    None => self.writer_ended(),
+                },
                 () = wait(wake) => {}
             }
             self.tick(self.now());
@@ -362,7 +392,10 @@ impl Agent {
     /// Every attempt it holds, with the phase that matches what it has said about it.
     fn up(&self) -> proto::Up {
         let phase = |stage: &Stage| match stage {
-            Stage::Preparing { .. } | Stage::Prepared { .. } => proto::Phase::Prepared,
+            // Until its record is written, its code has not started.
+            Stage::Preparing { .. } | Stage::Prepared { .. } | Stage::Running { recorded: false, .. } => {
+                proto::Phase::Prepared
+            }
             Stage::Running { .. } | Stage::Dying { .. } => proto::Phase::Running,
             Stage::Finished { .. } => proto::Phase::Finished,
         };
@@ -419,7 +452,7 @@ impl Agent {
                     self.say(from_agent::Message::AskStart(token));
                 }
                 Stage::Finished { .. } => self.resend(key, now, &delivered),
-                Stage::Running { .. } => self.renew(key, now),
+                Stage::Running { recorded: true, .. } => self.renew(key, now),
                 _ => {}
             }
         }
@@ -448,6 +481,10 @@ impl Agent {
     fn assign(&mut self, assign: proto::Assign) {
         let Some(token) = assign.token else { return };
         let key = key(&token);
+        if self.writer_gone {
+            warn!(?key, "ignored an assignment: the spool's writer ended");
+            return;
+        }
         if let Some(attempt) = self.attempts.get(&key) {
             // Its `Accepted` may have been lost.
             if matches!(attempt.stage, Stage::Prepared { .. }) {
@@ -541,6 +578,13 @@ impl Agent {
     fn wrote(&mut self, done: Written) {
         match done {
             Written::Recorded(key, recorded) => {
+                // Its lease, accept window or timeout ran out while the write took: `tick` ends it, unstarted.
+                let now = self.now();
+                if recorded.is_ok()
+                    && self.attempts.get(&key).and_then(|attempt| self.due(attempt)).is_some_and(|due| due <= now)
+                {
+                    return;
+                }
                 let Some(attempt) = self.attempts.get_mut(&key) else { return };
                 let Stage::Running { writer, recorded: slot @ false, .. } = &mut attempt.stage else { return };
                 match recorded {
@@ -684,7 +728,7 @@ impl Agent {
                     }
                     // Only the host's own child: a pid reused meanwhile is somebody else's process.
                     let identify = procs::identify(child, pid);
-                    self.identifying.spawn(async move { (key, identify.await.ok().flatten()) });
+                    self.identifying.spawn(async move { (key, identify.await) });
                 }
             }
             (Role::Host, FromRunner::Exited { pid, status }) => {
@@ -750,17 +794,19 @@ impl Agent {
         }
     }
 
-    fn identified(&mut self, key: Key, process: Option<Proc>) {
+    /// A process table that cannot be read proves nothing: the attempt then waits for its preparing deadline.
+    fn identified(&mut self, key: Key, process: std::io::Result<Option<Proc>>) {
         let Some(Attempt { stage: Stage::Preparing { process: slot @ None, .. }, .. }) = self.attempts.get_mut(&key)
         else {
             return;
         };
         match process {
-            Some(process) => {
+            Ok(Some(process)) => {
                 *slot = Some(process);
                 self.prepared(key);
             }
-            None => self.discard(key, "its process is gone"),
+            Ok(None) => self.discard(key, "its process is gone"),
+            Err(error) => error!(?key, "cannot look up its process: {error}"),
         }
     }
 
@@ -895,11 +941,19 @@ impl Agent {
         match &attempt.stage {
             Stage::Preparing { since, .. } => Some(*since + accept),
             Stage::Prepared { accepted, asked, .. } => Some((*asked + again).min(*accepted + accept)),
-            Stage::Running { started, ends, credited, asked, .. } => {
+            Stage::Running { started, ends, credited, asked, recorded, .. } => {
                 let quarter = attempt.lease / 4;
-                let renew = if credited < asked { *asked + quarter.min(again) } else { *asked + quarter };
+                // Not renewed before its record is written: it has not started, and ends as a prepared attempt
+                // would. Nothing was renewed yet, so `credited` is still when it was accepted.
+                let next = if !recorded {
+                    *credited + accept
+                } else if credited < asked {
+                    *asked + quarter.min(again)
+                } else {
+                    *asked + quarter
+                };
                 let timeout = attempt.timeout.map(|timeout| *started + timeout);
-                Some(renew.min(*ends).min(timeout.unwrap_or(*ends)))
+                Some(next.min(*ends).min(timeout.unwrap_or(*ends)))
             }
             Stage::Dying { .. } => None,
             Stage::Finished { sent, .. } => Some(*sent + resend),
@@ -939,6 +993,11 @@ impl Agent {
                     warn!(?key, "it ran out of time: killing it");
                     self.die(key, Some(failure(true)));
                 }
+                Stage::Running { recorded: false, credited, .. } if now >= *credited + accept => {
+                    info!(?key, "its record was not written within the accept window: discarding it");
+                    self.die(key, None);
+                }
+                Stage::Running { recorded: false, .. } => {}
                 Stage::Running { .. } => self.renew(key, now),
                 Stage::Finished { .. } => self.resend(key, now, &delivered),
                 Stage::Dying { .. } => {}
@@ -970,12 +1029,24 @@ impl Agent {
                 self.dead(key);
             }
         }
-        // The writer ends once every write asked for is done.
-        let Self { disk, writing, .. } = self;
+        // The writer ends once every write asked for is done, unless the disk hangs. Its bound is its own, not the
+        // tasks' kill-after: a short kill-after would otherwise lose a result to a write that is merely slow. What it
+        // has not written is recovered from what it has: a result not written leaves its record, so the next agent
+        // reports a failure for an attempt whose result was never sent.
+        let Self { disk, writing, settings, .. } = self;
         drop(disk);
-        if let Some(writing) = writing
-            && !matches!(tokio::task::spawn_blocking(move || writing.join()).await, Ok(Ok(())))
-        {
+        let Some(writing) = writing else { return };
+        let until = Instant::now() + settings.disk_wait;
+        while !writing.is_finished() {
+            if Instant::now() >= until {
+                error!(
+                    "the spool's writer is still writing: stopping without it; the next agent recovers from the disk"
+                );
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        if writing.join().is_err() {
             error!("the spool's writer failed");
         }
     }
@@ -1089,6 +1160,7 @@ mod tests {
             accept: Duration::from_secs(10),
             resend: Duration::from_secs(5),
             grace: Duration::from_millis(100),
+            disk_wait: Duration::from_secs(10),
         }
     }
 
@@ -1097,6 +1169,102 @@ mod tests {
         drop(std::fs::remove_dir_all(&directory));
         let (spool, _) = Spool::open(&directory).unwrap();
         (Agent::new(settings(), spool, vec![], 0, None).unwrap(), directory)
+    }
+
+    /// A wall clock the test moves.
+    fn fake_wall(agent: &mut Agent) -> std::sync::Arc<std::sync::Mutex<SystemTime>> {
+        let wall = std::sync::Arc::new(std::sync::Mutex::new(SystemTime::now()));
+        let read = wall.clone();
+        agent.wall = Box::new(move || *read.lock().unwrap());
+        agent.checked.set(((agent.wall)(), Instant::now()));
+        wall
+    }
+
+    /// A `sleep` running under a 60 s lease, its record written or not, with its start line still to send.
+    async fn running(
+        agent: &mut Agent,
+        recorded: bool,
+        seconds: &str,
+    ) -> (Key, tokio::process::Child, mpsc::UnboundedReceiver<String>) {
+        let child = tokio::process::Command::new("sleep").arg(seconds).spawn().unwrap();
+        let process = procs::identify(child.id().unwrap(), None).await.unwrap().unwrap();
+        let (writer, lines) = mpsc::unbounded_channel();
+        let now = agent.now();
+        let ends = now + Duration::from_secs(60);
+        let stage = Stage::Running { process, writer, started: now, ends, credited: now, asked: now, recorded };
+        let (key, mut attempt) = attempt(1, stage);
+        attempt.lease = Duration::from_secs(60);
+        attempt.start = Some("start".into());
+        agent.attempts.insert(key, attempt);
+        (key, child, lines)
+    }
+
+    /// After a suspend the timers fire late: the loop's own timer wakes it within a second, and a lease that ran out
+    /// meanwhile is ended then. The leader never answers, so nothing else wakes the loop.
+    #[tokio::test]
+    async fn the_loop_notices_a_suspend_within_a_second() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (mut agent, directory) = agent("wake");
+        agent.settings.servers = vec![format!("http://{}", silent.local_addr().unwrap())];
+        let wall = fake_wall(&mut agent);
+        let (_, mut child, _lines) = running(&mut agent, true, "312").await;
+        let (_events, heard) = mpsc::channel(8);
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let run = tokio::spawn(agent.run(heard, async {
+            drop(stopped.await);
+        }));
+        sleep(Duration::from_millis(300)).await;
+        *wall.lock().unwrap() += Duration::from_secs(120);
+        let jumped = Instant::now();
+        while child.try_wait().unwrap().is_none() && jumped.elapsed() < Duration::from_secs(4) {
+            sleep(Duration::from_millis(20)).await;
+        }
+        let took = jumped.elapsed();
+        drop(child.kill().await);
+        stop.send(()).unwrap();
+        run.await.unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+        assert!(took < Duration::from_secs(3), "the lease outlived the suspend by {took:?}");
+    }
+
+    /// The first decision after a wake counts the sleep: a record written just as the machine wakes does not start
+    /// a task whose lease ran out meanwhile.
+    #[tokio::test]
+    async fn a_record_written_after_a_suspend_does_not_start_an_attempt_whose_lease_ran_out() {
+        let (mut agent, directory) = agent("late");
+        let wall = fake_wall(&mut agent);
+        let (key, mut child, mut lines) = running(&mut agent, false, "313").await;
+        *wall.lock().unwrap() += Duration::from_secs(120);
+        agent.wrote(Written::Recorded(key, Ok(())));
+        let started = lines.try_recv().is_ok();
+        drop(child.kill().await);
+        std::fs::remove_dir_all(directory).unwrap();
+        assert!(!started, "a task started after its lease ran out");
+    }
+
+    /// With the writer gone nothing can be recorded: a start fails instead of running unrecorded, its result is
+    /// still sent, and no new assignment is taken.
+    #[tokio::test]
+    async fn without_its_writer_the_agent_starts_nothing_and_takes_no_assignment() {
+        let (mut agent, directory) = agent("nowriter");
+        agent.disk = mpsc::unbounded_channel().0;
+        let (key, mut child, mut lines) = running(&mut agent, false, "314").await;
+        let Some(Stage::Running { process, .. }) = agent.attempts.get(&key).map(|a| &a.stage) else { unreachable!() };
+        let process = process.clone();
+        agent.write(Write::Record(Record { key, process }));
+        let failed = matches!(agent.attempts[&key].stage, Stage::Dying { report: Some(Outcome::Failure(_)) });
+        let ended = timeout(Duration::from_secs(10), agent.ending.join_next()).await.unwrap().unwrap().unwrap();
+        agent.dead(ended.unwrap());
+        let reported = matches!(agent.attempts[&key].stage, Stage::Finished { .. });
+        let token = proto::Token { run: 2, task: 0, attempt: 1, nonce: 2 };
+        agent.assign(proto::Assign { token: Some(token), work: Some(proto::Work::default()) });
+        let taken = agent.attempts.len();
+        drop(child.kill().await);
+        std::fs::remove_dir_all(directory).unwrap();
+        assert!(failed, "an unrecorded start did not fail");
+        assert!(lines.try_recv().is_err(), "a task started unrecorded");
+        assert!(reported, "the failure was not reported");
+        assert_eq!(taken, 1, "an assignment was taken");
     }
 
     /// The server refuses an `Up` with more attempts than it bounds: the oldest results that fit next to the
@@ -1134,7 +1302,7 @@ mod tests {
         let wall = std::sync::Arc::new(std::sync::Mutex::new(SystemTime::now()));
         let read = wall.clone();
         agent.wall = Box::new(move || *read.lock().unwrap());
-        agent.checked = ((agent.wall)(), Instant::now());
+        agent.checked.set(((agent.wall)(), Instant::now()));
         let mut child = tokio::process::Command::new("sleep").arg("310").spawn().unwrap();
         let process = procs::identify(child.id().unwrap(), None).await.unwrap().unwrap();
         let (writer, _lines) = mpsc::unbounded_channel();
@@ -1186,5 +1354,38 @@ mod tests {
             std::fs::remove_dir_all(directory).unwrap();
             assert!(kept, "round {round}: the result was lost to the stop");
         }
+    }
+
+    /// A slow disk is not a hung one: the stop waits for a result whose write outlasts a task's kill-after.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_stop_waits_for_a_result_whose_write_outlasts_the_kill_after() {
+        let (mut agent, directory) = agent("slowdisk");
+        let mut child = tokio::process::Command::new("sleep").arg("312").spawn().unwrap();
+        let process = procs::identify(child.id().unwrap(), None).await.unwrap().unwrap();
+        let (writer, _lines) = mpsc::unbounded_channel();
+        let now = agent.now();
+        let ends = now + Duration::from_secs(60);
+        let stage = Stage::Running { process, writer, started: now, ends, credited: now, asked: now, recorded: true };
+        let (key, running) = attempt(1, stage);
+        agent.attempts.insert(key, running);
+        agent.conns.insert(1, (Role::Task(key), None));
+        // The result's write blocks until the FIFO is opened for reading, ten kill-afters from now.
+        let fifo = directory.join("results").join("1_0_1_1.part");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let slow = agent.settings.grace * 10;
+        let started = Instant::now();
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(slow);
+            std::fs::read(fifo)
+        });
+        let (events, heard) = mpsc::channel(8);
+        events.send(Event::Line(1, FromRunner::Result { outputs: vec![] })).await.unwrap();
+        agent.run(heard, async {}).await;
+        let waited = started.elapsed();
+        drop(child.kill().await);
+        let written = reader.join().unwrap().unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+        assert!(waited >= slow, "the stop gave up on the result's write after {waited:?}");
+        assert!(!written.is_empty(), "the result was never written");
     }
 }

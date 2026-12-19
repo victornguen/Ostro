@@ -159,13 +159,15 @@ pub async fn serve(listener: UnixListener, events: mpsc::Sender<Event>, first_li
 async fn read_lines(conn: Conn, read: impl AsyncRead + Unpin, events: &mpsc::Sender<Event>, first_line: Duration) {
     let mut reader = BufReader::new(read);
     let mut buffer = Vec::new();
-    let mut deadline = Some(first_line);
+    // Until a line parses, one deadline from the connect: a connection that has not said who it is holds a place
+    // among the few the agent allows, so junk cannot keep it.
+    let mut until = Some(tokio::time::Instant::now() + first_line);
     loop {
         buffer.clear();
         let mut limited = (&mut reader).take(LONGEST_LINE + 1);
         let reading = limited.read_until(b'\n', &mut buffer);
-        let read = match deadline.take() {
-            Some(deadline) => match tokio::time::timeout(deadline, reading).await {
+        let read = match until {
+            Some(until) => match tokio::time::timeout_at(until, reading).await {
                 Ok(read) => read,
                 Err(_) => {
                     warn!(conn, "closed a runner connection that said nothing in time");
@@ -179,6 +181,10 @@ async fn read_lines(conn: Conn, read: impl AsyncRead + Unpin, events: &mpsc::Sen
             Ok(_) => {}
         }
         if !buffer.ends_with(b"\n") && buffer.len() as u64 > LONGEST_LINE {
+            if until.is_some() {
+                warn!(conn, "closed a runner connection whose first line is longer than {LONGEST_LINE} bytes");
+                return;
+            }
             warn!(conn, "skipped a runner line longer than {LONGEST_LINE} bytes");
             if !skip_line(&mut reader).await {
                 return;
@@ -187,11 +193,16 @@ async fn read_lines(conn: Conn, read: impl AsyncRead + Unpin, events: &mpsc::Sen
         }
         match serde_json::from_slice::<FromRunner>(&buffer) {
             Ok(message) => {
+                until = None;
                 if events.send(Event::Line(conn, message)).await.is_err() {
                     return;
                 }
             }
             // Its text may quote what the line holds, a secret among it.
+            Err(error) if until.is_some() => {
+                warn!(conn, kind = ?error.classify(), column = error.column(), "closed a runner connection whose first line does not parse");
+                return;
+            }
             Err(error) => {
                 warn!(conn, kind = ?error.classify(), column = error.column(), "skipped a runner line that does not parse");
             }
@@ -248,7 +259,13 @@ pub async fn supervise(
         };
         host_pid.send_replace(child.id());
         let host = match child.id() {
-            Some(pid) => procs::identify(pid, None).await.ok().flatten(),
+            Some(pid) => match procs::identify(pid, None).await {
+                Ok(found) => found,
+                Err(error) => {
+                    error!("cannot identify the runner host, so a later agent cannot end it: {error}");
+                    None
+                }
+            },
             None => None,
         };
         if let Some(host) = &host

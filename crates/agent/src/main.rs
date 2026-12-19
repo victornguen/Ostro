@@ -37,7 +37,9 @@ Settings, from the environment:
   OSTRO_ACCEPT_MS       10000                   a prepared task with no Start this long after Accepted is discarded;
                                                 also how long a runner connection may take to say who it is
   OSTRO_RESEND_MS       5000                    a result is sent again this often until it is settled
-  OSTRO_KILL_AFTER_MS   10000                   a stopped task is killed this long after the soft signal, at most 10000";
+  OSTRO_KILL_AFTER_MS   10000                   a stopped task is killed this long after the soft signal, at most 10000
+  OSTRO_DISK_WAIT_MS    10000                   on SIGTERM, how long the agent waits for its disk writes once its
+                                                tasks are gone; past it the disk is taken to hang";
 
 /// A kill completes within 30 s of the lease's end: the processes get this long after the soft signal, then are
 /// killed, which takes moments. The core suspects an attempt only 60 s after its lease, and its safety rests on that
@@ -67,6 +69,7 @@ async fn main() -> anyhow::Result<()> {
         accept: millis("OSTRO_ACCEPT_MS", 10_000)?,
         resend: millis("OSTRO_RESEND_MS", 5_000)?,
         grace: millis("OSTRO_KILL_AFTER_MS", 10_000)?,
+        disk_wait: millis("OSTRO_DISK_WAIT_MS", 10_000)?,
     };
     // The server would refuse every `Up` of such an agent.
     if settings.capacity > MOST_CAPACITY {
