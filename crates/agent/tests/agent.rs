@@ -1128,8 +1128,9 @@ async fn a_hung_disk_holds_up_no_kill_and_no_renewal() {
     }
 }
 
-/// Until its record is written its code has not started: it is not renewed, `Up` says it is prepared, and it ends
-/// as a prepared attempt does when no start comes in the accept window, with nothing to report.
+/// Until its record is written its code has not started: it is not renewed, and it ends as a prepared attempt does
+/// when no start comes in the accept window, with nothing to report. `Up` says it runs: it may start once the record
+/// is written, so the core must not give out another attempt meanwhile.
 #[tokio::test]
 async fn an_attempt_whose_record_hangs_is_not_renewed_and_ends_in_the_accept_window() {
     let mut rig = rig("unrecorded", &[("OSTRO_ACCEPT_MS", "3000")]).await;
@@ -1138,7 +1139,7 @@ async fn an_attempt_whose_record_hangs_is_not_renewed_and_ends_in_the_accept_win
     assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
     rig.link.say(EPOCH, to_agent::Message::Start(token(1))).await;
     sleep(Duration::from_millis(500)).await;
-    assert_eq!(rig.reconnect().await, [(1, proto::Phase::Prepared)]);
+    assert_eq!(rig.reconnect().await, [(1, proto::Phase::Running)]);
     let mut heard = Vec::new();
     while !living(&pids).is_empty() {
         assert!(accepted.elapsed() < WAIT, "an attempt that never started was kept");
@@ -1165,6 +1166,43 @@ async fn an_attempt_whose_record_hangs_is_not_renewed_and_ends_in_the_accept_win
         assert!(Instant::now() < deadline, "its record was never written");
         sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// Killed while its record is being written: the record that lands afterwards starts nothing, the kill is reported,
+/// and once that is settled the disk holds nothing a restart would claim.
+#[tokio::test]
+async fn an_attempt_killed_while_its_record_is_written_never_starts_and_leaves_nothing() {
+    let mut rig = rig("killpending", &[]).await;
+    let (mut task, pids, _) = rig.prepare(1, work(60_000), "sleep 344", 1).await;
+    let spool = rig.directory.join("a");
+    let fifo = spool.join("running/1_2_1_1001.part");
+    assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    rig.link.say(EPOCH, to_agent::Message::Start(token(1))).await;
+    sleep(Duration::from_millis(500)).await;
+    rig.link.say(EPOCH, to_agent::Message::Kill(token(1))).await;
+    assert!(all_dead(&pids, WAIT).await, "the kill did not end it");
+    // The record's write completes after the kill (on Linux it is refused: a FIFO cannot be synced).
+    let reader = std::thread::spawn(move || std::fs::read(fifo));
+    let result = rig.link.result().await;
+    assert!(reader.is_finished(), "a result was sent before the write ahead of it was done");
+    assert_eq!((result.token, failure(&result)), (Some(token(1)), Some(false)));
+    let line = timeout(WAIT, task.read.next_line()).await.expect("its connection is closed");
+    assert!(!matches!(line, Ok(Some(_))), "user code started after the kill: {line:?}");
+    rig.link.say(EPOCH, to_agent::Message::Settled(token(1))).await;
+    // A `.part` is a write that never completed: the next agent removes it unread.
+    let files = |name: &str| {
+        let entries = std::fs::read_dir(spool.join(name)).unwrap();
+        entries.filter(|entry| entry.as_ref().unwrap().path().extension().is_none()).count()
+    };
+    let deadline = Instant::now() + WAIT;
+    while files("running") + files("results") > 0 {
+        assert!(Instant::now() < deadline, "left on disk: {} records, {} results", files("running"), files("results"));
+        sleep(Duration::from_millis(20)).await;
+    }
+    rig.restart();
+    rig.link = rig.leader.link().await;
+    assert_eq!(phases(&rig.link.up), [], "the next agent claims the killed attempt");
+    assert_eq!(results(&rig.link.during(Duration::from_millis(500)).await), 0, "the next agent reports it");
 }
 
 /// SIGTERM ends the agent even if a write hangs; the next agent finds on disk only what was written.
@@ -1241,6 +1279,10 @@ async fn connections_that_send_junk_first_do_not_keep_a_task_out() {
 async fn connections_that_say_nothing_are_bounded_and_closed_in_time() {
     // Room for the capacity plus 8.
     let mut rig = rig("silent", &[("OSTRO_CAPACITY", "2"), ("OSTRO_ACCEPT_MS", "1500")]).await;
+    // Until the agent has read the host's first line, the host is one of the connections that said nothing: a fork
+    // reaches it only once it has been taken.
+    rig.link.say(EPOCH, assign(1, work(60_000))).await;
+    assert!(rig.host.hear().await.get("fork").is_some());
     let opened = Instant::now();
     let mut silent = Vec::new();
     for _ in 0..10 {
@@ -1251,6 +1293,6 @@ async fn connections_that_say_nothing_are_bounded_and_closed_in_time() {
     assert!(silent[0].closed(WAIT).await, "a connection that says nothing was kept");
     assert!(opened.elapsed() >= Duration::from_millis(1_400), "closed before its time: {:?}", opened.elapsed());
     // The host, which spoke, is still the host.
-    rig.link.say(EPOCH, assign(1, work(60_000))).await;
+    rig.link.say(EPOCH, assign(2, work(60_000))).await;
     assert!(rig.host.hear().await.get("fork").is_some());
 }

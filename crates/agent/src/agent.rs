@@ -392,10 +392,9 @@ impl Agent {
     /// Every attempt it holds, with the phase that matches what it has said about it.
     fn up(&self) -> proto::Up {
         let phase = |stage: &Stage| match stage {
-            // Until its record is written, its code has not started.
-            Stage::Preparing { .. } | Stage::Prepared { .. } | Stage::Running { recorded: false, .. } => {
-                proto::Phase::Prepared
-            }
+            Stage::Preparing { .. } | Stage::Prepared { .. } => proto::Phase::Prepared,
+            // Also while its record is still being written: it may start once it is, so the core must keep its slot
+            // and give out no other attempt meanwhile.
             Stage::Running { .. } | Stage::Dying { .. } => proto::Phase::Running,
             Stage::Finished { .. } => proto::Phase::Finished,
         };
@@ -620,6 +619,11 @@ impl Agent {
     fn abandon(&mut self, key: Key) {
         match self.attempts.get(&key).map(|attempt| &attempt.stage) {
             Some(Stage::Preparing { .. } | Stage::Prepared { .. }) => self.discard(key, "the core abandoned it"),
+            // Its code has not started: it never does, and its record is removed once written.
+            Some(Stage::Running { recorded: false, .. }) => {
+                info!(?key, "abandoned by the core before its record was written");
+                self.die(key, None);
+            }
             Some(_) => {}
             None => self.forget(key),
         }
@@ -1240,6 +1244,22 @@ mod tests {
         drop(child.kill().await);
         std::fs::remove_dir_all(directory).unwrap();
         assert!(!started, "a task started after its lease ran out");
+    }
+
+    /// Abandoned while its record is being written: the record that lands afterwards starts nothing, and the attempt
+    /// ends with nothing to report.
+    #[tokio::test]
+    async fn an_attempt_abandoned_while_its_record_is_written_never_starts() {
+        let (mut agent, directory) = agent("abandonpending");
+        let (key, mut child, mut lines) = running(&mut agent, false, "315").await;
+        agent.abandon(key);
+        agent.wrote(Written::Recorded(key, Ok(())));
+        let started = lines.try_recv().is_ok();
+        let ended = matches!(agent.attempts.get(&key).map(|a| &a.stage), Some(Stage::Dying { report: None }));
+        drop(child.kill().await);
+        std::fs::remove_dir_all(directory).unwrap();
+        assert!(!started, "an abandoned attempt started once its record was written");
+        assert!(ended, "an abandoned attempt was not ended unreported");
     }
 
     /// With the writer gone nothing can be recorded: a start fails instead of running unrecorded, its result is

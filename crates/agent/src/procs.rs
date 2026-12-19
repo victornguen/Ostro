@@ -40,14 +40,23 @@ struct Row {
     started: String,
 }
 
-/// Every live process; a zombie has ended and only waits for its parent.
+/// Every live process that could be read; a zombie has ended and only waits for its parent.
+#[derive(Default)]
+struct Table {
+    rows: Vec<Row>,
+    /// Processes that could not be read, and why. Any of them may be one to end: none is taken for gone, so no end
+    /// is confirmed while there are any.
+    unreadable: Vec<(u32, String)>,
+}
+
 #[cfg(target_os = "linux")]
-async fn table() -> io::Result<Vec<Row>> {
+async fn table() -> io::Result<Table> {
     tokio::task::spawn_blocking(linux::table).await.map_err(io::Error::other)?
 }
 
+/// `ps` shows a process whose first thread has ended while others run as running, not as a zombie.
 #[cfg(not(target_os = "linux"))]
-async fn table() -> io::Result<Vec<Row>> {
+async fn table() -> io::Result<Table> {
     let output =
         Command::new("ps").env("LC_ALL", "C").args(["-A", "-o", "pid=,ppid=,pgid=,stat=,lstart="]).output().await?;
     if !output.status.success() {
@@ -62,7 +71,7 @@ async fn table() -> io::Result<Vec<Row>> {
         let started = fields.collect::<Vec<_>>().join(" ");
         (!state.starts_with('Z')).then_some(Row { pid, ppid, pgid, started })
     };
-    Ok(text.lines().filter_map(row).collect())
+    Ok(Table { rows: text.lines().filter_map(row).collect(), unreadable: Vec::new() })
 }
 
 /// Whether the process was found in this boot. Only Linux tells boots apart.
@@ -89,8 +98,11 @@ fn boot() -> io::Result<String> {
 /// The live process with this pid, if `parent` (when given) is its parent: a pid that was reused meanwhile names
 /// somebody else's process.
 pub async fn identify(pid: u32, parent: Option<u32>) -> io::Result<Option<Proc>> {
-    let rows = table().await?;
-    let found = rows.into_iter().find(|row| row.pid == pid && parent.is_none_or(|parent| row.ppid == parent));
+    let table = table().await?;
+    if let Some((_, why)) = table.unreadable.into_iter().find(|(unreadable, _)| *unreadable == pid) {
+        return Err(io::Error::other(why));
+    }
+    let found = table.rows.into_iter().find(|row| row.pid == pid && parent.is_none_or(|parent| row.ppid == parent));
     Ok(found.map(|row| Proc { pid, leads_group: row.pgid == pid, started: row.started }))
 }
 
@@ -152,6 +164,16 @@ fn pids(procs: &[Proc]) -> impl Iterator<Item = String> + '_ {
 /// Asks the processes to stop, kills what is left after `grace`, and returns once none of them, and nothing they
 /// started, lives.
 pub async fn end(roots: &[Proc], grace: Duration) -> io::Result<()> {
+    end_reading(roots, grace, table).await
+}
+
+/// `end`, with the table read by `read`. What can be read is signalled every round, even while some process cannot
+/// be read: one unreadable process must not hold up the kill of every task. Only the end is not confirmed then.
+async fn end_reading<F: Future<Output = io::Result<Table>>>(
+    roots: &[Proc],
+    grace: Duration,
+    read: impl Fn() -> F,
+) -> io::Result<()> {
     let boot = boot()?;
     // The group of a root of another boot is not that root's: its id may be anybody's now.
     let mut groups: HashMap<u32, String> = roots
@@ -159,24 +181,29 @@ pub async fn end(roots: &[Proc], grace: Duration) -> io::Result<()> {
         .filter(|proc| proc.leads_group && this_boot(proc, &boot))
         .map(|proc| (proc.pid, proc.started.clone()))
         .collect();
-    let mut known = members(&table().await?, roots, &mut groups);
+    let mut said = Vec::new();
+    let table = read().await?;
+    let mut seen_all = complete(&table, &mut said);
+    let mut known = members(&table.rows, roots, &mut groups);
     signal("TERM", pids(&known)).await;
     let soft_until = Instant::now() + grace;
     loop {
-        if known.is_empty() {
+        if known.is_empty() && seen_all {
             return Ok(());
         }
         if Instant::now() >= soft_until {
             break;
         }
         sleep(POLL).await;
-        known = members(&table().await?, &known, &mut groups);
+        let table = read().await?;
+        seen_all = complete(&table, &mut said);
+        known = members(&table.rows, &known, &mut groups);
     }
     // Stopped, a process cannot start another one, so a few rounds find them all.
     let mut stopped: Vec<Proc> = Vec::new();
     loop {
         let all: Vec<Proc> = known.iter().chain(&stopped).cloned().collect();
-        let found = members(&table().await?, &all, &mut groups);
+        let found = members(&read().await?.rows, &all, &mut groups);
         let unseen: Vec<Proc> = found.into_iter().filter(|proc| !stopped.contains(proc)).collect();
         if unseen.is_empty() {
             break;
@@ -185,14 +212,29 @@ pub async fn end(roots: &[Proc], grace: Duration) -> io::Result<()> {
         stopped.extend(unseen);
     }
     loop {
-        let rows = table().await?;
-        stopped = members(&rows, &stopped, &mut groups);
-        if stopped.is_empty() {
+        let table = read().await?;
+        let seen_all = complete(&table, &mut said);
+        stopped = members(&table.rows, &stopped, &mut groups);
+        if stopped.is_empty() && seen_all {
             return Ok(());
         }
-        signal("KILL", kill_targets(&rows, &groups, &stopped)).await;
+        signal("KILL", kill_targets(&table.rows, &groups, &stopped)).await;
         sleep(POLL).await;
     }
+}
+
+/// Whether the read saw every process. It says which it could not read, loudly, whenever that list changes.
+fn complete(table: &Table, said: &mut Vec<u32>) -> bool {
+    let unreadable: Vec<u32> = table.unreadable.iter().map(|(pid, _)| *pid).collect();
+    if !unreadable.is_empty() && unreadable != *said {
+        let why: Vec<&str> = table.unreadable.iter().map(|(_, why)| why.as_str()).collect();
+        tracing::error!(
+            "cannot confirm that the processes are gone while some cannot be read (still signalling the rest): {}",
+            why.join("; ")
+        );
+    }
+    *said = unreadable;
+    said.is_empty()
 }
 
 /// The groups that have members in this read, then the processes. An empty group's id may soon be another
@@ -207,7 +249,7 @@ mod linux {
     use std::fs;
     use std::io;
 
-    use super::Row;
+    use super::{Row, Table};
 
     pub fn boot() -> io::Result<String> {
         Ok(fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim().to_owned())
@@ -216,19 +258,24 @@ mod linux {
     /// No such process: the error a read of its `/proc` file gives once it has ended.
     const ESRCH: i32 = 3;
 
-    /// From `/proc/<pid>/stat`: the state, the parent, the group and the start ticks. The command name, in
+    /// From `/proc/<pid>/stat`: whether it lives, the parent, the group and the start ticks. The command name, in
     /// parentheses, may hold any bytes, not only UTF-8 (the kernel cuts it at 15 bytes, inside a letter too), so the
     /// fields are counted from the last `)`; what follows it is ASCII.
-    pub fn parse(stat: &[u8]) -> Option<(char, u32, u32, u64)> {
+    ///
+    /// The state is its first thread's: once that thread has ended it reads `Z` while the other threads still run.
+    /// Such a process lives; it counts its threads with the first one, so a real zombie is the one with one thread.
+    pub fn parse(stat: &[u8]) -> Option<(bool, u32, u32, u64)> {
         let tail = std::str::from_utf8(stat.get(stat.iter().rposition(|byte| *byte == b')')? + 1..)?).ok()?;
         let fields: Vec<&str> = tail.split_whitespace().collect();
         let state = fields.first()?.chars().next()?;
-        Some((state, fields.get(1)?.parse().ok()?, fields.get(2)?.parse().ok()?, fields.get(19)?.parse().ok()?))
+        let threads: u32 = fields.get(17)?.parse().ok()?;
+        let lives = !matches!(state, 'Z' | 'X') || threads > 1;
+        Some((lives, fields.get(1)?.parse().ok()?, fields.get(2)?.parse().ok()?, fields.get(19)?.parse().ok()?))
     }
 
     /// None once the process has ended. A stat that does not parse was seen once on Linux, not again in many runs:
     /// it is read again before the read is given up.
-    fn read_stat(pid: u32) -> io::Result<Option<(char, u32, u32, u64)>> {
+    fn read_stat(pid: u32) -> io::Result<Option<(bool, u32, u32, u64)>> {
         let path = format!("/proc/{pid}/stat");
         let mut length = 0;
         for _ in 0..3 {
@@ -249,19 +296,22 @@ mod linux {
         Err(io::Error::other(format!("{path} does not parse ({length} bytes)")))
     }
 
-    /// Only a process that has ended is left out. One that cannot be read for another reason fails the whole read:
-    /// left out, it would count as gone while it may run.
-    pub fn table() -> io::Result<Vec<Row>> {
+    /// Only a process that has ended is left out. One that cannot be read for another reason is listed as such: left
+    /// out, it would count as gone while it may run.
+    pub fn table() -> io::Result<Table> {
         let boot = boot()?;
-        let mut rows = Vec::new();
+        let mut table = Table::default();
         for entry in fs::read_dir("/proc")? {
             let Some(pid) = entry?.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else { continue };
-            let Some((state, ppid, pgid, ticks)) = read_stat(pid)? else { continue };
-            if state != 'Z' && state != 'X' {
-                rows.push(Row { pid, ppid, pgid, started: format!("{boot}/{ticks}") });
+            match read_stat(pid) {
+                Ok(Some((true, ppid, pgid, ticks))) => {
+                    table.rows.push(Row { pid, ppid, pgid, started: format!("{boot}/{ticks}") });
+                }
+                Ok(_) => {}
+                Err(error) => table.unreadable.push((pid, error.to_string())),
             }
         }
-        Ok(rows)
+        Ok(table)
     }
 }
 
@@ -277,7 +327,7 @@ mod tests {
     }
 
     async fn descendants(pid: u32) -> Vec<u32> {
-        let rows = table().await.unwrap();
+        let rows = table().await.unwrap().rows;
         let mut found = vec![pid];
         loop {
             let more: Vec<u32> =
@@ -412,6 +462,37 @@ mod tests {
         assert_eq!(kill_targets(&rows, &groups, &[]), ["-4000000020"]);
     }
 
+    /// A process that cannot be read holds up only the confirmation: everything that can be read is signalled.
+    #[tokio::test]
+    async fn an_unreadable_process_holds_up_no_signal_only_the_confirmation() {
+        let (_child, pids) = tree("exec sleep 343", 1).await;
+        let root = identify(pids[0], None).await.unwrap().unwrap();
+        let readable = std::sync::atomic::AtomicBool::new(false);
+        let read = || async {
+            let mut table = table().await?;
+            if !readable.load(std::sync::atomic::Ordering::SeqCst) {
+                table.unreadable.push((4_000_000_050, "made up".into()));
+            }
+            Ok(table)
+        };
+        let end = end_reading(std::slice::from_ref(&root), Duration::from_millis(100), read);
+        tokio::pin!(end);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while alive(pids[0]) || Instant::now() + Duration::from_secs(4) < deadline {
+            tokio::select! {
+                ended = &mut end => {
+                    let left = alive(pids[0]);
+                    signal("KILL", [pids[0].to_string()]).await;
+                    panic!("ended while a process could not be read ({ended:?}); the task's process alive: {left}");
+                }
+                () = sleep(POLL) => {}
+            }
+            assert!(Instant::now() < deadline, "not signalled while a process could not be read");
+        }
+        readable.store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(5), end).await.unwrap().unwrap();
+    }
+
     #[cfg(target_os = "linux")]
     mod on_linux {
         use super::*;
@@ -419,8 +500,20 @@ mod tests {
         #[test]
         fn the_start_is_read_after_the_last_parenthesis() {
             let stat = "42 (a) b (c) d) S 7 9 9 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 123456 8 9";
-            assert_eq!(linux::parse(stat.as_bytes()), Some(('S', 7, 9, 123_456)));
+            assert_eq!(linux::parse(stat.as_bytes()), Some((true, 7, 9, 123_456)));
             assert_eq!(linux::parse(b"42 (no end"), None);
+        }
+
+        /// Recorded on Linux 7.0: a process whose first thread called `pthread_exit` while a second one sleeps (its
+        /// stat reads `Z`, two threads), and a real zombie (`Z`, one thread). The first lives.
+        #[test]
+        fn a_process_whose_first_thread_has_ended_lives_while_another_runs() {
+            let first_ended = "14 (probe) Z 7 1 1 0 -1 4227340 91 0 0 0 0 0 0 0 20 0 2 0 4190759 0 0 18446744073709551615 \
+                0 0 0 0 0 0 0 0 0 0 0 0 17 11 0 0 0 0 0 0 0 0 0 0 0 0 0";
+            let zombie = "26 (sleep) Z 24 1 1 0 -1 4227084 76 0 0 0 0 0 0 0 20 0 1 0 4190859 0 0 18446744073709551615 \
+                0 0 0 0 0 0 0 6 0 1 0 0 17 7 0 0 0 0 0 0 0 0 0 0 0 0 0";
+            assert_eq!(linux::parse(first_ended.as_bytes()), Some((true, 7, 1, 4_190_759)), "taken for gone");
+            assert_eq!(linux::parse(zombie.as_bytes()), Some((false, 24, 1, 4_190_859)), "a zombie taken for alive");
         }
 
         /// The kernel's own count since boot, with the boot's id: not a date, so a step of the wall clock cannot move
