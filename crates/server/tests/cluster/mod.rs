@@ -72,8 +72,13 @@ impl Cluster {
             skip("TEST_DATABASE_URL is not set");
             return None;
         };
+        Some(Self::start_on(&admin_url, name, env).await)
+    }
+
+    /// `start` on the Postgres that `admin_url` names.
+    pub async fn start_on(admin_url: &str, name: &str, env: &[(&str, &str)]) -> Self {
         let database = format!("ostro_test_server_{name}");
-        let admin = PgPool::connect(&admin_url).await.unwrap();
+        let admin = PgPool::connect(admin_url).await.unwrap();
         for sql in [format!("drop database if exists {database} with (force)"), format!("create database {database}")] {
             sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&admin).await.unwrap();
         }
@@ -94,7 +99,7 @@ impl Cluster {
             let process = cluster.server(server);
             cluster.servers.push(process);
         }
-        Some(cluster)
+        cluster
     }
 
     pub fn server(&self, number: usize) -> Process {
@@ -153,6 +158,91 @@ impl Cluster {
         let sql = "select seq, kind, payload from fact order by seq";
         let rows: Vec<(i64, String, Vec<u8>)> = sqlx::query_as(sql).fetch_all(&self.db).await.unwrap();
         rows.into_iter().map(|(seq, kind, payload)| (seq, fact::decode(&kind, &payload).unwrap())).collect()
+    }
+}
+
+/// Stands in for the address of a read-write database service: one port that the test points at the current
+/// primary. Repointing drops every open connection, as a real move of the service does.
+pub struct Forwarder {
+    pub port: u16,
+    target: tokio::sync::watch::Sender<u16>,
+    task: JoinHandle<()>,
+}
+
+impl Forwarder {
+    pub async fn start(target: u16) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (target, moved) = tokio::sync::watch::channel(target);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut inbound, _)) = listener.accept().await else { continue };
+                let mut moved = moved.clone();
+                let to = *moved.borrow_and_update();
+                tokio::spawn(async move {
+                    let Ok(mut outbound) = tokio::net::TcpStream::connect(("127.0.0.1", to)).await else { return };
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                        _ = moved.changed() => {}
+                    }
+                });
+            }
+        });
+        Self { port, target, task }
+    }
+
+    pub fn repoint(&self, target: u16) {
+        self.target.send_replace(target);
+    }
+}
+
+impl Drop for Forwarder {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// The test kit's Postgres primary and standby, `a` and `b`, made and changed by `scripts/pg_pair.sh`. Removed when
+/// dropped, their logs saved in `logs` first; left up after a failed assertion, for its journal.
+pub struct Pair {
+    pub logs: PathBuf,
+}
+
+impl Pair {
+    pub fn up(mode: &str) -> Self {
+        let pair = Self { logs: std::env::temp_dir().join(format!("ostro_gate_logs_{}", std::process::id())) };
+        // What an earlier run left is removed without saving its logs: they are not this run's.
+        drop(pair.command(&["down"]).env_remove("OSTRO_GATE_LOGS").status());
+        drop(std::fs::remove_dir_all(&pair.logs));
+        pair.run(&["up", mode]);
+        pair
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/pg_pair.sh"));
+        command.args(args).env("OSTRO_GATE_LOGS", &self.logs);
+        command
+    }
+
+    pub fn run(&self, args: &[&str]) -> String {
+        let output = self.command(args).output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "pg_pair.sh {args:?} failed: {text}");
+        text
+    }
+
+    pub fn port(node: &str) -> u16 {
+        if node == "a" { 55441 } else { 55442 }
+    }
+}
+
+impl Drop for Pair {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("the Postgres pair is left up to be looked into; `scripts/pg_pair.sh down` removes it");
+            return;
+        }
+        drop(self.command(&["down"]).status());
     }
 }
 
@@ -328,6 +418,10 @@ pub struct Log {
     pub self_kills: u64,
     /// Epochs in the order they were first seen.
     pub epochs: Vec<i64>,
+    /// Every `Assign` heard: it leaves the leader only once its `TaskAssigned` is committed.
+    pub assigned: Vec<proto::Token>,
+    /// Attempts whose success was answered `Settled`.
+    pub settled: Vec<proto::Token>,
 }
 
 type Key = (i64, u32, u32, u64);
@@ -489,6 +583,7 @@ impl Agent {
         match message.message.unwrap() {
             to_agent::Message::Assign(assign) => {
                 let token = assign.token.unwrap();
+                self.log.lock().unwrap().assigned.push(token);
                 let lease = Duration::from_millis(assign.work.unwrap().lease_ms as u64);
                 let now = Instant::now();
                 let attempt = self.attempts.entry(key(&token)).or_insert(Attempt {
@@ -511,8 +606,13 @@ impl Agent {
                 if attempt.phase != Phase::Prepared {
                     return; // started once only
                 }
-                let committed: i64 =
-                    sqlx::query_scalar("select last_seq from core_lease").fetch_one(&self.db).await.unwrap();
+                // Retried: the database may be in the middle of a failover. The code starts only after the read.
+                let committed: i64 = loop {
+                    match sqlx::query_scalar("select last_seq from core_lease").fetch_one(&self.db).await {
+                        Ok(seq) => break seq,
+                        Err(_) => sleep(Duration::from_millis(50)).await,
+                    }
+                };
                 let start = Instant::now();
                 attempt.phase = Phase::Running;
                 attempt.deadline = start + attempt.lease;
@@ -551,7 +651,12 @@ impl Agent {
                 Some(Phase::Prepared) => drop(self.attempts.remove(&key(&token))),
                 _ => {}
             },
-            to_agent::Message::Settled(token) => drop(self.attempts.remove(&key(&token))),
+            to_agent::Message::Settled(token) => {
+                let attempt = self.attempts.remove(&key(&token));
+                if attempt.is_some_and(|a| matches!(a.result, Some(proto::result::Outcome::Success(_)))) {
+                    self.log.lock().unwrap().settled.push(token);
+                }
+            }
         }
     }
 

@@ -2,11 +2,15 @@
 //! commit or handed off. The agents are played by the test and speak the real protocol.
 //!
 //! `KILLS=20 cargo test --release -p ostro-server --test failover -- --nocapture` gives fuller evidence.
+//!
+//! `FAILOVERS=N` also fails Postgres itself over N times, on a primary and standby in Docker
+//! (`scripts/pg_pair.sh`); `FAILOVER_STANDBY=async` does the same with an asynchronous standby. It is here because it
+//! needs the same load and the same checker as the leader kills.
 #![allow(clippy::unwrap_used, clippy::panic, clippy::print_stdout)]
 
 mod cluster;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,11 +18,12 @@ use std::time::Duration;
 use ostro_core::fact::{Fact, RunEnd};
 use ostro_proto::v2::{self as proto, FromAgent, from_agent};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep, sleep_until};
 use tonic::Code;
 
 use crate::cluster::{
-    Cluster, FakeAgent, TestAgent, check_executions, client, ends, flow, percentiles, put_flow, set_limit, trigger,
+    Cluster, FakeAgent, Forwarder, Pair, TestAgent, check_executions, client, ends, flow, percentiles, put_flow,
+    set_limit, trigger,
 };
 
 /// Every task of the flow holds one slot of it.
@@ -36,10 +41,13 @@ const TASKS: [(&str, &[&str]); 6] = [
 /// next leader works from what it read in the journal.
 const BURST: usize = 8;
 
+/// A run key and the run id its trigger was answered with.
+type Triggered = (String, i64);
+
 /// Triggers a run every `every` until stopped, and remembers the runs.
 struct Load {
     stop: Arc<AtomicBool>,
-    runs: Arc<Mutex<Vec<i64>>>,
+    runs: Arc<Mutex<Vec<Triggered>>>,
     task: JoinHandle<()>,
 }
 
@@ -51,8 +59,9 @@ impl Load {
             async move {
                 let mut number = 0;
                 while !stop.load(Ordering::Relaxed) {
-                    let reply = trigger(&addresses, "f", &format!("run{number}")).await;
-                    runs.lock().unwrap().push(reply.run);
+                    let key = format!("run{number}");
+                    let reply = trigger(&addresses, "f", &key).await;
+                    runs.lock().unwrap().push((key, reply.run));
                     number += 1;
                     sleep(every).await;
                 }
@@ -66,7 +75,12 @@ impl Load {
         self.runs.lock().unwrap().extend(runs);
     }
 
-    async fn stop(self) -> Vec<i64> {
+    /// The runs triggered so far.
+    fn runs(&self) -> Vec<Triggered> {
+        self.runs.lock().unwrap().clone()
+    }
+
+    async fn stop(self) -> Vec<Triggered> {
         self.stop.store(true, Ordering::Relaxed);
         self.task.await.unwrap();
         self.runs.lock().unwrap().clone()
@@ -74,11 +88,14 @@ impl Load {
 }
 
 /// Triggers `BURST` runs at once.
-async fn burst(addresses: &[String], name: &str) -> Vec<i64> {
-    let triggers: tokio::task::JoinSet<i64> = (0..BURST)
+async fn burst(addresses: &[String], name: &str) -> Vec<Triggered> {
+    let triggers: tokio::task::JoinSet<Triggered> = (0..BURST)
         .map(|n| {
             let (addresses, key) = (addresses.to_vec(), format!("{name}_{n}"));
-            async move { trigger(&addresses, "f", &key).await.run }
+            async move {
+                let run = trigger(&addresses, "f", &key).await.run;
+                (key, run)
+            }
         })
         .collect();
     triggers.join_all().await
@@ -91,30 +108,104 @@ fn work(token: &proto::Token) -> Duration {
 }
 
 async fn setup(name: &str, env: &[(&str, &str)]) -> Option<(Cluster, Vec<TestAgent>)> {
-    let cluster = Cluster::start(name, env).await?;
+    Some(with_agents(Cluster::start(name, env).await?, work).await)
+}
+
+async fn with_agents(cluster: Cluster, work: fn(&proto::Token) -> Duration) -> (Cluster, Vec<TestAgent>) {
     let addresses = cluster.addresses();
     set_limit(&addresses, "shared", LIMIT).await;
     put_flow(&addresses, flow("f", &TASKS, Some("shared"))).await;
     let agents = (0..2)
         .map(|n| TestAgent::start(&format!("agent{n}"), 10, addresses.clone(), work, cluster.db.clone()))
         .collect();
-    Some((cluster, agents))
+    (cluster, agents)
 }
 
-/// Waits until every run has finished, then checks invariants 5, 6, 7 and 9. Returns the journal.
-async fn settle(cluster: &Cluster, runs: &[i64], agents: &[TestAgent], disrupted: Instant) -> Vec<(i64, Fact)> {
-    let deadline = Instant::now() + Duration::from_secs(120);
+type Attempt = (i64, u32, u32, u64);
+
+fn attempt(token: &proto::Token) -> Attempt {
+    (token.run, token.task, token.attempt, token.nonce)
+}
+
+/// What a client or an agent was told is recorded is in the journal: the trigger answered with a run id (its
+/// `RunCreated`, with that key), an `Assign` (its `TaskAssigned`), a `Start` (the `TaskRunning` of that assignment) and
+/// a success answered `Settled` (its `TaskSucceeded`, for that very attempt: in these tests no attempt is ever
+/// replaced, though `Settled` also answers a stale one). The journal is read after what was told, so a fact missing
+/// from it was lost, not late. Returns the journal.
+async fn check_acknowledged(cluster: &Cluster, runs: &[Triggered], agents: &[TestAgent]) -> Vec<(i64, Fact)> {
+    let told: Vec<_> = agents
+        .iter()
+        .map(|agent| {
+            let log = agent.log.lock().unwrap();
+            (log.assigned.clone(), log.executions.clone(), log.settled.clone())
+        })
+        .collect();
+    let journal = cluster.journal().await;
+    let (mut created, mut assigned, mut started, mut succeeded) =
+        (HashMap::new(), HashMap::new(), HashSet::new(), HashSet::new());
+    let mut latest = HashMap::new();
+    for (seq, fact) in &journal {
+        match fact {
+            Fact::RunCreated { run, key, .. } => drop(created.insert(*run, key.as_str())),
+            Fact::TaskAssigned { token, .. } => {
+                assigned.insert((token.run, u32::from(token.task), token.attempt, token.nonce), *seq);
+                latest.insert((token.run, token.task), *seq);
+            }
+            Fact::TaskRunning { run, task, .. } => drop(latest.get(&(*run, *task)).map(|seq| started.insert(*seq))),
+            Fact::TaskSucceeded { token, .. } => {
+                succeeded.insert((token.run, u32::from(token.task), token.attempt, token.nonce));
+            }
+            _ => {}
+        }
+    }
+    let see = cluster.directory.display();
+    for (key, run) in runs {
+        let found = created.get(run).copied();
+        assert_eq!(found, Some(key.as_str()), "lost: the trigger of {key} was answered with run {run}, see {see}");
+    }
+    for (heard, executions, settled) in &told {
+        for token in heard {
+            assert!(assigned.contains_key(&attempt(token)), "lost: Assign {token:?} was sent, see {see}");
+        }
+        for token in executions.iter().map(|execution| execution.token) {
+            let at = assigned.get(&attempt(&token));
+            assert!(at.is_some_and(|at| started.contains(at)), "lost: Start {token:?} was sent, see {see}");
+        }
+        for token in settled {
+            assert!(succeeded.contains(&attempt(token)), "lost: the success of {token:?} was settled, see {see}");
+        }
+    }
+    journal
+}
+
+/// Checks what was acknowledged, waits until every run has finished, then checks invariants 5, 6, 7 and 9 and what was
+/// acknowledged meanwhile. Returns the journal.
+async fn settle(
+    cluster: &Cluster,
+    triggered: &[Triggered],
+    agents: &[TestAgent],
+    disrupted: Instant,
+) -> Vec<(i64, Fact)> {
+    check_acknowledged(cluster, triggered, agents).await;
+    let runs: Vec<i64> = triggered.iter().map(|(_, run)| *run).collect();
+    // Stuck means that no run ended for two minutes: after many disruptions the load leaves a backlog that takes
+    // longer than that to work off, and a run that never ends is still found once the others have.
+    let (mut deadline, mut ended) = (Instant::now() + Duration::from_secs(120), 0);
     let journal = loop {
         let journal = cluster.journal().await;
         let ends = ends(&journal);
-        if runs.iter().all(|run| ends.contains_key(run)) {
+        let now_ended = runs.iter().filter(|run| ends.contains_key(run)).count();
+        if now_ended == runs.len() {
             break journal;
+        }
+        if now_ended > ended {
+            (deadline, ended) = (Instant::now() + Duration::from_secs(120), now_ended);
         }
         assert!(Instant::now() < deadline, "runs are stuck, see {}", cluster.directory.display());
         sleep(Duration::from_millis(500)).await;
     };
     let ends = ends(&journal);
-    for run in runs {
+    for run in &runs {
         assert_eq!(ends[run], RunEnd::Succeeded, "run {run}, see {}", cluster.directory.display());
     }
     // Invariant 7: one accepted result per task.
@@ -133,7 +224,7 @@ async fn settle(cluster: &Cluster, runs: &[i64], agents: &[TestAgent], disrupted
     let (after, most) = check_executions(&journal, &executions, disrupted);
     assert!(most <= LIMIT as usize, "invariant 9: {most} tasks ran in {LIMIT} slots");
     assert_eq!(after, LIMIT as usize, "the limit was never full after the disruption, so it was not tested");
-    journal
+    check_acknowledged(cluster, triggered, agents).await
 }
 
 fn kills() -> u32 {
@@ -312,7 +403,138 @@ async fn a_planned_hand_off_takes_under_a_second() {
     println!("hand-off: the next leader had the lease after {leased:?} and committed a trigger after {answered:?}");
     assert!(leased < Duration::from_secs(1) && answered < Duration::from_secs(1), "{leased:?} {answered:?}");
     let mut runs = load.stop().await;
-    runs.push(trigger(&addresses, "f", "after_hand_off").await.run);
+    runs.push(("after_hand_off".into(), trigger(&addresses, "f", "after_hand_off").await.run));
     settle(&cluster, &runs, &agents, asked).await;
+    std::fs::remove_dir_all(&cluster.directory).unwrap();
+}
+
+/// The lease's epoch and end in ms, as the last commit left it.
+async fn lease_end(db: &sqlx::PgPool) -> Result<(i64, i64), sqlx::Error> {
+    sqlx::query_as("select epoch, to_ms(expires_at) from core_lease").fetch_one(db).await
+}
+
+/// Every 32nd run has a task that runs longer than a failover takes, so attempts are running while the database moves.
+fn now_and_then_long(token: &proto::Token) -> Duration {
+    Duration::from_millis(if token.task == 1 && token.run % 32 == 1 { 10_000 } else { 150 })
+}
+
+/// Postgres itself fails over under load: the primary is killed (`docker kill`), the standby promoted, the database
+/// address moved to it, and the old primary rebuilt as the new standby before the next kill. Every other time the
+/// standby is cut off from the primary 200 ms before the kill. With a synchronous standby nothing that a client or an
+/// agent was told is recorded may be missing on the new primary.
+#[tokio::test(flavor = "multi_thread")]
+async fn inv5_inv6_inv7_inv9_runs_survive_postgres_failovers() {
+    let Ok(failovers) = std::env::var("FAILOVERS") else {
+        eprintln!("SKIPPED: FAILOVERS is not set");
+        return;
+    };
+    let failovers: u32 = failovers.parse().unwrap();
+    let mode = if std::env::var("FAILOVER_STANDBY").is_ok_and(|mode| mode == "async") { "async" } else { "sync" };
+    let pair = Pair::up(mode);
+    let (mut primary, mut standby) = ("a", "b");
+    let forwarder = Forwarder::start(Pair::port(primary)).await;
+    let admin = format!("postgres://postgres:postgres@127.0.0.1:{}/postgres", forwarder.port);
+    let (cluster, agents) = with_agents(Cluster::start_on(&admin, "pg_failover", &[]).await, now_and_then_long).await;
+    let database = cluster.url.rsplit_once('/').unwrap().1.to_owned();
+    let addresses = cluster.addresses();
+    // Well within what the limit lets through, so that runs do not queue up over the long campaign.
+    let load = Load::start(&addresses, Duration::from_millis(250));
+    let (_, mut epoch) = cluster.leader(0).await;
+    let (mut last, mut first, mut leased, mut alone) = (Instant::now(), None, Vec::new(), Vec::new());
+    let mut takeovers = 0;
+    for failover in 0..failovers {
+        // A term under 60 s makes a server wait longer before it asks for the lease again (`node.rs`). Failovers of
+        // the database are rare; the test does not let that back-off decide the outcome. Then somewhere inside a
+        // batch, at a different moment each time.
+        let offset = Duration::from_millis(u64::from(failover) * 137 % 1000);
+        sleep_until(last + Duration::from_secs(60) + offset).await;
+        pair.run(&["check", primary, standby, mode]);
+        // Every other time the standby is cut off from the primary just before the kill, so that it is behind: a
+        // synchronous primary's commits then wait for it, and the primary dies with a commit in flight; an
+        // asynchronous one's are answered without it.
+        let cut = failover % 2 == 1;
+        if cut {
+            pair.run(&["cut", standby]);
+            sleep(Duration::from_millis(200)).await;
+        }
+        let killed = Instant::now();
+        first.get_or_insert(killed);
+        pair.run(&["kill", primary]);
+        if cut {
+            pair.run(&["join", standby]);
+        }
+        pair.run(&["promote", standby]);
+        let promoted = killed.elapsed();
+        // Nothing reaches the new primary before the address moves: this is where the last commit left the lease.
+        let direct = format!("postgres://postgres:postgres@127.0.0.1:{}/{database}", Pair::port(standby));
+        let direct = sqlx::PgPool::connect(&direct).await.unwrap();
+        let (_, last_end) = lease_end(&direct).await.unwrap();
+        direct.close().await;
+        forwarder.repoint(Pair::port(standby));
+        let moved = killed.elapsed();
+        // The first commit on the new primary renews the lease past where the last one left it.
+        let next_epoch = loop {
+            if let Ok((next, end)) = lease_end(&cluster.db).await
+                && end > last_end
+            {
+                break next;
+            }
+            assert!(killed.elapsed() < Duration::from_secs(60), "no commit after the failover");
+            sleep(Duration::from_millis(10)).await;
+        };
+        let committed = killed.elapsed();
+        last = Instant::now();
+        takeovers += usize::from(next_epoch > epoch);
+        check_acknowledged(&cluster, &load.runs(), &agents).await;
+        pair.run(&["rebuild", primary, standby]);
+        if mode == "sync" {
+            pair.run(&["sync", standby, primary]);
+        }
+        let synced = killed.elapsed();
+        println!(
+            "failover {failover}: {primary} killed{}; {standby} promoted after {promoted:.2?}, the address moved \
+             after {moved:.2?}, first commit after {committed:.2?} in epoch {next_epoch} (was {epoch}); {primary} is \
+             a {mode} standby after {synced:.2?}",
+            if cut { " 200 ms after its standby was cut off" } else { "" }
+        );
+        leased.push(committed.as_secs_f64() * 1000.0);
+        alone.push((synced - promoted).as_secs_f64() * 1000.0);
+        epoch = next_epoch;
+        (primary, standby) = (standby, primary);
+        load.burst(&addresses, &format!("burst{failover}")).await;
+    }
+    let runs = load.stop().await;
+    let journal = settle(&cluster, &runs, &agents, first.unwrap()).await;
+    pair.run(&["check", primary, standby, mode]);
+    println!("{}", pair.run(&["status", primary]));
+    let (dropped, self_kills) = agents.iter().fold((0, 0), |(d, s), agent| {
+        let log = agent.log.lock().unwrap();
+        (d + log.dropped, s + log.self_kills)
+    });
+    let logs = pair.logs.clone();
+    drop(pair);
+    // A commit whose wait for the standby was cancelled or cut is visible on the primary without being on the standby.
+    let ended_waits: usize = std::fs::read_dir(&logs)
+        .unwrap()
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .map(|log| log.lines().filter(|line| line.contains("wait for synchronous replication")).count())
+        .sum();
+    println!(
+        "{} {mode} failovers; {} runs, {} facts; {dropped} messages of an old epoch dropped, {self_kills} self-kills; \
+         {ended_waits} waits for the standby ended early; {takeovers} failovers with a takeover; ms from kill to the \
+         first commit on the new primary: {} ({leased:.0?}); ms \
+         without a standby after the promotion: {} ({alone:.0?}); Postgres logs in {}",
+        leased.len(),
+        runs.len(),
+        journal.len(),
+        percentiles(leased.clone()),
+        percentiles(alone.clone()),
+        logs.display(),
+    );
+    assert!(
+        mode == "async" || ended_waits == 0,
+        "a commit was visible before the standby had it, see {}",
+        logs.display()
+    );
     std::fs::remove_dir_all(&cluster.directory).unwrap();
 }

@@ -1,0 +1,116 @@
+# FAILOVERS=20 cargo test --release -p ostro-server --locked --test failover inv5_inv6_inv7_inv9_runs_survive_postgres_failovers -- --nocapture
+# on defd46e plus the uncommitted test kit changes; started 2026-12-19T21:25:07Z
+# load average { 6.50 12.86 34.22 }
+     Running tests/failover.rs (target/release/build/ostro-server/1d9d7b8583bdcec8/out/failover-1d9d7b8583bdcec8)
+
+running 1 test
+test inv5_inv6_inv7_inv9_runs_survive_postgres_failovers has been running for over 60 seconds
+failover 0: a killed; b promoted after 481.68ms, the address moved after 489.70ms, first commit after 543.09ms in epoch 1 (was 1); a is a sync standby after 1.38s
+failover 1: b killed 200 ms after its standby was cut off; a promoted after 497.82ms, the address moved after 505.84ms, first commit after 4.81s in epoch 2 (was 1); b is a sync standby after 5.67s
+failover 2: a killed; b promoted after 425.06ms, the address moved after 433.23ms, first commit after 472.97ms in epoch 2 (was 2); a is a sync standby after 1.30s
+failover 3: b killed 200 ms after its standby was cut off; a promoted after 496.53ms, the address moved after 504.36ms, first commit after 4.78s in epoch 3 (was 2); b is a sync standby after 5.62s
+failover 4: a killed; b promoted after 415.97ms, the address moved after 424.26ms, first commit after 458.68ms in epoch 3 (was 3); a is a sync standby after 1.30s
+failover 5: b killed 200 ms after its standby was cut off; a promoted after 492.54ms, the address moved after 500.83ms, first commit after 4.72s in epoch 4 (was 3); b is a sync standby after 5.55s
+failover 6: a killed; b promoted after 427.68ms, the address moved after 435.77ms, first commit after 455.72ms in epoch 4 (was 4); a is a sync standby after 1.32s
+failover 7: b killed 200 ms after its standby was cut off; a promoted after 486.98ms, the address moved after 495.41ms, first commit after 4.80s in epoch 5 (was 4); b is a sync standby after 5.72s
+failover 8: a killed; b promoted after 423.31ms, the address moved after 431.44ms, first commit after 465.32ms in epoch 5 (was 5); a is a sync standby after 1.32s
+failover 9: b killed 200 ms after its standby was cut off; a promoted after 495.44ms, the address moved after 503.89ms, first commit after 4.77s in epoch 6 (was 5); b is a sync standby after 5.63s
+failover 10: a killed; b promoted after 408.60ms, the address moved after 416.44ms, first commit after 466.24ms in epoch 6 (was 6); a is a sync standby after 1.34s
+failover 11: b killed 200 ms after its standby was cut off; a promoted after 484.72ms, the address moved after 492.94ms, first commit after 4.71s in epoch 7 (was 6); b is a sync standby after 5.57s
+failover 12: a killed; b promoted after 414.54ms, the address moved after 422.88ms, first commit after 472.78ms in epoch 7 (was 7); a is a sync standby after 1.41s
+failover 13: b killed 200 ms after its standby was cut off; a promoted after 492.42ms, the address moved after 500.73ms, first commit after 4.75s in epoch 8 (was 7); b is a sync standby after 5.64s
+failover 14: a killed; b promoted after 417.56ms, the address moved after 425.40ms, first commit after 460.16ms in epoch 8 (was 8); a is a sync standby after 1.36s
+failover 15: b killed 200 ms after its standby was cut off; a promoted after 478.92ms, the address moved after 487.03ms, first commit after 4.72s in epoch 9 (was 8); b is a sync standby after 5.62s
+failover 16: a killed; b promoted after 450.21ms, the address moved after 458.77ms, first commit after 524.89ms in epoch 9 (was 9); a is a sync standby after 1.51s
+failover 17: b killed 200 ms after its standby was cut off; a promoted after 495.79ms, the address moved after 504.89ms, first commit after 4.77s in epoch 10 (was 9); b is a sync standby after 5.74s
+failover 18: a killed; b promoted after 441.85ms, the address moved after 450.28ms, first commit after 484.26ms in epoch 10 (was 10); a is a sync standby after 1.44s
+failover 19: b killed 200 ms after its standby was cut off; a promoted after 496.56ms, the address moved after 504.76ms, first commit after 4.84s in epoch 11 (was 10); b is a sync standby after 5.83s
+PostgreSQL 17.12 on aarch64-unknown-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit
+fsync on
+full_page_writes on
+hot_standby on
+max_connections 100
+max_wal_senders 5
+shared_buffers 64MB
+synchronous_commit on
+synchronous_standby_names b
+wal_keep_size 256MB
+wal_level replica
+wal_receiver_status_interval 1s
+wal_sender_timeout 5s
+wal_sync_method fdatasync
+b streaming sync 0/2B01C548 0/2B01C548 0/2B01C548
+
+20 sync failovers; 4637 runs, 125206 facts; 0 messages of an old epoch dropped, 0 self-kills; 0 waits for the standby ended early; 10 failovers with a takeover; ms from kill to the first commit on the new primary: min 456, p50 543, p95 4814, max 4838 ([543, 4814, 473, 4784, 459, 4717, 456, 4796, 465, 4770, 466, 4713, 473, 4747, 460, 4721, 525, 4773, 484, 4838]); ms without a standby after the promotion: min 875, p50 1065, p95 5248, max 5332 ([902, 5175, 875, 5125, 887, 5062, 888, 5237, 900, 5135, 929, 5089, 995, 5149, 943, 5142, 1065, 5248, 993, 5332]); Postgres logs in $TMPDIR/ostro_gate_logs_15564
+test inv5_inv6_inv7_inv9_runs_survive_postgres_failovers ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 1281.02s
+
+# exit 0, 1282 s, ended 2026-12-19T21:46:29Z
+# load average { 8.98 10.20 14.50 }
+
+# From the three servers' logs, saved before the test removed them: every step-down and takeover, by time.
+server1.log:2026-12-19T21:25:10.740730Z  INFO ostro_server::node: took the lease epoch=1 last_seq=0
+server1.log:2026-12-19T21:27:12.121980Z  WARN ostro_server::node: stepped down: the outcome of a commit is unknown: error communicating with database: expected to read 5 bytes, got 0 bytes at EOF
+server2.log:2026-12-19T21:27:16.899931Z  INFO ostro_server::node: took the lease epoch=2 last_seq=12198
+server2.log:2026-12-19T21:29:18.604172Z  WARN ostro_server::node: stepped down: the outcome of a commit is unknown: error communicating with database: expected to read 5 bytes, got 0 bytes at EOF
+server1.log:2026-12-19T21:29:23.334062Z  INFO ostro_server::node: took the lease epoch=3 last_seq=24731
+server1.log:2026-12-19T21:31:25.541800Z  WARN ostro_server::node: stepped down: the outcome of a commit is unknown: error communicating with database: expected to read 5 bytes, got 0 bytes at EOF
+server2.log:2026-12-19T21:31:30.192575Z  INFO ostro_server::node: took the lease epoch=4 last_seq=37255
+server2.log:2026-12-19T21:33:32.967397Z  WARN ostro_server::node: stepped down: the outcome of a commit is unknown: error communicating with database: expected to read 5 bytes, got 0 bytes at EOF
+server1.log:2026-12-19T21:33:37.711120Z  INFO ostro_server::node: took the lease epoch=5 last_seq=49810
+server1.log:2026-12-19T21:35:39.018474Z  WARN ostro_server::node: stepped down: the outcome of a commit is unknown: error communicating with database: expected to read 5 bytes, got 0 bytes at EOF
+server0.log:2026-12-19T21:35:43.727608Z  INFO ostro_server::node: took the lease epoch=6 last_seq=62236
+server0.log:2026-12-19T21:37:45.600587Z  WARN ostro_server::node: stepped down: the outcome of a commit is unknown: error communicating with database: expected to read 5 bytes, got 0 bytes at EOF
+server2.log:2026-12-19T21:37:50.262112Z  INFO ostro_server::node: took the lease epoch=7 last_seq=74841
+server2.log:2026-12-19T21:39:52.801801Z  WARN ostro_server::node: stepped down: the outcome of a commit is unknown: error communicating with database: expected to read 5 bytes, got 0 bytes at EOF
+server1.log:2026-12-19T21:39:57.483307Z  INFO ostro_server::node: took the lease epoch=8 last_seq=87349
+server1.log:2026-12-19T21:41:59.452993Z  WARN ostro_server::node: stepped down: the outcome of a commit is unknown: error communicating with database: expected to read 5 bytes, got 0 bytes at EOF
+server1.log:2026-12-19T21:42:04.126701Z  INFO ostro_server::node: took the lease epoch=9 last_seq=99843
+server1.log:2026-12-19T21:44:05.795254Z  WARN ostro_server::node: stepped down: the outcome of a commit is unknown: error communicating with database: expected to read 5 bytes, got 0 bytes at EOF
+server2.log:2026-12-19T21:44:10.512719Z  INFO ostro_server::node: took the lease epoch=10 last_seq=112364
+server2.log:2026-12-19T21:46:12.646667Z  WARN ostro_server::node: stepped down: the outcome of a commit is unknown: error communicating with database: expected to read 5 bytes, got 0 bytes at EOF
+server2.log:2026-12-19T21:46:17.434778Z  INFO ostro_server::node: took the lease epoch=11 last_seq=124865
+
+# Load average sampled every 30 s during the run (1, 5, 15 min):
+21:26:05 { 10.11 12.58 32.65 }
+21:26:35 { 9.89 12.25 31.83 }
+21:27:05 { 8.19 11.59 30.91 }
+21:27:35 { 8.32 11.29 30.13 }
+21:28:05 { 7.49 10.81 29.31 }
+21:28:35 { 6.67 10.29 28.47 }
+21:29:05 { 6.10 9.80 27.67 }
+21:29:35 { 6.03 9.45 26.92 }
+21:30:05 { 6.59 9.25 26.24 }
+21:30:35 { 6.99 9.09 25.59 }
+21:31:05 { 6.37 8.72 24.88 }
+21:31:36 { 6.45 8.50 24.24 }
+21:32:06 { 6.02 8.18 23.58 }
+21:32:36 { 5.73 7.88 22.93 }
+21:33:06 { 6.34 7.80 22.38 }
+21:33:36 { 5.88 7.56 21.79 }
+21:34:06 { 5.50 7.32 21.21 }
+21:34:36 { 5.51 7.17 20.68 }
+21:35:06 { 7.20 7.43 20.30 }
+21:35:36 { 6.38 7.22 19.78 }
+21:36:06 { 6.66 7.23 19.35 }
+21:36:36 { 6.04 7.03 18.85 }
+21:37:06 { 5.25 6.75 18.34 }
+21:37:36 { 4.91 6.53 17.86 }
+21:38:06 { 5.19 6.43 17.43 }
+21:38:36 { 6.02 6.48 17.06 }
+21:39:06 { 6.90 6.69 16.77 }
+21:39:36 { 10.32 7.43 16.68 }
+21:40:06 { 8.72 7.31 16.32 }
+21:40:36 { 7.58 7.16 15.95 }
+21:41:06 { 6.82 7.00 15.59 }
+21:41:36 { 7.74 7.23 15.37 }
+21:42:06 { 8.38 7.41 15.15 }
+21:42:36 { 9.89 7.81 15.03 }
+21:43:06 { 14.68 8.99 15.19 }
+21:43:36 { 14.08 9.44 15.14 }
+21:44:06 { 16.79 10.53 15.34 }
+21:44:37 { 18.35 11.56 15.55 }
+21:45:07 { 14.83 11.33 15.32 }
+21:45:37 { 11.26 10.78 14.98 }
+21:46:07 { 8.86 10.27 14.65 }

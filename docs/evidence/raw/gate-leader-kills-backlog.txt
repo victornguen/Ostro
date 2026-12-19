@@ -1,0 +1,73 @@
+# scripts/pg_pair.sh up sync; KILLS=100 TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:55441/postgres cargo test --release -p ostro-server --locked --test failover inv5_inv6_inv7_inv9_runs_survive_leader_kills -- --nocapture
+# on defd46e plus the uncommitted test kit changes; started 2026-12-19T21:46:29Z
+# load average { 8.98 10.20 14.50 }
+b streams from a
+b -> a: streaming sync
+PostgreSQL 17.12 on aarch64-unknown-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit
+fsync on
+full_page_writes on
+hot_standby on
+max_connections 100
+max_wal_senders 5
+shared_buffers 64MB
+synchronous_commit on
+synchronous_standby_names b
+wal_keep_size 256MB
+wal_level replica
+wal_receiver_status_interval 1s
+wal_sender_timeout 5s
+wal_sync_method fdatasync
+b streaming sync 0/3000000 0/3000000 0/3000000
+     Running tests/failover.rs (target/release/build/ostro-server/1d9d7b8583bdcec8/out/failover-1d9d7b8583bdcec8)
+
+running 1 test
+test inv5_inv6_inv7_inv9_runs_survive_leader_kills has been running for over 60 seconds
+
+thread 'inv5_inv6_inv7_inv9_runs_survive_leader_kills' (34673306) panicked at crates/server/tests/failover.rs:198:9:
+runs are stuck, see $TMPDIR/ostro_test_server_kills_21140
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test inv5_inv6_inv7_inv9_runs_survive_leader_kills ... FAILED
+
+failures:
+
+failures:
+    inv5_inv6_inv7_inv9_runs_survive_leader_kills
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 730.22s
+
+error: test failed, to rerun pass `-p ostro-server --test failover`
+# exit 101, 730 s, ended 2026-12-19T21:58:41Z
+# load average { 14.54 17.37 16.43 }
+# after the kills:
+b -> a: streaming sync
+PostgreSQL 17.12 on aarch64-unknown-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit
+fsync on
+full_page_writes on
+hot_standby on
+max_connections 100
+max_wal_senders 5
+shared_buffers 64MB
+synchronous_commit on
+synchronous_standby_names b
+wal_keep_size 256MB
+wal_level replica
+wal_receiver_status_interval 1s
+wal_sender_timeout 5s
+wal_sync_method fdatasync
+b streaming sync 0/42026E8 0/42026E8 0/42026E8
+# cut waits for the standby in the primary's log: 0
+
+# Afterwards, from the journal left on the primary: per minute, tasks succeeded, runs created, runs finished
+21:46|163|90|12
+21:47|499|254|48
+21:48|413|215|23
+21:49|468|234|49
+21:50|467|225|47
+21:51|430|221|36
+21:52|474|234|43
+21:53|426|228|27
+21:54|440|227|37
+21:55|460|229|41
+21:56|875|142|81
+21:57|1930|0|186
+21:58|1331|0|114

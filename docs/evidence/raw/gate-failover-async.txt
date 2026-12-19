@@ -1,0 +1,42 @@
+# FAILOVERS=4 FAILOVER_STANDBY=async cargo test --release -p ostro-server --locked --test failover inv5_inv6_inv7_inv9_runs_survive_postgres_failovers -- --nocapture
+# on defd46e plus the uncommitted test kit changes; started 2026-12-19T22:16:50Z
+# load average { 18.93 19.14 18.32 }
+     Running tests/failover.rs (target/release/build/ostro-server/1d9d7b8583bdcec8/out/failover-1d9d7b8583bdcec8)
+
+running 1 test
+test inv5_inv6_inv7_inv9_runs_survive_postgres_failovers has been running for over 60 seconds
+failover 0: a killed; b promoted after 411.63ms, the address moved after 419.25ms, first commit after 463.47ms in epoch 1 (was 1); a is a async standby after 1.19s
+
+thread 'inv5_inv6_inv7_inv9_runs_survive_postgres_failovers' (34792432) panicked at crates/server/tests/failover.rs:164:9:
+assertion `left == right` failed: lost: the trigger of run443 was answered with run 4294967748, see $TMPDIR/ostro_test_server_pg_failover_48693
+  left: None
+ right: Some("run443")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+the Postgres pair is left up to be looked into; `scripts/pg_pair.sh down` removes it
+test inv5_inv6_inv7_inv9_runs_survive_postgres_failovers ... FAILED
+
+failures:
+
+failures:
+    inv5_inv6_inv7_inv9_runs_survive_postgres_failovers
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 129.04s
+
+error: test failed, to rerun pass `-p ostro-server --test failover`
+# exit 101, 130 s, ended 2026-12-19T22:19:00Z
+# load average { 21.52 19.94 18.74 }
+
+# After the test failed, on the new primary (a):
+$ select epoch, last_seq from core_lease
+2|12137
+$ select run_key, run_id from run_key where run_key in ('run440','run441','run442','run443','run444') order by run_id
+run440|4294967745
+run441|4294967746
+run442|4294967747
+$ select max(run_id) from run_key
+4294967747
+
+# The servers' logs after the first failover:
+2026-12-19T22:18:55.598236Z  WARN ostro_server::leader: the journal refused a batch: error communicating with database: expected to read 5 bytes, got 0 bytes at EOF epoch=1 facts=task_succeeded, task_succeeded, task_succeeded, ...
+2026-12-19T22:18:56.027341Z  WARN ostro_server::node: stepped down: epoch 1 cannot write: another core has taken the lease, or the journal moved
+2026-12-19T22:19:00.308417Z  INFO ostro_server::node: took the lease epoch=2 last_seq=12137

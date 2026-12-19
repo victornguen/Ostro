@@ -1,0 +1,21 @@
+# What a commit does while its synchronous standby is gone. 2026-12-19, Postgres 17.12 (postgres:17-alpine), the
+# pair of scripts/pg_pair.sh with synchronous_standby_names = 'b' on a, after `scripts/pg_pair.sh kill b`.
+
+$ timeout 12 docker exec ostro-gate-pg-a psql -X -U postgres -c "set statement_timeout = '1s'" -c "begin" \
+    -c "insert into t values (1)" -c "commit" -c "select 'after commit', count(*) from t"
+SET
+BEGIN
+INSERT 0 1
+exit 124
+
+# COMMIT waited until the client was stopped after 12 s: statement_timeout (1 s) does not end the wait. Before that,
+# `create table t` in another session waited in wait_event SyncRep for 2 min 6 s until it was cancelled:
+$ psql -c "select pid, state, wait_event, query, now() - query_start from pg_stat_activity ..."
+2276|active|SyncRep|create table if not exists t (x int)|00:02:06.242762
+
+# A cancel or a terminate ends the wait, and the commit becomes visible on the primary without being on the standby.
+# The primary's log:
+2026-12-19 20:06:04.415 UTC [2276] WARNING:  canceling wait for synchronous replication due to user request
+2026-12-19 20:06:04.415 UTC [2276] DETAIL:  The transaction has already committed locally, but might not have been replicated to the standby.
+2026-12-19 20:06:22.746 UTC [2315] WARNING:  canceling the wait for synchronous replication and terminating connection due to administrator command
+2026-12-19 20:06:22.746 UTC [2315] DETAIL:  The transaction has already committed locally, but might not have been replicated to the standby.

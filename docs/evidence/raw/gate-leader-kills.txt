@@ -1,0 +1,49 @@
+# scripts/pg_pair.sh up sync; KILLS=100 TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:55441/postgres cargo test --release -p ostro-server --locked --test failover inv5_inv6_inv7_inv9_runs_survive_leader_kills -- --nocapture
+# on defd46e plus the uncommitted test kit changes; started 2026-12-19T22:01:36Z
+# load average { 13.59 15.41 15.74 }
+b streams from a
+b -> a: streaming sync
+PostgreSQL 17.12 on aarch64-unknown-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit
+fsync on
+full_page_writes on
+hot_standby on
+max_connections 100
+max_wal_senders 5
+shared_buffers 64MB
+synchronous_commit on
+synchronous_standby_names b
+wal_keep_size 256MB
+wal_level replica
+wal_receiver_status_interval 1s
+wal_sender_timeout 5s
+wal_sync_method fdatasync
+b streaming sync 0/3000000 0/3000000 0/3000000
+     Running tests/failover.rs (target/release/build/ostro-server/1d9d7b8583bdcec8/out/failover-1d9d7b8583bdcec8)
+
+running 1 test
+test inv5_inv6_inv7_inv9_runs_survive_leader_kills has been running for over 60 seconds
+100 kills; 2297 runs, 62190 facts; 0 messages of an old epoch dropped, 0 self-kills; ms from kill to the next lease: min 4959, p50 5024, p95 5089, max 5116 ([5028, 5078, 5077, 5038, 5024, 4974, 5034, 4995, 5003, 5032, 5083, 5053, 5087, 5065, 5032, 5013, 4997, 5028, 4990, 5006, 5045, 5017, 4999, 4985, 5086, 5032, 4999, 5101, 5015, 4994, 5030, 5031, 5078, 5024, 5015, 5004, 5044, 4984, 5038, 5056, 5089, 5010, 5084, 5010, 5030, 5016, 5004, 5007, 5029, 4983, 5009, 5017, 5021, 5108, 5036, 5010, 4981, 5007, 5022, 5014, 5030, 5019, 5013, 4968, 5105, 5029, 5023, 5025, 5026, 5026, 5094, 5033, 5029, 5060, 5000, 5016, 5017, 5020, 4959, 5027, 5116, 5033, 5010, 4990, 5056, 5018, 5014, 5019, 5024, 5030, 5040, 5077, 5027, 5025, 5019, 5025, 5019, 5006, 5013, 5029])
+test inv5_inv6_inv7_inv9_runs_survive_leader_kills ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 910.28s
+
+# exit 0, 912 s, ended 2026-12-19T22:16:49Z
+# load average { 18.93 19.14 18.32 }
+# after the kills:
+b -> a: streaming sync
+PostgreSQL 17.12 on aarch64-unknown-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit
+fsync on
+full_page_writes on
+hot_standby on
+max_connections 100
+max_wal_senders 5
+shared_buffers 64MB
+synchronous_commit on
+synchronous_standby_names b
+wal_keep_size 256MB
+wal_level replica
+wal_receiver_status_interval 1s
+wal_sender_timeout 5s
+wal_sync_method fdatasync
+b streaming sync 0/4813948 0/4813948 0/4813948
+# cut waits for the standby in the primary's log: 0

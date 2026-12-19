@@ -21,6 +21,8 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres"] }
+# The test kit's stand-in for a database service address.
+tokio = { workspace = true, features = ["net", "io-util"] }
 
 [lints]
 workspace = true
