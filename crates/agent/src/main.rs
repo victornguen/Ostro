@@ -20,7 +20,7 @@ use crate::agent::{Agent, MOST_CAPACITY, Settings};
 use crate::spool::{PROCESSES, Spool};
 
 const TABLE_REQUIRED: &str = "the agent must be able to read every process in the process table, process 1 \
-included (on Linux: /proc mounted without hidepid, or the agent given the capability to read every process)";
+included: on Linux /proc mounted without hidepid (a capability to read past hidepid is not supported)";
 
 const USAGE: &str = "usage: ostro-agent [RUNNER HOST COMMAND...]
 The agent starts the runner host command, and again whenever it ends; it finds the agent's socket in
@@ -44,8 +44,8 @@ Settings, from the environment:
   OSTRO_DISK_WAIT_MS    10000                   on SIGTERM, how long the agent waits for its disk writes once its
                                                 tasks are gone; past it the disk is taken to hang
 Requirement: the agent must be able to read every process in the process table, process 1 included. On Linux,
-/proc is mounted without hidepid, or the agent has the capability to read every process. Otherwise it does not
-start, as it could never confirm that a task's processes are gone.";
+/proc is mounted without hidepid (or with hidepid=0 or off); a capability to read past hidepid is not supported.
+Otherwise it does not start, as it could never confirm that a task's processes are gone.";
 
 /// A kill completes within 30 s of the lease's end: the processes get this long after the soft signal, then are
 /// killed, which takes moments. The core suspects an attempt only 60 s after its lease, and its safety rests on that

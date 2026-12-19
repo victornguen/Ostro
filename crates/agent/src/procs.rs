@@ -114,8 +114,11 @@ fn find(table: Table, pid: u32, parent: Option<u32>) -> io::Result<Option<Proc>>
 }
 
 /// Fails unless the agent can read every process, process 1 included, which a `/proc` mounted with `hidepid` hides
-/// from an unprivileged agent or keeps it from reading. Without that no end could ever be confirmed.
+/// from an unprivileged agent or keeps it from reading. Without that no end could ever be confirmed. On Linux `/proc`
+/// must also be mounted without `hidepid`: what it hides is not listed at all, so a full read cannot tell.
 pub async fn readable() -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    linux::shows_all(&std::fs::read_to_string("/proc/self/mountinfo")?)?;
     whole(&table().await?)
 }
 
@@ -213,7 +216,7 @@ async fn end_reading<F: Future<Output = io::Result<Table>>>(
     let table = read().await?;
     let mut seen_all = complete(&table, &mut said);
     let mut known = still(&table, roots, &mut groups);
-    signal("TERM", pids(&known)).await;
+    signal("TERM", pids(&seen(&table, &known))).await;
     let soft_until = Instant::now() + grace;
     loop {
         if known.is_empty() && seen_all {
@@ -231,12 +234,13 @@ async fn end_reading<F: Future<Output = io::Result<Table>>>(
     let mut stopped: Vec<Proc> = Vec::new();
     loop {
         let all: Vec<Proc> = known.iter().chain(&stopped).cloned().collect();
-        let found = still(&read().await?, &all, &mut groups);
+        let table = read().await?;
+        let found = still(&table, &all, &mut groups);
         let unseen: Vec<Proc> = found.into_iter().filter(|proc| !stopped.contains(proc)).collect();
         if unseen.is_empty() {
             break;
         }
-        signal("STOP", pids(&unseen)).await;
+        signal("STOP", pids(&seen(&table, &unseen))).await;
         stopped.extend(unseen);
     }
     loop {
@@ -246,13 +250,19 @@ async fn end_reading<F: Future<Output = io::Result<Table>>>(
         if stopped.is_empty() && seen_all {
             return Ok(());
         }
-        signal("KILL", kill_targets(&table.rows, &groups, &stopped)).await;
-        let readable_left = stopped.iter().any(|proc| table.rows.iter().any(|row| row.pid == proc.pid));
-        sleep(if readable_left { POLL } else { UNCONFIRMED_POLL }).await;
+        let readable = seen(&table, &stopped);
+        signal("KILL", kill_targets(&table.rows, &groups, &readable)).await;
+        sleep(if readable.is_empty() { UNCONFIRMED_POLL } else { POLL }).await;
     }
 }
 
-/// `members`, and those of `tracked` that could not be read this time: not seen is not gone.
+/// Only what this read verified: a pid that could not be read may be somebody else's by now.
+fn seen(table: &Table, procs: &[Proc]) -> Vec<Proc> {
+    procs.iter().filter(|proc| table.rows.iter().any(|row| row.pid == proc.pid)).cloned().collect()
+}
+
+/// `members`, and those of `tracked` that could not be read this time: not seen is not gone. They block the
+/// confirmation only: they are signalled once a read verifies them again.
 fn still(table: &Table, tracked: &[Proc], groups: &mut HashMap<u32, String>) -> Vec<Proc> {
     let mut found = members(&table.rows, tracked, groups);
     let unreadable = |proc: &&Proc| table.unreadable.iter().any(|(pid, _)| *pid == proc.pid);
@@ -292,6 +302,28 @@ mod linux {
     use std::io;
 
     use super::{Row, Table};
+
+    /// Fails unless the mount at `/proc`, in `/proc/self/mountinfo`, is a `proc` mount with `hidepid` absent or off.
+    /// A line is `id parent dev root point options [optional...] - type source super-options`: `hidepid` is a super
+    /// option, and paths have their spaces escaped. Of several mounts at `/proc`, the one on top is seen: the one no
+    /// other is mounted on.
+    pub fn shows_all(mountinfo: &str) -> io::Result<()> {
+        let at_proc: Vec<&str> = mountinfo.lines().filter(|line| line.split(' ').nth(4) == Some("/proc")).collect();
+        let id = |line: &str, field: usize| line.split(' ').nth(field).map(str::to_owned);
+        let line = at_proc
+            .iter()
+            .find(|line| !at_proc.iter().any(|other| id(other, 1) == id(line, 0)))
+            .ok_or_else(|| io::Error::other("nothing is mounted at /proc"))?;
+        let mut fields = line.split_once(" - ").map(|(_, after)| after.split(' ')).into_iter().flatten();
+        if fields.next() != Some("proc") {
+            return Err(io::Error::other(format!("/proc is not a proc mount: {line}")));
+        }
+        let options = fields.nth(1).unwrap_or_default();
+        match options.split(',').find_map(|option| option.strip_prefix("hidepid=")) {
+            None | Some("0" | "off") => Ok(()),
+            Some(hidden) => Err(io::Error::other(format!("/proc is mounted with hidepid={hidden}"))),
+        }
+    }
 
     pub fn boot() -> io::Result<String> {
         Ok(fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim().to_owned())
@@ -561,6 +593,37 @@ mod tests {
         assert!(matches!(ended.await, Ok(Ok(()))), "an end of nothing did not return");
     }
 
+    /// A record's pid that cannot be read may be somebody else's by now: it is not signalled, and the end is not
+    /// confirmed while it cannot be read. Read again, it shows another process, and the end is confirmed.
+    #[tokio::test]
+    async fn a_pid_that_cannot_be_read_is_not_signalled() {
+        let mut stranger = Command::new("sleep").arg("347").spawn().unwrap();
+        let pid = stranger.id().unwrap();
+        let mut stale = identify(pid, None).await.unwrap().unwrap();
+        stale.started = format!("{}1", stale.started);
+        stale.leads_group = false;
+        let readable = std::sync::atomic::AtomicBool::new(false);
+        let read = || async {
+            let mut table = table().await?;
+            if !readable.load(std::sync::atomic::Ordering::SeqCst) {
+                table.rows.retain(|row| row.pid != pid);
+                table.unreadable.push((pid, "made up".into()));
+            }
+            Ok(table)
+        };
+        let end = end_reading(std::slice::from_ref(&stale), Duration::from_millis(100), read);
+        tokio::pin!(end);
+        let confirmed = tokio::time::timeout(Duration::from_secs(2), &mut end).await.is_ok();
+        let signalled = stranger.try_wait().unwrap();
+        readable.store(true, std::sync::atomic::Ordering::SeqCst);
+        let ended = tokio::time::timeout(Duration::from_secs(5), end).await;
+        let signalled = signalled.or(stranger.try_wait().unwrap());
+        drop(stranger.kill().await);
+        assert_eq!(signalled, None, "signalled a pid it could not read");
+        assert!(!confirmed, "confirmed while the pid could not be read");
+        assert!(matches!(ended, Ok(Ok(()))), "not confirmed once the pid showed another process: {ended:?}");
+    }
+
     /// A process of the task that cannot be read for a while is not taken for gone: once it can be read again, it
     /// is still ended. Here it ignores the soft signal and leads no group, so nothing else finds it again.
     #[tokio::test]
@@ -648,6 +711,38 @@ mod tests {
                 0 0 0 0 0 0 0 6 0 1 0 0 17 7 0 0 0 0 0 0 0 0 0 0 0 0 0";
             assert_eq!(linux::parse(first_ended.as_bytes()), Some((true, 7, 1, 4_190_759)), "taken for gone");
             assert_eq!(linux::parse(zombie.as_bytes()), Some((false, 24, 1, 4_190_859)), "a zombie taken for alive");
+        }
+
+        /// Lines recorded on Linux 7.0 in a container: its own `/proc` with submounts, and a fresh `proc` mounted on
+        /// top with each `hidepid` (the kernel writes the names, and nothing for 0 or off; the `0`/`off` lines are
+        /// written by hand, as an older kernel may show them).
+        #[test]
+        fn proc_must_be_mounted_without_hidepid() {
+            let below = "156 155 0:99 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n\
+                174 156 0:99 /bus /proc/bus ro,nosuid,nodev,noexec,relatime - proc proc rw,hidepid=invisible\n\
+                179 156 0:100 /null /proc/kcore rw,nosuid - tmpfs tmpfs rw,size=65536k,mode=755\n";
+            let on_top = |options: &str| format!("{below}204 156 0:78 / /proc rw,relatime - proc proc {options}\n");
+            for options in ["rw", "rw,hidepid=0", "rw,hidepid=off"] {
+                assert!(linux::shows_all(&on_top(options)).is_ok(), "refused {options}");
+            }
+            for options in ["rw,hidepid=noaccess", "rw,hidepid=invisible", "rw,hidepid=ptraceable", "rw,hidepid=2"] {
+                assert!(linux::shows_all(&on_top(options)).is_err(), "took {options}");
+            }
+            // What counts is the mount on top, wherever its line is; one elsewhere does not.
+            let top_first = format!("204 156 0:78 / /proc rw,relatime - proc proc rw,hidepid=invisible\n{below}");
+            assert!(linux::shows_all(&top_first).is_err(), "took a hidepid mount listed before the one below it");
+            let hidden_below = format!(
+                "{}204 156 0:78 / /proc rw,relatime - proc proc rw\n",
+                below.replace(" rw\n", " rw,hidepid=invisible\n")
+            );
+            assert!(linux::shows_all(&hidden_below).is_ok(), "refused for a mount that is covered");
+            let elsewhere = format!("{below}300 156 0:81 / /tmp/other\\040proc rw - proc proc rw,hidepid=invisible\n");
+            assert!(linux::shows_all(&elsewhere).is_ok(), "refused for a proc mount elsewhere");
+            assert!(
+                linux::shows_all("179 156 0:100 /null /proc/kcore rw - tmpfs tmpfs rw\n").is_err(),
+                "nothing at /proc"
+            );
+            assert!(linux::shows_all("204 156 0:78 / /proc rw - tmpfs tmpfs rw\n").is_err(), "not a proc mount");
         }
 
         /// The kernel's own count since boot, with the boot's id: not a date, so a step of the wall clock cannot move
