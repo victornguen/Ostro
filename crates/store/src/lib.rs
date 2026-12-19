@@ -18,6 +18,8 @@ pub use journal::{Entry, Held, LeaderInfo, MOST_BYTES, MOST_ROWS, NewFact, NewKe
 pub const MAX_XCOM_BYTES: usize = 64 * 1024;
 const EVENT_DAYS_AHEAD: i32 = 7;
 const EVENT_DAYS_KEPT: i32 = 30;
+/// Sessions that are not a leader's. No holder may take this name: a takeover ends the old holder's sessions by name.
+const PLAIN_NAME: &str = "ostro";
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -46,6 +48,9 @@ pub enum StoreError {
     Unknown(sqlx::Error),
     #[error("{0:?} cannot be a session's application name")]
     Holder(String),
+    /// A snapshot past the end of the journal would let partitions go that nothing covers.
+    #[error("snapshot at seq {0} is past the end of the journal")]
+    SnapshotAhead(i64),
 }
 
 /// The right to write, held until it expires or another core takes it.
@@ -130,7 +135,7 @@ impl Store {
         let options: PgConnectOptions = url.parse()?;
         // A commit that hangs would block the core for good. A core that fails steps down and starts over.
         let options =
-            options.application_name("ostro").options([("statement_timeout", "30s"), ("lock_timeout", "10s")]);
+            options.application_name(PLAIN_NAME).options([("statement_timeout", "30s"), ("lock_timeout", "10s")]);
         let pool = PgPoolOptions::new().max_connections(connections).acquire_timeout(Duration::from_secs(10));
         Ok(Self { pool: pool.connect_with(options).await?, shard })
     }
@@ -139,7 +144,9 @@ impl Store {
     /// core writes.
     pub async fn migrate(&self) -> Result<(), StoreError> {
         // An index build may take longer than any statement of the core. The later setting wins.
-        let options = (*self.pool.connect_options()).clone().options([("statement_timeout", "0")]);
+        // Not under a leader's name either, so that a takeover cannot end a migration halfway.
+        let options = (*self.pool.connect_options()).clone().application_name(PLAIN_NAME);
+        let options = options.options([("statement_timeout", "0")]);
         let pool = PgPoolOptions::new().max_connections(1).connect_with(options).await?;
         let migrated = sqlx::migrate!().run(&pool).await;
         pool.close().await;

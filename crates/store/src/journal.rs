@@ -6,7 +6,7 @@ use std::time::Duration;
 use ostro_core::model::{Ms, RunId};
 use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
 
-use crate::{Store, StoreError, millis};
+use crate::{PLAIN_NAME, Store, StoreError, millis};
 
 /// A batch with more rows than this would take long enough to write to cost the lease.
 pub const MOST_ROWS: usize = 5_000;
@@ -22,7 +22,8 @@ pub struct Held {
     pub epoch: i64,
     /// The journal continues after this seq.
     pub last_seq: i64,
-    /// The database's clock at the takeover: all leaders use this one, so it never jumps back.
+    /// The database's clock at the takeover: all leaders read the same clock. It can still be set back, or differ
+    /// after a database failover, so the caller keeps the times it journals from going back.
     pub now: Ms,
 }
 
@@ -87,12 +88,17 @@ impl Store {
     pub async fn connect_as(url: &str, shard: i16, holder: &str) -> Result<Self, StoreError> {
         // Postgres cuts application names at 63 bytes and replaces what is not printable ASCII: such a name would
         // never be found again.
-        if holder.is_empty() || holder.len() > 63 || !holder.bytes().all(|byte| byte.is_ascii_graphic()) {
+        // Nor may it be the name of plain sessions, which a takeover would then end.
+        let printable = holder.bytes().all(|byte| byte.is_ascii_graphic());
+        if holder.is_empty() || holder.len() > 63 || !printable || holder == PLAIN_NAME {
             return Err(StoreError::Holder(holder.to_owned()));
         }
         let options: PgConnectOptions = url.parse()?;
         // sqlx cannot set keepalives on its side; the server's settings let Postgres drop a leader that vanished.
         let options = options.application_name(holder).options([
+            // Overrides a weaker default of the database or role: effects follow a commit only once a synchronous
+            // standby has it.
+            ("synchronous_commit", "on"),
             ("statement_timeout", "5s"),
             ("lock_timeout", "1s"),
             ("idle_in_transaction_session_timeout", "5s"),
@@ -115,19 +121,17 @@ impl Store {
             return Err(StoreError::Holder(holder.to_owned()));
         }
         // Reads without a lock: a standby that asks while the lease is held must neither wait for a batch nor end
-        // anyone's session.
-        let sql = "select holder, expires_at < clock_timestamp() from core_lease where shard = $1";
-        let row: Option<(String, bool)> = sqlx::query_as(sql).bind(self.shard).fetch_optional(&self.pool).await?;
-        match row {
-            Some((_, false)) => return Ok(None),
-            Some((old, true)) => {
-                // Waits up to a second for each session to be gone. The session of this takeover is spared, so a
-                // holder can take its own expired lease back.
-                let sql = "select count(pg_terminate_backend(pid, 1000)) from pg_stat_activity
-                           where application_name = $1 and datname = current_database() and pid <> pg_backend_pid()";
-                sqlx::query(sql).bind(&old).execute(&self.pool).await?;
-            }
-            None => {}
+        // anyone's session. Judging the lease and ending the sessions in one statement leaves no time between them
+        // for the old holder to renew. Waits up to a second for each session to be gone. The session of this takeover
+        // is spared, so a holder can take its own expired lease back.
+        let sql = "select e.expired, (select count(pg_terminate_backend(a.pid, 1000)) from pg_stat_activity a
+                                      where e.expired and a.application_name = l.holder
+                                        and a.datname = current_database() and a.pid <> pg_backend_pid())
+                   from core_lease l, lateral (select l.expires_at < clock_timestamp() as expired) e
+                   where l.shard = $1";
+        let row: Option<(bool, i64)> = sqlx::query_as(sql).bind(self.shard).fetch_optional(&self.pool).await?;
+        if let Some((false, _)) = row {
+            return Ok(None);
         }
         // Two standbys may get here at once: the second waits for the first, then finds the lease held.
         let sql = "insert into core_lease as l (shard, epoch, holder, address, last_seq, expires_at)
@@ -223,7 +227,9 @@ impl Store {
         Ok(rows.into_iter().map(|(seq, at, kind, payload)| Entry { seq, at, kind, payload }).collect())
     }
 
-    /// Hears of every commit to this shard's journal. Holds one of the store's connections for as long as it lives.
+    /// Hears of every commit to this shard's journal. Holds one of the store's connections for as long as it lives,
+    /// so never call it on a store from [`Store::connect_as`]: that store has only one, and its batches would wait
+    /// for it in vain.
     pub async fn listen(&self) -> Result<Tail, StoreError> {
         let mut listener = PgListener::connect_with(&self.pool).await?;
         listener.listen(CHANNEL).await?;
@@ -244,10 +250,18 @@ impl Store {
         Ok(row.map(|(epoch, holder, address, last_seq)| LeaderInfo { epoch, holder, address, last_seq }))
     }
 
-    /// Keeps the latest three: one bad snapshot still leaves older ones to recover from.
+    /// Keeps the latest three: one bad snapshot still leaves older ones to recover from. Partitions are dropped only
+    /// up to the oldest of them, so each stays usable.
     pub async fn put_snapshot(&self, seq: i64, body: &[u8]) -> Result<(), StoreError> {
-        let sql = "insert into snapshot (shard, seq, body) values ($1, $2, $3) on conflict (shard, seq) do nothing";
-        sqlx::query(sql).bind(self.shard).bind(seq).bind(body).execute(&self.pool).await?;
+        // A snapshot of a seq the journal has not reached would let partitions go that no snapshot covers. The same
+        // seq again keeps the first body: both are the same folded state.
+        let sql = "insert into snapshot as s (shard, seq, body)
+                   select $1, $2, $3 where $2 <= (select last_seq from core_lease where shard = $1)
+                   on conflict (shard, seq) do update set body = s.body";
+        let done = sqlx::query(sql).bind(self.shard).bind(seq).bind(body).execute(&self.pool).await?;
+        if done.rows_affected() == 0 {
+            return Err(StoreError::SnapshotAhead(seq));
+        }
         let sql = "delete from snapshot where shard = $1
                    and seq < (select seq from snapshot where shard = $1 order by seq desc offset 2 limit 1)";
         sqlx::query(sql).bind(self.shard).execute(&self.pool).await?;
@@ -265,7 +279,8 @@ impl Store {
         Ok(())
     }
 
-    /// Drops old partitions whose facts the latest snapshot of every shard covers. Locks the journal for a moment.
+    /// Drops old partitions whose facts the oldest kept snapshot of every shard covers. Locks the journal for a
+    /// moment.
     pub async fn drop_old_fact_partitions(&self) -> Result<(), StoreError> {
         sqlx::query("select drop_old_fact_partitions($1)").bind(FACT_DAYS_KEPT).execute(&self.pool).await?;
         Ok(())

@@ -41,6 +41,18 @@ async fn last_seq(store: &Store) -> i64 {
     store.read_after(0, 1_000_000).await.unwrap().last().map_or(0, |entry| entry.seq)
 }
 
+/// Returns once every one of these sessions waits for a lock, so the test knows the race is really on.
+async fn waiting(observer: &sqlx::PgPool, holders: &[&str]) {
+    let sql = "select count(*) from pg_stat_activity where application_name = any($1) and wait_event_type = 'Lock'";
+    let all = async {
+        while sqlx::query_scalar::<_, i64>(sql).bind(holders).fetch_one(observer).await.unwrap() < holders.len() as i64
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    assert!(tokio::time::timeout(Duration::from_secs(5), all).await.is_ok(), "not all of them waited for a lock");
+}
+
 #[tokio::test]
 async fn inv3_a_batch_is_fenced_by_epoch_and_previous_seq() {
     let Some(url) = database("fence").await else { return };
@@ -57,13 +69,36 @@ async fn inv3_a_batch_is_fenced_by_epoch_and_previous_seq() {
     assert_eq!((held.epoch, held.last_seq), (2, 2));
     assert!(matches!(a.append(1, 2, &[fact(now, b"x")], &[], LEASE).await, Err(StoreError::Fenced(1))));
 
-    // Two writers with the same epoch and the same previous seq: the second sees the journal moved.
+    // Two writers with the same epoch and the same previous seq, both waiting for the lease row when it comes free:
+    // the second re-reads the row and finds the journal moved.
     let c = leader(&url, "journal-fence-c").await;
+    let observer = sqlx::PgPool::connect(&url).await.unwrap();
     let facts = [fact(now, b"3"), fact(now, b"4")];
-    let (one, two) = tokio::join!(b.append(2, 2, &facts, &[], LEASE), c.append(2, 2, &facts, &[], LEASE));
+    let mut row = observer.begin().await.unwrap();
+    sqlx::query("select from core_lease for update").execute(&mut *row).await.unwrap();
+    let (one, two, ()) = tokio::join!(b.append(2, 2, &facts, &[], LEASE), c.append(2, 2, &facts, &[], LEASE), async {
+        waiting(&observer, &["journal-fence-b", "journal-fence-c"]).await;
+        row.rollback().await.unwrap();
+    });
     let won = [&one, &two].iter().filter(|outcome| matches!(outcome, Ok(4))).count();
     let fenced = [&one, &two].iter().filter(|outcome| matches!(outcome, Err(StoreError::Fenced(2)))).count();
     assert_eq!((won, fenced), (1, 1), "{one:?} {two:?}");
+
+    // Two standbys taking over at the same moment: the second re-reads the row and finds the lease held.
+    assert_eq!(b.append(2, 4, &[], &[], Duration::ZERO).await.unwrap(), 4);
+    let (d, e) = (leader(&url, "journal-fence-d").await, leader(&url, "journal-fence-e").await);
+    let mut row = observer.begin().await.unwrap();
+    sqlx::query("select from core_lease for update").execute(&mut *row).await.unwrap();
+    let (one, two, ()) = tokio::join!(
+        d.take_over("journal-fence-d", "d:1", LEASE),
+        e.take_over("journal-fence-e", "e:1", LEASE),
+        async {
+            waiting(&observer, &["journal-fence-d", "journal-fence-e"]).await;
+            row.rollback().await.unwrap();
+        }
+    );
+    let won: Vec<_> = [one.unwrap(), two.unwrap()].into_iter().flatten().collect();
+    assert_eq!(won.iter().map(|held| (held.epoch, held.last_seq)).collect::<Vec<_>>(), [(3, 4)]);
 
     let entries = b.read_after(0, 100).await.unwrap();
     let seqs: Vec<i64> = entries.iter().map(|entry| entry.seq).collect();
@@ -102,6 +137,7 @@ async fn the_lease_is_taken_only_after_it_expires() {
     assert!(b.take_over("journal-lease-b", "b:1", LEASE).await.unwrap().is_none(), "held by another");
     assert!(a.take_over("journal-lease-a", "a:1", LEASE).await.unwrap().is_none(), "held by itself");
     assert_eq!(sqlx::query_scalar::<_, i32>(session).fetch_one(&observer).await.unwrap(), pid, "nobody was ended");
+    assert!(matches!(Store::connect_as(&url, 0, "ostro").await, Err(StoreError::Holder(_))), "plain stores' name");
     let plain = Store::connect(&url, 0, 1).await.unwrap();
     let misnamed = plain.take_over("journal-lease-a", "a:1", LEASE).await;
     assert!(matches!(misnamed, Err(StoreError::Holder(_))), "{misnamed:?}");
@@ -228,11 +264,15 @@ async fn a_standby_hears_of_a_commit() {
 #[tokio::test]
 async fn only_the_latest_three_snapshots_stay() {
     let Some(url) = database("snapshot").await else { return };
-    let store = Store::connect(&url, 0, 1).await.unwrap();
+    let store = leader(&url, "journal-snapshot-a").await;
+    let now = store.take_over("journal-snapshot-a", "a:1", LEASE).await.unwrap().unwrap().now;
+    assert_eq!(store.append(1, 0, &[fact(now, b"1"); 5], &[], LEASE).await.unwrap(), 5);
     assert_eq!(store.latest_snapshot().await.unwrap(), None);
     for seq in 1..=5 {
         store.put_snapshot(seq, format!("state at {seq}").as_bytes()).await.unwrap();
     }
+    let ahead = store.put_snapshot(6, b"from a journal that does not exist").await;
+    assert!(matches!(ahead, Err(StoreError::SnapshotAhead(6))), "{ahead:?}");
     assert_eq!(store.latest_snapshot().await.unwrap(), Some((5, b"state at 5".to_vec())));
     let pool = sqlx::PgPool::connect(&url).await.unwrap();
     let kept: Vec<i64> = sqlx::query_scalar("select seq from snapshot order by seq").fetch_all(&pool).await.unwrap();
@@ -254,17 +294,69 @@ async fn fact_partitions_are_made_ahead_and_dropped_only_behind_a_snapshot() {
 
     let a = leader(&url, "journal-partitions-a").await;
     let now = a.take_over("journal-partitions-a", "a:1", LEASE).await.unwrap().unwrap().now;
-    a.append(1, 0, &[fact(LONG_AGO, b"1"), fact(LONG_AGO, b"2"), fact(now, b"3")], &[], LEASE).await.unwrap();
+    let facts = [fact(LONG_AGO, b"1"), fact(LONG_AGO, b"2"), fact(now, b"3"), fact(now, b"4"), fact(now, b"5")];
+    a.append(1, 0, &facts, &[], LEASE).await.unwrap();
     let old = "select count(*) from pg_class where relname = 'fact_20200101'";
-    for (snapshot, left) in [(None, 1), (Some(1), 1), (Some(2), 0)] {
+    // Every kept snapshot must stay usable, so the oldest kept one decides: it passes seq 2 only with the fourth.
+    for (snapshot, left) in [(None, 1), (Some(1), 1), (Some(2), 1), (Some(3), 1), (Some(4), 0)] {
         if let Some(seq) = snapshot {
             a.put_snapshot(seq, b"state").await.unwrap();
         }
         a.drop_old_fact_partitions().await.unwrap();
         assert_eq!(sqlx::query_scalar::<_, i64>(old).fetch_one(&pool).await.unwrap(), left, "{snapshot:?}");
     }
-    assert_eq!(a.read_after(0, 10).await.unwrap().iter().map(|e| e.seq).collect::<Vec<_>>(), [3]);
+    assert_eq!(a.read_after(0, 10).await.unwrap().iter().map(|e| e.seq).collect::<Vec<_>>(), [3, 4, 5]);
     assert_eq!(sqlx::query_scalar::<_, i64>(ahead).fetch_one(&pool).await.unwrap(), 2, "recent ones stay");
+}
+
+/// A batch that writes into an old partition while it is being dropped: the drop must see the batch's facts.
+#[tokio::test]
+async fn a_partition_is_not_dropped_under_a_batch_that_writes_into_it() {
+    let Some(url) = database("drop_race").await else { return };
+    let test = sqlx::PgPool::connect(&url).await.unwrap();
+    sqlx::raw_sql("create table fact_20200101 partition of fact for values from ('2020-01-01Z') to ('2020-01-02Z')")
+        .execute(&test)
+        .await
+        .unwrap();
+    let a = leader(&url, "journal-drop-race-a").await;
+    a.take_over("journal-drop-race-a", "a:1", LEASE).await.unwrap().unwrap();
+    a.append(1, 0, &[fact(LONG_AGO, b"1"), fact(LONG_AGO, b"2")], &[], LEASE).await.unwrap();
+    a.put_snapshot(2, b"state").await.unwrap();
+
+    // The next batch has written its fact and waits in `COMMIT` until the test lets it go.
+    sqlx::raw_sql(
+        "create function wait_at_commit() returns trigger language plpgsql as
+             $$ begin perform pg_advisory_xact_lock(7); return null; end $$;
+         create constraint trigger wait_at_commit after update on core_lease deferrable initially deferred
+             for each row execute function wait_at_commit();",
+    )
+    .execute(&test)
+    .await
+    .unwrap();
+    let mut gate = test.acquire().await.unwrap();
+    sqlx::query("select pg_advisory_lock(7)").execute(&mut *gate).await.unwrap();
+    let append = tokio::spawn({
+        let a = a.clone();
+        async move { a.append(1, 2, &[fact(LONG_AGO, b"3")], &[], LEASE).await }
+    });
+    waiting(&test, &["journal-drop-race-a"]).await;
+    let upkeep = Store::connect(&url, 0, 1).await.unwrap();
+    let drop = tokio::spawn(async move { upkeep.drop_old_fact_partitions().await });
+    let dropping = "select count(*) from pg_stat_activity
+                    where query like '%drop_old_fact_partitions%' and wait_event_type = 'Lock'";
+    let started = async {
+        while sqlx::query_scalar::<_, i64>(dropping).fetch_one(&test).await.unwrap() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let started = tokio::time::timeout(Duration::from_secs(5), started).await;
+    assert!(started.is_ok(), "the drop never waited for the batch");
+    sqlx::query("select pg_advisory_unlock(7)").execute(&mut *gate).await.unwrap();
+
+    assert_eq!(append.await.unwrap().unwrap(), 3);
+    drop.await.unwrap().unwrap();
+    let seqs: Vec<i64> = a.read_after(0, 10).await.unwrap().iter().map(|entry| entry.seq).collect();
+    assert_eq!(seqs, [1, 2, 3], "a committed fact that no snapshot covers was dropped");
 }
 
 #[tokio::test]
