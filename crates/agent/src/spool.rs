@@ -1,16 +1,21 @@
 //! What must survive the agent: results until they are settled, a record of every attempt whose user code was
 //! started, the processes of the runner host, and the newest epoch seen. Every file is written whole: to a side
 //! file, synced, renamed, and the directory synced, so a crash leaves the old content or the new one.
+//!
+//! The writes run on a thread of their own, in the order they were asked for (see `writer`): a slow or hung disk
+//! must not hold up the agent's timers, since no write is needed to decide a kill.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::thread::JoinHandle;
 
 use ostro_proto::prost::Message as _;
 use ostro_proto::v2 as proto;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
 use tracing::error;
 
 use crate::procs::Proc;
@@ -51,13 +56,13 @@ pub struct Spool {
     running: PathBuf,
     results: PathBuf,
     directory: PathBuf,
-    /// The same as on disk.
-    held: BTreeMap<Key, proto::Result>,
     _lock: File,
 }
 
 /// What an earlier agent left behind.
 pub struct Earlier {
+    /// Results not settled yet, in the order of their tokens.
+    pub results: Vec<proto::Result>,
     pub running: Vec<Record>,
     pub host: Option<Proc>,
     pub epoch: i64,
@@ -89,8 +94,8 @@ impl Spool {
         }
         let host = read_json(&directory.join(HOST));
         let epoch = read_json(&directory.join(EPOCH)).unwrap_or(0);
-        let spool = Self { running, results, directory: directory.to_owned(), held, _lock: lock };
-        Ok((spool, Earlier { running: records, host, epoch }))
+        let spool = Self { running, results, directory: directory.to_owned(), _lock: lock };
+        Ok((spool, Earlier { results: held.into_values().collect(), running: records, host, epoch }))
     }
 
     /// Before the attempt's user code starts.
@@ -104,34 +109,88 @@ impl Spool {
         drop(sync_directory(&self.running));
     }
 
-    /// Kept in memory even when the disk refuses it: it is still sent, and should the agent stop first, the record
-    /// it keeps has the next agent report a failure.
-    pub fn finish(&mut self, result: proto::Result) {
+    /// The record goes only once the result is on disk: should the agent stop before a result the disk refused is
+    /// settled, the record has the next agent report a failure.
+    pub fn finish(&self, result: &proto::Result) -> io::Result<()> {
         let key = result.token.as_ref().map(key).unwrap_or_default();
-        match write(&self.results.join(name(key)), &result.encode_to_vec()) {
-            Ok(()) => self.unrecord(key),
-            // The record stays: should the agent stop before this is settled, the next one reports a failure.
-            Err(error) => error!(?key, "cannot keep a result on disk, only in memory: {error}"),
-        }
-        self.held.insert(key, result);
+        write(&self.results.join(name(key)), &result.encode_to_vec())?;
+        self.unrecord(key);
+        Ok(())
     }
 
-    /// The core has settled it.
-    pub fn forget(&mut self, key: Key) {
-        if self.held.remove(&key).is_some() {
-            drop(fs::remove_file(self.results.join(name(key))));
-            // Left when the result could not be written.
-            self.unrecord(key);
-        }
-    }
-
-    pub fn held(&self) -> impl Iterator<Item = &proto::Result> {
-        self.held.values()
+    /// The core has settled it. The record is there still when the result could not be written.
+    pub fn forget(&self, key: Key) {
+        drop(fs::remove_file(self.results.join(name(key))));
+        self.unrecord(key);
     }
 
     pub fn save_epoch(&self, epoch: i64) -> io::Result<()> {
         write(&self.directory.join(EPOCH), &serde_json::to_vec(&epoch)?)
     }
+}
+
+pub enum Write {
+    /// Before the attempt's user code starts.
+    Record(Record),
+    Unrecord(Key),
+    Finish(proto::Result),
+    Forget(Key),
+    Epoch(i64),
+}
+
+/// What the agent waits for.
+pub enum Written {
+    Recorded(Key, Result<(), String>),
+    /// On disk, or refused by it: either way it may be sent now.
+    Finished(proto::Result),
+}
+
+pub struct Disk {
+    pub writes: mpsc::UnboundedSender<Write>,
+    pub written: mpsc::UnboundedReceiver<Written>,
+    /// Ends once every write asked for is done and `writes` is dropped.
+    pub thread: JoinHandle<()>,
+}
+
+/// Runs the writes on a thread of their own, one after another in the order they were asked for, so a later write
+/// never overtakes an earlier one for the same attempt.
+pub fn writer(spool: Spool) -> io::Result<Disk> {
+    let (writes, mut queue) = mpsc::unbounded_channel();
+    let (done, written) = mpsc::unbounded_channel();
+    let thread = std::thread::Builder::new().name("spool".into()).spawn(move || {
+        while let Some(write) = queue.blocking_recv() {
+            let answer = match write {
+                Write::Record(record) => {
+                    let recorded = spool.record(&record).map_err(|error| error.to_string());
+                    Some(Written::Recorded(record.key, recorded))
+                }
+                Write::Unrecord(key) => {
+                    spool.unrecord(key);
+                    None
+                }
+                Write::Finish(result) => {
+                    if let Err(error) = spool.finish(&result) {
+                        error!(key = ?result.token, "cannot keep a result on disk, only in memory: {error}");
+                    }
+                    Some(Written::Finished(result))
+                }
+                Write::Forget(key) => {
+                    spool.forget(key);
+                    None
+                }
+                Write::Epoch(epoch) => {
+                    if let Err(error) = spool.save_epoch(epoch) {
+                        error!("cannot keep the epoch on disk: {error}");
+                    }
+                    None
+                }
+            };
+            if let Some(answer) = answer {
+                drop(done.send(answer));
+            }
+        }
+    })?;
+    Ok(Disk { writes, written, thread })
 }
 
 /// The runner host's process, for the next agent to end. Its own function: the host is started apart from the spool.
@@ -228,15 +287,15 @@ mod tests {
     #[test]
     fn a_restarted_agent_knows_what_it_had() {
         let directory = directory("restart");
-        let (mut spool, earlier) = Spool::open(&directory).unwrap();
+        let (spool, earlier) = Spool::open(&directory).unwrap();
         assert!(earlier.running.is_empty() && earlier.host.is_none() && earlier.epoch == 0);
         assert!(Spool::open(&directory).is_err(), "the directory is taken");
         let keys: Vec<Key> = (1..=4).map(|n| (n, 0, 1, 9)).collect();
         for key in &keys {
             spool.record(&record(*key)).unwrap();
         }
-        spool.finish(result(keys[0]));
-        spool.finish(result(keys[1]));
+        spool.finish(&result(keys[0])).unwrap();
+        spool.finish(&result(keys[1])).unwrap();
         spool.forget(keys[1]);
         spool.save_epoch(5).unwrap();
         record_host(&directory, &record(keys[0]).process).unwrap();
@@ -244,8 +303,8 @@ mod tests {
         fs::write(directory.join("running/8.part"), "").unwrap();
 
         drop(spool);
-        let (reopened, earlier) = reopen(&directory);
-        assert_eq!(reopened.held().cloned().collect::<Vec<_>>(), [result(keys[0])]);
+        let (_reopened, earlier) = reopen(&directory);
+        assert_eq!(earlier.results, [result(keys[0])]);
         assert_eq!(earlier.running, [record(keys[2]), record(keys[3])]);
         assert_eq!((earlier.host, earlier.epoch), (Some(record(keys[0]).process), 5));
         assert_eq!(fs::read_dir(directory.join("running")).unwrap().count(), 2);
@@ -256,12 +315,12 @@ mod tests {
     fn a_result_the_disk_refuses_keeps_its_record_until_it_is_settled() {
         use std::os::unix::fs::PermissionsExt;
         let directory = directory("refused");
-        let (mut spool, _) = Spool::open(&directory).unwrap();
+        let (spool, _) = Spool::open(&directory).unwrap();
         let key = (1, 0, 1, 9);
         spool.record(&record(key)).unwrap();
         let results = directory.join("results");
         fs::set_permissions(&results, fs::Permissions::from_mode(0o500)).unwrap();
-        spool.finish(result(key));
+        assert!(spool.finish(&result(key)).is_err(), "the disk took it");
         let record_kept = directory.join("running").join(name(key)).exists();
         spool.forget(key);
         fs::set_permissions(&results, fs::Permissions::from_mode(0o700)).unwrap();
@@ -273,8 +332,8 @@ mod tests {
     #[test]
     fn a_bad_file_is_put_aside_and_the_rest_is_kept() {
         let directory = directory("bad");
-        let (mut spool, _) = Spool::open(&directory).unwrap();
-        spool.finish(result((1, 0, 1, 9)));
+        let (spool, _) = Spool::open(&directory).unwrap();
+        spool.finish(&result((1, 0, 1, 9))).unwrap();
         spool.record(&record((2, 0, 1, 9))).unwrap();
         drop(spool);
         let garbage = [0xff; 8];
@@ -289,8 +348,8 @@ mod tests {
             fs::write(directory.join(path), content).unwrap();
         }
 
-        let (reopened, earlier) = reopen(&directory);
-        assert_eq!(reopened.held().cloned().collect::<Vec<_>>(), [result((1, 0, 1, 9))]);
+        let (_reopened, earlier) = reopen(&directory);
+        assert_eq!(earlier.results, [result((1, 0, 1, 9))]);
         assert_eq!(earlier.running, [record((2, 0, 1, 9))]);
         let mut names: Vec<_> = fs::read_dir(directory.join("broken"))
             .unwrap()

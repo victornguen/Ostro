@@ -4,9 +4,14 @@
 //! lead, which keep a child started through a shell even after its parent is gone. A child in a session of its own
 //! is found only while the process that started it lives: the agent therefore ends a task before it lets the task's
 //! process go. Everything found is stopped before it is killed, so that nothing can start another process unseen.
-//! `ps` and `kill` do the work, as the agent has no other safe way to signal processes it did not start itself.
+//! `kill` sends the signals, as the agent has no other safe way to signal processes it did not start itself.
+//!
+//! A process is told apart from a later one with the same pid by when it started. On Linux that is its start time in
+//! clock ticks since boot, read from `/proc`, together with the boot's id: both come from the kernel's own count,
+//! which a step of the wall clock does not move, and a record of another boot matches no live process. Elsewhere
+//! (development only) it is the start date `ps` prints, to the second.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io;
 use std::time::Duration;
 
@@ -21,7 +26,7 @@ const POLL: Duration = Duration::from_millis(20);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Proc {
     pub pid: u32,
-    /// As `ps` gives it, to the second.
+    /// On Linux `<boot id>/<start ticks>`; elsewhere as `ps` gives it.
     pub started: String,
     /// It led its process group when it was found. The group outlives it while any member lives, and its id is not
     /// given to another process meanwhile.
@@ -36,8 +41,15 @@ struct Row {
 }
 
 /// Every live process; a zombie has ended and only waits for its parent.
+#[cfg(target_os = "linux")]
 async fn table() -> io::Result<Vec<Row>> {
-    let output = Command::new("ps").args(["-A", "-o", "pid=,ppid=,pgid=,stat=,lstart="]).output().await?;
+    tokio::task::spawn_blocking(linux::table).await.map_err(io::Error::other)?
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn table() -> io::Result<Vec<Row>> {
+    let output =
+        Command::new("ps").env("LC_ALL", "C").args(["-A", "-o", "pid=,ppid=,pgid=,stat=,lstart="]).output().await?;
     if !output.status.success() {
         return Err(io::Error::other(format!("ps failed: {}", output.status)));
     }
@@ -53,32 +65,56 @@ async fn table() -> io::Result<Vec<Row>> {
     Ok(text.lines().filter_map(row).collect())
 }
 
-/// The live process with this pid.
-pub async fn identify(pid: u32) -> io::Result<Option<Proc>> {
+/// Whether the process was found in this boot. Only Linux tells boots apart.
+#[cfg(target_os = "linux")]
+fn this_boot(proc: &Proc, boot: &str) -> bool {
+    proc.started.strip_prefix(boot).is_some_and(|rest| rest.starts_with('/'))
+}
+
+#[cfg(target_os = "linux")]
+fn boot() -> io::Result<String> {
+    linux::boot()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn this_boot(_: &Proc, _: &str) -> bool {
+    true
+}
+
+#[cfg(not(target_os = "linux"))]
+fn boot() -> io::Result<String> {
+    Ok(String::new())
+}
+
+/// The live process with this pid, if `parent` (when given) is its parent: a pid that was reused meanwhile names
+/// somebody else's process.
+pub async fn identify(pid: u32, parent: Option<u32>) -> io::Result<Option<Proc>> {
     let rows = table().await?;
-    let found = rows.into_iter().find(|row| row.pid == pid);
+    let found = rows.into_iter().find(|row| row.pid == pid && parent.is_none_or(|parent| row.ppid == parent));
     Ok(found.map(|row| Proc { pid, leads_group: row.pgid == pid, started: row.started }))
 }
 
 /// Those of `known` that still live, and every live process they or the groups in `groups` started. Adds the groups
-/// that new members lead.
-fn members(rows: &[Row], known: &[Proc], groups: &mut HashSet<u32>) -> Vec<Proc> {
+/// that new members lead. A group is kept with its leader's start: once its id belongs to a live process that started
+/// otherwise, the group is gone (the kernel does not reuse the id of a group that has members) and is dropped.
+fn members(rows: &[Row], known: &[Proc], groups: &mut HashMap<u32, String>) -> Vec<Proc> {
     let me = std::process::id();
     let usable = |row: &&Row| row.pid > 1 && row.pid != me;
+    groups.retain(|group, started| rows.iter().find(|row| row.pid == *group).is_none_or(|row| row.started == *started));
     let mut found: HashMap<u32, Proc> = rows
         .iter()
         .filter(usable)
         .filter(|row| known.iter().any(|proc| proc.pid == row.pid && proc.started == row.started))
         .map(|row| (row.pid, Proc { pid: row.pid, started: row.started.clone(), leads_group: row.pid == row.pgid }))
         .collect();
-    groups.extend(found.values().filter(|proc| proc.leads_group).map(|proc| proc.pid));
+    groups.extend(found.values().filter(|proc| proc.leads_group).map(|proc| (proc.pid, proc.started.clone())));
     loop {
         let before = found.len();
         for row in rows.iter().filter(usable) {
-            if !found.contains_key(&row.pid) && (found.contains_key(&row.ppid) || groups.contains(&row.pgid)) {
+            if !found.contains_key(&row.pid) && (found.contains_key(&row.ppid) || groups.contains_key(&row.pgid)) {
                 let leads_group = row.pid == row.pgid;
                 if leads_group {
-                    groups.insert(row.pid);
+                    groups.insert(row.pid, row.started.clone());
                 }
                 found.insert(row.pid, Proc { pid: row.pid, started: row.started.clone(), leads_group });
             }
@@ -108,7 +144,13 @@ fn pids(procs: &[Proc]) -> impl Iterator<Item = String> + '_ {
 /// Asks the processes to stop, kills what is left after `grace`, and returns once none of them, and nothing they
 /// started, lives.
 pub async fn end(roots: &[Proc], grace: Duration) -> io::Result<()> {
-    let mut groups: HashSet<u32> = roots.iter().filter(|proc| proc.leads_group).map(|proc| proc.pid).collect();
+    let boot = boot()?;
+    // The group of a root of another boot is not that root's: its id may be anybody's now.
+    let mut groups: HashMap<u32, String> = roots
+        .iter()
+        .filter(|proc| proc.leads_group && this_boot(proc, &boot))
+        .map(|proc| (proc.pid, proc.started.clone()))
+        .collect();
     let mut known = members(&table().await?, roots, &mut groups);
     signal("TERM", pids(&known)).await;
     let soft_until = Instant::now() + grace;
@@ -135,12 +177,51 @@ pub async fn end(roots: &[Proc], grace: Duration) -> io::Result<()> {
         stopped.extend(unseen);
     }
     loop {
-        signal("KILL", groups.iter().map(|group| format!("-{group}")).chain(pids(&stopped))).await;
-        stopped = members(&table().await?, &stopped, &mut groups);
+        let rows = table().await?;
+        stopped = members(&rows, &stopped, &mut groups);
         if stopped.is_empty() {
             return Ok(());
         }
+        // Only groups that have members now: an empty group's id may soon be another process's.
+        let live = groups.keys().filter(|group| rows.iter().any(|row| row.pgid == **group)).map(|g| format!("-{g}"));
+        let live: Vec<String> = live.collect();
+        signal("KILL", live.into_iter().chain(pids(&stopped))).await;
         sleep(POLL).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::fs;
+    use std::io;
+
+    use super::Row;
+
+    pub fn boot() -> io::Result<String> {
+        Ok(fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim().to_owned())
+    }
+
+    /// From `/proc/<pid>/stat`: the state, the parent, the group and the start ticks. The command name, in
+    /// parentheses, may hold anything, so the fields are counted from the last `)`.
+    pub fn parse(stat: &str) -> Option<(char, u32, u32, u64)> {
+        let fields: Vec<&str> = stat.get(stat.rfind(')')? + 1..)?.split_whitespace().collect();
+        let state = fields.first()?.chars().next()?;
+        Some((state, fields.get(1)?.parse().ok()?, fields.get(2)?.parse().ok()?, fields.get(19)?.parse().ok()?))
+    }
+
+    pub fn table() -> io::Result<Vec<Row>> {
+        let boot = boot()?;
+        let mut rows = Vec::new();
+        for entry in fs::read_dir("/proc")? {
+            let Some(pid) = entry?.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else { continue };
+            // A process may end between the listing and the read.
+            let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
+            let Some((state, ppid, pgid, ticks)) = parse(&stat) else { continue };
+            if state != 'Z' && state != 'X' {
+                rows.push(Row { pid, ppid, pgid, started: format!("{boot}/{ticks}") });
+            }
+        }
+        Ok(rows)
     }
 }
 
@@ -192,7 +273,7 @@ mod tests {
     async fn a_child_through_a_shell_and_one_in_a_session_of_its_own_end_with_the_task() {
         let script = "sleep 301 & perl -MPOSIX -e 'if (!fork) { POSIX::setsid(); exec qw(sleep 302) } wait' & wait";
         let (_child, pids) = tree(script, 4).await;
-        let root = identify(pids[0]).await.unwrap().unwrap();
+        let root = identify(pids[0], None).await.unwrap().unwrap();
         ended_within(&[root], Duration::from_secs(5)).await;
         let left: Vec<u32> = pids.into_iter().filter(|pid| alive(*pid)).collect();
         assert!(left.is_empty(), "still alive: {left:?}");
@@ -201,7 +282,7 @@ mod tests {
     #[tokio::test]
     async fn what_ignores_the_soft_signal_is_killed_after_the_grace() {
         let (_child, pids) = tree("trap '' TERM; sleep 303 & wait", 2).await;
-        let root = identify(pids[0]).await.unwrap().unwrap();
+        let root = identify(pids[0], None).await.unwrap().unwrap();
         let took = ended_within(&[root], Duration::from_millis(300)).await;
         assert!(pids.iter().all(|pid| !alive(*pid)), "survived the kill");
         assert!(took >= Duration::from_millis(300), "killed before the grace was over: {took:?}");
@@ -210,9 +291,10 @@ mod tests {
     /// After a restart the task's process may be gone; a child through a shell stays in its group.
     #[tokio::test]
     async fn the_group_of_a_task_that_is_gone_is_still_ended() {
-        let script = "perl -MPOSIX -e 'setpgid(0, 0); if (!fork) { exec qw(sleep 304) } sleep 1'; :";
+        // Three seconds for the test to find the task's process before it goes, also on a loaded machine.
+        let script = "perl -MPOSIX -e 'setpgid(0, 0); if (!fork) { exec qw(sleep 304) } sleep 3'; :";
         let (_child, pids) = tree(script, 3).await;
-        let task = identify(pids[1]).await.unwrap().unwrap();
+        let task = identify(pids[1], None).await.unwrap().unwrap();
         assert!(task.leads_group);
         while alive(task.pid) {
             sleep(POLL).await;
@@ -225,12 +307,85 @@ mod tests {
     /// The task's process has ended and another one got its pid.
     #[tokio::test]
     async fn a_kill_spares_a_process_that_only_has_the_pid_of_the_task() {
-        let (_child, pids) = tree("sleep 305", 1).await;
-        let mut stranger = identify(pids[0]).await.unwrap().unwrap();
+        let (_child, pids) = tree("exec sleep 305", 1).await;
+        let mut stranger = identify(pids[0], None).await.unwrap().unwrap();
         stranger.started = "Thu Jan  1 00:00:00 1970".into();
         ended_within(&[stranger], Duration::from_secs(5)).await;
         let survived = alive(pids[0]);
         signal("KILL", pids.iter().map(u32::to_string)).await;
         assert!(survived, "killed a process that is not the attempt's");
+    }
+
+    /// The same, when the stranger leads a group: the recorded task led a group with that id once, but the id is
+    /// another group's now.
+    #[tokio::test]
+    async fn a_kill_spares_the_group_of_a_process_that_only_has_the_pid_of_the_task() {
+        let mut child = Command::new("sleep").arg("306").process_group(0).spawn().unwrap();
+        let pid = child.id().unwrap();
+        let mut stranger = identify(pid, None).await.unwrap().unwrap();
+        assert!(stranger.leads_group, "the test needs a group leader");
+        stranger.started = format!("{}1", stranger.started);
+        ended_within(&[stranger], Duration::from_secs(5)).await;
+        let survived = alive(pid);
+        drop(child.kill().await);
+        assert!(survived, "killed the group of a process that only has the pid of the task");
+    }
+
+    #[tokio::test]
+    async fn a_process_is_found_only_under_its_own_parent() {
+        let (_child, pids) = tree("sleep 307 & wait", 2).await;
+        let own = identify(pids[1], Some(pids[0])).await.unwrap();
+        let other = identify(pids[1], Some(std::process::id())).await.unwrap();
+        signal("KILL", pids.iter().map(u32::to_string)).await;
+        assert!(own.is_some());
+        assert!(other.is_none(), "found under another parent");
+    }
+
+    #[cfg(target_os = "linux")]
+    mod on_linux {
+        use super::*;
+
+        #[test]
+        fn the_start_is_read_after_the_last_parenthesis() {
+            let stat = "42 (a) b (c) d) S 7 9 9 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 123456 8 9";
+            assert_eq!(linux::parse(stat), Some(('S', 7, 9, 123_456)));
+            assert_eq!(linux::parse("42 (no end"), None);
+        }
+
+        /// The kernel's own count since boot, with the boot's id: not a date, so a step of the wall clock cannot move
+        /// it.
+        #[tokio::test]
+        async fn a_process_is_known_by_the_boot_and_its_start_ticks() {
+            let (_child, pids) = tree("exec sleep 308", 1).await;
+            let proc = identify(pids[0], None).await.unwrap().unwrap();
+            let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+            let stat = std::fs::read_to_string(format!("/proc/{}/stat", pids[0])).unwrap();
+            let ticks = stat[stat.rfind(')').unwrap() + 1..].split_whitespace().nth(19).unwrap().to_owned();
+            let again = identify(pids[0], None).await.unwrap();
+            signal("KILL", pids.iter().map(u32::to_string)).await;
+            assert_eq!(proc.started, format!("{}/{ticks}", boot.trim()));
+            assert_eq!(again, Some(proc), "the same process read twice differs");
+        }
+
+        /// After a reboot, a record names nothing that lives: neither the process with its pid nor that pid's group.
+        #[tokio::test]
+        async fn a_record_of_another_boot_signals_nothing() {
+            // A group whose leader is gone, so no live process tells that the record is not its leader's.
+            let shell = Command::new("sh")
+                .args(["-c", "sleep 309 >/dev/null 2>&1 & echo $!"])
+                .process_group(0)
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let leader = shell.id().unwrap();
+            let output = shell.wait_with_output().await.unwrap();
+            let member: u32 = String::from_utf8(output.stdout).unwrap().trim().parse().unwrap();
+            let earlier =
+                Proc { pid: leader, started: "00000000-0000-0000-0000-000000000000/1".into(), leads_group: true };
+            ended_within(&[earlier], Duration::from_secs(5)).await;
+            let survived = alive(member);
+            signal("KILL", [member.to_string()]).await;
+            assert!(survived, "a record of another boot killed a live process");
+        }
     }
 }

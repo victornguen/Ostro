@@ -114,7 +114,8 @@ pub fn listen(directory: &Path) -> anyhow::Result<(UnixListener, PathBuf)> {
     Ok((listener, path))
 }
 
-pub async fn serve(listener: UnixListener, events: mpsc::Sender<Event>) {
+/// A connection that has not sent its first line within `first_line` is closed.
+pub async fn serve(listener: UnixListener, events: mpsc::Sender<Event>, first_line: Duration) {
     let mut next: Conn = 0;
     loop {
         let stream = match listener.accept().await {
@@ -136,7 +137,7 @@ pub async fn serve(listener: UnixListener, events: mpsc::Sender<Event>) {
         let reading = {
             let events = events.clone();
             tokio::spawn(async move {
-                read_lines(conn, read, &events).await;
+                read_lines(conn, read, &events, first_line).await;
                 drop(events.send(Event::Closed(conn)).await);
             })
         };
@@ -155,12 +156,25 @@ pub async fn serve(listener: UnixListener, events: mpsc::Sender<Event>) {
     }
 }
 
-async fn read_lines(conn: Conn, read: impl AsyncRead + Unpin, events: &mpsc::Sender<Event>) {
+async fn read_lines(conn: Conn, read: impl AsyncRead + Unpin, events: &mpsc::Sender<Event>, first_line: Duration) {
     let mut reader = BufReader::new(read);
     let mut buffer = Vec::new();
+    let mut deadline = Some(first_line);
     loop {
         buffer.clear();
-        match (&mut reader).take(LONGEST_LINE + 1).read_until(b'\n', &mut buffer).await {
+        let mut limited = (&mut reader).take(LONGEST_LINE + 1);
+        let reading = limited.read_until(b'\n', &mut buffer);
+        let read = match deadline.take() {
+            Some(deadline) => match tokio::time::timeout(deadline, reading).await {
+                Ok(read) => read,
+                Err(_) => {
+                    warn!(conn, "closed a runner connection that said nothing in time");
+                    return;
+                }
+            },
+            None => reading.await,
+        };
+        match read {
             Ok(0) | Err(_) => return,
             Ok(_) => {}
         }
@@ -177,7 +191,10 @@ async fn read_lines(conn: Conn, read: impl AsyncRead + Unpin, events: &mpsc::Sen
                     return;
                 }
             }
-            Err(error) => warn!(conn, "skipped a runner line that does not parse: {error}"),
+            // Its text may quote what the line holds, a secret among it.
+            Err(error) => {
+                warn!(conn, kind = ?error.classify(), column = error.column(), "skipped a runner line that does not parse");
+            }
         }
     }
 }
@@ -231,7 +248,7 @@ pub async fn supervise(
         };
         host_pid.send_replace(child.id());
         let host = match child.id() {
-            Some(pid) => procs::identify(pid).await.ok().flatten(),
+            Some(pid) => procs::identify(pid, None).await.ok().flatten(),
             None => None,
         };
         if let Some(host) = &host

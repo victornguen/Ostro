@@ -34,7 +34,8 @@ Settings, from the environment:
   OSTRO_POOL            default                 pool
   OSTRO_CAPACITY        16                      how many tasks may run at once, at most 1000
   OSTRO_AGAIN_MS        3000                    an unanswered AskStart or renewal is repeated this often
-  OSTRO_ACCEPT_MS       10000                   a prepared task with no Start this long after Accepted is discarded
+  OSTRO_ACCEPT_MS       10000                   a prepared task with no Start this long after Accepted is discarded;
+                                                also how long a runner connection may take to say who it is
   OSTRO_RESEND_MS       5000                    a result is sent again this often until it is settled
   OSTRO_KILL_AFTER_MS   10000                   a stopped task is killed this long after the soft signal, at most 10000";
 
@@ -44,6 +45,8 @@ Settings, from the environment:
 const LONGEST_KILL_AFTER: Duration = Duration::from_secs(10);
 /// How long a new agent waits for the processes of the one before to end. It ends those it knows of first.
 const ORPHANS_END: Duration = Duration::from_secs(60);
+/// The server's bound on a name: it ends up in a text column.
+const LONGEST_NAME: usize = 250;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -69,22 +72,37 @@ async fn main() -> anyhow::Result<()> {
     if settings.capacity > MOST_CAPACITY {
         bail!("OSTRO_CAPACITY must not exceed {MOST_CAPACITY}");
     }
+    for (variable, value) in [("OSTRO_AGENT", &settings.name), ("OSTRO_POOL", &settings.pool)] {
+        if value.is_empty() || value.len() > LONGEST_NAME || value.contains('\0') {
+            bail!("{variable} must have 1 to {LONGEST_NAME} bytes and no zero character");
+        }
+    }
     if settings.grace > LONGEST_KILL_AFTER {
         bail!("OSTRO_KILL_AFTER_MS must not exceed {}", LONGEST_KILL_AFTER.as_millis());
     }
     std::fs::create_dir_all(&directory)?;
-    let (mut spool, earlier) = Spool::open(&directory)?;
+    let (spool, earlier) = Spool::open(&directory)?;
 
     // What the agent before this one started is gone before anything of it is reported.
     let known: Vec<procs::Proc> =
         earlier.running.iter().map(|record| record.process.clone()).chain(earlier.host).collect();
     procs::end(&known, settings.grace).await.context("cannot end the processes of the agent before")?;
+    let mut results = earlier.results;
     for record in earlier.running {
+        // The agent stopped between keeping the result and dropping the record: the result stands.
+        if results.iter().any(|result| result.token.as_ref().map(spool::key) == Some(record.key)) {
+            spool.unrecord(record.key);
+            continue;
+        }
         // The core waits for a lease before it retries an attempt it does not hear of. Its user code ran, so this
         // costs a retry of the task's own.
         warn!(key = ?record.key, "its agent ended while it ran: reported as failed");
         let outcome = proto::result::Outcome::Failure(proto::Failure { retry: true });
-        spool.finish(proto::Result { token: Some(spool::token(record.key)), outcome: Some(outcome) });
+        let result = proto::Result { token: Some(spool::token(record.key)), outcome: Some(outcome) };
+        if let Err(error) = spool.finish(&result) {
+            warn!(key = ?record.key, "cannot keep the failure on disk, only in memory: {error}");
+        }
+        results.push(result);
     }
     let processes = OpenOptions::new().create(true).append(true).open(directory.join(PROCESSES))?;
     let waiting_since = Instant::now();
@@ -97,7 +115,7 @@ async fn main() -> anyhow::Result<()> {
 
     let (listener, socket) = runner::listen(&directory.join("runner"))?;
     let (events, heard) = mpsc::channel(1024);
-    tokio::spawn(runner::serve(listener, events));
+    tokio::spawn(runner::serve(listener, events, settings.accept));
     let (stopping, stop) = watch::channel(false);
     let (host_pid, supervised) = watch::channel(None);
     let supervised = (!command.is_empty()).then_some(supervised);
@@ -111,7 +129,7 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     info!(agent = settings.name, "started");
-    Agent::new(settings, spool, earlier.epoch, supervised).run(heard, stop).await;
+    Agent::new(settings, spool, results, earlier.epoch, supervised)?.run(heard, stop).await;
     // After the tasks: ended first, the host would leave them without a parent, and so their children.
     stopping.send_replace(true);
     host.await?;
