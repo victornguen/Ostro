@@ -127,24 +127,23 @@ fn attempt(token: &proto::Token) -> Attempt {
     (token.run, token.task, token.attempt, token.nonce)
 }
 
-/// What a client or an agent was told is recorded is in the journal: the trigger answered with a run id (its
+/// What the agents were told: every `Assign` and `Start` they heard, and every success answered `Settled`.
+#[derive(Default)]
+struct Told {
+    assigned: Vec<proto::Token>,
+    started: Vec<proto::Token>,
+    settled: Vec<proto::Token>,
+}
+
+/// What a client or an agent was told is recorded but the journal lacks: the trigger answered with a run id (its
 /// `RunCreated`, with that key), an `Assign` (its `TaskAssigned`), a `Start` (the `TaskRunning` of that assignment) and
 /// a success answered `Settled` (its `TaskSucceeded`, for that very attempt: in these tests no attempt is ever
-/// replaced, though `Settled` also answers a stale one). The journal is read after what was told, so a fact missing
-/// from it was lost, not late. Returns the journal.
-async fn check_acknowledged(cluster: &Cluster, runs: &[Triggered], agents: &[TestAgent]) -> Vec<(i64, Fact)> {
-    let told: Vec<_> = agents
-        .iter()
-        .map(|agent| {
-            let log = agent.log.lock().unwrap();
-            (log.assigned.clone(), log.executions.clone(), log.settled.clone())
-        })
-        .collect();
-    let journal = cluster.journal().await;
+/// replaced, though `Settled` also answers a stale one).
+fn lost(journal: &[(i64, Fact)], runs: &[Triggered], told: &[Told]) -> Vec<String> {
     let (mut created, mut assigned, mut started, mut succeeded) =
         (HashMap::new(), HashMap::new(), HashSet::new(), HashSet::new());
     let mut latest = HashMap::new();
-    for (seq, fact) in &journal {
+    for (seq, fact) in journal {
         match fact {
             Fact::RunCreated { run, key, .. } => drop(created.insert(*run, key.as_str())),
             Fact::TaskAssigned { token, .. } => {
@@ -158,24 +157,95 @@ async fn check_acknowledged(cluster: &Cluster, runs: &[Triggered], agents: &[Tes
             _ => {}
         }
     }
-    let see = cluster.directory.display();
+    let mut lost = Vec::new();
     for (key, run) in runs {
-        let found = created.get(run).copied();
-        assert_eq!(found, Some(key.as_str()), "lost: the trigger of {key} was answered with run {run}, see {see}");
-    }
-    for (heard, executions, settled) in &told {
-        for token in heard {
-            assert!(assigned.contains_key(&attempt(token)), "lost: Assign {token:?} was sent, see {see}");
-        }
-        for token in executions.iter().map(|execution| execution.token) {
-            let at = assigned.get(&attempt(&token));
-            assert!(at.is_some_and(|at| started.contains(at)), "lost: Start {token:?} was sent, see {see}");
-        }
-        for token in settled {
-            assert!(succeeded.contains(&attempt(token)), "lost: the success of {token:?} was settled, see {see}");
+        if created.get(run).copied() != Some(key.as_str()) {
+            lost.push(format!("the trigger of {key} was answered with run {run}"));
         }
     }
+    for told in told {
+        let missing = told.assigned.iter().filter(|token| !assigned.contains_key(&attempt(token)));
+        lost.extend(missing.map(|token| format!("Assign {token:?} was sent")));
+        let missing =
+            told.started.iter().filter(|token| assigned.get(&attempt(token)).is_none_or(|at| !started.contains(at)));
+        lost.extend(missing.map(|token| format!("Start {token:?} was sent")));
+        let missing = told.settled.iter().filter(|token| !succeeded.contains(&attempt(token)));
+        lost.extend(missing.map(|token| format!("the success of {token:?} was settled")));
+    }
+    lost
+}
+
+/// Fails if anything told is missing from the journal. The journal is read after what was told, so a fact missing
+/// from it was lost, not late. Returns the journal.
+async fn check_acknowledged(cluster: &Cluster, runs: &[Triggered], agents: &[TestAgent]) -> Vec<(i64, Fact)> {
+    let told: Vec<Told> = agents
+        .iter()
+        .map(|agent| {
+            let log = agent.log.lock().unwrap();
+            Told {
+                assigned: log.assigned.clone(),
+                started: log.executions.iter().map(|execution| execution.token).collect(),
+                settled: log.settled.clone(),
+            }
+        })
+        .collect();
+    let journal = cluster.journal().await;
+    let lost = lost(&journal, runs, &told);
+    assert!(lost.is_empty(), "lost: {lost:?}, see {}", cluster.directory.display());
     journal
+}
+
+#[test]
+fn each_kind_of_told_fact_missing_from_the_journal_is_lost() {
+    let token = proto::Token { run: 1, task: 0, attempt: 1, nonce: 7 };
+    let fact_token = ostro_core::fact::Token { run: 1, task: 0, attempt: 1, nonce: 7 };
+    let journal = [
+        Fact::RunCreated {
+            at: 0,
+            run: 1,
+            flow: "f".into(),
+            version: "v1".into(),
+            key: "k".into(),
+            partition: None,
+            generation: 1,
+            params: serde_json::json!({}),
+            trigger: ostro_core::fact::Trigger::Manual,
+        },
+        Fact::TaskAssigned { at: 0, token: fact_token, agent: "agent0".into() },
+        Fact::TaskRunning { at: 0, run: 1, task: 0 },
+        Fact::TaskSucceeded { at: 0, token: fact_token, outputs: vec![] },
+    ];
+    let journal: Vec<(i64, Fact)> = journal.into_iter().zip(1..).map(|(fact, seq)| (seq, fact)).collect();
+    let runs = [("k".to_owned(), 1)];
+    let told = [Told { assigned: vec![token], started: vec![token], settled: vec![token] }];
+    assert_eq!(lost(&journal, &runs, &told), Vec::<String>::new());
+    // A key answered with another run's id is lost too.
+    assert_eq!(lost(&journal, &[("other".to_owned(), 1)], &told).len(), 1);
+    for (removed, said) in [(0, "the trigger of k"), (1, "Assign"), (2, "Start"), (3, "the success of")] {
+        let mut without = journal.clone();
+        without.remove(removed);
+        let lost = lost(&without, &runs, &told);
+        assert!(lost.iter().any(|lost| lost.starts_with(said)), "fact {removed} removed: {lost:?}");
+    }
+}
+
+/// How long `settle` waits at most for `outstanding` runs to end. 8 slots finished 1,930 tasks a minute after 100
+/// leader kills, about 250 ms per task and slot (`docs/evidence/raw/gate-leader-kills-backlog.txt`). The margin is
+/// twice that, because the machine may be shared and the 10 s tasks hold slots longer; plus the 120 s that the last
+/// run alone may take.
+fn settle_bound(outstanding: usize) -> Duration {
+    let per_task = Duration::from_millis(250) * 2 / LIMIT;
+    Duration::from_secs(120) + per_task * u32::try_from(outstanding * TASKS.len()).unwrap()
+}
+
+#[test]
+fn the_wait_for_runs_is_bounded_by_the_work_left() {
+    // The backlog the first 100-kill run left, about 1,550 runs, was worked off in about 5 minutes.
+    assert!(settle_bound(1_550) > Duration::from_secs(300));
+    // One run ending every 100 s keeps the "no run ended for 120 s" rule quiet, but not this one.
+    for outstanding in [2, 10, 1_000, 100_000] {
+        assert!(settle_bound(outstanding) < Duration::from_secs(100) * u32::try_from(outstanding).unwrap());
+    }
 }
 
 /// Checks what was acknowledged, waits until every run has finished, then checks invariants 5, 6, 7 and 9 and what was
@@ -188,9 +258,9 @@ async fn settle(
 ) -> Vec<(i64, Fact)> {
     check_acknowledged(cluster, triggered, agents).await;
     let runs: Vec<i64> = triggered.iter().map(|(_, run)| *run).collect();
-    // Stuck means that no run ended for two minutes: after many disruptions the load leaves a backlog that takes
-    // longer than that to work off, and a run that never ends is still found once the others have.
-    let (mut deadline, mut ended) = (Instant::now() + Duration::from_secs(120), 0);
+    // Stuck means that no run ended for two minutes, or that the runs take longer than the work left allows: after
+    // many disruptions the load leaves a backlog that takes longer than two minutes to work off.
+    let (mut deadline, mut ended, mut bound) = (Instant::now() + Duration::from_secs(120), 0, None);
     let journal = loop {
         let journal = cluster.journal().await;
         let ends = ends(&journal);
@@ -198,10 +268,13 @@ async fn settle(
         if now_ended == runs.len() {
             break journal;
         }
+        let bound = *bound.get_or_insert_with(|| Instant::now() + settle_bound(runs.len() - now_ended));
         if now_ended > ended {
             (deadline, ended) = (Instant::now() + Duration::from_secs(120), now_ended);
         }
-        assert!(Instant::now() < deadline, "runs are stuck, see {}", cluster.directory.display());
+        let see = cluster.directory.display();
+        assert!(Instant::now() < deadline, "runs are stuck: none ended for 120 s, see {see}");
+        assert!(Instant::now() < bound, "runs are stuck: {} of {} ended in time, see {see}", now_ended, runs.len());
         sleep(Duration::from_millis(500)).await;
     };
     let ends = ends(&journal);

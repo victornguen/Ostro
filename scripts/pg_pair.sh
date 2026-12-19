@@ -2,13 +2,15 @@
 # A Postgres primary and one streaming standby in Docker, for the failover campaign of the server tests.
 #
 #   scripts/pg_pair.sh up sync|async      fresh pair: a is the primary, b its standby (synchronous or not)
-#   scripts/pg_pair.sh kill NODE          docker kill: no shutdown, no checkpoint
+#   scripts/pg_pair.sh kill NODE          docker kill: no shutdown, no checkpoint; returns once it has stopped
 #   scripts/pg_pair.sh cut|join NODE      takes NODE off the pair's network, or puts it back
 #   scripts/pg_pair.sh promote NODE       the standby becomes a primary that waits for no standby
 #   scripts/pg_pair.sh rebuild NODE FROM  NODE is made anew, by pg_basebackup, as a streaming standby of FROM
 #   scripts/pg_pair.sh sync PRIMARY NODE  NODE becomes the synchronous standby of PRIMARY, and is seen to be one
 #   scripts/pg_pair.sh check PRIMARY NODE sync|async   fails unless NODE streams to PRIMARY in that mode
 #   scripts/pg_pair.sh status PRIMARY     the replication view and settings of PRIMARY
+#   scripts/pg_pair.sh waits NODE         counts the lines of NODE's log that say a commit's wait for its synchronous
+#                                         standby was cut short: such a commit is visible before the standby has it
 #   scripts/pg_pair.sh down               removes everything named ostro-gate-*
 #
 # Nodes are `a` (127.0.0.1:55441) and `b` (127.0.0.1:55442). Only the local image postgres:17-alpine is used.
@@ -126,6 +128,8 @@ up)
 	;;
 kill)
 	docker kill "$(container "${2:?node}")" >/dev/null
+	docker wait "$(container "$2")" >/dev/null
+	[ "$(docker inspect -f '{{.State.Running}}' "$(container "$2")")" = false ]
 	;;
 cut)
 	docker network disconnect "$NETWORK" "$(container "${2:?node}")"
@@ -168,11 +172,16 @@ status)
 	psql_on "$node" -c "select application_name, state, sync_state, sent_lsn, flush_lsn, replay_lsn
 		from pg_stat_replication"
 	;;
+waits)
+	pattern='wait for synchronous replication'
+	count=$(docker logs "$(container "${2:?node}")" 2>&1 | grep -c "$pattern" || true)
+	echo "$count lines of the log of $(container "$2") match '$pattern'"
+	;;
 down)
 	down
 	;;
 *)
-	sed -n '2,15p' "$0"
+	sed -n '2,17p' "$0"
 	exit 2
 	;;
 esac
