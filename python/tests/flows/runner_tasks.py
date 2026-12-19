@@ -1,0 +1,282 @@
+"""Tasks the runner's tests start in a real runner host, and a flow whose constants give the
+compiler's own encoding of every type a value may have."""
+
+import dataclasses
+import enum
+import gc
+import os
+import stat
+import sys
+import time
+import types
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from pathlib import Path
+
+import ostro
+from ostro import Ref, Schema, Table, flow, task
+
+# Module-level code: the tests check that it ran in the runner host, not in each task process.
+IMPORTED_IN = os.getpid()
+
+
+class Level(enum.Enum):
+    LOW = 1
+    HIGH = 2
+
+
+class Color(enum.StrEnum):
+    RED = "red"
+    BLUE = "blue"
+
+
+class Window(Schema):
+    start_hour: int
+    end_hour: int | None
+
+
+@dataclass(frozen=True)
+class Point:
+    x: float
+    day: date
+    amount: Decimal
+    level: Level
+
+
+def _exact[T](value: T, kind: type) -> T:
+    """The value, if the runner decoded it to exactly this class."""
+    if type(value) is not kind:
+        raise TypeError(f"got {type(value).__name__}, expected {kind.__name__}")
+    return value
+
+
+@task
+def echo_int(value: int) -> int:
+    return _exact(value, int)
+
+
+@task
+def echo_float(value: float) -> float:
+    return _exact(value, float)
+
+
+@task
+def echo_str(value: str) -> str:
+    return _exact(value, str)
+
+
+@task
+def echo_bool(value: bool) -> bool:
+    return _exact(value, bool)
+
+
+@task
+def echo_date(value: date) -> date:
+    return _exact(value, date)
+
+
+@task
+def echo_datetime(value: datetime) -> datetime:
+    return _exact(value, datetime)
+
+
+@task
+def echo_decimal(value: Decimal) -> Decimal:
+    return _exact(value, Decimal)
+
+
+@task
+def echo_level(value: Level) -> Level:
+    return _exact(value, Level)
+
+
+@task
+def echo_color(value: Color) -> Color:
+    return _exact(value, Color)
+
+
+@task
+def echo_window(value: Window) -> Window:
+    _exact(value.start_hour, int)
+    return _exact(value, Window)
+
+
+@task
+def echo_point(value: Point) -> Point:
+    _exact(value.day, date)
+    _exact(value.amount, Decimal)
+    _exact(value.level, Level)
+    return _exact(value, Point)
+
+
+@task
+def echo_windows(value: list[Window]) -> list[Window]:
+    for item in value:
+        _exact(item, Window)
+    return _exact(value, list)
+
+
+@task
+def echo_mapping(value: dict[str, object]) -> dict[str, object]:
+    return _exact(value, dict)
+
+
+@task
+def echo_optional(value: int | None) -> int | None:
+    return value if value is None else _exact(value, int)
+
+
+@flow(namespace="tests")
+def values() -> None:
+    echo_int(2**63 - 1)
+    echo_int.named("echo_least")(-(2**63))
+    echo_float(1.5)
+    echo_str('naïve ☃ "quoted"\n')
+    echo_bool(True)
+    echo_date(date(2026, 12, 19))
+    echo_datetime(datetime(2026, 12, 19, 8, 30, 15, 250, tzinfo=UTC))
+    echo_datetime.named("echo_naive")(datetime(2026, 1, 1))
+    echo_decimal(Decimal("10.250"))
+    echo_level(Level.HIGH)
+    echo_color(Color.BLUE)
+    echo_window(Window(start_hour=1, end_hour=None))
+    echo_point(Point(x=0.25, day=date(2026, 2, 3), amount=Decimal("-1.5"), level=Level.LOW))
+    echo_windows([Window(start_hour=1, end_hour=2), Window(start_hour=3, end_hour=None)])
+    echo_mapping({"a": [1, None, 2.5], "b": {"c": "d"}})
+    echo_optional(None)
+    echo_optional.named("echo_some")(7)
+
+
+@task
+def positional(a: int, /, b: int = 2) -> int:
+    return a * 10 + b
+
+
+@task
+def nothing() -> None:
+    return None
+
+
+@task
+def fail(message: str) -> int:
+    raise ValueError(message)
+
+
+@task
+def leave(code: int) -> int:
+    sys.exit(code)
+
+
+@task
+def big() -> str:
+    return "x" * 5000
+
+
+@task
+def huge() -> int:
+    return 2**64
+
+
+@task
+def wrong() -> int:
+    return "not a number"  # type: ignore[return-value]
+
+
+@task
+def raw() -> bytes:
+    return b"raw"
+
+
+@task
+def gives_ref() -> Ref[list[int]]:
+    raise AssertionError("a task whose output waits for the data plane must not run")
+
+
+@task
+def takes_table(rows: Table[Window]) -> int:
+    raise AssertionError(rows)
+
+
+@task
+def surrogate() -> str:
+    return "\ud800"
+
+
+@task
+def descriptors() -> list[str]:
+    """What each open descriptor above 2 is."""
+    found = []
+    for entry in Path("/dev/fd").iterdir():
+        fd = int(entry.name)
+        if fd <= 2:  # stdin, stdout and stderr are kept
+            continue
+        try:
+            mode = os.fstat(fd).st_mode
+        except OSError:
+            continue  # the listing's own descriptor, closed by now
+        found.append("socket" if stat.S_ISSOCK(mode) else oct(stat.S_IFMT(mode)))
+    return found
+
+
+@task
+def search(head: str, tail: str) -> bool:
+    """Whether this process holds `head + tail` anywhere a Python object can reach: in the
+    objects the collector tracks, what they refer to, and the locals of every frame."""
+    needle = head + tail
+    raw = needle.encode()
+    mine = {id(needle), id(raw)}
+
+    def holds(value: object, depth: int = 0) -> bool:
+        if id(value) in mine:
+            return False
+        if isinstance(value, str):
+            return needle in value
+        if isinstance(value, bytes | bytearray):
+            return raw in value
+        if depth < 2 and isinstance(value, dict | list | tuple | set | frozenset):
+            return any(holds(item, depth + 1) for item in gc.get_referents(value))
+        return False
+
+    # The stack below holds the locals of the host that forked this process.
+    frame: types.FrameType | None = sys._getframe()
+    while frame is not None:
+        if any(holds(value) for value in list(frame.f_locals.values())):
+            return True
+        frame = frame.f_back
+    tracked = gc.get_objects()
+    return any(holds(item) for owner in tracked for item in gc.get_referents(owner))
+
+
+@task
+def context_of() -> dict[str, object]:
+    return dataclasses.asdict(ostro.context())
+
+
+@task
+def imported_in() -> list[int]:
+    return [IMPORTED_IN, os.getppid(), os.getpid()]
+
+
+@task
+def wait() -> None:
+    time.sleep(3600)
+
+
+@task
+def speak(marker: str) -> None:
+    print(marker, end="")  # no newline: only a flush writes it
+
+
+@task
+def speak_and_wait(marker: str) -> None:
+    print(marker)
+    time.sleep(3600)
+
+
+def tripled(n: int) -> int:
+    return 3 * n
+
+
+# Not decorated: the compiler writes the entrypoint of the function itself.
+triple = task(tripled)

@@ -466,7 +466,7 @@ def _constant(
     written as strings, enum members as their values and records as objects. Keys become strings
     and tuples lists, as JSON has it."""
     try:
-        encoded = json.loads(json.dumps(value, default=_json, allow_nan=False))
+        encoded = encode(value)
     except _HandleInsideError:
         c.problem(
             "a task's output or a flow parameter inside a list, dict or record is not supported; "
@@ -478,7 +478,7 @@ def _constant(
     except (TypeError, ValueError) as error:
         c.problem(f"a constant must be JSON: {error}", node, param)
         return None
-    if _too_big(encoded):
+    if too_big(encoded):
         c.problem(
             f"integers outside the 64-bit signed range are not supported: {_short(value)}",
             node,
@@ -489,6 +489,12 @@ def _constant(
     elif typed is not None and (why := fits(typed.descriptor, value)) is not None:
         c.problem(f"the constant {_short(value)} does not fit {typed}: {why}", node, param)
     return encoded
+
+
+def encode(value: object) -> object:
+    """A value as JSON, as constants are written; the runner writes outputs the same way.
+    Raises a TypeError or ValueError for what JSON cannot hold."""
+    return json.loads(json.dumps(value, default=_json, allow_nan=False))
 
 
 def _json(value: object) -> object:
@@ -505,11 +511,12 @@ def _json(value: object) -> object:
     raise TypeError(f"{type(value).__name__} is not JSON")
 
 
-def _too_big(value: object) -> bool:
+def too_big(value: object) -> bool:
+    """Whether JSON holds an integer outside the 64-bit signed range."""
     if isinstance(value, list):
-        return any(_too_big(item) for item in value)
+        return any(too_big(item) for item in value)
     if isinstance(value, dict):
-        return any(_too_big(item) for item in value.values())
+        return any(too_big(item) for item in value.values())
     return type(value) is int and value not in I64
 
 
