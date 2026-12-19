@@ -69,7 +69,7 @@ impl Cluster {
     /// A database of its own, and three servers on it. `None`, after saying so, without `TEST_DATABASE_URL`.
     pub async fn start(name: &str, env: &[(&str, &str)]) -> Option<Self> {
         let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
-            eprintln!("SKIPPED: TEST_DATABASE_URL is not set");
+            skip("TEST_DATABASE_URL is not set");
             return None;
         };
         let database = format!("ostro_test_server_{name}");
@@ -682,11 +682,17 @@ pub fn python_project() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../python")
 }
 
+/// Says that a suite skips for want of a service. In CI, where a skipped suite would show as a pass, it fails.
+pub fn skip(why: &str) {
+    assert!(std::env::var_os("CI").is_none(), "SKIPPED: {why} (and CI is set, so the suite fails)");
+    eprintln!("SKIPPED: {why}");
+}
+
 /// The interpreter named by `OSTRO_TEST_PYTHON`. `None`, after saying so, without it.
 pub fn test_python() -> Option<String> {
     let python = std::env::var("OSTRO_TEST_PYTHON").ok();
     if python.is_none() {
-        eprintln!("SKIPPED: OSTRO_TEST_PYTHON is not set");
+        skip("OSTRO_TEST_PYTHON is not set");
     }
     python
 }
@@ -702,16 +708,19 @@ fn agent_binary() -> PathBuf {
     Path::new(env!("CARGO_BIN_EXE_ostro-server")).with_file_name("ostro-agent")
 }
 
-/// Compiles every flow of `module` with the SDK, for agents of `pool`: their IR, by flow id.
-pub fn compile(python: &str, module: &str, pool: &str, out: &Path) -> HashMap<String, String> {
+/// Compiles every flow of `module` with the SDK, for agents of `pool`: their IR by flow id, and the capacities of
+/// the limits they declare.
+pub fn compile(python: &str, module: &str, pool: &str, out: &Path) -> (HashMap<String, String>, HashMap<String, u32>) {
     let mut command = Command::new(python);
     command.args(["-m", "ostro", "compile", module, "--image", "test", "--pool", pool, "--out"]).arg(out);
     assert!(command.current_dir(python_project()).status().unwrap().success(), "cannot compile {module}");
-    let files = std::fs::read_dir(out).unwrap().map(|entry| entry.unwrap().path());
-    files
-        .filter(|path| path.file_stem().is_some_and(|stem| stem != "limits"))
+    let mut flows: HashMap<String, String> = std::fs::read_dir(out)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
         .map(|path| (path.file_stem().unwrap().to_string_lossy().into_owned(), std::fs::read_to_string(&path).unwrap()))
-        .collect()
+        .collect();
+    let limits = serde_json::from_str(&flows.remove("limits").unwrap()).unwrap();
+    (flows, limits)
 }
 
 /// The first line of a task of `python/tests/flows/end_to_end.py`.
@@ -724,7 +733,9 @@ pub struct Stamp {
     pub pid: u32,
 }
 
-/// The agent's binary, which starts the real runner host `python -m ostro.runner MODULE` itself.
+/// The agent's binary, which starts the real runner host `python -m ostro.runner MODULE` itself. It is stopped when
+/// the test ends, also by a failed assertion; not when the test's own process is killed (as when CI cancels a job),
+/// which leaves the agent and its runner as it leaves the servers.
 pub struct RealAgent {
     child: Child,
     pub directory: PathBuf,
@@ -733,7 +744,8 @@ pub struct RealAgent {
 }
 
 impl RealAgent {
-    pub fn start(cluster: &Cluster, python: &str, module: &str, pool: &str, capacity: u32) -> Self {
+    /// `grace`: how long the agent waits between the soft signal and the kill when it ends a task.
+    pub fn start(cluster: &Cluster, python: &str, module: &str, pool: &str, capacity: u32, grace: Duration) -> Self {
         // Short: the runner's socket is in it, and a Unix socket's path has at most about 104 bytes.
         let directory = cluster.directory.join("a");
         let log = cluster.directory.join("agent.log");
@@ -743,8 +755,7 @@ impl RealAgent {
         command.args([python, "-m", "ostro.runner", module]).current_dir(python_project());
         command.env("OSTRO_AGENT", "real").env("OSTRO_AGENT_DIR", &directory);
         command.env("OSTRO_SERVERS", cluster.addresses().join(",")).env("OSTRO_POOL", pool);
-        // A short grace keeps the stop at the end of a test quick.
-        command.env("OSTRO_CAPACITY", capacity.to_string()).env("OSTRO_KILL_AFTER_MS", "1000");
+        command.env("OSTRO_CAPACITY", capacity.to_string()).env("OSTRO_KILL_AFTER_MS", grace.as_millis().to_string());
         command.stdin(Stdio::null()).stdout(output.try_clone().unwrap()).stderr(output);
         Self { child: command.spawn().unwrap(), directory, log, ended: false }
     }

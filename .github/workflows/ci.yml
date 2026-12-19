@@ -17,9 +17,13 @@ env:
   TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
 
 jobs:
+  # Every Rust suite, on Linux, where processes and their groups behave as in production. A suite that lacks a service
+  # fails here instead of skipping, because CI is set.
   rust:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      OSTRO_TEST_PYTHON: ${{ github.workspace }}/python/.venv/bin/python
     services: &postgres
       postgres:
         image: postgres:17-alpine
@@ -40,6 +44,10 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
+      # The server's end-to-end suite runs flows from the Python SDK with the real agent and runner host.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked
+        working-directory: python
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # The simulator and the shadow run need a core without I/O. clippy.toml in crates/core bans the std calls.
@@ -50,31 +58,6 @@ jobs:
       # Each test starts three servers and some measure a takeover: one at a time, so they do not compete for the CPU.
       - run: cargo test -p ostro-server --locked -- --test-threads=1
       - run: cargo run --release --locked -p ostro-sim -- 20000
-
-  # The agent's tests on Linux, where processes and their groups behave as in production.
-  end-to-end:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    services: *postgres
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master @ 2026-10-20
-        with:
-          toolchain: 1.100.0 # keep equal to rust-toolchain.toml
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler
-      - run: uv sync --locked
-        working-directory: python
-      - run: cargo test -p ostro-agent --locked
-      # Flows from the Python SDK on three servers and the real agent with its runner host.
-      - run: cargo test -p ostro-server --locked --test python -- --test-threads=1
-        env:
-          OSTRO_TEST_PYTHON: ${{ github.workspace }}/python/.venv/bin/python
 
   licences:
     runs-on: ubuntu-latest

@@ -13,6 +13,11 @@ const LONG_AGO: i64 = 1_577_836_801_000;
 /// A database of its own for each test, named apart from the other suites'.
 async fn database(name: &str) -> Option<String> {
     let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+        // In CI a skipped suite would show as a pass.
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "SKIPPED: TEST_DATABASE_URL is not set (and CI is set, so the suite fails)"
+        );
         eprintln!("SKIPPED: TEST_DATABASE_URL is not set");
         return None;
     };

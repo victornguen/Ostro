@@ -14,25 +14,34 @@ use serde_json::{Value as Json, json};
 use tokio::time::{Instant, sleep};
 
 use crate::cluster::{
-    Cluster, RealAgent, Stamp, compile, ends, percentiles, put_flow, runs_the_runner, test_python, trigger_with,
+    Cluster, RealAgent, Stamp, compile, ends, percentiles, put_flow, runs_the_runner, set_limit, skip, test_python,
+    trigger_with,
 };
 
 const MODULE: &str = "tests.flows.end_to_end";
 const POOL: &str = "e2e";
 
-/// Three servers with the module's flows, and one real agent. `None`, after saying why, without the services.
-async fn start(name: &str, capacity: u32) -> Option<(Cluster, RealAgent)> {
+/// The agent's wait between the soft signal and the kill, where a test does not need another.
+const GRACE: Duration = Duration::from_secs(1);
+
+/// Three servers with the module's flows and limits, and one real agent. `None`, after saying why, without the
+/// services.
+async fn start(name: &str, capacity: u32, grace: Duration) -> Option<(Cluster, RealAgent)> {
     if std::env::var_os("TEST_DATABASE_URL").is_none() {
-        eprintln!("SKIPPED: TEST_DATABASE_URL is not set");
+        skip("TEST_DATABASE_URL is not set");
         return None;
     }
     let python = test_python()?;
     let cluster = Cluster::start(name, &[]).await?;
     let addresses = cluster.addresses();
-    for ir in compile(&python, MODULE, POOL, &cluster.directory.join("ir")).into_values() {
+    let (flows, limits) = compile(&python, MODULE, POOL, &cluster.directory.join("ir"));
+    for (limit, capacity) in limits {
+        set_limit(&addresses, &limit, capacity).await;
+    }
+    for ir in flows.into_values() {
         put_flow(&addresses, ir).await;
     }
-    let agent = RealAgent::start(&cluster, &python, MODULE, POOL, capacity);
+    let agent = RealAgent::start(&cluster, &python, MODULE, POOL, capacity, grace);
     Some((cluster, agent))
 }
 
@@ -102,8 +111,8 @@ fn stamps_of(agent: &RealAgent, what: &str) -> Vec<Stamp> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_flow_from_the_sdk_passes_values_retries_and_outlives_its_leader() {
-    let Some((mut cluster, mut agent)) = start("py_chain", 4).await else { return };
+async fn sdk_flow_passes_values_retries_and_outlives_its_leader() {
+    let Some((mut cluster, mut agent)) = start("py_chain", 4, GRACE).await else { return };
     let addresses = cluster.addresses();
     let run = trigger_with(&addresses, "chain", "one", r#"{"n": 3}"#).await.run;
 
@@ -114,6 +123,7 @@ async fn a_flow_from_the_sdk_passes_values_retries_and_outlives_its_leader() {
     cluster.servers[node].kill();
     let (next, _) = cluster.leader(epoch).await;
     assert_ne!(next, node);
+    assert!(runs_the_runner(slow.pid), "`slow` ended before the next leader took over: it ran across no outage");
 
     let (end, journal) = finished(&cluster, &mut agent, run, Duration::from_secs(120)).await;
     let directory = cluster.directory.display();
@@ -143,7 +153,7 @@ async fn a_flow_from_the_sdk_passes_values_retries_and_outlives_its_leader() {
     assert!(
         agent.output().contains("RuntimeError: the first attempt fails on purpose")
             || agent.log().contains("RuntimeError: the first attempt fails on purpose"),
-        "the reason is lost"
+        "the agent never heard why the first attempt failed"
     );
     for what in ["double", "slow", "total"] {
         assert_eq!(stamps_of(&agent, what).len(), 1, "{what} ran more than once:\n{}", agent.output());
@@ -154,34 +164,68 @@ async fn a_flow_from_the_sdk_passes_values_retries_and_outlives_its_leader() {
     std::fs::remove_dir_all(&cluster.directory).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_task_past_its_timeout_is_killed_and_fails_its_run() {
-    let Some((cluster, mut agent)) = start("py_tmo", 4).await else { return };
-    let addresses = cluster.addresses();
-    let run = trigger_with(&addresses, "hangs", "one", "").await.run;
-    let stuck = agent.stamp("stuck", Duration::from_secs(120)).await;
+/// When each process stopped running the runner, by this machine's wall clock in ns.
+async fn gone(pids: &[u32], within: Duration) -> Vec<i128> {
+    let wall = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as i128;
+    let deadline = Instant::now() + within;
+    let mut gone = vec![None; pids.len()];
+    while gone.contains(&None) {
+        for (pid, at) in pids.iter().zip(&mut gone) {
+            if at.is_none() && !runs_the_runner(*pid) {
+                *at = Some(wall());
+            }
+        }
+        assert!(Instant::now() < deadline, "still running: {pids:?} {gone:?}");
+        sleep(Duration::from_millis(10)).await;
+    }
+    gone.into_iter().flatten().collect()
+}
 
-    // `stuck` sleeps 600 s and has 2: one attempt, so the run fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn sdk_tasks_past_their_timeout_end_on_the_soft_signal_or_the_kill() {
+    // Longer than the 1 s elsewhere, so that ending on the soft signal and ending on the kill lie well apart.
+    let grace = Duration::from_secs(3);
+    let Some((cluster, mut agent)) = start("py_tmo", 4, grace).await else { return };
+    let addresses = cluster.addresses();
+    let (offset, _) = clock_offset(&cluster).await;
+    let run = trigger_with(&addresses, "hangs", "one", "").await.run;
+    // Both sleep 600 s with a timeout of 2 s; `stubborn` ignores SIGTERM.
+    let stuck = agent.stamp("stuck", Duration::from_secs(120)).await;
+    let stubborn = agent.stamp("stubborn", Duration::from_secs(120)).await;
+    let ended = gone(&[stuck.pid, stubborn.pid], Duration::from_secs(30)).await;
+    // From the first line, which comes a few ms after the attempt starts and its timeout begins.
+    let lived = |stamp: &Stamp, ended: i128| (ended - stamp.wall_ns) as f64 / 1e6;
+    let (stuck_lived, stubborn_lived) = (lived(&stuck, ended[0]), lived(&stubborn, ended[1]));
+    let timeout = 2_000.0;
+    let kill = timeout + grace.as_millis() as f64;
+    assert!(
+        (timeout - 100.0..kill - 1_000.0).contains(&stuck_lived),
+        "`stuck` lived {stuck_lived:.0} ms: the soft signal at its timeout, {timeout} ms, should have ended it"
+    );
+    assert!(
+        (kill - 200.0..kill + 5_000.0).contains(&stubborn_lived),
+        "`stubborn` lived {stubborn_lived:.0} ms: only the kill, {kill} ms after its start, should have ended it"
+    );
+
     let (end, journal) = finished(&cluster, &mut agent, run, Duration::from_secs(30)).await;
     let directory = cluster.directory.display();
     assert_eq!(end, RunEnd::Failed, "see {directory}");
     let flow = registered(&journal, "hangs");
-    assert_eq!(failures(&journal, &flow, run, "stuck"), [(Cause::User, None)]);
-    // Its process is ended before the failure is reported.
-    assert!(!runs_the_runner(stuck.pid), "the task outlived its failure");
-    let running = journal.iter().find_map(|(_, fact)| match fact {
-        Fact::TaskRunning { at, run: r, .. } if *r == run => Some(*at),
-        _ => None,
-    });
-    let failed = journal.iter().find_map(|(_, fact)| match fact {
-        Fact::TaskFailed { at, run: r, .. } if *r == run => Some(*at),
-        _ => None,
-    });
-    let ran = failed.unwrap() - running.unwrap();
-    // The kill takes at most the 1 s grace: anything later was not its timeout, which is 2 s.
-    assert!((2_000..6_000).contains(&ran), "failed {ran} ms after it started, with a timeout of 2,000 ms");
+    for (stamp, ended) in [(&stuck, ended[0]), (&stubborn, ended[1])] {
+        let task = stamp.what.as_str();
+        // One attempt each, so the run fails.
+        assert_eq!(failures(&journal, &flow, run, task), [(Cause::User, None)], "{task}");
+        assert_eq!(stamps_of(&agent, task).len(), 1, "{task}");
+        // Its processes are gone before its failure is decided. 100 ms: the poll and the clocks' offset.
+        let position = flow.position(task).unwrap();
+        let failed = journal.iter().find_map(|(_, fact)| match fact {
+            Fact::TaskFailed { at, run: r, task, .. } if *r == run && *task == position => Some(*at),
+            _ => None,
+        });
+        let ended = ended as f64 / 1e6 + offset;
+        assert!(ended <= failed.unwrap() as f64 + 100.0, "{task}: failed before its process ended");
+    }
     assert!(agent.log().contains("it ran out of time"), "{}", agent.log());
-    assert_eq!(stamps_of(&agent, "stuck").len(), 1);
 
     let left = agent.stop();
     assert!(left.is_empty(), "left running: {left:?}, see {directory}");
@@ -205,7 +249,7 @@ async fn warm_starts() {
         return;
     }
     let width = 50;
-    let Some((cluster, mut agent)) = start("py_warm", width).await else { return };
+    let Some((cluster, mut agent)) = start("py_warm", width, GRACE).await else { return };
     let addresses = cluster.addresses();
     let (offset, uncertainty) = clock_offset(&cluster).await;
     let mut triggers = tokio::task::JoinSet::new();
@@ -252,10 +296,10 @@ async fn warm_starts() {
     println!("{profile} build; {runs} runs of {width} tasks, agent capacity {width}: {total} tasks");
     println!("clock offset database - machine {offset:.1} ms, read within {uncertainty:.1} ms");
     println!("first TaskReady to last first line: {per_second:.1} tasks started per second");
-    println!(
-        "ms from TaskRunning (Start follows its commit) to the function's first line: {}",
-        percentiles(from_running)
-    );
+    let since_running = percentiles(from_running);
+    // Not the child's warm start alone: between the two lie the commit, `Start`, and the agent's disk record of the
+    // attempt with any queue in front of it.
+    println!("ms from the journal's TaskRunning to the function's first line: {since_running}");
     println!("ms from TaskReady to the function's first line (with fork and queueing): {}", percentiles(from_ready));
     let left = agent.stop();
     assert!(left.is_empty(), "left running: {left:?}");

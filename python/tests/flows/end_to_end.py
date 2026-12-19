@@ -7,6 +7,7 @@ so none can hang the test. Importing this module does nothing else.
 """
 
 import os
+import signal
 import time
 from datetime import timedelta
 
@@ -14,8 +15,9 @@ import ostro
 from ostro import Retry, flow, task
 
 LONGEST = timedelta(seconds=60)
-# How long `slow` runs: longer than a takeover, so the test can kill the leader while it runs.
-SLOW_SECONDS = 12
+# How long `slow` runs: well beyond a takeover (a 5 s lease, then the election), so that it still
+# runs after one.
+SLOW_SECONDS = 20
 
 
 def _stamp(what: str) -> None:
@@ -65,10 +67,18 @@ def stuck() -> None:
     time.sleep(600)
 
 
+@task(timeout=timedelta(seconds=2))
+def stubborn() -> None:
+    _stamp("stubborn")
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    time.sleep(600)
+
+
 @flow(namespace="test")
 def hangs() -> None:
-    """One task that outlives its timeout."""
+    """Two tasks that outlive their timeout: one ends on the soft signal, one only on the kill."""
     stuck()
+    stubborn()
 
 
 @task(timeout=LONGEST)
