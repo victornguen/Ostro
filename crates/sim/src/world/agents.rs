@@ -202,7 +202,7 @@ impl World {
     }
 
     /// Sends an effect to the agent it names. Simulated names are `a<slot>.<generation>`.
-    pub(super) fn send_effect(&mut self, epoch: i64, effect: Effect, reply: Option<u64>) {
+    pub(super) fn send_effect(&mut self, epoch: i64, effect: Effect) {
         let name = match &effect {
             Effect::Assign { agent, .. }
             | Effect::Start { agent, .. }
@@ -219,14 +219,14 @@ impl World {
             second = second.map(|_| self.rng.range(60, 120) * SECOND);
         }
         if let Some(delay) = second {
-            self.after(delay, Act::ToAgent { agent, name: name.clone(), epoch, effect: effect.clone(), reply });
+            self.after(delay, Act::ToAgent { agent, name: name.clone(), epoch, effect: effect.clone() });
         }
         if let Some(delay) = first {
-            self.after(delay, Act::ToAgent { agent, name, epoch, effect, reply });
+            self.after(delay, Act::ToAgent { agent, name, epoch, effect });
         }
     }
 
-    pub(super) fn agent_hears(&mut self, agent: usize, name: &str, epoch: i64, effect: Effect, reply: Option<u64>) {
+    pub(super) fn agent_hears(&mut self, agent: usize, name: &str, epoch: i64, effect: Effect) {
         let this = &mut self.agents[agent];
         if !this.alive || this.name() != name || this.cut_until > self.now || epoch < this.max_epoch {
             return;
@@ -269,8 +269,8 @@ impl World {
                     this.attempts.remove(&token);
                 }
             }
-            Effect::Renewed { token, .. } => {
-                let Some((renewed, sent)) = reply.and_then(|renewal| this.unanswered.remove(&renewal)) else { return };
+            Effect::Renewed { token, seq, .. } => {
+                let Some((renewed, sent)) = this.unanswered.remove(&seq) else { return };
                 if let Some(Attempt { stage: Stage::Running { term, .. }, .. }) = this.attempts.get_mut(&token)
                     && renewed == token
                 {

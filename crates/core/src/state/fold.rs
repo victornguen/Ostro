@@ -137,10 +137,14 @@ impl State {
                 self.task_in(*run, *task, &[Assigned])?;
                 self.set_task(*run, *task, |t| t.state = Running);
             }
-            Fact::TaskSucceeded { run, task, outputs, .. } => {
+            Fact::TaskSucceeded { token, outputs, .. } => {
+                let (run, task) = (&token.run, &token.task);
                 let current = self.task_in(*run, *task, &[Running, RetryWait, Ready])?;
                 if current.state != Running && !current.suspected {
                     return Err("only a running or a suspected attempt can succeed".into());
+                }
+                if current.token != Some(*token) {
+                    return Err(format!("{token:?} is not the latest attempt"));
                 }
                 self.set_task(*run, *task, |t| {
                     t.state = Succeeded;

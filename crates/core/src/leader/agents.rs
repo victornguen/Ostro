@@ -3,9 +3,8 @@
 
 use std::collections::BTreeSet;
 
-use super::{Agent, Effect, Leader, Phase};
+use super::{Agent, Carry, Effect, Leader, Phase};
 use crate::fact::{Fact, Token};
-use crate::model::RunId;
 use crate::state::TaskState;
 
 impl Leader {
@@ -28,13 +27,17 @@ impl Leader {
                 reported.insert((token.run, token.task));
             }
         }
+        // Left out of the list proves nothing: the list may be older than the attempt, or a copy. Only a confirmed
+        // death or the attempt's own deadline ends it.
         let held = self.state.held_by().get(&agent).cloned().unwrap_or_default();
         for (run, task) in held.difference(&reported).copied() {
             let Some(entry) = self.state.task(run, task) else { continue };
-            match (entry.state, entry.token) {
+            let Some(token) = entry.token else { continue };
+            match entry.state {
                 // The assignment may have been lost on the way.
-                (TaskState::Assigned, Some(token)) => self.send_assign(agent.clone(), token),
-                _ => self.lost(run, task),
+                TaskState::Assigned => self.send_assign(agent.clone(), token),
+                TaskState::Cancelling => self.effect(Effect::Kill { agent: agent.clone(), token }),
+                _ => {}
             }
         }
     }
@@ -43,13 +46,20 @@ impl Leader {
         self.agents.remove(agent);
         let held = self.state.held_by().get(agent).cloned().unwrap_or_default();
         for (run, task) in held {
-            self.lost(run, task);
+            let Some(token) = self.state.task(run, task).and_then(|entry| entry.token) else { continue };
+            if self.room() {
+                self.lost(token);
+            } else {
+                self.carry.push_back(Carry::Lost(token));
+            }
         }
     }
 
     /// The attempt is confirmed gone with its worker.
-    fn lost(&mut self, run: RunId, task: u16) {
-        let Some(state) = self.state.task(run, task).map(|entry| entry.state) else { return };
+    pub(super) fn lost(&mut self, token: Token) {
+        let (run, task) = (token.run, token.task);
+        let Some(entry) = self.state.task(run, task).filter(|entry| entry.token == Some(token)) else { return };
+        let state = entry.state;
         self.deadlines.remove(&(run, task));
         match state {
             TaskState::Assigned => self.emit(Fact::AssignmentAbandoned { at: self.now, run, task }),

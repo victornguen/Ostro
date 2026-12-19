@@ -43,7 +43,7 @@ message FromAgent {
     Token accepted = 2;
     // Accepted, but no answer came.
     Token ask_start = 3;
-    Token renew = 4;
+    Renew renew = 4;
     // Repeated until Settled.
     Result result = 5;
   }
@@ -55,6 +55,13 @@ message Up {
   string pool = 2;
   uint32 capacity = 3;
   repeated Attempt attempts = 4;
+}
+
+// `seq` numbers the agent's renewals; Renewed gives it back, so the agent counts the lease from when it sent
+// exactly that renewal.
+message Renew {
+  Token token = 1;
+  uint64 seq = 2;
 }
 
 message Attempt {
@@ -125,6 +132,7 @@ message Assign {
 message Renewed {
   Token token = 1;
   int64 lease_ms = 2;
+  uint64 seq = 3;
 }
 
 enum Kind {

@@ -19,8 +19,7 @@ pub const MOST_PARAMS_BYTES: usize = 64 * 1024;
 const MOST_OUTPUTS: usize = 256;
 /// A success becomes one fact with all its outputs.
 const MOST_RESULT_BYTES: usize = 1024 * 1024;
-/// An agent's capacity is how many tasks one decision may assign to it, a fact each; its attempts are how many facts
-/// one `Up` may settle. Both well under the journal's batch of 5,000 rows.
+/// An agent's capacity and the attempts it lists bound the work one `Up` makes; the core bounds the facts.
 const MOST_CAPACITY: u32 = 1_000;
 const MOST_ATTEMPTS: usize = 1_000;
 
@@ -96,7 +95,7 @@ pub fn input(agent: &str, message: from_agent::Message) -> Result<Input, String>
         }
         from_agent::Message::Accepted(t) => Input::Accepted { agent, token: token(Some(t))? },
         from_agent::Message::AskStart(t) => Input::AskStart { agent, token: token(Some(t))? },
-        from_agent::Message::Renew(t) => Input::Renew { agent, token: token(Some(t))? },
+        from_agent::Message::Renew(renew) => Input::Renew { agent, token: token(renew.token)?, seq: renew.seq },
         from_agent::Message::Result(result) => {
             let size = result.encoded_len();
             let token = token(result.token)?;
@@ -194,8 +193,8 @@ pub fn to_agent(epoch: i64, effect: Effect) -> (String, proto::ToAgent) {
         }
         Effect::Start { agent, token } => (agent, Message::Start(to_token(token))),
         Effect::Abandon { agent, token } => (agent, Message::Abandon(to_token(token))),
-        Effect::Renewed { agent, token, lease_ms } => {
-            (agent, Message::Renewed(proto::Renewed { token: Some(to_token(token)), lease_ms }))
+        Effect::Renewed { agent, token, lease_ms, seq } => {
+            (agent, Message::Renewed(proto::Renewed { token: Some(to_token(token)), lease_ms, seq }))
         }
         Effect::Kill { agent, token } => (agent, Message::Kill(to_token(token))),
         Effect::Settled { agent, token } => (agent, Message::Settled(to_token(token))),
@@ -251,7 +250,8 @@ mod tests {
         let no_token = from_agent::Message::Result(proto::Result { token: None, outcome: None });
         assert!(input("agent", no_token).is_err());
         let wide = proto::Token { run: 1, task: 70_000, attempt: 1, nonce: 1 };
-        assert!(input("agent", from_agent::Message::Renew(wide)).is_err());
+        let renew = proto::Renew { token: Some(wide), seq: 1 };
+        assert!(input("agent", from_agent::Message::Renew(renew)).is_err());
     }
 
     #[test]

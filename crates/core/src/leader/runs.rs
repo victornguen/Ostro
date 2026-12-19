@@ -4,7 +4,7 @@
 use jiff::Timestamp;
 use serde_json::Value as Json;
 
-use super::{Effect, Leader, Refusal, Reply, Timer};
+use super::{Carry, Effect, Leader, Refusal, Reply, Timer};
 use crate::fact::{Fact, RunEnd, SkipReason, Trigger};
 use crate::ir::{CatchUp, Flow, Rule};
 use crate::model::{Ms, RunId};
@@ -134,6 +134,9 @@ impl Leader {
                 return;
             }
             let Some(&run) = entry.queued.first() else { return };
+            if !self.room() {
+                return self.carry.push_back(Carry::Start(flow.to_owned()));
+            }
             self.emit(Fact::RunStarted { at: self.now, run });
             let roots = self.state.flow_of(run).map(|flow| flow.roots().to_vec()).unwrap_or_default();
             for task in roots {

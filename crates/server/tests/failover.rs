@@ -119,8 +119,8 @@ async fn settle(cluster: &Cluster, runs: &[i64], agents: &[TestAgent], disrupted
     // Invariant 7: one accepted result per task.
     let mut succeeded: HashMap<(i64, u16), usize> = HashMap::new();
     for (_, fact) in &journal {
-        if let Fact::TaskSucceeded { run, task, .. } = fact {
-            *succeeded.entry((*run, *task)).or_default() += 1;
+        if let Fact::TaskSucceeded { token, .. } = fact {
+            *succeeded.entry((token.run, token.task)).or_default() += 1;
         }
     }
     assert!(succeeded.values().all(|&count| count == 1), "invariant 7: a task succeeded twice");
@@ -249,7 +249,7 @@ async fn inv3_a_deposed_leader_writes_nothing_more() {
     let heard = tokio::spawn(watcher.until_end());
     let asking = tokio::spawn(async move {
         for nonce in 0..100_000 {
-            let renew = proto::Token { run: 1, task: 0, attempt: 1, nonce };
+            let renew = proto::Renew { token: Some(proto::Token { run: 1, task: 0, attempt: 1, nonce }), seq: nonce };
             drop(to_core.send(FromAgent { message: Some(from_agent::Message::Renew(renew)) }).await);
             sleep(Duration::from_millis(5)).await;
         }

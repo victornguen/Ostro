@@ -15,10 +15,10 @@ impl World {
         let Some(node) = self.leader() else { return };
         // What the workload wants, again: inputs that change nothing make no facts.
         for flow in self.flows.clone() {
-            self.feed(node, Input::PutFlow(flow), None);
+            self.feed(node, Input::PutFlow(flow));
         }
         for (name, capacity) in self.limits.clone() {
-            self.feed(node, Input::SetLimit { name, capacity }, None);
+            self.feed(node, Input::SetLimit { name, capacity });
         }
         let flow = self.rng.range(0, self.flows.len() as i64 - 1) as usize;
         match self.rng.range(0, 99) {
@@ -35,23 +35,23 @@ impl World {
                 let live: Vec<i64> = self.mirror.runs().keys().copied().collect();
                 if !live.is_empty() {
                     let run = live[self.rng.range(0, live.len() as i64 - 1) as usize];
-                    self.feed(node, Input::Cancel { run }, None);
+                    self.feed(node, Input::Cancel { run });
                 }
             }
             65..=79 => {
                 let name = LIMITS[self.rng.range(0, 1) as usize].to_owned();
                 let capacity = self.rng.range(0, 5) as u32;
                 self.limits.insert(name.clone(), capacity);
-                self.feed(node, Input::SetLimit { name, capacity }, None);
+                self.feed(node, Input::SetLimit { name, capacity });
             }
             80..=89 => {
                 self.versions += 1;
                 self.flows[flow] = flows::next_version(&mut self.rng, &self.flows[flow], self.versions);
-                self.feed(node, Input::PutFlow(self.flows[flow].clone()), None);
+                self.feed(node, Input::PutFlow(self.flows[flow].clone()));
             }
             90..=94 => {
                 let id = self.flows[flow].id().to_owned();
-                self.feed(node, Input::Deactivate { flow: id }, None);
+                self.feed(node, Input::Deactivate { flow: id });
             }
             _ => {}
         }
@@ -62,7 +62,7 @@ impl World {
         // A key the leader no longer remembers is looked up in the store.
         let existing = if self.knows_key(node, &id, key) { None } else { self.db.run_of(&id, key) };
         let input = Input::Trigger { flow: id, key: key.to_owned(), params: params.clone(), existing };
-        self.feed(node, input, None);
+        self.feed(node, input);
     }
 
     /// Stops the faults, lets the limits fit every task and the schedules end, until no run is left.
@@ -81,10 +81,10 @@ impl World {
         self.after(2 * SECOND, Act::Calm);
         let Some(node) = self.leader() else { return };
         for (name, capacity) in self.limits.clone() {
-            self.feed(node, Input::SetLimit { name, capacity }, None);
+            self.feed(node, Input::SetLimit { name, capacity });
         }
         for flow in self.flows.clone() {
-            self.feed(node, Input::Deactivate { flow: flow.id().to_owned() }, None);
+            self.feed(node, Input::Deactivate { flow: flow.id().to_owned() });
         }
     }
 

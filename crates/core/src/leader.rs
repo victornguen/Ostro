@@ -13,12 +13,12 @@ mod agents;
 mod attempts;
 mod runs;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde_json::Value as Json;
 
 use crate::fact::{Data, Fact, Token};
-use crate::ir::{Flow, Kind};
+use crate::ir::{Flow, Kind, MAX_TASKS};
 use crate::model::{Ms, RunId};
 use crate::state::{FoldError, State, TaskState};
 
@@ -32,6 +32,13 @@ pub const INFRA_ATTEMPTS: u32 = 3;
 pub const INLINE_MAX: usize = 4096;
 /// A schedule that catches up on years could otherwise create everything in one batch. The rest is due at once.
 const MAX_TIMERS: usize = 1000;
+/// The most facts one decision records: its output is committed as one journal batch, and the store takes 5,000
+/// rows at most. Work past it waits for the next decision, which [`Leader::next_wakeup`] asks for at once.
+pub const MAX_FACTS: usize = 4_500;
+/// The most facts one step of work records: creating, starting or cancelling one run, or one task ending with
+/// every task after it skipped and its run finished. A step starts only when this much room is left.
+const STEP: usize = MAX_TASKS + 3;
+const _: () = assert!(STEP <= MAX_FACTS, "a step must fit an empty batch");
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Input {
@@ -81,9 +88,11 @@ pub enum Input {
         agent: String,
         token: Token,
     },
+    /// `seq` is the agent's number for this renewal, given back in [`Effect::Renewed`].
     Renew {
         agent: String,
         token: Token,
+        seq: u64,
     },
     Result {
         agent: String,
@@ -130,10 +139,12 @@ pub enum Effect {
         agent: String,
         token: Token,
     },
+    /// The agent counts the lease from when it sent renewal `seq`.
     Renewed {
         agent: String,
         token: Token,
         lease_ms: Ms,
+        seq: u64,
     },
     Kill {
         agent: String,
@@ -204,6 +215,16 @@ struct Agent {
     connected: bool,
 }
 
+/// Work a decision left for the next because its batch was full. Not journaled: a new leader looks at every flow's
+/// queued runs again, and leaves the attempts of an agent confirmed gone to their deadlines.
+#[derive(Debug)]
+enum Carry {
+    /// An attempt of an agent confirmed gone.
+    Lost(Token),
+    /// Queued runs of the flow may start.
+    Start(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Timer {
     /// A retry, an accept deadline or a lease of this task may be due.
@@ -225,6 +246,10 @@ pub struct Leader {
     deadlines: BTreeMap<(RunId, u16), Ms>,
     /// Entries may be stale: each is checked against the state when it comes due.
     timers: BTreeSet<(Ms, Timer)>,
+    /// Done in order before any timer, as the decision that left it would have.
+    carry: VecDeque<Carry>,
+    /// Dispatch stopped at a full batch.
+    more_to_assign: bool,
     now: Ms,
     out: Output,
 }
@@ -243,6 +268,8 @@ impl Leader {
             agents: BTreeMap::new(),
             deadlines: BTreeMap::new(),
             timers: BTreeSet::new(),
+            carry: VecDeque::new(),
+            more_to_assign: false,
             now,
             out: Output::default(),
         };
@@ -270,6 +297,8 @@ impl Leader {
         let flows: Vec<String> = leader.state.flows().keys().cloned().collect();
         for flow in flows {
             leader.arm_schedule(&flow);
+            // The old leader may have left queued runs that have room, for want of room in its batch.
+            leader.carry.push_back(Carry::Start(flow));
         }
         leader
     }
@@ -296,11 +325,19 @@ impl Leader {
             Input::AgentGone { agent } => self.agent_gone(&agent),
             Input::Accepted { agent, token } => self.accepted(agent, token),
             Input::AskStart { agent, token } => self.ask_start(agent, token),
-            Input::Renew { agent, token } => self.renew(agent, token),
+            Input::Renew { agent, token, seq } => self.renew(agent, token, seq),
             Input::Result { agent, token, outcome } => self.result(agent, token, outcome),
         }
-        self.fire_timers();
-        self.dispatch();
+        // Work an earlier decision left goes first, then timers, and dispatch only once nothing earlier is left:
+        // a decision cut short at a full batch, and the ticks after it, end as one uncut decision would.
+        self.resume();
+        if self.carry.is_empty() {
+            self.fire_timers();
+        }
+        self.more_to_assign = false;
+        if self.carry.is_empty() && !self.timer_due() {
+            self.dispatch();
+        }
         std::mem::take(&mut self.out)
     }
 
@@ -312,8 +349,12 @@ impl Leader {
         self.epoch
     }
 
-    /// When a [`Input::Tick`] has something to do next. May be early, never late.
+    /// When a [`Input::Tick`] has something to do next. May be early, never late. The caller takes a due wakeup
+    /// before its next input: work that a full batch left then ends as one uncut decision would.
     pub fn next_wakeup(&self) -> Option<Ms> {
+        if !self.carry.is_empty() || self.more_to_assign {
+            return Some(self.now);
+        }
         self.timers.first().map(|(at, _)| *at)
     }
 
@@ -368,9 +409,28 @@ impl Leader {
         self.state.flow_of(run).and_then(|flow| flow.task(task)).map_or(0, |t| t.lease_ms)
     }
 
+    /// Whether the batch has room for one more step.
+    fn room(&self) -> bool {
+        self.out.facts.len() + STEP <= MAX_FACTS
+    }
+
+    fn resume(&mut self) {
+        while self.room() {
+            match self.carry.pop_front() {
+                Some(Carry::Lost(token)) => self.lost(token),
+                Some(Carry::Start(flow)) => self.start_queued(&flow),
+                None => return,
+            }
+        }
+    }
+
+    fn timer_due(&self) -> bool {
+        self.timers.first().is_some_and(|(at, _)| *at <= self.now)
+    }
+
     fn fire_timers(&mut self) {
         for _ in 0..MAX_TIMERS {
-            if self.timers.first().is_none_or(|(at, _)| *at > self.now) {
+            if !self.timer_due() || !self.room() {
                 return;
             }
             let Some((_, timer)) = self.timers.pop_first() else { return };

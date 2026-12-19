@@ -6,9 +6,10 @@ mod bench;
 
 use bench::ops::{apply, drain, ops, prelude, shapes};
 use bench::*;
+use ostro_core::fact::Token;
 use ostro_core::fact::{CodecError, Fact, RunEnd, Value, decode, encode};
 use ostro_core::ir::{Flow, Ir, IrError};
-use ostro_core::leader::{ACCEPT_MS, Effect, INLINE_MAX, Input, LEASE_MARGIN_MS, Outcome, Refusal, Reply};
+use ostro_core::leader::{ACCEPT_MS, Effect, INLINE_MAX, Input, LEASE_MARGIN_MS, Outcome, Phase, Refusal, Reply};
 use ostro_core::schedule::Schedule;
 use ostro_core::state::{State, TaskState};
 use proptest::prelude::*;
@@ -80,7 +81,9 @@ fn inv5_code_starts_only_after_running_is_recorded() {
     bench.trigger("k");
     let (agent, token) = bench.token("a");
     bench.send(Input::AskStart { agent: agent.clone(), token });
-    assert_eq!(bench.out.effects, [Effect::Abandon { agent: agent.clone(), token }], "not running yet");
+    assert_eq!(bench.out.effects[0], Effect::Abandon { agent: agent.clone(), token }, "not running yet");
+    assert!(!bench.facts().contains(&"task_running"));
+    let (agent, token) = bench.token("a");
     bench.send(Input::Accepted { agent: agent.clone(), token });
     assert_eq!(bench.facts(), ["task_running"]);
     assert_eq!(bench.out.effects, [Effect::Start { agent, token }]);
@@ -491,8 +494,91 @@ fn a_reconnecting_agent_is_reconciled_with_the_journal() {
     bench.send(Input::AgentUp { agent: "w".into(), pool: "p".into(), capacity: 10, attempts });
     assert!(matches!(bench.out.effects[0], Effect::Kill { token, .. } if token == unknown));
     assert!(matches!(bench.out.effects[1], Effect::Assign { token, .. } if token == assigned), "sent again");
+    assert!(bench.out.facts.is_empty());
     let task = bench.leader.state().task(run, 0).unwrap();
-    assert_eq!((task.state, task.attempts, task.infra_failures), (TaskState::Assigned, 2, 1), "the attempt was lost");
+    assert_eq!((task.state, task.token), (TaskState::Running, Some(running)), "left out is not proof of loss");
+}
+
+/// An agent's list of attempts may be old or repeated: leaving an attempt out of it never ends the attempt.
+#[test]
+fn an_attempt_left_out_of_an_agents_list_ends_only_by_its_lease() {
+    let mut bench = Bench::with(flow(vec![task("a", json!({"lease_ms": LEASE}))], json!({})));
+    let run = bench.trigger("k");
+    let (agent, token) = bench.start("a");
+    let started = bench.now;
+    let up = |attempts: Vec<(Token, Phase)>| Input::AgentUp {
+        agent: agent.clone(),
+        pool: "p".into(),
+        capacity: 10,
+        attempts,
+    };
+    // Empty, repeated, and older (from before the start): none of them may start a second attempt.
+    for attempts in [vec![], vec![], vec![(token, Phase::Prepared)]] {
+        bench.send(up(attempts));
+        assert!(bench.out.facts.is_empty(), "{:?}", bench.out.facts);
+        assert!(bench.out.effects.is_empty(), "{:?}", bench.out.effects);
+    }
+    bench.wait_until(started + LEASE + LEASE_MARGIN_MS - 1);
+    assert_eq!(bench.state_of(run, 0), TaskState::Running);
+    assert_eq!(bench.assigned.len(), 1, "no second attempt");
+    bench.wait_until(started + LEASE + LEASE_MARGIN_MS);
+    assert_eq!(bench.facts(), ["attempt_suspected", "task_ready", "task_assigned"]);
+
+    // A cancelling attempt left out is killed again, and still ends only with its lease.
+    let mut bench = Bench::with(flow(vec![task("a", json!({"lease_ms": LEASE}))], json!({})));
+    let run = bench.trigger("k");
+    let (agent, token) = bench.start("a");
+    let started = bench.now;
+    bench.send(Input::Cancel { run });
+    bench.send(Input::AgentUp { agent: agent.clone(), pool: "p".into(), capacity: 10, attempts: vec![] });
+    assert!(bench.out.facts.is_empty());
+    assert_eq!(bench.out.effects, [Effect::Kill { agent, token }]);
+    bench.wait_until(started + LEASE + LEASE_MARGIN_MS - 1);
+    assert_eq!(bench.state_of(run, 0), TaskState::Cancelling);
+    bench.wait_until(started + LEASE + LEASE_MARGIN_MS);
+    assert_eq!(bench.end(run), Some(RunEnd::Cancelled));
+}
+
+#[test]
+fn asking_to_start_an_attempt_never_accepted_abandons_it_at_once() {
+    let mut bench = Bench::with(flow(vec![task("a", json!({"limits": [{"name": "x", "weight": 1}]}))], json!({})));
+    bench.limit("x", 1);
+    let run = bench.trigger("k");
+    let (agent, token) = bench.token("a");
+    bench.send(Input::AskStart { agent: agent.clone(), token });
+    assert_eq!(bench.facts(), ["assignment_abandoned", "task_assigned"], "the slot is free at once");
+    assert_eq!(bench.out.effects[0], Effect::Abandon { agent: agent.clone(), token });
+    let task = bench.leader.state().task(run, 0).unwrap();
+    assert_eq!((task.attempts, task.user_failures, task.infra_failures), (2, 0, 0), "no budget was used");
+    bench.send(Input::Accepted { agent: agent.clone(), token });
+    assert_eq!(bench.out.effects, [Effect::Abandon { agent, token }], "the old attempt never starts");
+}
+
+#[test]
+fn a_renewal_is_answered_with_its_number() {
+    let mut bench = Bench::with(one(json!({"lease_ms": LEASE})));
+    bench.trigger("k");
+    let (agent, token) = bench.start("a");
+    bench.send(Input::Renew { agent: agent.clone(), token, seq: 7 });
+    assert_eq!(bench.out.effects, [Effect::Renewed { agent, token, lease_ms: LEASE, seq: 7 }]);
+}
+
+#[test]
+fn a_success_names_the_attempt_it_came_from() {
+    let mut bench = Bench::with(one(json!({})));
+    let run = bench.trigger("k");
+    let (agent, token) = bench.start("a");
+    let before = bench.leader.state().clone();
+    bench.send(Input::Result { agent, token, outcome: ok() });
+    let Fact::TaskSucceeded { token: recorded, .. } = &bench.out.facts[0] else { panic!("{:?}", bench.out.facts) };
+    assert_eq!(*recorded, token);
+    let (_, bytes) = encode(&bench.out.facts[0]).unwrap();
+    assert!(String::from_utf8(bytes).unwrap().contains(r#""token":{"#), "the token is in the stored form");
+    let mut other = token;
+    other.nonce ^= 1;
+    let stale = Fact::TaskSucceeded { at: bench.now, token: other, outputs: vec![] };
+    let mut state = before;
+    assert!(state.fold(&stale).is_err(), "only the current attempt of run {run} may succeed");
 }
 
 #[test]

@@ -336,7 +336,8 @@ struct Attempt {
     deadline: Instant,
     /// The last Renew, AskStart or Result sent.
     said: Instant,
-    renew_sent: Option<Instant>,
+    /// When each renewal not yet answered was sent, by its number.
+    renewals: HashMap<u64, Instant>,
     code: Option<JoinHandle<()>>,
     execution: Option<usize>,
     result: Option<proto::result::Outcome>,
@@ -368,7 +369,8 @@ impl TestAgent {
         db: PgPool,
     ) -> Self {
         let log = Arc::new(Mutex::new(Log::default()));
-        let mut agent = Agent { name: name.into(), capacity, work, db, log: log.clone(), attempts: HashMap::new() };
+        let mut agent =
+            Agent { name: name.into(), capacity, work, db, log: log.clone(), attempts: HashMap::new(), renewals: 0 };
         let task = tokio::spawn(async move { agent.run(&addresses).await });
         Self { log, task }
     }
@@ -385,6 +387,7 @@ struct Agent {
     db: PgPool,
     log: Arc<Mutex<Log>>,
     attempts: HashMap<Key, Attempt>,
+    renewals: u64,
 }
 
 impl Agent {
@@ -400,8 +403,8 @@ impl Agent {
                         token: Some(attempt.token),
                         outcome: Some(outcome.clone()),
                     }),
-                    // The last leader may have missed `Accepted`; the core answers it in either state.
-                    (Phase::Prepared, _) => from_agent::Message::Accepted(attempt.token),
+                    // The last leader may have missed `Accepted`: the core starts the attempt or abandons it.
+                    (Phase::Prepared, _) => from_agent::Message::AskStart(attempt.token),
                     _ => continue,
                 };
                 attempt.said = Instant::now();
@@ -479,7 +482,7 @@ impl Agent {
                     lease,
                     deadline: now + ACCEPT,
                     said: now,
-                    renew_sent: None,
+                    renewals: HashMap::new(),
                     code: None,
                     execution: None,
                     result: None,
@@ -517,11 +520,12 @@ impl Agent {
             }
             to_agent::Message::Renewed(renewed) => {
                 let token = renewed.token.unwrap();
+                // From when this renewal was sent, not the latest one: an answer may come late.
                 if let Some(attempt) = self.attempts.get_mut(&key(&token))
                     && attempt.phase == Phase::Running
-                    && let Some(sent) = attempt.renew_sent
+                    && let Some(sent) = attempt.renewals.remove(&renewed.seq)
                 {
-                    attempt.deadline = sent + Duration::from_millis(renewed.lease_ms as u64);
+                    attempt.deadline = attempt.deadline.max(sent + Duration::from_millis(renewed.lease_ms as u64));
                 }
             }
             to_agent::Message::Kill(token) => match self.attempts.get(&key(&token)).map(|attempt| attempt.phase) {
@@ -570,8 +574,9 @@ impl Agent {
                     continue;
                 }
                 Phase::Running if now >= attempt.said + attempt.lease / 4 => {
-                    attempt.renew_sent = Some(now);
-                    from_agent::Message::Renew(attempt.token)
+                    self.renewals += 1;
+                    attempt.renewals.insert(self.renewals, now);
+                    from_agent::Message::Renew(proto::Renew { token: Some(attempt.token), seq: self.renewals })
                 }
                 Phase::Prepared if now >= attempt.said + AGAIN => from_agent::Message::AskStart(attempt.token),
                 Phase::Finished if now >= attempt.said + AGAIN => from_agent::Message::Result(proto::Result {

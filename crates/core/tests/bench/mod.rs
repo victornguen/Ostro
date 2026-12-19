@@ -7,9 +7,9 @@ pub mod recount;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ostro_core::fact::{Data, Fact, SkipReason, Token, Value, decode, encode};
+use ostro_core::fact::{Cause, Data, Fact, SkipReason, Token, Value, decode, encode};
 use ostro_core::ir::{Flow, Ir};
-use ostro_core::leader::{Effect, Input, LEASE_MARGIN_MS, Leader, Outcome, Output, Phase};
+use ostro_core::leader::{Effect, Input, LEASE_MARGIN_MS, Leader, MAX_FACTS, Outcome, Output, Phase};
 use ostro_core::model::{Ms, RunId};
 use ostro_core::state::{State, TaskState};
 use serde_json::{Value as Json, json};
@@ -36,11 +36,16 @@ pub struct Bench {
     pub reported: BTreeSet<Token>,
     /// Tokens whose `TaskRunning` is committed.
     running: BTreeSet<Token>,
+    /// Attempts held by an agent when it was confirmed gone: the only ones that may be lost without a deadline.
+    gone: BTreeSet<Token>,
     latest: BTreeMap<(RunId, u16), Token>,
     /// When the current lease term of a running attempt began: its start, its latest renewal, or a takeover.
     terms: BTreeMap<(RunId, u16), Ms>,
     /// A serialized snapshot of the replica and the journal length it covers.
     snapshot: (String, usize),
+    /// The replica's holders, counted afresh, while only assignments followed: counting for each of thousands of
+    /// assignments in one output would take minutes.
+    counted: Option<recount::Derived>,
 }
 
 /// A task with one inline output, no retries and a five-minute lease. `extra` overrides fields.
@@ -89,9 +94,11 @@ impl Bench {
             started: BTreeSet::new(),
             reported: BTreeSet::new(),
             running: BTreeSet::new(),
+            gone: BTreeSet::new(),
             latest: BTreeMap::new(),
             terms: BTreeMap::new(),
             snapshot,
+            counted: None,
         }
     }
 
@@ -107,14 +114,28 @@ impl Bench {
         if let Input::Result { token, .. } = &input {
             self.reported.insert(*token);
         }
+        if let Input::AgentGone { agent } = &input {
+            let held = self.leader.state().held_by().get(agent).cloned().unwrap_or_default();
+            self.gone.extend(held.iter().map(|place| self.latest[place]));
+        }
+        let renewal = match &input {
+            Input::Renew { seq, .. } => Some(*seq),
+            _ => None,
+        };
         let out = self.leader.decide(input, self.now);
+        self.counted = None;
         assert_eq!(out.fault, None, "the leader made a fact it cannot fold");
+        assert!(out.facts.len() <= MAX_FACTS, "{} facts do not fit one batch", out.facts.len());
         for fact in &out.facts {
             let (kind, bytes) = encode(fact).unwrap();
             let stored = decode(kind, &bytes).unwrap();
             assert_eq!(&stored, fact, "the fact changed in its stored form");
             self.check_room(&stored);
             self.check_suspicion(&stored);
+            if let Fact::TaskFailed { run, task, cause: Cause::Infra, .. } = stored {
+                let token = self.latest[&(run, task)];
+                assert!(self.gone.contains(&token), "{token:?} was lost, but its agent was not confirmed gone");
+            }
             self.replica.fold(&stored).unwrap_or_else(|error| panic!("the replica cannot fold: {error}"));
             match stored {
                 Fact::TaskAssigned { token, .. } => drop(self.latest.insert((token.run, token.task), token)),
@@ -132,7 +153,10 @@ impl Bench {
         for effect in &out.effects {
             match effect {
                 Effect::Assign { agent, token, .. } => self.assigned.push((agent.clone(), *token)),
-                Effect::Renewed { token, .. } => drop(self.terms.insert((token.run, token.task), self.now)),
+                Effect::Renewed { token, seq, .. } => {
+                    assert_eq!(Some(*seq), renewal, "a renewal is answered with its own number");
+                    self.terms.insert((token.run, token.task), self.now);
+                }
                 Effect::Start { token, .. } => {
                     assert!(self.running.contains(token), "start before running was recorded: {token:?}");
                     assert!(!assigned.contains(token), "assign and start in one output: {token:?}");
@@ -147,16 +171,23 @@ impl Bench {
 
     /// Before an assignment is folded, every limit it names has room for it, and so does its run. Holders are
     /// counted from the tasks, not read from the counters dispatch uses.
-    fn check_room(&self, fact: &Fact) {
-        let Fact::TaskAssigned { token, .. } = fact else { return };
-        let derived = recount::recount(&self.replica);
-        let flow = self.replica.flow_of(token.run).unwrap();
+    fn check_room(&mut self, fact: &Fact) {
+        let Fact::TaskAssigned { token, .. } = fact else {
+            self.counted = None;
+            return;
+        };
+        let replica = &self.replica;
+        let derived = self.counted.get_or_insert_with(|| recount::recount(replica));
+        let flow = replica.flow_of(token.run).unwrap();
         let spec = flow.task(token.task).unwrap();
         for limit in &spec.limits {
-            let (capacity, held) = (self.replica.limits()[&limit.name].capacity, derived.held[&limit.name]);
+            let (capacity, held) = (replica.limits()[&limit.name].capacity, derived.held[&limit.name]);
             assert!(capacity.saturating_sub(held) >= limit.weight, "{} is full: {held} of {capacity}", limit.name);
+            *derived.held.get_mut(&limit.name).unwrap() += limit.weight;
         }
-        assert!(derived.runs[&token.run].1 < flow.ir().max_active_tasks);
+        let active = &mut derived.runs.get_mut(&token.run).unwrap().1;
+        assert!(*active < flow.ir().max_active_tasks);
+        *active += 1;
     }
 
     /// An attempt is suspected only after a full lease and the margin passed without a renewal.
@@ -269,7 +300,7 @@ impl Bench {
             return entry.state;
         }
         let ended = self.journal.iter().rev().find_map(|fact| match *fact {
-            Fact::TaskSucceeded { run: r, task: t, .. } if (r, t) == (run, task) => Some(TaskState::Succeeded),
+            Fact::TaskSucceeded { token, .. } if (token.run, token.task) == (run, task) => Some(TaskState::Succeeded),
             Fact::TaskFailed { run: r, task: t, retry_at: None, .. }
             | Fact::AttemptSuspected { run: r, task: t, retry_at: None, .. }
                 if (r, t) == (run, task) =>

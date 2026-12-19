@@ -136,10 +136,10 @@ pub enum Fact {
         run: RunId,
         task: u16,
     },
+    /// The attempt whose result was accepted: a late success may come from an attempt that is not the latest.
     TaskSucceeded {
         at: Ms,
-        run: RunId,
-        task: u16,
+        token: Token,
         outputs: Vec<Data>,
     },
     /// `retry_at` is None when no attempts are left.

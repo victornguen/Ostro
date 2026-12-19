@@ -6,7 +6,7 @@ use std::ops::Bound;
 
 use serde_json::Value as Json;
 
-use super::{Effect, INFRA_ATTEMPTS, INLINE_MAX, Leader, Outcome, Work};
+use super::{Effect, INFRA_ATTEMPTS, INLINE_MAX, Leader, MAX_FACTS, Outcome, Work};
 use crate::fact::{Cause, Data, Fact, Token, Value};
 use crate::ir::{LONGEST_MS, Retry, Source};
 use crate::model::{Ms, RunId};
@@ -29,6 +29,10 @@ impl Leader {
                 let Some(agent) = self.pick_agent(&pool) else { break };
                 let (_, run, task) = place;
                 if self.fits(run, task, &mut reserved) {
+                    if self.out.facts.len() >= MAX_FACTS {
+                        self.more_to_assign = true;
+                        return;
+                    }
                     self.assign(run, task, agent);
                 }
             }
@@ -137,19 +141,24 @@ impl Leader {
         }
     }
 
+    /// Start if running, abandon otherwise.
     pub(super) fn ask_start(&mut self, agent: String, token: Token) {
         if self.holds(&agent, token, &[TaskState::Running]) {
-            self.effect(Effect::Start { agent, token });
-        } else {
-            self.effect(Effect::Abandon { agent, token });
+            return self.effect(Effect::Start { agent, token });
         }
+        // Its acceptance was lost. The agent discards the attempt on `Abandon`, so the slot is free at once.
+        if self.holds(&agent, token, &[TaskState::Assigned]) {
+            self.deadlines.remove(&(token.run, token.task));
+            self.emit(Fact::AssignmentAbandoned { at: self.now, run: token.run, task: token.task });
+        }
+        self.effect(Effect::Abandon { agent, token });
     }
 
-    pub(super) fn renew(&mut self, agent: String, token: Token) {
+    pub(super) fn renew(&mut self, agent: String, token: Token, seq: u64) {
         if self.holds(&agent, token, &[TaskState::Running]) {
             self.set_lease(token.run, token.task, self.now);
             let lease_ms = self.lease_ms(token.run, token.task);
-            self.effect(Effect::Renewed { agent, token, lease_ms });
+            self.effect(Effect::Renewed { agent, token, lease_ms, seq });
         } else {
             self.effect(Effect::Kill { agent, token });
         }
@@ -167,12 +176,12 @@ impl Leader {
                 self.user_failure(run, task, true)
             }
             (TaskState::Running, Outcome::Success { outputs }) => {
-                self.emit(Fact::TaskSucceeded { at: self.now, run, task, outputs });
+                self.emit(Fact::TaskSucceeded { at: self.now, token, outputs });
             }
             (TaskState::Running, Outcome::Failure { retry }) => self.user_failure(run, task, retry),
             // The retry is already scheduled, so a late failure changes nothing.
             (_, Outcome::Success { outputs }) if suspected && !too_large(&outputs) => {
-                self.emit(Fact::TaskSucceeded { at: self.now, run, task, outputs });
+                self.emit(Fact::TaskSucceeded { at: self.now, token, outputs });
             }
             _ => return,
         }

@@ -9,8 +9,9 @@ use serde_json::Value as Json;
 use crate::schedule::Schedule;
 
 pub const FORMAT: u32 = 2;
-/// Task positions are u16.
-pub const MAX_TASKS: usize = 65_535;
+/// Creating or cancelling a run records about one fact per task, and that must fit one journal batch
+/// (`leader::MAX_FACTS`).
+pub const MAX_TASKS: usize = 4_000;
 /// Ten years: the longest duration the IR may give. Sums of times and durations then stay far from overflow.
 pub const LONGEST_MS: i64 = 10 * 366 * 24 * 3_600_000;
 

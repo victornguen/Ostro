@@ -232,7 +232,6 @@ enum Act {
         name: String,
         epoch: i64,
         effect: Effect,
-        reply: Option<u64>,
     },
     AgentTimer {
         agent: usize,
@@ -449,13 +448,13 @@ impl World {
             Act::NodeUp(node) => self.node_up(node),
             Act::ToCore { node, lead, agent, session, up } => self.core_hears(node, lead, agent, session, up),
             Act::Broke { node, lead, agent, session } => self.connection_broke(node, lead, agent, session),
-            Act::ToAgent { agent, name, epoch, effect, reply } => self.agent_hears(agent, &name, epoch, effect, reply),
+            Act::ToAgent { agent, name, epoch, effect } => self.agent_hears(agent, &name, epoch, effect),
             Act::AgentTimer { agent, life, token, timer } => self.agent_timer(agent, life, token, timer),
             Act::AgentTick { agent, life } => self.agent_tick(agent, life),
             Act::AgentBack(agent) => self.agent_back(agent),
             Act::AgentWakes { agent, life } => self.agent_wakes(agent, life),
             Act::Gone(name) => match self.leader() {
-                Some(node) => self.feed(node, Input::AgentGone { agent: name }, None),
+                Some(node) => self.feed(node, Input::AgentGone { agent: name }),
                 None => self.after(SECOND, Act::Gone(name)),
             },
             Act::Mute { agent, lasts } => self.agents[agent].mute_until = self.now + lasts,

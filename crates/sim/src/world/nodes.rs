@@ -67,8 +67,6 @@ pub(super) struct Out {
     /// The journal's length once the facts of its output and of all earlier ones are in.
     need: usize,
     effect: Effect,
-    /// The renewal a `Renewed` answers.
-    reply: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -135,7 +133,7 @@ impl World {
     }
 
     /// One input through `decide`: its facts join the current batch, its effects wait for that batch.
-    pub(super) fn feed(&mut self, node: usize, input: Input, reply: Option<u64>) {
+    pub(super) fn feed(&mut self, node: usize, input: Input) {
         let now = self.clock(node);
         if !self.nodes[node].up {
             return;
@@ -157,8 +155,7 @@ impl World {
         let need = lead.sent + lead.facts.len();
         let (epoch, base) = (lead.epoch, lead.base);
         for effect in out.effects {
-            let reply = reply.filter(|_| matches!(effect, Effect::Renewed { .. }));
-            lead.effects.push(Out { epoch, base, need, effect, reply });
+            lead.effects.push(Out { epoch, base, need, effect });
         }
         let arm = !lead.flushing && (!lead.facts.is_empty() || !lead.effects.is_empty());
         lead.flushing |= arm;
@@ -185,7 +182,7 @@ impl World {
     pub(super) fn tick(&mut self, node: usize, id: u64) {
         let Some(lead) = self.lead_mut(node, id) else { return };
         lead.tick_at = None;
-        self.feed(node, Input::Tick, None);
+        self.feed(node, Input::Tick);
     }
 
     /// Sends the current batch, empty or not, in one fenced append.
@@ -263,10 +260,10 @@ impl World {
     }
 
     pub(super) fn release(&mut self, effects: Vec<Out>) {
-        for Out { epoch, base, need, effect, reply } in effects {
+        for Out { epoch, base, need, effect } in effects {
             let committed = need <= self.db.len() && (need == base || self.db.writer(need - 1) == epoch);
             assert!(committed, "invariant 2: {effect:?} of epoch {epoch} went out before its facts were committed");
-            self.send_effect(epoch, effect, reply);
+            self.send_effect(epoch, effect);
         }
     }
 
@@ -388,27 +385,27 @@ impl World {
         };
         self.nodes[node].role = Role::Leader(Box::new(lead));
         // Whatever came due while no one led is decided at once, by the new leader's clock.
-        self.feed(node, Input::Tick, None);
+        self.feed(node, Input::Tick);
     }
 
     /// What an agent says reaches the leadership it is connected to, through that connection only.
     pub(super) fn core_hears(&mut self, node: usize, id: u64, agent: String, session: u64, up: Up) {
         let Some(lead) = self.lead_mut(node, id) else { return };
         let (current, open) = lead.sessions.get(&agent).copied().unwrap_or((0, false));
-        let (input, reply) = match up {
+        let input = match up {
             // A connection opens with this message, once: a copy or a late one opens nothing.
             Up::Hello { pool, capacity, attempts } if session > current => {
                 lead.sessions.insert(agent.clone(), (session, true));
-                (Input::AgentUp { agent, pool, capacity, attempts }, None)
+                Input::AgentUp { agent, pool, capacity, attempts }
             }
             _ if session != current || !open => return,
             Up::Hello { .. } => return,
-            Up::Accepted(token) => (Input::Accepted { agent, token }, None),
-            Up::AskStart(token) => (Input::AskStart { agent, token }, None),
-            Up::Renew(token, renewal) => (Input::Renew { agent, token }, Some(renewal)),
-            Up::Result(token, outcome) => (Input::Result { agent, token, outcome }, None),
+            Up::Accepted(token) => Input::Accepted { agent, token },
+            Up::AskStart(token) => Input::AskStart { agent, token },
+            Up::Renew(token, seq) => Input::Renew { agent, token, seq },
+            Up::Result(token, outcome) => Input::Result { agent, token, outcome },
         };
-        self.feed(node, input, reply);
+        self.feed(node, input);
     }
 
     /// Closes the connection, even one whose first message is still on its way: nothing of it arrives later.
@@ -416,7 +413,7 @@ impl World {
         let Some(lead) = self.lead_mut(node, id) else { return };
         if lead.sessions.get(&agent).is_none_or(|&(current, _)| session >= current) {
             lead.sessions.insert(agent.clone(), (session, false));
-            self.feed(node, Input::AgentCut { agent }, None);
+            self.feed(node, Input::AgentCut { agent });
         }
     }
 }

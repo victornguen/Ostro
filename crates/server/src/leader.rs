@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use ostro_core::fact::{self, Fact};
-use ostro_core::leader::{Effect, Input, Leader, Output, Refusal, Reply as CoreReply};
+use ostro_core::leader::{Effect, Input, Leader, MAX_FACTS, Output, Refusal, Reply as CoreReply};
 use ostro_core::model::{Ms, RunId};
 use ostro_store::{Held, MOST_BYTES, MOST_ROWS, NewFact, NewKey, Store, StoreError};
 use tokio::sync::{mpsc, watch};
@@ -38,6 +38,9 @@ const BATCH: Duration = Duration::from_millis(10);
 /// After a batch failed before `COMMIT`: nothing was written, so the same batch is tried again.
 const RETRY: Duration = Duration::from_millis(50);
 const UPKEEP: Duration = Duration::from_secs(3600);
+// One output is one batch. Besides its facts it writes a key row per run it creates, and the core starts another
+// run only while room for a whole one is left: a few hundred at most, within the difference.
+const _: () = assert!(MAX_FACTS + 500 <= MOST_ROWS, "an output must fit one batch");
 /// Commands the gateway may queue for the leader before it has to wait.
 const INBOX: usize = 10_000;
 

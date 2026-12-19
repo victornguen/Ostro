@@ -178,7 +178,7 @@ pub fn apply(bench: &mut Bench, shapes: &[Shape], op: &Op) {
             match op {
                 Op::Accept(_) => Input::Accepted { agent, token },
                 Op::AskStart(_) => Input::AskStart { agent, token },
-                Op::Renew(_) => Input::Renew { agent, token },
+                Op::Renew(_) => Input::Renew { agent, token, seq: bench.journal.len() as u64 },
                 Op::Finish(_, how, x) => Input::Result { agent, token, outcome: outcome(*how, *x) },
                 _ => return,
             }

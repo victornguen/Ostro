@@ -5,7 +5,9 @@
 Works on a copy of the repository. Each mutant must fail within SEEDS simulations, or the matching
 check is worthless. Mutants named "model self-test" break the simulator's own model of the
 store, not the system: they show that the model's fence matters, not that the store's does.
-Exits with 1 when a mutant survives.
+The harmless mutants are the other way round: each must survive, and one that fails means the
+core depends again on a rule that it no longer needs.
+Exits with 1 when a mutant survives or a harmless one fails.
 """
 
 import os
@@ -126,18 +128,6 @@ MUTANTS = [
         "if !this.seen.insert(token) && this.attempts.contains_key(&token) {",
     ),
     Mutant(
-        "a repeated hello of an agent's connection is taken again",
-        NODES,
-        "attempts } if session > current => {",
-        "attempts } if session >= current => {",
-    ),
-    Mutant(
-        "messages of an older connection of an agent are taken",
-        NODES,
-        "_ if session != current || !open => return,",
-        "_ if !open => return,",
-    ),
-    Mutant(
         "an agent kills its task half a lease after the last renewal",
         AGENTS,
         "let end = term + attempt.lease;",
@@ -228,6 +218,26 @@ MUTANTS = [
     ),
 ]
 
+# The simulated gateway passes an agent's messages only on its newest connection, and a connection's
+# first message once. The core once trusted an agent's list of attempts, so that leaving one out
+# lost it, and these rules kept an old or repeated list from starting a second attempt. The core
+# now ends an attempt only on a confirmed death or its deadline: breaking them must be harmless.
+HARMLESS_WHY = "harmless since the core does not trust omission"
+HARMLESS = [
+    Mutant(
+        "a repeated hello of an agent's connection is taken again",
+        NODES,
+        "attempts } if session > current => {",
+        "attempts } if session >= current => {",
+    ),
+    Mutant(
+        "messages of an older connection of an agent are taken",
+        NODES,
+        "_ if session != current || !open => return,",
+        "_ if !open => return,",
+    ),
+]
+
 
 def copy_sources(copy: Path) -> None:
     files = subprocess.run(
@@ -308,27 +318,31 @@ def try_mutant(mutant: Mutant, copy: Path, seeds: str) -> subprocess.CompletedPr
 
 
 def run_all(seeds: str) -> int:
-    """The number of mutants the simulator did not catch."""
-    survived = 0
+    """The number of mutants the simulator did not catch, and of harmless ones it did."""
+    wrong = 0
     with tempfile.TemporaryDirectory() as directory:
         copy = Path(directory) / "copy"
         copy_sources(copy)
         for mutant in MUTANTS:
             verdict = outcome(mutant, try_mutant(mutant, copy, seeds))
-            survived += verdict == SURVIVED
+            wrong += verdict == SURVIVED
             print(f"{mutant.what}: {verdict}", flush=True)
-    return survived
+        for mutant in HARMLESS:
+            verdict = outcome(mutant, try_mutant(mutant, copy, seeds))
+            wrong += verdict != SURVIVED
+            print(f"{mutant.what} ({HARMLESS_WHY}): {verdict}", flush=True)
+    return wrong
 
 
 def main() -> int:
     seeds = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_SEEDS
     try:
-        survived = run_all(seeds)
+        wrong = run_all(seeds)
     except MutantError as error:
         print(error, file=sys.stderr)
         return 1
-    if survived:
-        print(f"{survived} mutants survived", file=sys.stderr)
+    if wrong:
+        print(f"{wrong} mutants survived, or harmless ones were caught", file=sys.stderr)
         return 1
     return 0
 

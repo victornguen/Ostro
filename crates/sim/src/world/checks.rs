@@ -184,11 +184,12 @@ impl Model {
                 let token = self.task_mut(*run, *task).token.expect("an assigned task has a token");
                 self.assignments.get_mut(&token).expect("assigned").running = true;
             }
-            Fact::TaskSucceeded { run, task, outputs, .. } => {
+            Fact::TaskSucceeded { token, outputs, .. } => {
+                let (run, task, token) = (&token.run, &token.task, *token);
                 let entry = self.task_mut(*run, *task).clone();
                 let late = entry.suspected && matches!(entry.state, Ready | RetryWait);
                 assert!(entry.state == Running || late, "invariant 7: a task in {:?} succeeded", entry.state);
-                let token = entry.token.expect("a task that ran has a token");
+                assert!(entry.token == Some(token), "invariant 7: {token:?} succeeded, not the latest attempt");
                 let own = match self.own.get(&token) {
                     Some(Outcome::Success { outputs }) => Some(outputs),
                     _ => None,

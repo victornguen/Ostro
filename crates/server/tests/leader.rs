@@ -76,7 +76,7 @@ async fn a_malformed_message_from_an_agent_is_ignored_or_counted_as_a_failure() 
     put_flow(&addresses, flow("f", &ONE, None)).await;
     let mut agent = FakeAgent::attach(&addresses, "fake", 1).await;
     let wide = proto::Token { run: 1, task: 70_000, attempt: 1, nonce: 1 };
-    agent.say(from_agent::Message::Renew(wide)).await;
+    agent.say(from_agent::Message::Renew(proto::Renew { token: Some(wide), seq: 1 })).await;
     agent.say(from_agent::Message::Result(proto::Result { token: None, outcome: None })).await;
 
     let run = trigger(&addresses, "f", "r").await.run;
@@ -225,7 +225,7 @@ async fn an_agent_that_stops_reading_gets_no_more_tasks() {
     let deadline = Instant::now() + Duration::from_secs(60);
     let (leader, _) = cluster.lease().await.unwrap();
     for nonce in 0.. {
-        let renew = proto::Token { run: 1, task: 0, attempt: 1, nonce };
+        let renew = proto::Renew { token: Some(proto::Token { run: 1, task: 0, attempt: 1, nonce }), seq: nonce };
         let sent = unread.to_core.send(FromAgent { message: Some(from_agent::Message::Renew(renew)) }).await;
         let cut = |log: String| log.lines().any(|line| line.contains("connection lost") && line.contains("unread"));
         if sent.is_err() || (nonce % 1000 == 0 && cut(cluster.log(leader))) {
