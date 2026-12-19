@@ -7,6 +7,7 @@ import gc
 import os
 import stat
 import sys
+import tempfile
 import time
 import types
 from dataclasses import dataclass
@@ -19,6 +20,10 @@ from ostro import Ref, Schema, Table, flow, task
 
 # Module-level code: the tests check that it ran in the runner host, not in each task process.
 IMPORTED_IN = os.getpid()
+# A file opened at import, against the contract: it must not reach the agent's connection. Opened
+# first, it takes the lowest free descriptor, the number a task process's socket would get.
+LOG = tempfile.TemporaryFile("w+")  # noqa: SIM115 - kept open for the module's lifetime
+LOG.write("written at import, not flushed")
 
 
 class Level(enum.Enum):
@@ -127,6 +132,13 @@ def echo_optional(value: int | None) -> int | None:
     return value if value is None else _exact(value, int)
 
 
+@task
+def echo_days(value: dict[str, date]) -> dict[str, date]:
+    for day in value.values():
+        _exact(day, date)
+    return _exact(value, dict)
+
+
 @flow(namespace="tests")
 def values() -> None:
     echo_int(2**63 - 1)
@@ -146,6 +158,7 @@ def values() -> None:
     echo_mapping({"a": [1, None, 2.5], "b": {"c": "d"}})
     echo_optional(None)
     echo_optional.named("echo_some")(7)
+    echo_days({"start": date(2026, 1, 2), "end": date(2026, 3, 4)})
 
 
 @task
@@ -215,7 +228,12 @@ def descriptors() -> list[str]:
             mode = os.fstat(fd).st_mode
         except OSError:
             continue  # the listing's own descriptor, closed by now
-        found.append("socket" if stat.S_ISSOCK(mode) else oct(stat.S_IFMT(mode)))
+        if stat.S_ISSOCK(mode):
+            found.append("socket")
+        elif stat.S_ISCHR(mode) and os.fstat(fd).st_rdev == Path(os.devnull).stat().st_rdev:
+            found.append("null")
+        else:
+            found.append(oct(stat.S_IFMT(mode)))
     return found
 
 
@@ -272,6 +290,70 @@ def speak(marker: str) -> None:
 def speak_and_wait(marker: str) -> None:
     print(marker)
     time.sleep(3600)
+
+
+def write_log(text: str) -> None:
+    LOG.write(text)
+    LOG.flush()
+
+
+@task
+def close_log() -> None:
+    LOG.close()
+
+
+@task
+async def run_async() -> None:
+    raise AssertionError("never awaited, so never run")
+
+
+@task
+def generate() -> None:  # type: ignore[misc]
+    yield
+    raise AssertionError("never iterated, so never run")
+
+
+@task
+def keyed(value: dict[int, str]) -> None:
+    raise AssertionError(value)
+
+
+@dataclass
+class Derived:
+    base: int
+    double: int = dataclasses.field(init=False)
+
+    def __post_init__(self) -> None:
+        self.double = 2 * self.base
+
+
+@dataclass
+class Positive:
+    n: int
+
+    def __post_init__(self) -> None:
+        if self.n <= 0:
+            raise ValueError(f"{self.n} is not positive")
+
+
+@task
+def takes_derived(value: Derived) -> int:
+    return value.double
+
+
+@task
+def takes_positive(value: Positive) -> int:
+    return value.n
+
+
+class Unprintable(Exception):  # noqa: N818 - named for what the test needs of it
+    def __str__(self) -> str:
+        raise RuntimeError("cannot print")
+
+
+@task
+def fail_unprintably() -> None:
+    raise Unprintable
 
 
 def tripled(n: int) -> int:

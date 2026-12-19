@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import typing
 import unittest
 from dataclasses import FrozenInstanceError, dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -310,7 +311,7 @@ class Types(unittest.TestCase):
         for scalar, kind in [
             (int, "int"), (float, "float"), (str, "str"), (bool, "bool"), (bytes, "bytes"),
             (date, "date"), (datetime, "datetime"), (Decimal, "decimal"), (dict, "json"),
-            (dict[str, int], "json"),
+            (dict[str, int], "json"), (dict[str, object], "json"), (dict[str, typing.Any], "json"),
         ]:  # fmt: skip
             self.assertEqual(describe(scalar), {"kind": kind}, scalar)
         self.assertEqual(describe(list[int]), {"kind": "list", "item": {"kind": "int"}})
@@ -331,7 +332,16 @@ class Types(unittest.TestCase):
         self.assertEqual(describe(Table[Point]), {"kind": "table", "columns": point["fields"]})
 
     def test_unsupported_annotations_are_named(self):
-        for wrong in [list, set[int], int | str, Ref[int], Table[int], object]:
+        for wrong in [
+            list,
+            set[int],
+            int | str,
+            Ref[int],
+            Table[int],
+            object,
+            dict[str, set[int]],
+            dict[int, str],
+        ]:
             with self.assertRaises(TypeError, msg=wrong):
                 describe(wrong)
 
@@ -473,6 +483,36 @@ def unannotated(n):
 
 
 @task
+async def later() -> None:
+    pass
+
+
+@task
+def generated() -> None:
+    yield
+
+
+@task
+def gives_bytes() -> bytes:
+    return b""
+
+
+@task
+def takes_bytes(data: bytes) -> None:
+    pass
+
+
+@task
+def keyed_by_int(table: dict[int, str]) -> None:
+    pass
+
+
+@task
+def by_day(days: dict[str, date]) -> None:
+    pass
+
+
+@task
 def takes(day: date, amount: Decimal, when: datetime, n: int, color: Color) -> None:
     del day, amount, when, n, color
 
@@ -599,6 +639,31 @@ class Errors(unittest.TestCase):
             "flow `missing`, task `unannotated`: the return type is not annotated "
             "(`-> None` if it returns nothing)",
             found,
+        )
+
+    def test_tasks_the_runner_cannot_call_or_values_without_a_json_form(self):
+        @flow(namespace="n")
+        def unrunnable() -> None:
+            later()
+            generated()
+            takes_bytes(gives_bytes())
+            keyed_by_int({1: "a"})
+            by_day({"a": date(2026, 1, 1)})
+
+        self.assertCountEqual(
+            problems(unrunnable),
+            [
+                "flow `unrunnable`, task `later`: a task is a plain function; "
+                "`async def` and generators are not supported",
+                "flow `unrunnable`, task `generated`: a task is a plain function; "
+                "`async def` and generators are not supported",
+                "flow `unrunnable`, task `gives_bytes`: bytes have no JSON form yet, so they "
+                "cannot be passed inline",
+                "flow `unrunnable`, task `takes_bytes`, parameter `data`: bytes have no JSON form "
+                "yet, so they cannot be passed inline",
+                "flow `unrunnable`, task `keyed_by_int`, parameter `table`: `dict[int, str]`: "
+                "JSON keys are strings, so a mapping's keys must be `str`",
+            ],
         )
 
     def test_a_type_mismatch_names_flow_task_call_site_parameter_and_both_types(self):

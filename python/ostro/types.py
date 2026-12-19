@@ -64,6 +64,8 @@ SCALARS: dict[object, str] = {
     Decimal: "decimal",
 }
 SCALAR_TYPES = {kind: scalar for scalar, kind in SCALARS.items()}
+# Values of these types inside a mapping are plain JSON, with nothing to decode them by.
+PLAIN_JSON = (object, typing.Any)
 
 
 def unref(annotation: object) -> tuple[object, bool]:
@@ -82,6 +84,13 @@ def describe(annotation: object, inside: tuple[type, ...] = ()) -> Descriptor:
         return _class(annotation, inside)
     origin, args = typing.get_origin(annotation), typing.get_args(annotation)
     if origin is dict:
+        if args and args[0] is not str:
+            raise UnsupportedTypeError(
+                f"`{render_annotation(annotation)}`: JSON keys are strings, "
+                "so a mapping's keys must be `str`"
+            )
+        if len(args) == 2 and args[1] not in PLAIN_JSON:  # noqa: PLR2004 - key and value
+            describe(args[1], inside)  # the runner decodes each value by it
         return {"kind": "json"}
     if origin is list and len(args) == 1:
         return {"kind": "list", "item": describe(args[0], inside)}

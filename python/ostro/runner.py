@@ -8,7 +8,9 @@ decides its messages; they are JSON lines.
 
 The contract for task code: importing a module has no side effects, because the host imports it
 once and every task process starts from that copy. A task's code is its function's body, and it
-runs only after the agent says `start`.
+runs only after the agent says `start`. A task's annotations are evaluated before `start`, as
+they are when the flow is compiled, so they are plain types. A descriptor a module opens at
+import does not work in a task: in a task process it points at /dev/null.
 """
 
 import contextlib
@@ -26,7 +28,7 @@ import threading
 import traceback
 import types
 import typing
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -35,7 +37,7 @@ from typing import Any, NoReturn
 from . import runtime
 from .authoring import Task
 from .compiler import I64, OUTPUT, encode, too_big
-from .types import SCALARS, Table, UnsupportedTypeError, describe, fits, render, unref
+from .types import PLAIN_JSON, SCALARS, Table, UnsupportedTypeError, describe, fits, render, unref
 
 SOCKET = "OSTRO_RUNNER_SOCKET"
 # Larger values travel by reference, through object storage.
@@ -68,12 +70,12 @@ def host(modules: list[str]) -> None:
     agent.connect(os.environ[SOCKET])
     _say(agent, {"host": {}})
     while True:
-        # Before any fork: a pid reaped now may be the next child's, and the agent must hear that
-        # the old process ended before it hears of the new one.
-        _reap(agent)
         readable, _, _ = select.select([agent.fileno(), wakeup], [], [])
         if wakeup in readable:
             os.read(wakeup, CHUNK)
+        # Before any fork: a pid reaped now may be the next child's, and the agent must hear that
+        # the old process ended before it hears of the new one.
+        _reap(agent)
         if agent.fileno() in readable and not _serve(agent):
             return
 
@@ -81,7 +83,7 @@ def host(modules: list[str]) -> None:
 def _serve(agent: socket.socket) -> bool:
     """Reads one line and does what it says; False at the end. A line may hold an id, which
     goes with this function's locals: the host keeps none."""
-    line = _line(agent)
+    line = _line(agent, 1)
     if line is None:
         return False
     fork = json.loads(line).get("fork")
@@ -120,7 +122,7 @@ def _child(host_connection: socket.socket, id: str, entrypoint: str) -> NoReturn
         signal.set_wakeup_fd(-1)
         signal.signal(signal.SIGCHLD, signal.SIG_DFL)
         host_connection.close()
-        _close_inherited()
+        _silence_inherited()
         # A task ended by a signal never flushes: each line it prints is written as it goes.
         if isinstance(sys.stdout, io.TextIOWrapper):
             sys.stdout.reconfigure(line_buffering=True)
@@ -139,13 +141,21 @@ def _flush() -> None:
         sys.stderr.flush()
 
 
-def _close_inherited() -> None:
-    """Closes every descriptor but stdin, stdout and stderr. The ones Python objects own are
-    closed before: an object closing its number later could close a new descriptor."""
-    for entry in Path("/dev/fd").iterdir():  # /proc does not exist on macOS
-        if int(entry.name) >= KEPT:
-            with contextlib.suppress(OSError):
-                os.close(int(entry.name))
+def _silence_inherited() -> None:
+    """Points every descriptor but stdin, stdout and stderr at /dev/null. Not closed: a Python
+    object of a module may still own the number, and the agent's socket must not take it."""
+    null = os.open(os.devnull, os.O_RDWR)
+    try:
+        numbers: Iterable[int] = [int(entry.name) for entry in Path("/dev/fd").iterdir()]
+    # ponytail: one fstat per allowed number, slow under a large limit; only without /dev/fd.
+    except OSError:  # no /dev/fd, as on Linux without /proc: try every number allowed
+        numbers = range(KEPT, os.sysconf("SC_OPEN_MAX"))
+    for fd in numbers:
+        if fd >= KEPT and fd != null:
+            with contextlib.suppress(OSError):  # not open: the listing's own, or a gap
+                os.fstat(fd)
+                os.dup2(null, fd)
+    os.close(null)
 
 
 def _task(id: str, entrypoint: str) -> None:
@@ -176,11 +186,22 @@ def _resolve(entrypoint: str) -> tuple[Callable[..., object], dict[str, object]]
     module, _, name = entrypoint.partition(":")
     target: object = importlib.import_module(module)
     for part in name.split("."):
-        target = getattr(target, part)
+        # Static: a module's __getattr__, a property or a metaclass would run user code.
+        target = inspect.getattr_static(target, part)
+        if isinstance(target, staticmethod):
+            target = target.__func__
     # `task(fn)` without the decorator leaves `fn` itself in the module, under its own name.
     fn = target.fn if isinstance(target, Task) else target
     if not inspect.isfunction(fn):
         raise LookupError(f"`{entrypoint}` is not a Python task")
+    if (
+        inspect.iscoroutinefunction(fn)
+        or inspect.isgeneratorfunction(fn)
+        or inspect.isasyncgenfunction(fn)
+    ):
+        raise LookupError(
+            f"`{entrypoint}`: a task is a plain function, not `async def` or a generator"
+        )
     hints = typing.get_type_hints(fn)
     for parameter in [*inspect.signature(fn).parameters, "return"]:
         if parameter not in hints:
@@ -247,7 +268,7 @@ def _decode(annotation: object, value: object, where: str) -> object:
         inner = next(arg for arg in args if arg is not types.NoneType)
         return None if value is None else _decode(inner, value, where)
     if annotation is dict or origin is dict:
-        return value  # JSON: nothing declared inside to decode by
+        return _mapping(args, value, where)
     if origin is list and type(value) is list:
         return [_decode(args[0], item, f"{where}, item {n}") for n, item in enumerate(value)]
     if origin is Table:
@@ -255,13 +276,26 @@ def _decode(annotation: object, value: object, where: str) -> object:
     if annotation in SCALARS:
         return _scalar(annotation, value, where)
     if isinstance(annotation, type) and issubclass(annotation, enum.Enum):
-        try:
-            return annotation(value)
-        except ValueError:
-            raise _UnfitError(f"{where}: {value!r} is not one of {_expected(annotation)}") from None
+        return _member(annotation, value, where)
     if isinstance(annotation, type) and origin is None and type(value) is dict:
         return _record(annotation, value, where)
     raise _UnfitError(f"{where}: expected {_expected(annotation)}, got {_json_kind(value)}")
+
+
+def _mapping(args: tuple[object, ...], value: object, where: str) -> object:
+    if len(args) < 2 or args[1] in PLAIN_JSON:  # noqa: PLR2004 - key and value
+        return value  # JSON: nothing declared inside to decode by
+    if type(value) is not dict:
+        raise _UnfitError(f"{where}: expected a mapping, got {_json_kind(value)}")
+    return {key: _decode(args[1], item, f"{where}, key {key!r}") for key, item in value.items()}
+
+
+def _member(kind: type[enum.Enum], value: object, where: str) -> enum.Enum:
+    # By value and JSON kind: `true` is not the member whose value is 1.
+    for member in kind:
+        if member.value == value and type(member.value) is type(value):
+            return member
+    raise _UnfitError(f"{where}: {value!r} is not one of {_expected(kind)}")
 
 
 def _scalar(kind: object, value: object, where: str) -> object:
@@ -276,7 +310,9 @@ def _scalar(kind: object, value: object, where: str) -> object:
     if kind in (date, datetime, Decimal) and isinstance(value, str):
         with contextlib.suppress(ValueError, InvalidOperation):
             parsed = Decimal(value) if kind is Decimal else _iso(kind).fromisoformat(value)
-            if type(parsed) is kind:
+            # Only the form the compiler writes: no date-only datetime, no `1_0` or spaces.
+            written = str(parsed) if isinstance(parsed, Decimal) else parsed.isoformat()
+            if type(parsed) is kind and written == value:
                 return parsed
     raise _UnfitError(f"{where}: expected {_expected(kind)}, got {_json_kind(value)}")
 
@@ -297,7 +333,12 @@ def _record(record: type, value: dict[str, object], where: str) -> object:
             fields[name] = None
         else:
             raise _UnfitError(f"{where}: field `{name}` is missing")
-    return record(**fields)
+    try:
+        return record(**fields)
+    except Exception as error:  # noqa: BLE001 - its own __init__ or __post_init__ refuses the value
+        raise _UnfitError(
+            f"{where}: `{record.__qualname__}` cannot be made: {_reason(error)}"
+        ) from None
 
 
 def _encode(annotation: object, value: object) -> object:
@@ -340,7 +381,11 @@ def _failure(*, retry: bool, reason: str) -> Message:
 
 
 def _reason(error: BaseException) -> str:
-    return _bounded(f"{type(error).__name__}: {error}")
+    try:
+        message = str(error)
+    except Exception:  # noqa: BLE001 - a task's own exception type may fail to print
+        message = "<unprintable>"
+    return _bounded(f"{type(error).__name__}: {message}")
 
 
 def _bounded(text: str) -> str:
@@ -357,12 +402,13 @@ def _say(sock: socket.socket, message: Message) -> None:
     sock.sendall(_dumps(message).encode() + b"\n")
 
 
-def _line(sock: socket.socket) -> bytes | None:
-    """The next line, or None at the end. Nothing after its newline is read: the next line may
-    be a `fork` with another attempt's id, which a process forked now must not inherit."""
+def _line(sock: socket.socket, size: int = CHUNK) -> bytes | None:
+    """The next line, or None at the end. Nothing after its newline is taken, and at most `size`
+    bytes are copied at a time: the host reads one, so that the next line, which may be a `fork`
+    with another attempt's id, is never in its memory when it forks."""
     parts = []
     while True:
-        peeked = sock.recv(CHUNK, socket.MSG_PEEK)
+        peeked = sock.recv(size, socket.MSG_PEEK)
         if not peeked:
             return None
         end = peeked.find(b"\n") + 1

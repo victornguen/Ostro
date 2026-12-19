@@ -179,10 +179,21 @@ def _typed(
         return None
     annotation, inline = unref(hints[name])
     try:
-        return Typed(describe(annotation), inline)
+        descriptor = describe(annotation)
     except UnsupportedTypeError as error:
         c.problem(str(error), node, param)
         return None
+    if inline and _holds(descriptor, "bytes"):
+        c.problem("bytes have no JSON form yet, so they cannot be passed inline", node, param)
+        return None
+    return Typed(descriptor, inline)
+
+
+def _holds(descriptor: object, kind: str) -> bool:
+    """Whether a descriptor is of `kind` or has one inside, in an item, field or column."""
+    if not isinstance(descriptor, dict):
+        return False
+    return descriptor.get("kind") == kind or any(_holds(v, kind) for v in descriptor.values())
 
 
 def _signature(node: Node, c: Compilation) -> Signature | None:
@@ -335,6 +346,13 @@ def _code(node: Node, c: Compilation) -> tuple[str, str]:
         # The IR has no image per task yet, so the hash covers it: a new image is new code.
         code = json.dumps({"image": image, "command": command}, sort_keys=True)
         return json.dumps(command), _sha256(code)
+    fn = task.fn
+    if (
+        inspect.iscoroutinefunction(fn)
+        or inspect.isgeneratorfunction(fn)
+        or inspect.isasyncgenfunction(fn)
+    ):
+        c.problem("a task is a plain function; `async def` and generators are not supported", node)
     module, qualname = task.fn.__module__, task.fn.__qualname__
     if module == "__main__" or "<" in qualname:
         c.problem(

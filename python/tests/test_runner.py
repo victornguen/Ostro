@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 from pathlib import Path
@@ -102,6 +103,7 @@ class Agent:
             stderr=self.output,
         )
         self.pids: list[int] = []
+        self.gone: set[int] = set()  # reported `exited`: the pid may be another process's now
         self.lines: list[Line] = []
         test.addCleanup(self.kill)
         self.host = self.accept()
@@ -114,8 +116,13 @@ class Agent:
         return self.lines[-1]
 
     def kill(self) -> None:
-        for pid in self.pids:
-            # Most are gone already: the tests check that.
+        # The host's children, including any whose `forked` the test never read: each leads a group.
+        table = subprocess.run(
+            ["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, check=True
+        ).stdout
+        rows = [line.split() for line in table.splitlines()]
+        children = [int(pid) for pid, ppid in rows if int(ppid) == self.process.pid]
+        for pid in {*children, *self.pids} - self.gone:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(pid, signal.SIGKILL)
         self.process.kill()
@@ -129,10 +136,16 @@ class Agent:
             if kind in message:
                 return self.pending.pop(index)[kind]
         while True:
-            message = self.host.hear()
+            message = self.hear_host()
             if kind in message:
                 return message[kind]
             self.pending.append(message)
+
+    def hear_host(self) -> dict:
+        message = self.host.hear()
+        if "exited" in message:
+            self.gone.add(message["exited"]["pid"])
+        return message
 
     def forked(self, id: str) -> tuple[int, bool]:
         """The pid of the process forked for `id`, and whether it led its group by then."""
@@ -154,8 +167,11 @@ class Agent:
 
     def fork(self, name: str) -> Attempt:
         """A task process for the task `name` that said hello and then ready or broken."""
+        return self.fork_at(entrypoint(name))
+
+    def fork_at(self, target: str) -> Attempt:
         id = secrets.token_hex(16)
-        self.host.say({"fork": {"id": id, "entrypoint": entrypoint(name)}})
+        self.host.say({"fork": {"id": id, "entrypoint": target}})
         return self.connected(id, *self.forked(id))
 
     def begin(self, process: Attempt, inputs=(), **start) -> None:
@@ -199,6 +215,10 @@ def value(name: str, data) -> dict:
 
 def returned(data) -> dict:
     return {"result": {"outputs": [{"name": "return", "value": data}]}}
+
+
+def returned_nothing() -> dict:
+    return {"result": {"outputs": []}}
 
 
 def failure(answer: dict) -> tuple[bool, str]:
@@ -276,7 +296,7 @@ class Values(unittest.TestCase):
         ir = compile_flow(runner_tasks.values, image="sha256:0", pool="p").ir
         agent = Agent(self, MODULE)
         tasks = ir["tasks"]
-        self.assertEqual(len(tasks), 17)
+        self.assertEqual(len(tasks), 18)
         for each in tasks:
             name = each["entrypoint"].partition(":")[2]
             [given] = each["inputs"]
@@ -306,21 +326,29 @@ class Values(unittest.TestCase):
 
     def test_an_input_that_does_not_fit_fails_without_retry(self):
         agent = Agent(self, MODULE)
-        cases = {
-            "echo_int": [value("value", True)],
-            "echo_float": [value("value", "1.5")],
-            "echo_date": [value("value", "2026-12-19T01:00:00")],
-            "echo_decimal": [value("value", 1.5)],
-            "echo_level": [value("value", 3)],
-            "echo_window": [value("value", {"end_hour": 1})],
-            "echo_windows": [value("value", {"start_hour": 1})],
-            "echo_optional": [value("value", 2**63)],
-            "positional": [value("b", 1)],
-            "nothing": [value("unknown", 1)],
-            "takes_table": [value("rows", [])],
-        }
-        for name, inputs in cases.items():
-            with self.subTest(task=name):
+        cases = [
+            ("echo_int", [value("value", True)]),
+            ("echo_float", [value("value", "1.5")]),
+            ("echo_date", [value("value", "2026-12-19T01:00:00")]),
+            ("echo_date", [value("value", "20261219")]),
+            ("echo_datetime", [value("value", "2026-12-19")]),
+            ("echo_decimal", [value("value", 1.5)]),
+            ("echo_decimal", [value("value", " 1_0.5 ")]),
+            ("echo_level", [value("value", 3)]),
+            ("echo_level", [value("value", True)]),
+            ("echo_window", [value("value", {"end_hour": 1})]),
+            ("echo_windows", [value("value", {"start_hour": 1})]),
+            ("echo_optional", [value("value", 2**63)]),
+            ("echo_days", [value("value", {"start": "not a day"})]),
+            ("echo_days", [value("value", ["2026-01-01"])]),
+            ("takes_derived", [value("value", {"base": 2, "double": 4})]),
+            ("takes_positive", [value("value", {"n": -1})]),
+            ("positional", [value("b", 1)]),
+            ("nothing", [value("unknown", 1)]),
+            ("takes_table", [value("rows", [])]),
+        ]
+        for name, inputs in cases:
+            with self.subTest(task=name, inputs=inputs):
                 retry, reason = failure(agent.run(name, inputs))
                 self.assertFalse(retry)
                 self.assertTrue(reason)
@@ -358,6 +386,9 @@ class Failures(unittest.TestCase):
             answer, {"failure": {"retry": True, "reason": "ValueError: no rows for 2026-12-19"}}
         )
         self.assertEqual(failure(agent.run("leave", [value("code", 3)])), (True, "SystemExit: 3"))
+        self.assertEqual(
+            failure(agent.run("fail_unprintably")), (True, "Unprintable: <unprintable>")
+        )
 
     def test_a_long_reason_is_cut_to_2000_bytes(self):
         agent = Agent(self, MODULE)
@@ -374,6 +405,9 @@ class Failures(unittest.TestCase):
             "Level": "not a Python task",
             "no_such_function": "AttributeError",
             "echo_float.no_such_part": "AttributeError",
+            "run_async": "plain function",
+            "generate": "plain function",
+            "keyed": "keys must be `str`",
         }.items():
             with self.subTest(task=name):
                 attempt = agent.fork(name)
@@ -386,6 +420,12 @@ class Failures(unittest.TestCase):
         agent.host.say({"fork": {"id": id, "entrypoint": "tests.flows.missing:task"}})
         attempt = agent.connected(id, *agent.forked(id))
         self.assertIn("ModuleNotFoundError", attempt.first["broken"]["reason"])
+
+    def test_resolving_an_entrypoint_runs_no_attribute_hook(self):
+        agent = Agent(self, MODULE)
+        attempt = agent.fork_at("tests.flows.runner_lazy:lazy")
+        self.assertIn("AttributeError", attempt.first["broken"]["reason"])
+        self.assertNotIn("module __getattr__ ran", (agent.directory / "output").read_text())
 
 
 class Lifetime(unittest.TestCase):
@@ -413,8 +453,55 @@ class Lifetime(unittest.TestCase):
 
     def test_the_child_holds_no_descriptor_of_the_hosts(self):
         agent = Agent(self, MODULE)
-        # Only its own connection to the agent, besides stdin, stdout and stderr.
-        self.assertEqual(agent.run("descriptors"), returned(["socket"]))
+        found = agent.run("descriptors")["result"]["outputs"][0]["value"]
+        # Its own connection to the agent; every number it inherited points at /dev/null.
+        self.assertEqual(found.count("socket"), 1, found)
+        self.assertLessEqual(set(found), {"socket", "null"}, found)
+        self.assertIn("null", found, "the file the module opened at import")
+
+    def test_a_file_a_module_opened_at_import_does_not_reach_the_agent(self):
+        agent = Agent(self, MODULE)
+        # No newline, flushed: written to the connection, it would spoil the answer's line.
+        self.assertEqual(agent.run("write_log", [value("text", "no newline")]), returned_nothing())
+        # Closed: had it been the connection, the answer would never arrive.
+        self.assertEqual(agent.run("close_log"), returned_nothing())
+
+    def test_without_dev_fd_every_inherited_descriptor_still_points_at_dev_null(self):
+        script = textwrap.dedent(
+            """
+            import os, tempfile
+            from unittest import mock
+            from ostro import runner
+            kept = tempfile.TemporaryFile()
+            with mock.patch.object(runner.Path, "iterdir", side_effect=OSError("no /dev/fd")):
+                runner._silence_inherited()
+            print(os.fstat(kept.fileno()).st_rdev == os.stat(os.devnull).st_rdev)
+            """
+        )
+        done = subprocess.run(
+            [sys.executable, "-c", script], cwd=PYTHON, capture_output=True, text=True, check=False
+        )
+        self.assertEqual((done.stdout, done.returncode), ("True\n", 0), done.stderr)
+
+    def test_exited_comes_before_a_later_forked(self):
+        agent = Agent(self, MODULE)
+        old = agent.fork("nothing")
+        self.assertEqual(agent.start(old), returned_nothing())
+        # Stopped, the host cannot reap: it sees the child's end and the next fork in one turn.
+        os.kill(agent.process.pid, signal.SIGSTOP)
+        try:
+            old.task.close()
+            while alive(old.pid):
+                time.sleep(0.01)
+            id = secrets.token_hex(16)
+            agent.host.say({"fork": {"id": id, "entrypoint": entrypoint("nothing")}})
+        finally:
+            os.kill(agent.process.pid, signal.SIGCONT)
+        heard = []
+        while not heard or "forked" not in heard[-1]:
+            heard.append(agent.hear_host())
+        self.assertEqual(heard, [{"exited": {"pid": old.pid, "status": 0}}, heard[-1]])
+        agent.pids.append(heard[-1]["forked"]["pid"])
 
     def test_no_child_holds_the_id_of_another_attempt(self):
         agent = Agent(self, MODULE)
@@ -426,8 +513,13 @@ class Lifetime(unittest.TestCase):
         first, second = secrets.token_hex(16), secrets.token_hex(16)
         lines = [{"fork": {"id": id, "entrypoint": entrypoint("search")}} for id in (first, second)]
         agent.host.sock.sendall(b"".join(json.dumps(line).encode() + b"\n" for line in lines))
-        one = agent.connected(first, *agent.forked(first))
-        two = agent.connected(second, *agent.forked(second))
+        pids = {id: agent.forked(id)[0] for id in (first, second)}
+        # Under load the second may connect first: each is known by its hello.
+        processes = {}
+        for line in (agent.accept(), agent.accept()):
+            id = line.hear()["hello"]["id"]
+            processes[id] = Attempt(id, pids[id], line, True, line.hear())
+        one, two = processes[first], processes[second]
         for attempt, other in ((one, second), (two, first), (agent.fork("search"), own.id)):
             answer = agent.start(attempt, [value("head", other[:16]), value("tail", other[16:])])
             self.assertEqual(answer, returned(False), "a process holds another attempt's id")
