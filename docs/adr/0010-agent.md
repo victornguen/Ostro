@@ -147,6 +147,8 @@ would no longer be counted.
     runs on.
   - It cannot read the process table: with a refusal waiting, the attempt fails on `Start` without the process; with
     none, it waits for the preparing deadline, and is dropped there at no cost unless it is refused before then.
+    Lookups share their reads of the table, so a read that could not read some process is tried once more before the
+    lookup gives this answer: one passing failure would otherwise give it to every lookup that waited for that read.
   - It has not answered by the preparing deadline, or never began (the host did not say it forked): with a refusal
     waiting, the attempt is accepted without the process and fails on `Start`; with none, it is dropped at that
     deadline at no cost.

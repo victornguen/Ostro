@@ -1,34 +1,12 @@
 # Start rate, two agents of capacity 100: diagnostic runs made to catch a run that stalls, in the order run. The same
-# test, container and pair as the runs of gate-start-rate-shared-read.txt; each run's commit is in its lines.
+# test, container and pair as the runs of gate-start-rate-shared-read.txt; each run's commit is in its lines. In
+# every run a sampler ran in the container beside the test, reading once a second the load, the pressure files, the
+# disk counters and the CPU time (in the second batch also the threads) of every process.
 #
-# First, on the commit with the shared read: one run in which the sampler did not start (the script named a program
-# the container does not have), so it is a plain run, then twelve with a sampler in the container beside the test,
-# reading once a second the load, the pressure files, the disk counters and the CPU time and threads of every
-# process. Then eighteen with the sampler on the commit before the shared read (`old-1` to `old-18`), on a pair made
-# anew. None of the thirty-one stalled, so the samples show ordinary runs only and are not kept here. Cargo's build
-# lines are left out.
-
-## plain
-# host: 2026-12-20T19:53:34Z load { 5.19 6.96 7.37 }
-# commit: 736117cdf60ee69ec690960f4cb582f531139c5b (git archive, no working tree)
-# test: start_rate REAL_RATE=1000 REAL_SECONDS=30 REAL_AGENTS=2 REAL_CAPACITY=100
-info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
-info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
-info: downloading 5 components
-warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
-warn: this might cause rustup commands to take longer time to finish than expected
-info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
-# vm: nproc 14 loadavg 0.73 3.62 3.76 24/347 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09)
-
-running 1 test
-test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
-agents' directories: overlay at /
-asked for 1000/s: triggered 1000/s; became ready at the core 1000/s over 29.9 s; first to last first line: 1001 tasks started per second
-clock offset database - machine: before 0.2 ms (read within 1.1), after 0.5 ms (read within 0.7); lines placed by 0.4
-ms from TaskReady to TaskRunning, by the core's clock: min 6, p50 25, p95 39, p99 42, max 66
-ms from TaskRunning to the function's first line: min 9, p50 19, p95 25, p99 29, max 61
-ms from TaskReady to the function's first line: min 23, p50 45, p95 56, p99 62, max 96
-TaskRunning per second, by the core's clock: [1007, 1005, 1002, 986, 1003, 1006, 1022, 972, 997, 1010, 999, 998, 1004, 999, 992, 1029, 974, 1003, 1003, 999, 1000, 996, 1000, 996, 1006, 998, 1005, 991, 1009, 989]; whole seconds lowest Some(972), highest Some(1029)
+# First twelve on the commit with the shared read (`sampled-1` to `sampled-12`), then eighteen on the commit before
+# it (`old-1` to `old-18`), on a pair made anew. None of the thirty stalled, so the samples show ordinary runs only
+# and are not kept here. Cargo's build lines are left out. One run before the first is left out: its sampler did not
+# start (the script named a program the container does not have), and it was stopped by hand before it ended.
 
 ## sampled-1
 # host: 2026-12-20T19:55:22Z load { 8.42 8.00 7.75 }
