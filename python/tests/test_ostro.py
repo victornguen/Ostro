@@ -275,6 +275,30 @@ class Shape(enum.Enum):
     SQUARE = 2
 
 
+class Flag(enum.Enum):
+    ON = True
+
+
+class Scale(enum.Enum):
+    ONE = 1.0
+
+
+class OfSets(enum.Enum):
+    ONE = frozenset({1})
+
+
+class OfNan(enum.Enum):
+    NOT_A_NUMBER = float("nan")
+
+
+class OfInf(enum.Enum):
+    UP = float("inf")
+
+
+class OfObjects(enum.Enum):
+    ANY = object()
+
+
 @dataclass
 class Point:
     x: int
@@ -389,6 +413,34 @@ class Types(unittest.TestCase):
             (table(a="int"), {"kind": "record", "fields": {"a": int_}}, False),
         ]:
             self.assertEqual(accepts(reader, writer), expected, (reader, writer))
+
+    def test_an_enum_value_is_one_of_the_values_by_kind_as_the_reader_has_it(self):
+        def enum_of(*values):
+            return {"kind": "enum", "values": list(values)}
+
+        # `True == 1` and `1 == 1.0` in Python, but the runner's reader refuses `true` for 1 and
+        # 1 for 1.0.
+        for reader, writer, expected in [
+            (enum_of(1, 2), enum_of(1), True),
+            (enum_of(1), enum_of(True), False),
+            (enum_of(1.0), enum_of(1), False),
+            (enum_of(1), enum_of(1.0), False),
+            (enum_of(0), enum_of(False), False),
+            (enum_of(True), enum_of(True), True),
+        ]:
+            self.assertEqual(accepts(reader, writer), expected, (reader, writer))
+        self.assertEqual(
+            mismatch(enum_of(1), enum_of(True)), "value True is not one of the expected values"
+        )
+        for annotation, value, why in [
+            (Shape, 1, None),
+            (Shape, Shape.ROUND, None),
+            (Shape, True, "True is not a member"),
+            (Scale, 1, "1 is not a member"),
+            (Scale, 1.0, None),
+            (Flag, 1, "1 is not a member"),
+        ]:
+            self.assertEqual(fits(describe(annotation), value), why, (annotation, value))
 
     def test_a_mismatch_names_the_column(self):
         reader = table(id="int", name="str", amount="float")
@@ -524,6 +576,26 @@ def takes_bytes(data: bytes) -> None:
 @task
 def keyed_by_int(table: dict[int, str]) -> None:
     pass
+
+
+@task
+def gives_sets() -> OfSets:
+    raise NotImplementedError
+
+
+@task
+def gives_nan() -> OfNan:
+    raise NotImplementedError
+
+
+@task
+def takes_inf(value: OfInf) -> None:
+    pass
+
+
+@task
+def gives_objects() -> OfObjects:
+    raise NotImplementedError
 
 
 @task
@@ -684,6 +756,26 @@ class Errors(unittest.TestCase):
                 "JSON keys are strings, so a mapping's keys must be `str`",
             ],
         )
+
+    def test_enum_values_without_a_json_form_are_problems_that_name_the_task_and_the_value(self):
+        @flow(namespace="n")
+        def odd_values() -> None:
+            gives_sets()
+            gives_nan()
+            takes_inf(number())
+            gives_objects()
+
+        found = problems(odd_values)
+        self.assertEqual(len(found), 4, found)
+        for task_name, value in [
+            ("gives_sets", "frozenset({1})"),
+            ("gives_nan", "nan"),
+            ("takes_inf", "inf"),
+            ("gives_objects", "<object object at "),
+        ]:
+            [problem] = [text for text in found if f"task `{task_name}`" in text]
+            self.assertIn(f"enum value {value}", problem)
+            self.assertIn("no JSON form", problem)
 
     def test_a_type_mismatch_names_flow_task_call_site_parameter_and_both_types(self):
         @flow(namespace="n")

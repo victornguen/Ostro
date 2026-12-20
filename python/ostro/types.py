@@ -6,9 +6,10 @@ use them to encode values, so they are plain JSON that any SDK can produce.
 
 import dataclasses
 import enum
+import json
 import types
 import typing
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from datetime import date, datetime
 from decimal import Decimal
 
@@ -118,12 +119,33 @@ def describe(annotation: object, inside: tuple[type, ...] = ()) -> Descriptor:
 
 def _class(annotation: type, inside: tuple[type, ...]) -> Descriptor:
     if issubclass(annotation, enum.Enum):
-        return {"kind": "enum", "values": [member.value for member in annotation]}
+        values = [member.value for member in annotation]
+        for value in values:
+            if not _has_json_form(value):
+                raise UnsupportedTypeError(
+                    f"`{render_annotation(annotation)}`: the enum value {value!r} has no JSON form"
+                )
+        return {"kind": "enum", "values": values}
     if annotation is dict:
         return {"kind": "json"}
     if issubclass(annotation, Schema) or dataclasses.is_dataclass(annotation):
         return {"kind": "record", "fields": _fields(annotation, inside)}
     raise UnsupportedTypeError(f"`{render_annotation(annotation)}` is not a supported type")
+
+
+def _has_json_form(value: object) -> bool:
+    """Whether JSON gives back this value, of this type: not a set, an object, `nan`, `inf` or a
+    tuple."""
+    try:
+        return same_member(json.loads(json.dumps(value, allow_nan=False)), [value])
+    except (TypeError, ValueError):
+        return False
+
+
+def same_member(value: object, values: Iterable[object]) -> bool:
+    """Whether `value` is one of `values` by value and by type, as the runner's reader decides it:
+    `True` is not 1 and 1 is not 1.0, though Python's `==` and `in` say they are."""
+    return any(type(value) is type(other) and value == other for other in values)
 
 
 def _fields(row: object, inside: tuple[type, ...]) -> dict[str, object]:
@@ -169,7 +191,8 @@ def _mismatch_inside(reader: Descriptor, writer: Descriptor) -> str | None:
             inner = mismatch(_sub(reader, "item"), _sub(writer, "item"))
             return None if inner is None else f"list item: {inner}"
         case "enum":
-            extra = [v for v in _list(writer, "values") if v not in _list(reader, "values")]
+            wanted = _list(reader, "values")
+            extra = [v for v in _list(writer, "values") if not same_member(v, wanted)]
             return f"value {extra[0]!r} is not one of the expected values" if extra else None
         case "record" | "table":
             return _mismatch_fields(reader, writer)
@@ -211,7 +234,11 @@ def _fits_composite(descriptor: Descriptor, value: object) -> str | None:
         return "a table cannot be a constant"
     if kind == "enum":
         plain = value.value if isinstance(value, enum.Enum) else value
-        return None if plain in _list(descriptor, "values") else f"{value!r} is not a member"
+        return (
+            None
+            if same_member(plain, _list(descriptor, "values"))
+            else f"{value!r} is not a member"
+        )
     if kind == "list" and isinstance(value, list | tuple):
         item = _sub(descriptor, "item")
         wrong = ((index, fits(item, element)) for index, element in enumerate(value))
