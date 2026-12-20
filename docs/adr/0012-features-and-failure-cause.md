@@ -41,9 +41,11 @@ safe until the feature is enabled, and not after.
   the deadline (none forked, its lookup failed or is pending, the host said nothing) is dropped and assigned again at
   no cost, as before: the agent can neither end nor confirm a process it has not identified, and its own failure to
   find one is not the task's doing. A process the agent never identified is neither ended nor tracked (0010).
-- During preparation only what happens where no process of the attempt was identified, or where the agent itself
-  failed, is the platform's: no runner host forked it, no random id. The spool that cannot record an attempt fails it
-  after `Start`, also as the platform's.
+- During preparation only what happens where no process of the attempt was identified by the preparing deadline, or
+  where the agent itself failed, is the platform's: no runner host forked it, no random id. An attempt with no process
+  identified by then is dropped at no cost: it fails against neither budget. A process that ends, or whose connection
+  closes, before it is identified is the task's (above). The spool that cannot record an attempt fails it after
+  `Start`, also as the platform's.
 - The agent's preparing deadline (`OSTRO_ACCEPT_MS`, 8 s from the assignment's arrival) ends before the core's
   accept deadline (10 s from its decision to assign, which comes before the commit), so by default an attempt that
   hangs while prepared spends the task's retry. The gap reopens only when the deadline is configured at or above the

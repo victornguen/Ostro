@@ -1340,6 +1340,42 @@ mod tests {
         assert_eq!(taken, 1, "an assignment was taken");
     }
 
+    /// The host said it forked, but the agent has not identified its child by the preparing deadline: one lookup
+    /// failed, the other has not answered. Neither is the task's doing: both attempts are dropped, unaccepted, and
+    /// assigned again at no cost.
+    #[tokio::test]
+    async fn a_forked_child_not_identified_by_the_preparing_deadline_is_dropped_unaccepted() {
+        let (mut agent, directory) = agent("unidentified");
+        let (outbound, mut said) = mpsc::channel(8);
+        agent.outbound = Some(outbound);
+        let now = agent.now();
+        let keys: Vec<Key> = [(1, 4_000_001), (2, 4_000_002)]
+            .into_iter()
+            .map(|(run, child)| {
+                let stage = Stage::Preparing {
+                    since: now,
+                    forked: true,
+                    child: Some(child),
+                    process: None,
+                    writer: None,
+                    ready: None,
+                };
+                let (key, preparing) = attempt(run, stage);
+                agent.attempts.insert(key, preparing);
+                key
+            })
+            .collect();
+        agent.identified(keys[0], Err(std::io::Error::other("the process table cannot be read")));
+        agent.tick(now + agent.settings.accept);
+        let held: Vec<bool> = keys.iter().map(|key| agent.attempts.contains_key(key)).collect();
+        let gone = keys.iter().all(|key| agent.gone.contains(key));
+        let accepted = said.try_recv().ok();
+        std::fs::remove_dir_all(directory).unwrap();
+        assert_eq!(held, [false, false], "an attempt with no identified process was kept");
+        assert!(gone, "a late assignment of a dropped attempt would be taken");
+        assert!(accepted.is_none(), "an attempt with no identified process was accepted: {accepted:?}");
+    }
+
     /// The server refuses an `Up` with more attempts than it bounds: the oldest results that fit next to the
     /// unfinished attempts are announced, and only they are sent until some are settled.
     #[tokio::test]

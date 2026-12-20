@@ -99,7 +99,8 @@ would no longer be counted.
   and reason, and it arrives as the task's own.
 - A process whose attempt ended before the agent identified it as its runner host's child (its root exited, its
   connection closed, or the preparing deadline passed first) is neither ended nor tracked: it holds no slot, and
-  neither shutdown nor the next agent knows it. It never gets its start line, so the task's function does not run in
+  neither shutdown nor the next agent ends it. The next agent does wait up to 60 s for the task output file it holds,
+  and refuses to start if it remains (above). It never gets its start line, so the task's function does not run in
   it, but what its imports started may.
 - A `Start` that arrives after the agent's wait for it (`OSTRO_START_MS`) is dropped. The core then holds the
   attempt's slot until the lease and its margin end, and counts it against the platform's budget.

@@ -26,6 +26,8 @@ const EPOCH: i64 = 5;
 const WAIT: Duration = Duration::from_secs(10);
 /// What ending a task's processes may take, soft signal included, with six copies of this suite on one machine.
 const KILL_ALLOWANCE: Duration = Duration::from_secs(5);
+/// Between the soft signal and the kill: a process that ignores the soft signal lives at least this long after it.
+const KILL_AFTER: Duration = Duration::from_millis(300);
 
 // The fake leader.
 
@@ -200,13 +202,14 @@ impl Agent {
         let mut agent = Command::new(env!("CARGO_BIN_EXE_ostro-agent"));
         agent.args(command).env("OSTRO_AGENT_DIR", directory.join("a")).env("OSTRO_AGENT", "a1");
         agent.env("OSTRO_SERVERS", servers.join(","));
+        let kill_after = KILL_AFTER.as_millis().to_string();
         for (name, value) in [
             ("OSTRO_AGAIN_MS", "100"),
             // Preparing, identification included, takes seconds when six copies of this suite share a machine.
             ("OSTRO_ACCEPT_MS", "8000"),
             ("OSTRO_START_MS", "8000"),
             ("OSTRO_RESEND_MS", "300"),
-            ("OSTRO_KILL_AFTER_MS", "300"),
+            ("OSTRO_KILL_AFTER_MS", kill_after.as_str()),
             // A slow write on a shared machine finishes; a stop over a hung disk still ends well within `WAIT`.
             ("OSTRO_DISK_WAIT_MS", "2000"),
             ("RUST_LOG", "debug,h2=info,tower=info,hyper=info,hyper_util=info"),
@@ -388,6 +391,16 @@ async fn all_dead(pids: &[u32], within: Duration) -> bool {
         sleep(Duration::from_millis(20)).await;
     }
     true
+}
+
+/// Waits until the agent has logged `text`.
+async fn logged(directory: &Path, text: &str) {
+    let log = directory.join("agent.log");
+    let deadline = Instant::now() + WAIT;
+    while !std::fs::read_to_string(&log).unwrap().contains(text) {
+        assert!(Instant::now() < deadline, "the agent never logged {text:?}");
+        sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// A task process: a shell running `script`, waited for until it has `count` processes.
@@ -646,17 +659,20 @@ async fn an_attempt_whose_process_ends_while_it_is_prepared_fails_as_the_tasks_o
 }
 
 /// The same after `Accepted`: the attempt is not dropped, and `Start` gets the failure, only once all its processes
-/// are gone. They ignore the soft signal, so a report sent before their kill would find them alive.
+/// are gone. They ignore the soft signal, so a report sent before their kill would find them alive, and would come
+/// sooner than the kill-after.
 #[tokio::test]
 async fn an_accepted_attempt_whose_process_ends_before_start_fails_as_the_tasks_own_on_start() {
     let mut rig = rig("endsaccepted", &[]).await;
     let (task, pids, _) = rig.prepare(1, work(60_000), "trap '' TERM; sleep 325 & wait", 2).await;
     drop(task);
     // The agent hears the close before `Start`: otherwise the task would start and end as a running one.
-    sleep(Duration::from_millis(300)).await;
+    logged(&rig.directory, "it fails on Start").await;
+    let started = Instant::now();
     rig.link.say(EPOCH, to_agent::Message::Start(token(1))).await;
     let result = rig.link.result().await;
     assert_eq!(living(&pids), Vec::<u32>::new(), "reported before its processes were gone");
+    assert!(started.elapsed() >= KILL_AFTER, "reported before its kill: {:?} after Start", started.elapsed());
     assert_eq!(failure(&result), Some((true, false)), "an end while prepared is the task's doing");
     assert_eq!(reason(&result), "its process ended while it was prepared: its connection closed");
 }
@@ -674,9 +690,11 @@ async fn an_attempt_not_ready_in_time_fails_as_the_tasks_own_on_start() {
     let mut task = Line::connect(&rig.agent.socket()).await;
     task.say(&json!({"hello": {"id": id}})).await;
     assert_eq!(rig.link.accepted().await, token(1));
+    let started = Instant::now();
     rig.link.say(EPOCH, to_agent::Message::Start(token(1))).await;
     let result = rig.link.result().await;
     assert_eq!(living(&pids), Vec::<u32>::new(), "reported before its processes were gone");
+    assert!(started.elapsed() >= KILL_AFTER, "reported before its kill: {:?} after Start", started.elapsed());
     assert_eq!(failure(&result), Some((true, false)), "not ready in time is the task's doing");
     assert_eq!(reason(&result), "it was not ready in 8000 ms");
 }
@@ -1090,12 +1108,7 @@ async fn another_connection_with_an_attempts_id_gets_nothing_and_does_not_distur
     let mut task = Line::connect(&rig.agent.socket()).await;
     task.say(&json!({"hello": {"id": id}})).await;
     // Connections are read independently: the task's hello must have been taken before the second one is sent.
-    let log = rig.directory.join("agent.log");
-    let deadline = Instant::now() + WAIT;
-    while !std::fs::read_to_string(&log).unwrap().contains("a task process connected") {
-        assert!(Instant::now() < deadline, "the task's hello was not taken");
-        sleep(Duration::from_millis(20)).await;
-    }
+    logged(&rig.directory, "a task process connected").await;
     let mut thief = Line::connect(&rig.agent.socket()).await;
     thief.say(&json!({"hello": {"id": id}})).await;
     assert!(thief.closed(WAIT).await, "a second hello with a used id was taken");
@@ -1264,7 +1277,9 @@ async fn a_hung_disk_holds_up_no_kill_and_no_renewal() {
 /// is written, so the core must not give out another attempt meanwhile.
 #[tokio::test]
 async fn an_attempt_whose_record_hangs_is_not_renewed_and_ends_in_the_start_window() {
-    let mut rig = rig("unrecorded", &[("OSTRO_START_MS", "3000")]).await;
+    // A preparing deadline far beyond the window: taken for the window, it would keep the attempt past `WAIT`.
+    // Preparing ends on `ready`, so the long deadline costs nothing.
+    let mut rig = rig("unrecorded", &[("OSTRO_START_MS", "3000"), ("OSTRO_ACCEPT_MS", "30000")]).await;
     let (mut task, pids, accepted) = rig.prepare(1, work(60_000), "sleep 337", 1).await;
     let fifo = rig.directory.join("a/running/1_2_1_1001.part");
     assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
@@ -1282,8 +1297,9 @@ async fn an_attempt_whose_record_hangs_is_not_renewed_and_ends_in_the_start_wind
         }
     }
     assert!(accepted.elapsed() >= Duration::from_millis(2_900), "ended early: {:?}", accepted.elapsed());
-    // Its own window, not the preparing deadline (8 s here).
-    assert!(accepted.elapsed() < Duration::from_millis(6_000), "ended late: {:?}", accepted.elapsed());
+    // Its own window, not the preparing deadline.
+    let late = Duration::from_millis(3_000) + KILL_ALLOWANCE;
+    assert!(accepted.elapsed() < late, "ended late: {:?}", accepted.elapsed());
     heard.extend(rig.link.during(Duration::from_millis(500)).await);
     let renewals = heard.iter().filter(|m| matches!(m, from_agent::Message::Renew(_))).count();
     assert_eq!(renewals, 0, "an attempt that never started was renewed");
