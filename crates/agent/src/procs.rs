@@ -11,8 +11,11 @@
 //! which a step of the wall clock does not move, and a record of another boot matches no live process. Elsewhere
 //! (development only) it is the start date `ps` prints, to the second.
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -54,14 +57,15 @@ struct Table {
     unreadable: Vec<(u32, String)>,
 }
 
+/// The table as one read gives it, for this caller alone.
 #[cfg(target_os = "linux")]
-async fn table() -> io::Result<Table> {
+async fn read_table() -> io::Result<Table> {
     tokio::task::spawn_blocking(linux::table).await.map_err(io::Error::other)?
 }
 
 /// `ps` shows a process whose first thread has ended while others run as running, not as a zombie.
 #[cfg(not(target_os = "linux"))]
-async fn table() -> io::Result<Table> {
+async fn read_table() -> io::Result<Table> {
     let output =
         Command::new("ps").env("LC_ALL", "C").args(["-A", "-o", "pid=,ppid=,pgid=,stat=,lstart="]).output().await?;
     if !output.status.success() {
@@ -77,6 +81,51 @@ async fn table() -> io::Result<Table> {
         (!state.starts_with('Z')).then_some(Row { pid, ppid, pgid, started })
     };
     Ok(Table { rows: text.lines().filter_map(row).collect(), unreadable: Vec::new() })
+}
+
+/// Reads of the table, one at a time, each shared by every caller that asked before it began.
+///
+/// A read costs about 5 µs per process on the machine. When every ending task read the table for itself, a thousand
+/// tasks ending together spent that a thousand times a round, and the kill outlasted what the core waits for it.
+///
+/// No caller gets a read that began before it asked: an end takes a process for gone, or for stopped with nothing
+/// new started, from the read after its last signal, and a read begun earlier may not show what that signal did or
+/// what the process started just before it.
+struct Reads {
+    /// How many reads have begun. A caller notes it when it asks.
+    begun: AtomicU64,
+    /// The number of the last read that succeeded, and what it gave. Held for the whole of a read, so only one is
+    /// waited for at a time. A read that fails is given to nobody else. A caller that is dropped while it reads lets
+    /// the next one read (its own read may run on beside that one; what it gives is thrown away). A caller must be
+    /// polled or dropped: the lock passes to the next in line even if nobody polls it, and then all others wait.
+    last: tokio::sync::Mutex<(u64, Option<Arc<Table>>)>,
+}
+
+impl Reads {
+    const fn new() -> Self {
+        Self { begun: AtomicU64::new(0), last: tokio::sync::Mutex::const_new((0, None)) }
+    }
+
+    async fn read<F: Future<Output = io::Result<Table>>>(&self, read: impl FnOnce() -> F) -> io::Result<Arc<Table>> {
+        let asked = self.begun.load(Ordering::SeqCst);
+        let mut last = self.last.lock().await;
+        if let (number, Some(table)) = &*last
+            && *number > asked
+        {
+            return Ok(Arc::clone(table));
+        }
+        // Counted before it begins: whoever asks from here on does not get this read.
+        let number = self.begun.fetch_add(1, Ordering::SeqCst) + 1;
+        let table = Arc::new(read().await?);
+        *last = (number, Some(Arc::clone(&table)));
+        Ok(table)
+    }
+}
+
+/// The table, from a read that began after this was first awaited (see `Reads`).
+async fn table() -> io::Result<Arc<Table>> {
+    static READS: Reads = Reads::new();
+    READS.read(read_table).await
 }
 
 /// Whether the process was found in this boot. Only Linux tells boots apart.
@@ -104,13 +153,26 @@ fn boot() -> io::Result<String> {
 /// somebody else's process. It fails while the table cannot be read in full: a task whose end could not be confirmed
 /// is not started.
 pub async fn identify(pid: u32, parent: Option<u32>) -> io::Result<Option<Proc>> {
-    find(table().await?, pid, parent)
+    identify_reading(pid, parent, table).await
 }
 
-fn find(table: Table, pid: u32, parent: Option<u32>) -> io::Result<Option<Proc>> {
-    whole(&table)?;
-    let found = table.rows.into_iter().find(|row| row.pid == pid && parent.is_none_or(|parent| row.ppid == parent));
-    Ok(found.map(|row| Proc { pid, leads_group: row.pgid == pid, started: row.started }))
+/// `identify`, with the table read by `read`. A read that missed some process is tried once more: it is shared by
+/// every lookup that waited for it, and one process that could not be read for a moment would fail them all.
+async fn identify_reading<T: Borrow<Table>, F: Future<Output = io::Result<T>>>(
+    pid: u32,
+    parent: Option<u32>,
+    read: impl Fn() -> F,
+) -> io::Result<Option<Proc>> {
+    match find(read().await?.borrow(), pid, parent) {
+        Err(_) => find(read().await?.borrow(), pid, parent),
+        found => found,
+    }
+}
+
+fn find(table: &Table, pid: u32, parent: Option<u32>) -> io::Result<Option<Proc>> {
+    whole(table)?;
+    let found = table.rows.iter().find(|row| row.pid == pid && parent.is_none_or(|parent| row.ppid == parent));
+    Ok(found.map(|row| Proc { pid, leads_group: row.pgid == pid, started: row.started.clone() }))
 }
 
 /// Fails unless the agent can read every process, process 1 included, which a `/proc` mounted with `hidepid` hides
@@ -119,7 +181,7 @@ fn find(table: Table, pid: u32, parent: Option<u32>) -> io::Result<Option<Proc>>
 pub async fn readable() -> io::Result<()> {
     #[cfg(target_os = "linux")]
     linux::shows_all(&std::fs::read_to_string("/proc/self/mountinfo")?)?;
-    whole(&table().await?)
+    whole(&read_table().await?)
 }
 
 fn whole(table: &Table) -> io::Result<()> {
@@ -203,7 +265,7 @@ async fn signal(name: &str, targets: impl IntoIterator<Item = String>) {
 /// agent itself and its own group: without it no task could ever be ended, and every end would wait for ever.
 pub async fn can_signal() -> io::Result<()> {
     let me = std::process::id();
-    let table = table().await?;
+    let table = read_table().await?;
     let group = table.rows.iter().find(|row| row.pid == me).map(|row| row.pgid);
     let group = group.ok_or_else(|| io::Error::other("the agent does not find itself in the process table"))?;
     let targets = [me.to_string(), format!("-{group}")];
@@ -232,7 +294,7 @@ pub async fn end(roots: &[Proc], grace: Duration) -> io::Result<()> {
 
 /// `end`, with the table read by `read`. What can be read is signalled every round, even while some process cannot
 /// be read: one unreadable process must not hold up the kill of every task. Only the end is not confirmed then.
-async fn end_reading<F: Future<Output = io::Result<Table>>>(
+async fn end_reading<T: Borrow<Table>, F: Future<Output = io::Result<T>>>(
     roots: &[Proc],
     grace: Duration,
     read: impl Fn() -> F,
@@ -252,10 +314,11 @@ async fn end_reading<F: Future<Output = io::Result<Table>>>(
     // Only this read may fail the end: nothing was sent yet, so the caller may start the end again. Every later read
     // is tried again in place (`reread`): an end that sent the soft signal goes on from where it was.
     let table = read().await?;
+    let table = table.borrow();
     let mut failed = None;
-    let mut seen_all = complete(&table, &mut said);
-    let mut known = still(&table, roots, &mut groups);
-    signal("TERM", pids(&seen(&table, &known))).await;
+    let mut seen_all = complete(table, &mut said);
+    let mut known = still(table, roots, &mut groups);
+    signal("TERM", pids(&seen(table, &known))).await;
     let soft_until = Instant::now() + grace;
     loop {
         if known.is_empty() && seen_all {
@@ -266,30 +329,33 @@ async fn end_reading<F: Future<Output = io::Result<Table>>>(
         }
         sleep(POLL).await;
         let table = reread(&read, &mut failed).await;
-        seen_all = complete(&table, &mut said);
-        known = still(&table, &known, &mut groups);
+        let table = table.borrow();
+        seen_all = complete(table, &mut said);
+        known = still(table, &known, &mut groups);
     }
     // Stopped, a process cannot start another one, so a few rounds find them all.
     let mut stopped: Vec<Proc> = Vec::new();
     loop {
         let all: Vec<Proc> = known.iter().chain(&stopped).cloned().collect();
         let table = reread(&read, &mut failed).await;
-        let found = still(&table, &all, &mut groups);
+        let table = table.borrow();
+        let found = still(table, &all, &mut groups);
         let unseen: Vec<Proc> = found.into_iter().filter(|proc| !stopped.contains(proc)).collect();
         if unseen.is_empty() {
             break;
         }
-        signal("STOP", pids(&seen(&table, &unseen))).await;
+        signal("STOP", pids(&seen(table, &unseen))).await;
         stopped.extend(unseen);
     }
     loop {
         let table = reread(&read, &mut failed).await;
-        let seen_all = complete(&table, &mut said);
-        stopped = still(&table, &stopped, &mut groups);
+        let table = table.borrow();
+        let seen_all = complete(table, &mut said);
+        stopped = still(table, &stopped, &mut groups);
         if stopped.is_empty() && seen_all {
             return Ok(());
         }
-        let readable = seen(&table, &stopped);
+        let readable = seen(table, &stopped);
         signal("KILL", kill_targets(&table.rows, &groups, &readable)).await;
         sleep(if readable.is_empty() { UNCONFIRMED_POLL } else { POLL }).await;
     }
@@ -297,7 +363,7 @@ async fn end_reading<F: Future<Output = io::Result<Table>>>(
 
 /// A read of the table, tried again every `UNCONFIRMED_POLL` until it succeeds (descriptors run short, say). Said when
 /// it starts failing, then every `UNCONFIRMED_LOG` while it lasts; `failed` is when it last said so.
-async fn reread<F: Future<Output = io::Result<Table>>>(read: &impl Fn() -> F, failed: &mut Option<Instant>) -> Table {
+async fn reread<T, F: Future<Output = io::Result<T>>>(read: &impl Fn() -> F, failed: &mut Option<Instant>) -> T {
     loop {
         match read().await {
             Ok(table) => return table,
@@ -457,7 +523,7 @@ mod tests {
     }
 
     async fn descendants(pid: u32) -> Vec<u32> {
-        let rows = table().await.unwrap().rows;
+        let rows = read_table().await.unwrap().rows;
         let mut found = vec![pid];
         loop {
             let more: Vec<u32> =
@@ -599,7 +665,7 @@ mod tests {
         let root = identify(pids[0], None).await.unwrap().unwrap();
         let readable = std::sync::atomic::AtomicBool::new(false);
         let read = || async {
-            let mut table = table().await?;
+            let mut table = read_table().await?;
             if !readable.load(std::sync::atomic::Ordering::SeqCst) {
                 table.unreadable.push((4_000_000_050, "made up".into()));
             }
@@ -627,6 +693,121 @@ mod tests {
         Table { rows, unreadable: unreadable.iter().map(|pid| (*pid, format!("/proc/{pid}/stat: made up"))).collect() }
     }
 
+    /// The made-up table of the read with this number: its one row has the number for a pid.
+    fn numbered(number: u32) -> io::Result<Table> {
+        Ok(made_up(vec![row(number, 0, number)], &[]))
+    }
+
+    /// Polls the caller until it waits: for its own read, or for the read before it.
+    async fn waits<T>(caller: &mut (impl Future<Output = T> + Unpin)) {
+        assert!(tokio::time::timeout(Duration::from_millis(20), caller).await.is_err());
+    }
+
+    /// A thousand tasks ending together must not read the table a thousand times a round: the first caller reads,
+    /// and all that asked while it read share the next read.
+    #[tokio::test]
+    async fn callers_that_ask_together_share_a_read() {
+        let reads = Arc::new(Reads::new());
+        let count = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mut callers = tokio::task::JoinSet::new();
+        for _ in 0..100 {
+            let (reads, count) = (Arc::clone(&reads), Arc::clone(&count));
+            callers.spawn(async move {
+                let read = || async {
+                    sleep(Duration::from_millis(20)).await;
+                    numbered(count.fetch_add(1, Ordering::SeqCst) + 1)
+                };
+                reads.read(read).await.unwrap().rows[0].pid
+            });
+        }
+        let mut got = callers.join_all().await;
+        got.sort_unstable();
+        assert_eq!(count.load(Ordering::SeqCst), 2, "100 callers made this many reads");
+        assert_eq!((got[0], got[1], got[99]), (1, 2, 2), "one caller read alone, the others share the next read");
+    }
+
+    /// An end takes a process for gone from the read after its last signal. A read that was already under way when
+    /// it asked may not show what the signal did: the caller waits for a read of its own time.
+    #[tokio::test]
+    async fn a_caller_that_asks_during_a_read_does_not_get_that_read() {
+        let reads = Reads::new();
+        let (release, gate) = tokio::sync::oneshot::channel::<()>();
+        let mut first = Box::pin(reads.read(|| async {
+            gate.await.ok();
+            numbered(1)
+        }));
+        waits(&mut first).await;
+        let mut second = Box::pin(reads.read(|| async { numbered(2) }));
+        waits(&mut second).await;
+        release.send(()).unwrap();
+        assert_eq!(first.await.unwrap().rows[0].pid, 1);
+        assert_eq!(second.await.unwrap().rows[0].pid, 2, "it got the read that began before it asked");
+    }
+
+    /// An end may be dropped while it reads (the agent is dropped, a test's time runs out): the others go on.
+    #[tokio::test]
+    async fn a_caller_that_goes_away_while_it_reads_holds_up_nobody() {
+        let reads = Reads::new();
+        let mut first = Box::pin(reads.read(std::future::pending::<io::Result<Table>>));
+        waits(&mut first).await;
+        let mut second = Box::pin(reads.read(|| async { numbered(2) }));
+        waits(&mut second).await;
+        drop(first);
+        let table = tokio::time::timeout(Duration::from_secs(5), second).await.expect("it still waits").unwrap();
+        assert_eq!(table.rows[0].pid, 2);
+    }
+
+    /// A read that fails fails its own caller only: whoever waited behind it reads again, and gets neither the
+    /// error nor the table of the read before.
+    #[tokio::test]
+    async fn a_failed_read_is_given_to_nobody_else() {
+        let reads = Reads::new();
+        let (release, gate) = tokio::sync::oneshot::channel::<()>();
+        let mut before = Box::pin(reads.read(|| async {
+            gate.await.ok();
+            numbered(1)
+        }));
+        waits(&mut before).await;
+        let mut failing = Box::pin(reads.read(|| async { Err(io::Error::other("made up")) }));
+        waits(&mut failing).await;
+        let mut behind = Box::pin(reads.read(|| async { numbered(3) }));
+        waits(&mut behind).await;
+        release.send(()).unwrap();
+        assert_eq!(before.await.unwrap().rows[0].pid, 1);
+        assert_eq!(failing.await.err().map(|error| error.to_string()), Some("made up".to_owned()));
+        assert_eq!(behind.await.unwrap().rows[0].pid, 3);
+    }
+
+    /// What the agent's ends and lookups read is shared: many asking together make a few reads, not one each. Other
+    /// tests read through the same static meanwhile, which can add a read or two.
+    #[tokio::test]
+    async fn ends_and_lookups_share_their_reads() {
+        let mut callers = tokio::task::JoinSet::new();
+        for _ in 0..50 {
+            callers.spawn(table());
+        }
+        let tables = callers.join_all().await;
+        let reads: std::collections::HashSet<*const Table> =
+            tables.iter().map(|table| Arc::as_ptr(table.as_ref().unwrap())).collect();
+        assert!(reads.len() <= 5, "50 callers made {} reads", reads.len());
+    }
+
+    /// A lookup shares its read with others. One process that could not be read for a moment must not fail them
+    /// all: the lookup reads once more, and fails only if that read is not whole either.
+    #[tokio::test]
+    async fn a_lookup_reads_once_more_when_a_process_could_not_be_read() {
+        let reads = std::sync::atomic::AtomicU32::new(0);
+        let passing = || async {
+            let first = reads.fetch_add(1, Ordering::SeqCst) == 0;
+            Ok(made_up(vec![row(1, 0, 1), row(70, 1, 70)], if first { &[4_000_000_071] } else { &[] }))
+        };
+        let found = identify_reading(70, None, passing).await.unwrap();
+        assert_eq!(found.map(|proc| proc.pid), Some(70));
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        let lasting = || async { Ok(made_up(vec![row(1, 0, 1), row(70, 1, 70)], &[4_000_000_071])) };
+        assert!(identify_reading(70, None, lasting).await.is_err());
+    }
+
     /// At start and for every new task: a table with a process that cannot be read, or without process 1 (hidden
     /// by `hidepid`), is refused, and no process is identified in it.
     #[test]
@@ -637,7 +818,7 @@ mod tests {
         assert!(unreadable.contains("/proc/4000000061/stat"), "{unreadable}");
         let hidden = made_up(vec![row(4_000_000_060, 1, 4_000_000_060)], &[]);
         assert!(whole(&hidden).is_err(), "a table without process 1 was taken");
-        let found = find(made_up(rows(), &[4_000_000_061]), 4_000_000_060, None);
+        let found = find(&made_up(rows(), &[4_000_000_061]), 4_000_000_060, None);
         assert!(found.is_err(), "a process was identified while another could not be read: {found:?}");
     }
 
@@ -660,7 +841,7 @@ mod tests {
         stale.leads_group = false;
         let readable = std::sync::atomic::AtomicBool::new(false);
         let read = || async {
-            let mut table = table().await?;
+            let mut table = read_table().await?;
             if !readable.load(std::sync::atomic::Ordering::SeqCst) {
                 table.rows.retain(|row| row.pid != pid);
                 table.unreadable.push((pid, "made up".into()));
@@ -689,7 +870,7 @@ mod tests {
         assert!(!root.leads_group, "the test needs a process that leads no group");
         let reads = std::sync::atomic::AtomicUsize::new(0);
         let read = || async {
-            let mut table = table().await?;
+            let mut table = read_table().await?;
             if reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
                 table.rows.retain(|row| row.pid != root.pid);
                 table.unreadable.push((root.pid, "made up".into()));
@@ -715,7 +896,7 @@ mod tests {
         let reads = std::sync::atomic::AtomicUsize::new(0);
         let read = || async {
             reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let mut table = table().await?;
+            let mut table = read_table().await?;
             table.unreadable.push((4_000_000_080, "made up".into()));
             Ok(table)
         };
@@ -750,7 +931,7 @@ mod tests {
             if started.elapsed() >= grace * 9 / 10 && !failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 return Err(io::Error::other("made up: too many open files"));
             }
-            table().await
+            read_table().await
         };
         let ended = tokio::time::timeout(Duration::from_secs(20), async {
             while end_reading(std::slice::from_ref(&root), grace, read).await.is_err() {}
