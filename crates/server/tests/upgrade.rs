@@ -19,12 +19,24 @@
 //!
 //! Who wrote a snapshot is not recorded anywhere: it is inferred from when it was written (see `SNAPSHOT_SECS`), which
 //! assumes that a roll takes less than one snapshot interval. A slower roll fails the test rather than passing it.
+//!
+//! An attempt lost to the platform is retried and passes the kit's checks, so the journal is searched for the facts
+//! that end an attempt for a reason of the platform's. `TaskFailed` with cause `Infra` fails the test. An
+//! `AssignmentAbandoned` is allowed only across a takeover: it ends an attempt that never ran, whose acceptance the
+//! leader that assigned it did not commit. An `AttemptSuspected` is allowed only in the one spell in which nobody leads
+//! for longer than the test agent keeps a prepared attempt (10 s), and only for an attempt assigned at most `AGAIN`
+//! and a second before that spell began. A leader that dies between committing `TaskRunning` and sending `Start`
+//! leaves the attempt prepared on its agent; a leader alive `AGAIN` later would have answered the agent's `AskStart`
+//! with `Start`, and with nobody leading the agent discards the attempt before any leader can answer; the next leader
+//! then suspects it after the lease and its margin. Anywhere else, a suspected attempt is one the system lost.
 #![allow(clippy::unwrap_used, clippy::panic, clippy::print_stdout)]
 
 mod cluster;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use ostro_core::fact::{Cause, Fact};
@@ -32,7 +44,7 @@ use ostro_proto::v2::{self as proto, GetStateRequest, LeaderRequest};
 use tokio::time::{Instant, sleep};
 
 use crate::cluster::{
-    Cluster, LIMIT, Load, ON_PURPOSE, SERVER, TASKS, TestAgent, client, enable_feature, ends, flow, percentiles,
+    AGAIN, Cluster, LIMIT, Load, ON_PURPOSE, SERVER, TASKS, TestAgent, client, enable_feature, ends, flow, percentiles,
     put_flow, set_limit, settle, skip,
 };
 
@@ -46,9 +58,33 @@ const EVERY: Duration = Duration::from_millis(250);
 const LEASE_AND_MARGIN: Duration = Duration::from_secs(12);
 const KILLS: u64 = 5;
 
-/// Every 16th run has a task that runs longer than a takeover takes, so attempts run while the leader changes.
+/// Every 16th run has a task that runs longer than a takeover takes, so attempts run while the leader changes. The
+/// next `LONG_LEFT` first attempts run longer than their lease (20 s, see the kit's `flow`): the test agent ends an
+/// attempt itself, as failed, once its lease runs out, and only a `Renewed` answer moves that deadline. The test makes
+/// them long just before a change of the leading build and before the activation.
 fn work(token: &proto::Token) -> Duration {
+    let long = token.attempt == 1
+        && !fails(token)
+        && LONG_LEFT.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1)).is_ok();
+    if long {
+        LONG.lock().unwrap().push((token.run, u16::try_from(token.task).unwrap()));
+        return Duration::from_secs(25);
+    }
     Duration::from_millis(if token.task == 1 && token.run % 16 == 1 { 10_000 } else { 150 })
+}
+
+/// `work` is a plain function: the test tells it through these how many attempts to make long, and hears which.
+static LONG_LEFT: AtomicU32 = AtomicU32::new(0);
+static LONG: Mutex<Vec<(i64, u16)>> = Mutex::new(Vec::new());
+
+/// The next `count` attempts to start run longer than their lease; returns once they have started.
+async fn lengthen(count: u32) {
+    LONG_LEFT.store(count, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while LONG_LEFT.load(Ordering::SeqCst) > 0 {
+        assert!(Instant::now() < deadline, "no attempt started for 10 s");
+        sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// The one task allowed a second attempt: in every 4th run its first fails, with retry and a reason. Any other failure
@@ -195,6 +231,7 @@ impl Upgrade {
         for (node, _) in &loaded {
             self.follows(*node).await;
         }
+        lengthen(2).await;
         let next = self.stop(leader, false, &format!("{step}: leader {leader} stopped")).await;
         let ended = db_ms(&self.cluster).await;
         assert_eq!(self.builds[next], to, "{step}: node {next} leads");
@@ -213,8 +250,8 @@ impl Upgrade {
         let taken = self.terms.last().unwrap().0;
         println!(
             "{step}: nodes of {to:?} started from snapshots {loaded:?} (node, seq); node {next} took the lease at seq \
-             {taken}; the latest snapshot then, seq {seq}, was written {written} ms after the roll began (before it, if \
-             negative); no node of {to:?} started earlier"
+             {taken}; the latest snapshot then, seq {seq}, was written {written} ms after the roll began (before it, \
+             if negative); no node of {to:?} started earlier"
         );
         self.start(leader, to);
         self.follows(leader).await;
@@ -346,6 +383,7 @@ async fn a_rolling_upgrade_under_load_a_roll_back_and_an_old_node_after_activati
     upgrade.start(old, Build::Old);
     upgrade.follows(old).await;
     let new: Vec<String> = (0..3).filter(|&node| node != old).map(|node| addresses[node].clone()).collect();
+    lengthen(1).await;
     enable_feature(&new, "failure-cause").await;
     let enabled = upgrade.cluster.count("select seq from fact where kind = 'feature_enabled'").await;
     let why = upgrade.parked(old).await;
@@ -394,7 +432,11 @@ async fn a_rolling_upgrade_under_load_a_roll_back_and_an_old_node_after_activati
     let other = 3 - leader - old;
     upgrade.cluster.servers[other].kill();
     let down = Instant::now();
+    // The attempts this spell may lose (see the header), by when they were assigned, in ms of the leaders' clock.
+    let spell_from =
+        db_ms(&upgrade.cluster).await - i64::try_from((AGAIN + Duration::from_secs(1)).as_millis()).unwrap();
     upgrade.cluster.servers[leader].kill();
+    let spell = spell_from..=db_ms(&upgrade.cluster).await;
     while down.elapsed() < LEASE_AND_MARGIN {
         assert_eq!(lease_row(&upgrade.cluster).await.0, epoch, "a node took the lease, {}", upgrade.see());
         sleep(Duration::from_millis(100)).await;
@@ -429,10 +471,60 @@ async fn a_rolling_upgrade_under_load_a_roll_back_and_an_old_node_after_activati
     }
     assert!(before.get(&Build::Old) > Some(&0) && before.get(&Build::New) > Some(&0), "failures before: {before:?}");
     assert!(after > 0, "no failure after the feature was enabled");
+    // The platform's own ends of an attempt. A `TaskFailed` of the platform is refused above, and a cancelled or
+    // skipped task would have failed `settle`, which wants every task to succeed once.
+    let logs: String = (0..3).map(|node| upgrade.cluster.log(node)).collect();
+    let took: Vec<i64> = logs.lines().filter_map(|line| field(line, "took the lease", "last_seq")).collect();
+    let (mut assigned, mut suspected, mut abandoned) = (HashMap::new(), 0, 0);
+    let (mut started, mut first) = (HashMap::new(), HashMap::new());
+    for (seq, fact) in &journal {
+        match fact {
+            Fact::TaskAssigned { at, token, .. } => {
+                assigned.insert((token.run, token.task), (*seq, *at));
+            }
+            Fact::TaskRunning { run, task, .. } => {
+                started.entry((*run, *task)).or_insert(*seq);
+            }
+            Fact::TaskSucceeded { token, .. } if token.attempt == 1 => {
+                first.insert((token.run, token.task), *seq);
+            }
+            Fact::AttemptSuspected { run, task, .. } => {
+                let (_, at) = assigned[&(*run, *task)];
+                assert!(
+                    spell.contains(&at),
+                    "seq {seq}: an attempt assigned at {at} was suspected, outside the spell {spell:?}: {fact:?}, {}",
+                    upgrade.see()
+                );
+                suspected += 1;
+            }
+            Fact::AssignmentAbandoned { run, task, .. } => {
+                let (from, _) = assigned[&(*run, *task)];
+                let across = took.iter().any(|took| (from..*seq).contains(took));
+                assert!(
+                    across,
+                    "seq {seq}: an assignment of seq {from} was abandoned by the leader that made it: {fact:?}, {}",
+                    upgrade.see()
+                );
+                abandoned += 1;
+            }
+            _ => {}
+        }
+    }
+    // The long attempts succeeded in their first attempt, across what they were started before.
+    let (mut across_builds, mut across_activation) = (0, 0);
+    let long = LONG.lock().unwrap().clone();
+    for key in &long {
+        let (Some(&from), Some(&to)) = (started.get(key), first.get(key)) else {
+            panic!("{key:?}: a long attempt did not succeed in its first attempt, {}", upgrade.see());
+        };
+        across_builds += usize::from(upgrade.terms.iter().any(|(seq, _)| (from..to).contains(seq)));
+        across_activation += usize::from((from..to).contains(&enabled));
+    }
+    assert!(long.len() == 7 && across_builds == 6 && across_activation >= 1, "{long:?}, {}", upgrade.see());
     let (last_epoch, _) = lease_row(&upgrade.cluster).await;
-    // Three rolls, the kills, and the return after both new nodes were down; more would be a step-down.
-    let planned_takeovers = i64::try_from(3 + KILLS + 1).unwrap();
-    assert!(last_epoch - first_epoch >= planned_takeovers, "{} takeovers", last_epoch - first_epoch);
+    // One takeover for each roll's leader, one for each kill, and one after both new nodes were down: standbys stop
+    // without one, and another would be a leader that lost its lease.
+    assert_eq!(last_epoch - first_epoch, i64::try_from(3 + KILLS + 1).unwrap(), "takeovers, {}", upgrade.see());
     let executions: usize = agents.iter().map(|agent| agent.executions().len()).sum();
     println!(
         "{} runs, {} tasks, {executions} attempts ran, {} facts; failures without a reason before the feature, by \
@@ -442,6 +534,12 @@ async fn a_rolling_upgrade_under_load_a_roll_back_and_an_old_node_after_activati
         journal.len(),
         last_epoch - first_epoch,
         upgrade.terms,
+    );
+    println!(
+        "{suspected} attempts suspected, all assigned in the spell {spell:?} ms; {abandoned} assignments abandoned, \
+         each across a takeover; {} attempts longer than their lease succeeded first time, {across_builds} of them \
+         across a change of the leading build, {across_activation} across the activation",
+        long.len(),
     );
     for (what, took) in &upgrade.steps {
         println!("{what}: next commit after {} ms", took.as_millis());

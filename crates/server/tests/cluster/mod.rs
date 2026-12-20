@@ -62,8 +62,12 @@ impl Drop for Process {
 
 /// Its database and directory are named after the test and this process, so runs of one test from two checkouts do
 /// not meet. A cluster dropped while its test passes drops its database; a failed run leaves the database and the
-/// directory for its journal and logs (`drop database NAME with (force)` and removing the directory clean them;
-/// `select datname from pg_database where datname like 'ostro_test_server_%'` lists what is left).
+/// directory for its journal and logs. To clean up after one, drop only the database the failure names (the last
+/// component of its `see ...` path) with `drop database NAME with (force)`, and remove that directory: other names
+/// may belong to runs still going on (one whose pid is a live process is).
+///
+/// The test must run on the multi-threaded runtime (`#[tokio::test(flavor = "multi_thread")]`): dropping a cluster
+/// blocks to drop its database.
 pub struct Cluster {
     pub directory: PathBuf,
     pub url: String,
@@ -183,6 +187,8 @@ impl Drop for Cluster {
         if std::thread::panicking() {
             return;
         }
+        let flavor = tokio::runtime::Handle::current().runtime_flavor();
+        assert_eq!(flavor, tokio::runtime::RuntimeFlavor::MultiThread, "a Cluster needs a multi-threaded runtime");
         self.servers.clear();
         let admin_url = self.admin_url.clone();
         // `force` also ends the sessions the test itself still holds.
@@ -505,7 +511,8 @@ impl Drop for TestAgent {
 }
 
 const ACCEPT: Duration = Duration::from_secs(10);
-const AGAIN: Duration = Duration::from_secs(2);
+/// How often the test agent asks again for what it has not heard back about, such as the `Start` of a prepared attempt.
+pub const AGAIN: Duration = Duration::from_secs(2);
 
 impl TestAgent {
     /// `work` says how long the user code of an attempt runs.
