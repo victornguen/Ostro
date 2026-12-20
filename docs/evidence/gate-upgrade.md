@@ -48,7 +48,12 @@ build wrote a snapshot. The load is the failover campaign's flow, a run every 25
 - One run. The same test passed in release earlier in the day, on an earlier commit against a later older build, and
   passed 6 of 7 times in the debug profile against this older build; the one debug failure, on a machine at a load
   above 100, was at the test's own check of where a node started from, and its message was not kept. The order of two
-  reads in that check was corrected afterwards. Whether that was the cause is not established.
+  reads in that check was corrected afterwards (`e0a6a81`): the test read the node's log, then asked the node how far
+  it had folded, and took the snapshot's line from the log it had read before the answer. Tried later with a pause of
+  200 ms put between the two: with the old order the test failed at that check in the first roll, 11 s in (`node 1
+  started from [(1, None), (2, None)], not from 985`); with the corrected order and the same pause it passed (119 s).
+  So the old order could fail in just this way when the machine was slow. That the one failure was this is likely
+  and cannot be shown: its message is gone.
 - Agents of the older build: the test's agents speak this build's protocol to the servers of both.
 - A synchronous standby: one Postgres.
 - `EnableFeature` sent to an older node, and the bytes each build writes (`crates/core/tests/golden.rs` compares
