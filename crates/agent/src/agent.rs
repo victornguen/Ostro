@@ -1234,7 +1234,9 @@ impl Agent {
     }
 
     fn next_due(&self) -> Option<Instant> {
-        self.attempts.values().filter_map(|attempt| self.due(attempt)).chain(self.probe).min()
+        // A writer that ended is not probed: its probe would stay due for good.
+        let probe = self.probe.filter(|_| !self.writer_gone);
+        self.attempts.values().filter_map(|attempt| self.due(attempt)).chain(probe).min()
     }
 
     fn tick(&mut self, now: Instant) {
@@ -1797,9 +1799,13 @@ mod tests {
         agent.tick(agent.now() + PROBE * 2);
         agent.tell_room();
         let later = told(&mut said);
+        // A write refused after the writer ended, as any record or result is.
+        agent.disk(false);
+        let due = agent.next_due();
         std::fs::remove_dir_all(directory).unwrap();
         assert_eq!(after_end, [0], "no room not told once");
         assert_eq!(later, [] as [u32; 0], "told again");
+        assert_eq!(due, None, "a probe that nothing moves is waited for: the loop would spin");
     }
 
     /// No runner host connected, so no task can start: no room until one connects, and none again once it is gone.

@@ -80,7 +80,8 @@ a process that cannot be read all need that.
   orphaned tasks' children, because that needs a system call that the rule against `unsafe` and the dependency list
   do not offer. Whichever process is first, the kernel ends every process of the container when it dies.
 - A clock synchronised before the agent starts: a forward step of the wall clock is taken like a suspension (see
-  "Time") and ends every running task whose lease has less left than the step.
+  "Time") and ends every running task whose lease has less left than the step; a task whose timeout has less left
+  fails as its own, with a retry charged to it.
 
 ### Time
 

@@ -825,6 +825,24 @@ fn an_attempt_left_out_of_an_agents_list_ends_only_by_its_lease() {
     assert_eq!(bench.end(run), Some(RunEnd::Cancelled));
 }
 
+/// An agent that cannot run work says so with a later `Up` of capacity 0: it is given nothing new, what it runs goes
+/// on, and an `Up` with room brings it back.
+#[test]
+fn an_agent_that_tells_no_room_is_given_nothing_until_it_tells_room_again() {
+    let mut bench = Bench::with(flow(vec![task("a", json!({}))], json!({})));
+    let first = bench.trigger("k1");
+    let (agent, token) = bench.start("a");
+    let attempts = vec![(token, Phase::Running)];
+    bench.send(Input::AgentUp { agent: agent.clone(), pool: "p".into(), capacity: 0, attempts: attempts.clone() });
+    assert!(bench.out.facts.is_empty() && bench.out.effects.is_empty(), "{:?}", bench.out);
+    let second = bench.trigger("k2");
+    assert_eq!(bench.state_of(second, 0), TaskState::Ready, "given to an agent that told no room");
+    assert_eq!(bench.state_of(first, 0), TaskState::Running);
+    bench.send(Input::AgentUp { agent, pool: "p".into(), capacity: 10, attempts });
+    assert_eq!(bench.state_of(second, 0), TaskState::Assigned);
+    assert_eq!(bench.state_of(first, 0), TaskState::Running);
+}
+
 /// After lost writes the journal may hold as assigned an attempt its agent runs: it keeps its slot for a lease.
 #[test]
 fn an_assigned_attempt_its_agent_reports_running_keeps_its_slot_for_a_lease() {

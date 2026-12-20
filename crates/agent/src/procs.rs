@@ -744,7 +744,7 @@ mod tests {
         let root = identify(pids[0], None).await.unwrap().unwrap();
         let grace = Duration::from_secs(3);
         let started = Instant::now();
-        // Halfway through the grace, so that a grace started again would end well after the first.
+        // Late in the grace, so that a grace started again would end well after the first.
         let failed = std::sync::atomic::AtomicBool::new(false);
         let read = || async {
             if started.elapsed() >= grace * 9 / 10 && !failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -763,9 +763,9 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
         assert!(left.is_empty(), "still alive: {left:?}");
         assert_eq!(terms, 1, "the soft signal was sent {terms} times");
-        // One grace and the kill; a grace started again at the failure, late in the first, would end near two graces.
-        // The bound is half a grace from both, for a machine busy with the other tests.
-        assert!(took < grace + grace / 2, "the grace was waited again: {took:?}");
+        // One grace and the kill; a grace started again at the failure cannot end before 1.9 graces. The bound is
+        // close under that, to leave a machine busy with the other tests as much time as it can have.
+        assert!(took < grace * 7 / 4, "the grace was waited again: {took:?}");
     }
 
     /// Known gap: a task that does the usual daemon double fork (a child calls `setsid`, forks again, and exits)

@@ -52,7 +52,8 @@ message FromAgent {
   }
 }
 
-// First message of a stream: the agent and every attempt it has.
+// First message of a stream: the agent and every attempt it has. Sent again on the same stream when the agent's room
+// changes: capacity 0 while it cannot run work, its own capacity once it can. The latest one counts.
 message Up {
   string agent = 1;
   string pool = 2;
