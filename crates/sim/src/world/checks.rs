@@ -44,6 +44,8 @@ pub struct Model {
     suspected_tokens: BTreeSet<Token>,
     accepted: BTreeSet<Token>,
     pub finished_runs: usize,
+    /// Those of them whose flow has tasks.
+    pub finished_with_tasks: usize,
     pub abandoned: usize,
     pub suspected: usize,
     pub late_accepted: usize,
@@ -298,6 +300,7 @@ impl Model {
                 let row = self.runs.remove(run).expect("invariant 4: an unknown run finished");
                 assert!(row.tasks.iter().all(|t| final_state(t.state)), "invariant 4: run {run} finished too early");
                 self.finished_runs += 1;
+                self.finished_with_tasks += usize::from(!row.tasks.is_empty());
             }
             Fact::FeatureEnabled { .. } => {
                 assert!(self.enabled_at.is_none(), "invariant 4: a feature was enabled twice");

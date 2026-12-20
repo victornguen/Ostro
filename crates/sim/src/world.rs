@@ -151,6 +151,8 @@ impl Plan {
 pub struct Stats {
     /// Flow runs that finished.
     pub runs: usize,
+    /// Those of them whose flow has tasks: a run of a flow without tasks finishes in the step that starts it.
+    pub runs_with_tasks: usize,
     pub facts: usize,
     pub takeovers: usize,
     pub unknown_commits: usize,
@@ -178,6 +180,7 @@ pub struct Stats {
 impl Stats {
     pub fn add(&mut self, other: &Self) {
         self.runs += other.runs;
+        self.runs_with_tasks += other.runs_with_tasks;
         self.facts += other.facts;
         self.takeovers += other.takeovers;
         self.unknown_commits += other.unknown_commits;
@@ -416,6 +419,7 @@ impl World {
         assert!(self.done, "liveness: the simulation ran out of events");
         let stats = &mut self.stats;
         stats.runs = self.model.finished_runs;
+        stats.runs_with_tasks = self.model.finished_with_tasks;
         stats.facts = self.db.len();
         stats.abandoned = self.model.abandoned;
         stats.suspected = self.model.suspected;
