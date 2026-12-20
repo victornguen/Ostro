@@ -99,11 +99,20 @@ would no longer be counted.
   connection close before the task's.
 - An agent rolled back in place to a version before the failure's cause re-sends a spooled failure without its cause
   and reason, and it arrives as the task's own.
-- A process whose attempt ended before the agent identified it as its runner host's child (its root exited, its
-  connection closed, or the preparing deadline passed first) is neither ended nor tracked: it holds no slot, and
-  neither shutdown nor the next agent ends it. The next agent does wait up to 60 s for the task output file it holds,
-  and refuses to start if it remains (above). It never gets its start line, so the task's function does not run in
-  it, but what its imports started may.
+- A process the agent never identified as its runner host's child is neither ended nor tracked: it holds no slot,
+  and neither shutdown nor the next agent ends it. A refusal that comes first (its connection closed, its root
+  exited, it broke the protocol, its entrypoint cannot be loaded, it flooded its queue) waits, unaccepted, for the
+  lookup of that process. But when the lookup finds no such process, cannot read the process table, has not answered
+  by the preparing deadline, or never began (the host did not say it forked), the attempt fails on `Start` without
+  it, and with no refusal it is dropped at that deadline. A process whose root exited first is rightly not found, but
+  what it started runs on. A task can also bring this about while its process lives (each seen in the code, none
+  tried): running as the agent's user, it can end its runner host before the host says it forked, so that no lookup
+  begins, or after, so that its process has another parent and the lookup, which matches the parent, finds none;
+  outside Linux it can use up the user's process limit, so that the `ps` the lookup runs cannot start; and it can
+  start enough processes that a read of the table outlasts the deadline (not measured). Its process then runs on
+  beside the retry. The next agent does wait up to 60 s for the task output file it holds, and refuses to start if it
+  remains (above). It never gets its start line, so the task's function does not run in it, but what its imports
+  started may.
 - A `Start` that arrives after the agent's wait for it (`OSTRO_START_MS`) is dropped. The core then holds the
   attempt's slot until the lease and its margin end, and counts it against the platform's budget.
 - A deposed leader can still send `Renewed` before the agent has heard the new epoch.

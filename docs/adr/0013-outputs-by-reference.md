@@ -87,13 +87,19 @@ A write URL is given only for an output of this attempt declared by reference, a
 attempt passed by reference, in the agent's bucket and naming a version. Anything else is refused on the connection,
 and the task may go on and fail by itself; it is never answered with a URL close to what was asked. A task cannot name
 a version: a request whose object holds any other field is refused. Answered are exactly the lines
-`{"write_url": {...}}` and `{"read_url": {...}}` with a JSON object, on the attempt's connection while the attempt is
-not ending. Any other line, such as `{"write_url": 5}` or one with a second top-level key, does not parse and is
-skipped with a warning, as every unknown line is; a request to an attempt being ended gets no answer. At most 4,096
-lines may wait for a task connection to read them; a task that asks past that without reading fails as its own:
-while it runs, at once and without retry; before `Start`, on `Start`, like any attempt refused while it is prepared
-(a report before `Start` would be dropped by a core that holds the attempt as only assigned, and have it assigned
-again for free). A `start` line that does not fit fails the attempt the same way. A URL is a credential for 15
+`{"write_url": {...}}` and `{"read_url": {...}}` with a JSON object, of at most `LONGEST_LINE` (1 MiB), on the
+attempt's connection while the attempt is not ending, whose answer fits the queue below. Any other line, such as
+`{"write_url": 5}` or one with a second top-level key, does not parse and is skipped with a warning, as every unknown
+line is, and so is a longer line; a request to an attempt being ended gets no answer, and neither does one whose
+answer does not fit: it fails the attempt. At most 4,096 lines may wait for a task connection to read them; a task
+that asks past that without reading fails as its own. While it runs: at once and without retry, since the same code
+would ask the same way again. Before `Start`: on `Start` and with a retry, since every refusal of a prepared attempt
+(an entrypoint that cannot be loaded, a process that ended, one not ready in time) is told on `Start` with a retry,
+through one path; a report before `Start` would be dropped by a core that holds the attempt as only assigned, and have
+it assigned again for free. A flood before the attempt's process is identified waits, unaccepted, for the agent's
+lookup of that process: found, the failure is reported only once it is gone; not found, not readable or not answered
+by the preparing deadline, the attempt fails on `Start` all the same, and that process is not ended (0010, known
+gaps). A `start` line that does not fit fails the attempt as a flood while it runs does. A URL is a credential for 15
 minutes: it is never logged; at debug the agent logs only the key it signed for.
 
 **What the agent trusts: storage, not the task.** For an output by reference the task answers its name and the
@@ -203,8 +209,11 @@ multipart upload, the checksum bound into the write URL, and the runner and SDK 
   a missing key answers 403, URL requests refused for an undeclared output, an inline output, an input that is not a
   reference, another attempt's output, after the answer and with other fields, a task that asks without reading, the
   answer checked against the declaration, references kept by the spool, an agent without storage failing such an
-  attempt as the platform's, a task that floods its queue before `Start` failing on `Start`, a `start` line that does
-  not fit failing the task, and a stop while storage is asked ending every attempt at once.
+  attempt as the platform's, a task that floods its queue before `Start` failing on `Start` (through the agent binary
+  too, with its process identified before the flood and after it), a refusal before the process is identified (a
+  flood, a closed connection, a broken entrypoint) held until the lookup finds the process and reported once it is
+  gone, or refused without it when the lookup finds none, fails or is late, a `start` line that does not fit failing
+  the task, and a stop while storage is asked ending every attempt at once.
 - Agent, with the store (`OSTRO_TEST_S3`, `OSTRO_TEST_S3_KEY`, `OSTRO_TEST_S3_SECRET`; skipped with a message without
   them, failed when `CI` is set): the versioning check; a write URL that works only for its key, its method and its
   fifteen minutes (signed in the past to test expiry); a read URL that reads only its version, a tampered `versionId`

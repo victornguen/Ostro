@@ -650,16 +650,17 @@ async fn an_attempt_whose_params_or_inputs_cannot_be_given_fails_as_the_tasks_ow
 async fn an_attempt_whose_process_ends_while_it_is_prepared_fails_as_the_tasks_own_on_start() {
     let mut rig = rig("endsprepared", &[]).await;
     let id = rig.fork(1, work(60_000)).await;
-    let (root, _) = spawn("sleep 324", 1, &mut rig.pids).await;
+    let (root, pids) = spawn("sleep 324", 1, &mut rig.pids).await;
     rig.host.say(&json!({"forked": {"id": id, "pid": root}})).await;
     let mut task = Line::connect(&rig.agent.socket()).await;
     task.say(&json!({"hello": {"id": id}})).await;
     drop(task);
-    // Whether what is left of its process is ended depends on whether it was identified before its end: a pid the
-    // host gave is taken only once it is known to be the host's own child.
+    // The close may come before the host's pid is identified as its own child or after: a refusal before waits,
+    // unaccepted, for that lookup, so what is left of its process is ended either way.
     assert_eq!(rig.link.accepted().await, token(1));
     rig.link.say(EPOCH, to_agent::Message::Start(token(1))).await;
     let result = rig.link.result().await;
+    assert_eq!(living(&pids), Vec::<u32>::new(), "reported while its process lives");
     assert_eq!(failure(&result), Some((true, false)), "an end while prepared is the task's doing");
     assert_eq!(reason(&result), "its process ended while it was prepared: its connection closed");
 }
@@ -1745,20 +1746,44 @@ async fn sigterm_ends_every_attempt_at_once_while_storage_is_asked() {
     assert_eq!(reason(&lost), "its agent ended while it ran");
 }
 
-/// A task that asks without reading before `Start` is not reported at once, which the core, holding the attempt as
-/// only assigned, would drop and assign again for free: it is accepted, and fails as its own on `Start`.
-#[tokio::test]
-async fn a_task_that_floods_its_queue_before_start_fails_on_start() {
-    let mut rig = rig("floodearly", &[]).await;
-    let id = rig.fork(1, work(60_000)).await;
-    let (root, pids) = spawn("sleep 350", 1, &mut rig.pids).await;
-    rig.host.say(&json!({"forked": {"id": id, "pid": root}})).await;
-    let mut task = Line::connect(&rig.agent.socket()).await;
-    task.say(&json!({"hello": {"id": id}})).await;
-    // The queue's bound, and more than the socket's buffers hold, never read.
+/// The queue's bound, and more than the socket's buffers hold, never read.
+async fn flood(task: &mut Line) {
     for _ in 0..12_000 {
         task.say(&json!({"write_url": {"output": "x"}})).await;
     }
+}
+
+/// A task that asks without reading before `Start` is not reported at once, which the core, holding the attempt as
+/// only assigned, would drop and assign again for free: it is accepted, and fails as its own on `Start`, once its
+/// process is gone. Its process is identified before the flood here: the agent accepted it.
+#[tokio::test]
+async fn a_task_that_floods_its_queue_before_start_fails_on_start() {
+    let mut rig = rig("floodearly", &[]).await;
+    let (mut task, pids, _) = rig.prepare(1, work(60_000), "sleep 350", 1).await;
+    flood(&mut task).await;
+    assert_eq!(results(&rig.link.during(Duration::from_millis(500)).await), 0, "reported before Start");
+    rig.link.say(EPOCH, to_agent::Message::Start(token(1))).await;
+    let result = rig.link.result().await;
+    assert_eq!(living(&pids), Vec::<u32>::new(), "reported while its process lives");
+    assert_eq!(failure(&result), Some((true, false)), "the task's");
+    assert_eq!(reason(&result), "the task left more than 4096 answers unread");
+}
+
+/// The same flood before its process is identified: the host says it forked only after the flood, so the lookup
+/// cannot have begun. The refusal is held, unaccepted, until the lookup finds the process; the failure is reported
+/// on `Start`, once that process is gone.
+#[tokio::test]
+async fn a_task_that_floods_its_queue_before_its_process_is_identified_fails_on_start() {
+    let mut rig = rig("floodunknown", &[]).await;
+    let id = rig.fork(1, work(60_000)).await;
+    let (root, pids) = spawn("sleep 351", 1, &mut rig.pids).await;
+    let mut task = Line::connect(&rig.agent.socket()).await;
+    task.say(&json!({"hello": {"id": id}})).await;
+    flood(&mut task).await;
+    let early = rig.link.during(Duration::from_millis(500)).await;
+    let told = early.iter().filter(|m| matches!(m, from_agent::Message::Accepted(_) | from_agent::Message::Result(_)));
+    assert_eq!(told.count(), 0, "accepted or reported before its process was identified: {early:?}");
+    rig.host.say(&json!({"forked": {"id": id, "pid": root}})).await;
     assert_eq!(rig.link.accepted().await, token(1));
     assert_eq!(results(&rig.link.during(Duration::from_millis(500)).await), 0, "reported before Start");
     rig.link.say(EPOCH, to_agent::Message::Start(token(1))).await;
