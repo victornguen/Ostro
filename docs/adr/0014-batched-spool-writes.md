@@ -67,4 +67,6 @@ after (`docs/evidence/gate-start-rate.md`). Up to 16 short-lived threads per bat
 ## Not changed
 
 The kill path, the process table reads and the runner host, though measured (same document). The runner host forks
-one task process at a time and is what limits one agent now; the gate's rate is met with two agents or more.
+one task process at a time and was what limited one agent in those runs. The gate's rate was met in 4 of 5 runs with
+two agents and 3 of 3 with four, on a busy machine, with this batch before its per-attempt cut and on `98eea1f`,
+without the runner commits this change sits on; more agents were not run.

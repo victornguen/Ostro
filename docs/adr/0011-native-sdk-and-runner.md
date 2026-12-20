@@ -98,7 +98,8 @@ longer be warm.
 
 ## Not measured
 
-Fork time of this runner, empty tasks, on Linux: `docs/evidence/gate-start-rate.md`. Reading the fork line took 0.15 ms
-and forking and saying so 0.5 ms at p50; one runner host forks one task at a time, and at about 800 forks a second it
-used 88% of a CPU and was what limited one agent. Warm starts with tasks that import more than the SDK were not
-measured.
+Fork time of this runner, empty tasks, on Linux, on `98eea1f`: `docs/evidence/gate-start-rate.md`. At p50, reading the
+fork line took 0.15 ms and forking and saying so 0.5 ms in the run at 300 tasks a second, 0.35 and 0.65 ms in the run at
+1,000 asked with one agent of 200. One runner host forks one task at a time; at 809 forks a second it used 88% of a CPU
+and was what limited one agent. The runner changes after `98eea1f` were not measured. Warm starts with tasks that import
+more than the SDK were not measured.

@@ -2,6 +2,7 @@
 # mac-base = 98eea1f. mac-final and -2: the change, both failed (one task each). The agent's log and the runner's
 # output (the task stamps left out) of the two failures follow. mac-final-3, -4: the change and the patch to the
 # runner at the end of this file, which is not part of it. Then the race on its own: bin script at the end.
+# Every run here was made without feac54c, the commit that later handled the same refusal in the runner.
 
 === mac-base-r200-a1c50.txt
 # host: 2026-12-20T07:34:06Z 10:34  up 9 days, 50 mins, 8 users, load averages: 11.35 12.64 14.53

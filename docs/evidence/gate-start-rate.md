@@ -1,8 +1,9 @@
 # Gate: start rate with real agents
 
-**Result: reached with two agents of capacity 100 or four of 50; not with one agent.** Measured on 2026-12-20 on
-`98eea1f` with the change of [0014](../adr/0014-batched-spool-writes.md) and without it, in the Linux container, release
-build, on the synchronous pair. At 1,000 tasks per second asked for 30 s (30,000 empty tasks of the SDK):
+**Result, as seen: met in 4 of 5 runs with two agents of capacity 100 and in 3 of 3 with four of 50; never with one
+agent.** On a busy machine, with one miss not explained, and with the code before the cut of
+[0014](../adr/0014-batched-spool-writes.md) (below). Measured on 2026-12-20 in the Linux container, release build, on
+the synchronous pair. At 1,000 tasks per second asked for 30 s (30,000 empty tasks of the SDK):
 
 | Agents × capacity, after the change | Runs | Started per second | p95 `TaskReady` → `TaskRunning` | p95 `TaskRunning` → first line | p95 `TaskReady` → first line |
 | --- | --- | --- | --- | --- | --- |
@@ -13,6 +14,14 @@ build, on the synchronous pair. At 1,000 tasks per second asked for 30 s (30,000
 
 ms; each task ran exactly once and every run succeeded, in every run here. Before the change no configuration came
 near: 215 to 646 started per second, p95 `TaskReady` → first line 15 to 101 s, the same with one agent or four.
+
+**What was measured.** Every run of the campaign and the sweep ran on `98eea1f` with `crates/agent/src/spool.rs`
+replaced by one of the variants below; the batch measured as "after" is the batch of 0014 before its per-attempt cut.
+One later run ran on `98eea1f` with the final `spool.rs` (the cut included), and one on `bb75951`, which includes the
+three runner commits named next, with the later changes to `start_rate.rs` and the spool's tests ("Runs on later trees",
+below). The commit that holds this document also sits on three commits to the Python runner and its tests (`702a178`,
+`e83520f`, `feac54c`; 75 lines of `python/ostro/runner.py`), which no run of the campaign or the sweep included. No
+number here is of the committed tree except the last run, which is one run.
 
 - **The cap:** the agent's spool. Each attempt cost six syncs, written one file at a time by one thread; at about 400
   tasks per second (466, instrumented) that thread was busy 99% of the time and a record waited about 30 ms behind the
@@ -32,8 +41,8 @@ near: 215 to 646 started per second, p95 `TaskReady` → first line 15 to 101 s,
 - **Next fix and its cost:** more than one fork at a time per agent: a pool of runner hosts, or a host that forks
   from several connections. The host reads the fork line one byte at a time so that no other attempt's id is in its
   memory when it forks; keeping that with several hosts means the agent spreads attempts over them. Not built: it
-  changes the runner host and its protocol with the agent, which this change leaves alone. Until then, the gate's rate
-  needs two agents (or more) per machine, as measured.
+  changes the runner host and its protocol with the agent, which this change leaves alone. Until then, one agent per
+  machine was not enough; two and four were enough in the runs above.
 
 ### Every run at 1,000 per second asked
 
@@ -55,10 +64,10 @@ batch only. Raw: [runs](raw/gate-start-rate-runs.txt).
 | 4 × 50 | before | 369/s, p95 47,882 (8.48 → 8.74); 315/s, p95 60,896 (11.24 → 10.43); 646/s, p95 15,434 (12.92 → 11.84) |
 | 4 × 50 | after | **1001/s, p95 57** (8.74 → 11.14); **1000/s, p95 175** (10.43 → 22.61); **1001/s, p95 86** (11.84 → 13.27) |
 
-The earlier runs, made while the change was built (single runs, the same file): before, 1 × 50 394/s, 1 × 200 417/s,
-4 × 50 642/s, and 401/s at 400 asked (p95 90 ms); with step counters in the agent and the runner host, the batch
-started 737/s with 1 × 200, 894/s with 2 × 100 and 1,000/s with 4 × 50 (p95 96 ms), and the change as committed 844/s
-with 1 × 200 and 1,001/s with 2 × 100 (p95 68 ms). A first campaign of the code before, stopped when the machine's
+The earlier runs, made while the change was built (single runs, the same file): before, 1 × 50 394/s, 1 × 200 417/s, 4 ×
+50 642/s, and 401/s at 400 asked (p95 90 ms); with step counters in the agent and the runner host, the batch started
+737/s with 1 × 200, 894/s with 2 × 100 and 1,000/s with 4 × 50 (p95 96 ms), and the side-by-side batch (before the cut)
+844/s with 1 × 200 and 1,001/s with 2 × 100 (p95 68 ms). A first campaign of the code before, stopped when the machine's
 load passed 80, started 170 to 509/s (same file).
 
 In run 2 of 2 × 100 after, `TaskRunning` → first line has a negative minimum (−18 ms) and a p50 of 1 ms, against 16 to
@@ -115,12 +124,21 @@ back, so that the variants meet the same machine. Before each run the script wai
 - **batch**: the batch of 0014 with the files synced one after another;
 - **after**: the batch with the files synced side by side.
 
-What is committed adds, after these measurements, the cut of 0014: writes that queue together are split so that no
-batch holds two writes of one attempt or two epochs, and a batch of one file is synced without a thread. With
-distinct attempts in a batch, as under this load, the code measured runs unchanged. The campaign was not repeated on
-it; one run of the committed code, 2 × 100 at 1,000 per second asked (load 4.59 → 9.47), started 1,001 per second with
-p95 42 ms `TaskReady` → `TaskRunning`, 30 ms `TaskRunning` → first line and 65 ms `TaskReady` → first line (the runs
-file, "The committed code").
+### Runs on later trees
+
+The cut of 0014 (writes that queue together are split so that no batch holds two writes of one attempt or two epochs,
+and a batch of one file is synced without a thread) came after the campaign. With distinct attempts in a batch, as under
+this load, the batch runs the same code as measured. The campaign was not repeated on it.
+
+- `98eea1f` with the final `spool.rs`, without the three runner commits: one run, 2 × 100 at 1,000 per second asked
+  (load 4.59 → 9.47), started 1,001 per second with p95 42 ms `TaskReady` → `TaskRunning`, 30 ms `TaskRunning` → first
+  line and 65 ms `TaskReady` → first line (the runs file, "98eea1f with the final spool.rs").
+- `bb75951` (with the three runner commits) with the later changes to `start_rate.rs` and the spool's tests: one run, 2
+  × 100 at 1,000 per second asked (load 30.84 → 15.36), the tasks ready at the core at 1,000 per second over 30.0 s,
+  started 1,001 per second, p95 40 ms `TaskReady` → `TaskRunning`, 34 ms `TaskRunning` → first line and 65 ms
+  `TaskReady` → first line; `TaskRunning` 981 to 1,023 in each second; the clock offset 0.0 ms before and 0.1 ms after,
+  each read within 1.2 ms; the agents' directories on `overlay` (the runs file, "bb75951 with the later changes"). Its
+  assertions held: every task had one `TaskRunning` and one success in the journal and one first line.
 
 The one-agent runs at 600 and 700 per second asked (`REAL_RATE=600` or `700`, `REAL_AGENTS=1 REAL_CAPACITY=200`) came
 after the campaign, alternating, three of each.
@@ -219,7 +237,9 @@ close behind, busy 88% of the time.
   are compared within a round.
 - Whether a sync on the container's overlay reaches the host's device: the disk under every number here is the VM's
   virtual disk, as it is.
-- The committed code beyond one run: the campaign measured the batch before the cut of 0014 was added.
+- The committed tree beyond one run: the campaign measured the batch before the cut of 0014 was added, on `98eea1f`.
+- The runner changes of `702a178`, `e83520f` and `feac54c` under load: the runner host they change is what limits one
+  agent now; only the last run here includes them.
 - Tasks that do more than print a line, other flows, or values by reference: every task here is an empty one of the
   SDK, inline values only.
 - More agents per machine than four, more than 200 slots, or agents on separate machines with disks of their own.
@@ -233,6 +253,6 @@ close behind, busy 88% of the time.
   before the change 33 per second. After it, two runs failed: in each, one task process of 2,000 failed at its start,
   `os.setpgid(0, 0)` refused with `EPERM` (the runner host makes the same call for it from the other side; macOS refuses
   the child's at times while the two race: 128 to 165 of 3,000 forks in a script that does only that; in all but one of
-  the 448 the child already led its group). The runner is not part of this change; with a patch that accepts that
-  refusal when the child already leads its group, not kept, two runs started 34 and 37 per second. Linux never refused
-  it in these runs.
+  the 448 the child already led its group). That refusal is handled in `feac54c`, the commit before the one that holds
+  this document; every macOS run in the raw file was made without it. With a patch of the same kind, two runs started 34
+  and 37 per second. Linux never refused it in these runs.

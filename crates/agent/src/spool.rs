@@ -482,6 +482,61 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
+    /// Gives the spool's directories their mode back and removes it, also when an assertion fails.
+    struct Readable(PathBuf);
+
+    impl Drop for Readable {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            for inner in ["running", "results"] {
+                drop(fs::set_permissions(self.0.join(inner), fs::Permissions::from_mode(0o700)));
+            }
+            drop(fs::remove_dir_all(&self.0));
+        }
+    }
+
+    /// A directory that cannot be synced after the rename into it (one that can be written but not read, so it cannot
+    /// be opened) fails each write into it: its records are not answered as on disk, so no start line goes out, and a
+    /// result whose directory sync failed keeps its record. A write into another directory of the batch is not hurt.
+    #[test]
+    fn a_directory_that_cannot_be_synced_fails_the_writes_into_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = directory("unsynced");
+        let _readable = Readable(directory.clone());
+        let (spool, _) = Spool::open(&directory).unwrap();
+        let mode = |inner: &str, mode| fs::set_permissions(directory.join(inner), fs::Permissions::from_mode(mode));
+        let (unsynced, finished, refused) = ((1, 0, 1, 9), (2, 0, 1, 9), (3, 0, 1, 9));
+        spool.record(&record(finished)).unwrap();
+        spool.record(&record(refused)).unwrap();
+
+        mode("running", 0o300).unwrap();
+        if fs::read_dir(directory.join("running")).is_ok() {
+            eprintln!("SKIPPED: a directory without read permission can still be read here (root?)");
+            return;
+        }
+        let done = spool.apply(&[Write::Record(record(unsynced)), Write::Finish(result(finished))]);
+        assert!(done[0].is_err() && done[1].is_ok(), "{done:?}");
+
+        mode("running", 0o700).unwrap();
+        mode("results", 0o300).unwrap();
+        assert!(spool.finish(&result(refused)).is_err(), "the result's directory was synced");
+        mode("results", 0o700).unwrap();
+        assert!(
+            directory.join("running").join(name(refused)).exists(),
+            "the record went before its result was on disk"
+        );
+        assert!(!directory.join("running").join(name(finished)).exists(), "the record outlived its result on disk");
+
+        // Through the writer: the record is answered as not on disk.
+        mode("running", 0o300).unwrap();
+        let mut disk = writer(spool).unwrap();
+        disk.writes.send(Write::Record(record((4, 0, 1, 9)))).unwrap();
+        let answer = disk.written.blocking_recv();
+        assert!(matches!(answer, Some(Written::Recorded(_, Err(_)))), "answered as on disk");
+        drop(disk.writes);
+        disk.thread.join().unwrap();
+    }
+
     /// A failure keeps its cause and reason across a restart, and a result written before failures had them is still
     /// read, as a failure of the task's own without a reason: protobuf leaves fields that are not there at their
     /// defaults.

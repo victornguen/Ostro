@@ -1324,7 +1324,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 # vm after: loadavg 4.98 2.83 2.68 1/427 126409
 # exit 0; host after: 10:56  up 9 days,  1:12, 3 users, load averages: 8.44 11.39 13.39
 
-##### The committed code (with the per-attempt cut), one run
+##### 98eea1f with the final spool.rs (with the per-attempt cut), without the runner commits, one run
 === sanity-cut-r1000-a2c100-1.txt
 # host: 2026-12-20T08:17:04Z 11:17  up 9 days,  1:33, 3 users, load averages: 4.59 4.84 6.87
 # commit: 98eea1f + working tree; diff stat:
@@ -1345,6 +1345,30 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 # vm after: loadavg 4.91 2.18 1.49 1/421 182883
 # exit 0; host after: 11:18  up 9 days,  1:34, 3 users, load averages: 9.47 6.89 7.50
+
+##### bb75951 with the later changes to start_rate.rs and the spool's tests, one run
+=== round1-r1000-a2c100-2.txt
+# host: 2026-12-20T08:52:09Z 11:52  up 9 days,  2:08, 3 users, load averages: 30.84 31.63 39.51
+# commit: bb75951 + working tree; diff stat:
+ 5 files changed, 174 insertions(+), 27 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=2 -e REAL_CAPACITY=100 
+# vm: nproc 14 loadavg 5.36 2.55 1.22 6/422 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+agents' directories: overlay at /
+asked for 1000/s: triggered 1000/s; became ready at the core 1000/s over 30.0 s; first to last first line: 1001 tasks started per second
+clock offset database - machine: before 0.0 ms (read within 1.2), after 0.1 ms (read within 0.7); lines placed by 0.0
+ms from TaskReady to TaskRunning, by the core's clock: min 6, p50 26, p95 40, p99 46, max 61
+ms from TaskRunning to the function's first line: min 9, p50 21, p95 34, p99 38, max 59
+ms from TaskReady to the function's first line: min 23, p50 48, p95 65, p99 71, max 91
+TaskRunning per second, by the core's clock: [1023, 999, 995, 992, 1004, 987, 1008, 1006, 988, 1008, 993, 1008, 994, 999, 1001, 1003, 1011, 988, 997, 1005, 1017, 990, 990, 997, 1009, 999, 997, 1013, 998, 981]; whole seconds lowest Some(987), highest Some(1023)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 72.33s
+
+# vm after: loadavg 4.49 3.22 1.58 1/423 183752
+# exit 0; host after: 11:53  up 9 days,  2:09, 3 users, load averages: 15.36 26.69 36.92
 
 ##### Earlier single runs while the change was built (fix1 and fix2 with step counters in the agent and the runner host)
 === base-r1000-a1c200-1.txt
