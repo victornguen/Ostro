@@ -44,6 +44,10 @@ impl Leader {
             self.out.reply = Reply::Refused(Refusal::Flow);
             return;
         };
+        if is_scheduled_key(&key) {
+            self.out.reply = Reply::Refused(Refusal::ReservedKey);
+            return;
+        }
         self.out.reply = match entry.keys.get(&key).copied().or(existing) {
             Some(run) => Reply::Run(run),
             None => match self.create_run(&flow, key, None, params, Trigger::Manual) {
@@ -113,7 +117,7 @@ impl Leader {
             CatchUp::None => ((latest == due).then_some(due), latest),
         };
         if let Some(at) = create {
-            let key = instant(at);
+            let key = scheduled_key(at);
             if !entry.keys.contains_key(&key) {
                 let params = Json::Object(Default::default());
                 // Without an id the cursor stays: the due time is handled by the next leader.
@@ -234,6 +238,13 @@ impl Leader {
 }
 
 /// The key and partition of a scheduled run: its due time in RFC 3339, UTC.
-fn instant(at: Ms) -> String {
+pub fn scheduled_key(at: Ms) -> String {
     Timestamp::from_millisecond(at).map_or_else(|_| at.to_string(), |at| at.to_string())
+}
+
+/// Whether `key` is text that [`scheduled_key`] makes. The schedule looks for its key only among the keys in memory, and
+/// a run's key leaves memory after the run ends, so a client's run with such a key would make the schedule create a
+/// second run with it, which the journal refuses for good. Such keys are the schedule's.
+pub fn is_scheduled_key(key: &str) -> bool {
+    key.parse::<Timestamp>().is_ok_and(|at| scheduled_key(at.as_millisecond()) == key)
 }

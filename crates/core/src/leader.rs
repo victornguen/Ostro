@@ -13,6 +13,8 @@ mod agents;
 mod attempts;
 mod runs;
 
+pub use runs::{is_scheduled_key, scheduled_key};
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde_json::Value as Json;
@@ -212,6 +214,8 @@ pub enum Refusal {
     IdsExhausted,
     /// A feature this binary does not know.
     Feature,
+    /// A key in the form of the schedule's: see [`is_scheduled_key`].
+    ReservedKey,
 }
 
 /// The facts to commit, atomically and in order, and the effects to release after them (see [`Effect`]).

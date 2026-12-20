@@ -12,6 +12,11 @@ const LONG_AGO: i64 = 1_577_836_801_000;
 
 /// A database of its own for each test, named apart from the other suites'.
 async fn database(name: &str) -> Option<String> {
+    database_in(name, None).await
+}
+
+/// The same, with a default time zone for the database's sessions.
+async fn database_in(name: &str, zone: Option<&str>) -> Option<String> {
     let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
         // In CI a skipped suite would show as a pass.
         assert!(
@@ -23,7 +28,9 @@ async fn database(name: &str) -> Option<String> {
     };
     let name = format!("ostro_test_journal_{name}");
     let admin = sqlx::PgPool::connect(&url).await.unwrap();
-    for sql in [format!("drop database if exists {name} with (force)"), format!("create database {name}")] {
+    let mut setup = vec![format!("drop database if exists {name} with (force)"), format!("create database {name}")];
+    setup.extend(zone.map(|zone| format!("alter database {name} set timezone = '{zone}'")));
+    for sql in setup {
         sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&admin).await.unwrap();
     }
     let url = format!("{}/{name}", url.rsplit_once('/').unwrap().0);
@@ -56,6 +63,26 @@ async fn waiting(observer: &sqlx::PgPool, holders: &[&str]) {
         }
     };
     assert!(tokio::time::timeout(Duration::from_secs(5), all).await.is_ok(), "not all of them waited for a lock");
+}
+
+/// Partitions are cut on UTC days, and the upkeep names them by the session's date. The store relies on sqlx opening
+/// every session in UTC whatever the database's zone, and this pins it: a zone ahead of UTC would leave today's day
+/// without a partition, and a zone behind would lose the last day ahead. One of the two zones below is wrong at any
+/// hour, so the test would show the fault whenever it runs.
+#[tokio::test]
+async fn a_database_time_zone_does_not_move_the_partitions() {
+    const DAY: i64 = 24 * 60 * 60 * 1000;
+    /// As `FACT_DAYS_AHEAD` in the store.
+    const DAYS_AHEAD: i64 = 7;
+    for (name, zone) in [("zone_east", "Etc/GMT-14"), ("zone_west", "Etc/GMT+12")] {
+        let Some(url) = database_in(name, Some(zone)).await else { return };
+        let store = leader(&url, name).await;
+        let held = store.take_over(name, "a:1", LEASE).await.unwrap().unwrap();
+        let today = held.now - held.now % DAY;
+        let last = today + (DAYS_AHEAD + 1) * DAY - 1;
+        let facts = [fact(held.now, b"now"), fact(last, b"last day ahead")];
+        assert_eq!(store.append(held.epoch, 0, &facts, &[], LEASE).await.unwrap(), 2, "{zone}");
+    }
 }
 
 #[tokio::test]

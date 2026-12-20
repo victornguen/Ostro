@@ -10,7 +10,7 @@ use ostro_core::fact::Token;
 use ostro_core::fact::{Cause, CodecError, Fact, Feature, RunEnd, Value, decode, encode};
 use ostro_core::ir::{Flow, Ir, IrError};
 use ostro_core::leader::{
-    ACCEPT_MS, Effect, INLINE_MAX, Input, LEASE_MARGIN_MS, Outcome, Phase, Refusal, Reply, SCHEMA_MAX,
+    ACCEPT_MS, Effect, INLINE_MAX, Input, LEASE_MARGIN_MS, Outcome, Phase, Refusal, Reply, SCHEMA_MAX, is_scheduled_key,
 };
 use ostro_core::schedule::{Planned, Schedule};
 use ostro_core::state::{State, TaskState};
@@ -636,6 +636,69 @@ fn catch_up_policies_decide_what_a_late_schedule_creates() {
         assert_eq!(created, keys, "{policy}");
         bench.wait_until(T0 + 4 * HOUR);
         assert!(bench.leader.knows_key("f", "2026-01-01T04:00:00Z"), "{policy}: on time is never missed");
+    }
+}
+
+#[test]
+fn a_client_cannot_use_the_text_of_a_scheduled_key() {
+    let hourly = json!({"schedule": Schedule::Every { ms: HOUR, anchor: T0, interval: false }});
+    let mut bench = Bench::with(flow(vec![task("a", json!({}))], hourly));
+    let due = "2026-01-01T03:00:00Z";
+    let manual = Input::Trigger { flow: "f".into(), key: due.into(), params: json!({}), existing: None };
+    // Refused up to the moment the schedule fires, whatever the state holds.
+    assert_eq!(bench.send(manual.clone()).reply, Reply::Refused(Refusal::ReservedKey));
+    assert!(bench.out.facts.is_empty());
+    bench.wait_until(T0 + 3 * HOUR);
+    let run = bench.leader.state().flows()["f"].keys[due];
+    assert_eq!(bench.leader.state().runs()[&run].trigger, ostro_core::fact::Trigger::Schedule);
+    // And after it: no lookup of a scheduled run by this route either.
+    assert_eq!(bench.send(manual).reply, Reply::Refused(Refusal::ReservedKey));
+    assert_eq!(bench.trigger("k1"), bench.trigger("k1"), "other keys still find their run");
+}
+
+#[test]
+fn only_the_text_the_schedule_prints_is_a_scheduled_key() {
+    // Year boundaries, milliseconds and the ends of the range that prints as a date.
+    let instants = [
+        0,
+        1,
+        999,
+        1_000,
+        1_234,
+        T0,
+        T0 + 100,
+        T0 - 1,
+        T0 + 3 * HOUR + 30 * MINUTE,
+        1_767_225_599_999,
+        1_767_225_600_000,
+        -1,
+        jiff::Timestamp::MAX.as_millisecond(),
+        jiff::Timestamp::MIN.as_millisecond(),
+        4_102_444_800_000,
+    ];
+    for at in instants {
+        let key = ostro_core::leader::scheduled_key(at);
+        assert!(is_scheduled_key(&key), "{key}");
+    }
+    for key in [
+        "k1",
+        "",
+        "2026-12-21",
+        "2026-12-21T18:00:00",
+        "backfill-2026-12-21T18:00:00Z-x",
+        "2026-12-21T18:00:00+00:00",
+        "2026-12-21T18:00:00+03:00",
+        "2026-12-21T18:00:00z",
+        "2026-12-21t18:00:00Z",
+        "2026-12-21 18:00:00Z",
+        "2026-12-21T18:00:00.000Z",
+        "2026-12-21T18:00:00.120Z",
+        "2026-12-21T18:00:00.123456Z",
+        " 2026-12-21T18:00:00Z",
+        "2026-12-21T18:00:00Z ",
+        "2026-12-21T18:00Z",
+    ] {
+        assert!(!is_scheduled_key(key), "{key:?}");
     }
 }
 

@@ -210,6 +210,11 @@ async fn clients_get_reasons_the_leader_and_the_run_of_a_known_key() {
     assert!(missing.code() == Code::NotFound && missing.message().contains("history is not built"), "{missing}");
     let unknown = proto::TriggerRequest { flow: "nope".into(), key: "k".into(), params_json: String::new() };
     assert_eq!(leader_client.trigger(unknown).await.unwrap_err().code(), Code::NotFound);
+    // The text of a scheduled run's key is the schedule's.
+    let reserved =
+        proto::TriggerRequest { flow: "f".into(), key: "2026-12-21T18:00:00Z".into(), params_json: String::new() };
+    let reserved = leader_client.trigger(reserved).await.unwrap_err();
+    assert!(reserved.code() == Code::InvalidArgument && reserved.message().contains("scheduled"), "{reserved}");
 }
 
 /// A batch the journal refuses is tried again until the lease runs out. The log names its facts and keys, never
