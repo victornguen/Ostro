@@ -57,8 +57,17 @@ replication`. Raw: [every run](raw/gate-start-rate-shared-read.txt).
 - **The test's container used less CPU.** The largest of its samples in a run (`docker stats`, one about every 7 s)
   was 525 to 554% of a CPU with two agents (594 to 663% in the eleven runs that met the gate before), 566 to 601% with
   four (631 to 711%) and 480 to 519% with one (551 to 597%).
-- **The miss of two agents did not recur in these seven runs, which says little.** Both campaigns before had one,
-  2 runs of 17 in all; at that rate seven runs without one are to be expected about four times in ten.
+- **The miss of two agents did not recur, in 20 runs of that configuration on this commit.** The seven above, and
+  thirteen more made to catch one (19:53 to 20:14 UTC, [raw](raw/gate-start-rate-diagnostic.txt)): twelve with a
+  sampler in the container beside the test (load, pressure, disk counters and CPU time by process, once a second) and
+  one before them in which the sampler did not start. All thirteen started 1,001 or 1,002 per second with p95
+  `TaskReady` → first line 55 to 59 ms; they are not counted with the gate's runs. Both campaigns before had one miss,
+  2 runs of 17 in all; at that rate 20 runs without one are to be expected about one time in twelve. So the change
+  may have removed it, and this does not show that it did.
+- **What the earlier miss was not.** Each agent's output holds the first line of every task with its time. In the
+  run that missed, both agents' starts fell in the same seconds (184 and 186 in one second, 92 and 35, 87 and 91,
+  against about 500 each), so it was not one agent falling behind: the stall was before the agents, or of the whole
+  machine. Which, is not established.
 
 ## The earlier campaign: how the limit was found and removed
 
