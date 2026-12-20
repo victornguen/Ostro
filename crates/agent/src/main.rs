@@ -37,10 +37,12 @@ Settings, from the environment:
   OSTRO_POOL            default                 pool
   OSTRO_CAPACITY        16                      how many tasks may run at once, at most 1000
   OSTRO_AGAIN_MS        3000                    an unanswered AskStart or renewal is repeated this often
-  OSTRO_ACCEPT_MS       8000                    a task not ready this long after its assignment arrived fails on
-                                                Start as its own; a prepared task with no Start this long after
-                                                Accepted is discarded; also how long a runner connection may take
-                                                to say who it is. Keep it below the core's 10 s (see main.rs)
+  OSTRO_ACCEPT_MS       8000                    the preparing deadline: a task whose process is not ready this long
+                                                after its assignment arrived fails on Start as its own, and one with
+                                                no known process is dropped. Keep it below the core's 10 s
+  OSTRO_START_MS        10000                   a prepared task with no Start this long after Accepted is dropped,
+                                                and a started one whose record is not written by then too; should
+                                                cover a takeover of the control plane plus a reconnect
   OSTRO_RESEND_MS       5000                    a result is sent again this often until it is settled
   OSTRO_KILL_AFTER_MS   10000                   a stopped task is killed this long after the soft signal, at most 10000
   OSTRO_DISK_WAIT_MS    10000                   on SIGTERM, how long the agent waits for its disk writes once its
@@ -57,11 +59,18 @@ const LONGEST_KILL_AFTER: Duration = Duration::from_secs(10);
 const ORPHANS_END: Duration = Duration::from_secs(60);
 /// The server's bound on a name: it ends up in a text column.
 const LONGEST_NAME: usize = 250;
-/// Below the core's accept deadline: the core gives an assignment up 10 s after it commits it, and the `Accepted`
-/// that carries the refusal of a preparation that hangs must arrive before that, so that it spends the task's retry
-/// instead of having the attempt assigned again at no cost. If the assignment and `Accepted` together take longer
-/// than the difference, the core gives it up first as before, which is harmless.
+/// The preparing deadline, below the core's accept deadline: the core gives an assignment up 10 s after it decided
+/// it (before its commit), and the `Accepted` that carries the refusal of a preparation that hangs must arrive before
+/// that, so that it spends the task's retry instead of having the attempt assigned again at no cost. If the commit,
+/// the assignment and `Accepted` together take longer than the difference, the core gives it up first as before,
+/// which is harmless.
 const ACCEPT_MS: u64 = 8_000;
+/// The wait for `Start` after `Accepted`, and for the record write after it. Not tied to the preparing deadline: a
+/// `Start` implies a committed `Running`, which the core holds until the lease and its margin end, so a `Start` this
+/// agent drops costs the platform's budget. It should cover a takeover of the control plane plus a reconnect.
+const START_MS: u64 = 10_000;
+/// How long a runner connection may take to say who it is.
+const FIRST_LINE: Duration = Duration::from_secs(10);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -80,6 +89,7 @@ async fn main() -> anyhow::Result<()> {
         servers: text("OSTRO_SERVERS", "http://127.0.0.1:7400").split(',').map(str::to_owned).collect(),
         again: millis("OSTRO_AGAIN_MS", 3_000)?,
         accept: millis("OSTRO_ACCEPT_MS", ACCEPT_MS)?,
+        start: millis("OSTRO_START_MS", START_MS)?,
         resend: millis("OSTRO_RESEND_MS", 5_000)?,
         grace: millis("OSTRO_KILL_AFTER_MS", 10_000)?,
         disk_wait: millis("OSTRO_DISK_WAIT_MS", 10_000)?,
@@ -134,7 +144,7 @@ async fn main() -> anyhow::Result<()> {
 
     let (listener, socket) = runner::listen(&directory.join("runner"))?;
     let (events, heard) = mpsc::channel(1024);
-    tokio::spawn(runner::serve(listener, events, settings.accept));
+    tokio::spawn(runner::serve(listener, events, FIRST_LINE));
     let (stopping, stop) = watch::channel(false);
     let (host_pid, supervised) = watch::channel(None);
     let supervised = (!command.is_empty()).then_some(supervised);
@@ -169,10 +179,11 @@ fn millis(name: &str, default: u64) -> anyhow::Result<Duration> {
 
 #[cfg(test)]
 mod tests {
-    /// The core's accept deadline (`ACCEPT_MS` in the core), which this crate does not depend on.
+    /// The core's accept deadline (`ACCEPT_MS` in the core), copied by hand: this crate does not depend on the core.
     const CORE_ACCEPT_MS: u64 = 10_000;
 
-    /// At least a second is left for the assignment and the `Accepted` with the refusal to travel.
+    /// Only the preparing deadline is pinned: at least a second is left for the commit, the assignment and the
+    /// `Accepted` with the refusal.
     #[test]
     fn a_preparation_that_hangs_is_refused_before_the_core_gives_it_up() {
         const { assert!(super::ACCEPT_MS + 1_000 <= CORE_ACCEPT_MS) };

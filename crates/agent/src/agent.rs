@@ -59,9 +59,13 @@ pub struct Settings {
     pub servers: Vec<String>,
     /// How often an unanswered `AskStart` or renewal is repeated.
     pub again: Duration,
-    /// A prepared attempt with no `Start` this long after `Accepted` was sent is discarded, and one not ready this
-    /// long after its assignment arrived fails on `Start`. Shorter than the core's accept deadline (see `main.rs`).
+    /// The preparing deadline: an attempt whose identified process is not ready this long after its assignment
+    /// arrived fails on `Start`; one with no identified process by then is discarded. Shorter than the core's accept
+    /// deadline (see `main.rs`).
     pub accept: Duration,
+    /// How long a prepared attempt waits for `Start` after `Accepted` was sent, and how long after that its record
+    /// may take to be written once `Start` came. Longer runs are dropped or discarded (see `main.rs`).
+    pub start: Duration,
     /// How often a result is sent again until it is settled.
     pub resend: Duration,
     /// How long a task's processes get between the soft signal and the kill.
@@ -543,7 +547,7 @@ impl Agent {
         let Some(attempt) = self.attempts.get_mut(&key) else { return };
         let Stage::Prepared { accepted, .. } = attempt.stage else { return };
         // Too late: the core may have given up on it.
-        if now >= accepted + self.settings.accept {
+        if now >= accepted + self.settings.start {
             return self.discard(key, "its Start came too late");
         }
         let Stage::Prepared { process, writer, refusal, .. } =
@@ -586,7 +590,7 @@ impl Agent {
     fn wrote(&mut self, done: Written) {
         match done {
             Written::Recorded(key, recorded) => {
-                // Its lease, accept window or timeout ran out while the write took: `tick` ends it, unstarted.
+                // Its lease, start window or timeout ran out while the write took: `tick` ends it, unstarted.
                 let now = self.now();
                 if recorded.is_ok()
                     && self.attempts.get(&key).and_then(|attempt| self.due(attempt)).is_some_and(|due| due <= now)
@@ -846,33 +850,25 @@ impl Agent {
 
     /// Its own process ended, or was not ready in time, before `Start`. Code of the flow already runs while an
     /// attempt is prepared (imports, at-fork hooks), so this is the task's failure, told on `Start` like an entrypoint
-    /// that cannot be loaded: dropping it would have it assigned again and again at no cost to its retries. What is
-    /// left of its process is ended now.
+    /// that cannot be loaded: dropping it would have it assigned again and again at no cost to its retries. Its process
+    /// stays in the stage, so that the failure is reported only once the process and all it started are gone: `start`
+    /// ends it, or `discard` if no `Start` comes.
     fn refuse(&mut self, key: Key, reason: String) {
         let now = self.now();
         let Some(attempt) = self.attempts.get_mut(&key) else { return };
-        let refusal = Refusal { reason, retry: true, infra: false };
-        let (process, writer) = match &mut attempt.stage {
+        let refusal = Some(Refusal { reason, retry: true, infra: false });
+        match &mut attempt.stage {
             Stage::Preparing { process, writer, .. } => {
-                let ended = (process.take(), writer.take());
-                attempt.stage =
-                    Stage::Prepared { accepted: now, asked: now, process: None, writer: None, refusal: Some(refusal) };
+                let (process, writer) = (process.take(), writer.take());
+                attempt.stage = Stage::Prepared { accepted: now, asked: now, process, writer, refusal };
                 let token = attempt.token;
                 self.say(from_agent::Message::Accepted(token));
-                ended
             }
             // A refusal it already has, such as a broken entrypoint, is the better reason.
-            Stage::Prepared { process, writer, refusal: slot, .. } => {
-                slot.get_or_insert(refusal);
-                if process.is_none() && writer.is_none() {
-                    return;
-                }
-                (process.take(), writer.take())
-            }
+            Stage::Prepared { refusal: slot @ None, .. } => *slot = refusal,
             _ => return,
-        };
+        }
         info!(?key, "it fails on Start: its process ended or was not ready while it was prepared");
-        self.end(None, process, writer);
     }
 
     /// Its process ended by itself.
@@ -987,16 +983,16 @@ impl Agent {
 
     /// When the attempt next needs attention.
     fn due(&self, attempt: &Attempt) -> Option<Instant> {
-        let Settings { again, accept, resend, .. } = self.settings;
+        let Settings { again, accept, start, resend, .. } = self.settings;
         match &attempt.stage {
             Stage::Preparing { since, .. } => Some(*since + accept),
-            Stage::Prepared { accepted, asked, .. } => Some((*asked + again).min(*accepted + accept)),
+            Stage::Prepared { accepted, asked, .. } => Some((*asked + again).min(*accepted + start)),
             Stage::Running { started, ends, credited, asked, recorded, .. } => {
                 let quarter = attempt.lease / 4;
                 // Not renewed before its record is written: it has not started, and ends as a prepared attempt
                 // would. Nothing was renewed yet, so `credited` is still when it was accepted.
                 let next = if !recorded {
-                    *credited + accept
+                    *credited + start
                 } else if credited < asked {
                     *asked + quarter.min(again)
                 } else {
@@ -1021,17 +1017,19 @@ impl Agent {
             .filter(|(_, attempt)| self.due(attempt).is_some_and(|due| due <= now))
             .map(|(key, _)| *key)
             .collect();
-        let Settings { again, accept, .. } = self.settings;
+        let Settings { again, accept, start, .. } = self.settings;
         let delivered = self.delivered();
         for key in due {
             let Some(attempt) = self.attempts.get_mut(&key) else { continue };
             match &mut attempt.stage {
-                // No process of it ever existed: the runner host forked none.
-                Stage::Preparing { child: None, process: None, .. } => self.discard(key, "it was never forked"),
-                Stage::Preparing { .. } => {
+                Stage::Preparing { process: Some(_), .. } => {
                     self.refuse(key, format!("it was not ready in {} ms", accept.as_millis()));
                 }
-                Stage::Prepared { accepted, .. } if now >= *accepted + accept => self.discard(key, "no Start came"),
+                // No process of it was identified: none was forked, its lookup failed or is pending, or the host
+                // said nothing. The agent can neither end nor confirm such a process, and its own failure to find one
+                // is not the task's doing.
+                Stage::Preparing { .. } => self.discard(key, "it was not prepared in time"),
+                Stage::Prepared { accepted, .. } if now >= *accepted + start => self.discard(key, "no Start came"),
                 Stage::Prepared { asked, .. } => {
                     if now >= *asked + again {
                         *asked = now;
@@ -1048,8 +1046,8 @@ impl Agent {
                     let limit = attempt.timeout.map_or(0, |timeout| timeout.as_millis());
                     self.die(key, Some(failure(true, false, format!("it ran out of time: {limit} ms"))));
                 }
-                Stage::Running { recorded: false, credited, .. } if now >= *credited + accept => {
-                    info!(?key, "its record was not written within the accept window: discarding it");
+                Stage::Running { recorded: false, credited, .. } if now >= *credited + start => {
+                    info!(?key, "its record was not written within the start window: discarding it");
                     self.die(key, None);
                 }
                 Stage::Running { recorded: false, .. } => {}
@@ -1212,7 +1210,8 @@ mod tests {
             capacity: 1,
             servers: vec![],
             again: Duration::from_secs(3),
-            accept: Duration::from_secs(10),
+            accept: Duration::from_secs(8),
+            start: Duration::from_secs(10),
             resend: Duration::from_secs(5),
             grace: Duration::from_millis(100),
             disk_wait: Duration::from_secs(10),

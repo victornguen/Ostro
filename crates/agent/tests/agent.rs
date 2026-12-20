@@ -204,6 +204,7 @@ impl Agent {
             ("OSTRO_AGAIN_MS", "100"),
             // Preparing, identification included, takes seconds when six copies of this suite share a machine.
             ("OSTRO_ACCEPT_MS", "8000"),
+            ("OSTRO_START_MS", "8000"),
             ("OSTRO_RESEND_MS", "300"),
             ("OSTRO_KILL_AFTER_MS", "300"),
             // A slow write on a shared machine finishes; a stop over a hung disk still ends well within `WAIT`.
@@ -554,7 +555,7 @@ async fn a_prepared_attempt_with_no_start_is_discarded_in_time_and_a_late_start_
 
 #[tokio::test]
 async fn an_ask_answered_by_abandon_discards_and_the_token_stays_dead() {
-    let mut rig = rig("abandon", &[("OSTRO_ACCEPT_MS", "8000")]).await;
+    let mut rig = rig("abandon", &[("OSTRO_START_MS", "8000")]).await;
     let (mut task, pids, accepted) = rig.prepare(1, work(60_000), "sleep 312", 1).await;
     rig.link.ask_start().await;
     rig.link.say(EPOCH, to_agent::Message::Abandon(token(1))).await;
@@ -644,35 +645,55 @@ async fn an_attempt_whose_process_ends_while_it_is_prepared_fails_as_the_tasks_o
     assert_eq!(reason(&result), "its process ended while it was prepared: its connection closed");
 }
 
-/// The same after `Accepted`: the attempt is not dropped, and `Start` gets the failure.
+/// The same after `Accepted`: the attempt is not dropped, and `Start` gets the failure, only once all its processes
+/// are gone. They ignore the soft signal, so a report sent before their kill would find them alive.
 #[tokio::test]
 async fn an_accepted_attempt_whose_process_ends_before_start_fails_as_the_tasks_own_on_start() {
     let mut rig = rig("endsaccepted", &[]).await;
-    let (task, pids, _) = rig.prepare(1, work(60_000), "sleep 325", 1).await;
+    let (task, pids, _) = rig.prepare(1, work(60_000), "trap '' TERM; sleep 325 & wait", 2).await;
     drop(task);
-    assert!(all_dead(&pids, WAIT).await, "what was left of its process lives");
+    // The agent hears the close before `Start`: otherwise the task would start and end as a running one.
+    sleep(Duration::from_millis(300)).await;
     rig.link.say(EPOCH, to_agent::Message::Start(token(1))).await;
     let result = rig.link.result().await;
+    assert_eq!(living(&pids), Vec::<u32>::new(), "reported before its processes were gone");
     assert_eq!(failure(&result), Some((true, false)), "an end while prepared is the task's doing");
     assert_eq!(reason(&result), "its process ended while it was prepared: its connection closed");
 }
 
-/// A process that is not ready within the preparing deadline (an import that hangs, say) is ended, and the attempt
-/// is accepted and fails on `Start` as the task's own.
+/// An identified process that is not ready within the preparing deadline (an import that hangs, say): the attempt
+/// is accepted and fails on `Start` as the task's own, once its processes, which ignore the soft signal, are gone.
 #[tokio::test]
 async fn an_attempt_not_ready_in_time_fails_as_the_tasks_own_on_start() {
-    let mut rig = rig("notready", &[("OSTRO_ACCEPT_MS", "1500")]).await;
+    // The suite's own preparing deadline, 8 s: long enough for the process to be identified on a busy machine. The
+    // process never says it is ready, so the deadline is what ends its preparation.
+    let mut rig = rig("notready", &[]).await;
     let id = rig.fork(1, work(60_000)).await;
-    let (root, pids) = spawn("sleep 326", 1, &mut rig.pids).await;
+    let (root, pids) = spawn("trap '' TERM; sleep 326 & wait", 2, &mut rig.pids).await;
     rig.host.say(&json!({"forked": {"id": id, "pid": root}})).await;
     let mut task = Line::connect(&rig.agent.socket()).await;
     task.say(&json!({"hello": {"id": id}})).await;
     assert_eq!(rig.link.accepted().await, token(1));
-    assert!(all_dead(&pids, WAIT).await, "the process that was not ready lives");
     rig.link.say(EPOCH, to_agent::Message::Start(token(1))).await;
     let result = rig.link.result().await;
+    assert_eq!(living(&pids), Vec::<u32>::new(), "reported before its processes were gone");
     assert_eq!(failure(&result), Some((true, false)), "not ready in time is the task's doing");
-    assert_eq!(reason(&result), "it was not ready in 1500 ms");
+    assert_eq!(reason(&result), "it was not ready in 8000 ms");
+}
+
+/// With no process of it identified by the preparing deadline (here the host never says it forked one, though a
+/// process said hello), the agent can neither end nor confirm one: the attempt is dropped, as before, and not
+/// charged to the task.
+#[tokio::test]
+async fn an_attempt_with_no_identified_process_at_its_deadline_is_dropped() {
+    let mut rig = rig("unidentified", &[("OSTRO_ACCEPT_MS", "1500")]).await;
+    let id = rig.fork(1, work(60_000)).await;
+    let mut task = Line::connect(&rig.agent.socket()).await;
+    task.say(&json!({"hello": {"id": id}})).await;
+    task.say(&json!({"ready": {}})).await;
+    let heard = rig.link.during(Duration::from_millis(3_000)).await;
+    assert!(!heard.iter().any(|m| matches!(m, from_agent::Message::Accepted(_))), "accepted: {heard:?}");
+    assert!(task.closed(WAIT).await, "its connection was kept past the deadline");
 }
 
 // Kills.
@@ -1239,11 +1260,11 @@ async fn a_hung_disk_holds_up_no_kill_and_no_renewal() {
 }
 
 /// Until its record is written its code has not started: it is not renewed, and it ends as a prepared attempt does
-/// when no start comes in the accept window, with nothing to report. `Up` says it runs: it may start once the record
+/// when no start comes in the start window, with nothing to report. `Up` says it runs: it may start once the record
 /// is written, so the core must not give out another attempt meanwhile.
 #[tokio::test]
-async fn an_attempt_whose_record_hangs_is_not_renewed_and_ends_in_the_accept_window() {
-    let mut rig = rig("unrecorded", &[("OSTRO_ACCEPT_MS", "3000")]).await;
+async fn an_attempt_whose_record_hangs_is_not_renewed_and_ends_in_the_start_window() {
+    let mut rig = rig("unrecorded", &[("OSTRO_START_MS", "3000")]).await;
     let (mut task, pids, accepted) = rig.prepare(1, work(60_000), "sleep 337", 1).await;
     let fifo = rig.directory.join("a/running/1_2_1_1001.part");
     assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
@@ -1261,6 +1282,8 @@ async fn an_attempt_whose_record_hangs_is_not_renewed_and_ends_in_the_accept_win
         }
     }
     assert!(accepted.elapsed() >= Duration::from_millis(2_900), "ended early: {:?}", accepted.elapsed());
+    // Its own window, not the preparing deadline (8 s here).
+    assert!(accepted.elapsed() < Duration::from_millis(6_000), "ended late: {:?}", accepted.elapsed());
     heard.extend(rig.link.during(Duration::from_millis(500)).await);
     let renewals = heard.iter().filter(|m| matches!(m, from_agent::Message::Renew(_))).count();
     assert_eq!(renewals, 0, "an attempt that never started was renewed");
@@ -1401,7 +1424,7 @@ async fn connections_that_send_junk_first_do_not_keep_a_task_out() {
 #[tokio::test]
 async fn connections_that_say_nothing_are_bounded_and_closed_in_time() {
     // Room for the capacity plus 8.
-    let mut rig = rig("silent", &[("OSTRO_CAPACITY", "2"), ("OSTRO_ACCEPT_MS", "1500")]).await;
+    let mut rig = rig("silent", &[("OSTRO_CAPACITY", "2")]).await;
     // Until the agent has read the host's first line, the host is one of the connections that said nothing: a fork
     // reaches it only once it has been taken.
     rig.link.say(EPOCH, assign(1, work(60_000))).await;
@@ -1413,8 +1436,9 @@ async fn connections_that_say_nothing_are_bounded_and_closed_in_time() {
     }
     let mut one_more = Line::connect(&rig.agent.socket()).await;
     assert!(one_more.closed(Duration::from_millis(1_000)).await, "a connection beyond the bound was kept");
-    assert!(silent[0].closed(WAIT).await, "a connection that says nothing was kept");
-    assert!(opened.elapsed() >= Duration::from_millis(1_400), "closed before its time: {:?}", opened.elapsed());
+    // A connection has 10 s to say who it is.
+    assert!(silent[0].closed(WAIT + WAIT).await, "a connection that says nothing was kept");
+    assert!(opened.elapsed() >= Duration::from_millis(9_900), "closed before its time: {:?}", opened.elapsed());
     // The host, which spoke, is still the host.
     rig.link.say(EPOCH, assign(2, work(60_000))).await;
     assert!(rig.host.hear().await.get("fork").is_some());

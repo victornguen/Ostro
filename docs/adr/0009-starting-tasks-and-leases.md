@@ -4,23 +4,28 @@ Status: accepted, 2026-12-19. Three points marked provisional below are not yet 
 
 ## Decision
 
-**Three steps.** An agent never starts user code on an assignment alone.
+**Three steps.** An agent never starts the task's function on an assignment alone. Code of the flow does run while an
+attempt is prepared: the runner host imports the flow's modules, and the attempt's process imports its entrypoint and
+evaluates its annotations, and at-fork hooks run (0012).
 
 1. The core records `TaskAssigned` and, once it is committed, sends `Assign`. The agent prepares the attempt (a process
    forked, its entrypoint resolved) and answers `Accepted`.
 2. The core records `TaskRunning` for a token that is `Assigned` to that agent, and once it is committed sends `Start`.
-3. The agent writes its record of the attempt to disk and only then sends the start line to the task process. User code
-   runs after that.
+3. The agent writes its record of the attempt to disk and only then sends the start line to the task process. The
+   task's function runs after that.
 
-So user code never runs for a task whose running state is not in the journal. `Accepted` for anything but the current
-`Assigned` attempt is answered like `AskStart`: `Start` if the attempt is running, `Abandon` otherwise. A `Start` that
-arrives more than the accept window after `Accepted` was sent is dropped by the agent. Every message about an attempt
-carries its token and the agent's name; a message from another agent, or for an older attempt, changes nothing.
+So the task's function never runs for a task whose running state is not in the journal. `Accepted` for anything but
+the current `Assigned` attempt is answered like `AskStart`: `Start` if the attempt is running, `Abandon` otherwise. A
+`Start` that arrives more than the start window (`OSTRO_START_MS`) after `Accepted` was sent is dropped by the agent.
+Every message about an attempt carries its token and the agent's name; a message from another agent, or for an older
+attempt, changes nothing.
 
 **One attempt at a time.** A new attempt of a task is assigned only when the old one is confirmed gone, or when its
 lease plus the margin has passed:
 
-- the agent failed it, which it does only after the processes of the task and everything they started are dead; or
+- the agent failed it, which it does only after every process of it that the agent identified, and everything those
+  started, is dead (a process that ended or left before it was identified is neither confirmed nor tracked, and what
+  its import code started may still run when the retry starts: see the known gaps in 0010); or
 - `AgentGone` named the agent (a confirmed death; see below); or
 - `AttemptSuspected`: no renewal arrived for the lease plus `LEASE_MARGIN_MS`.
 
@@ -34,6 +39,7 @@ takeover every running attempt gets a full new lease and margin from the takeove
 | Constant | Value | Where |
 | --- | --- | --- |
 | `ACCEPT_MS` | 10 s | `crates/core/src/leader.rs`; the agent's `OSTRO_ACCEPT_MS` defaults to 8 s, below it (0012) |
+| Wait for `Start` | 10 s | the agent's `OSTRO_START_MS` |
 | `LEASE_MARGIN_MS` | 60 s | same file |
 | `INFRA_ATTEMPTS` | 3 | same file: a task loses at most this many attempts to lost workers |
 | `AskStart` and renewal retries | every 3 s | the agent's `OSTRO_AGAIN_MS` |
@@ -49,7 +55,8 @@ spent only by a failure of the task's own code.
 - **A late failure of a suspected attempt is answered and changes nothing**: the retry is already scheduled.
 - **An abandoned assignment** (never accepted within `ACCEPT_MS`, or an `AskStart` for an attempt still `Assigned`)
   records `AssignmentAbandoned`. The task is `Ready` again at the back of its pool's queue and its slots are free at
-  once. No user code ran, so it spends neither budget; its attempt number is still used.
+  once. The task's function did not run, so it spends neither budget, though its imports may have; its attempt
+  number is still used.
 - **A repeated result** for the accepted token records nothing and is answered `Settled`. A stale token changes nothing.
 - **An agent's silence is never proof of death.** When an agent connects, `Up` lists the attempts it holds. An attempt
   of that agent that the list leaves out is not taken as lost: the list may be older than the attempt, or a copy. Only a

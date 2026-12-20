@@ -33,18 +33,27 @@ safe until the feature is enabled, and not after.
   task's, whether or not the runner host is connected: otherwise user code could choose its budget by exiting, and a
   task can end its own runner host first.
 - Code of the flow runs while an attempt is prepared, before `Start`: the runner host imports the flow's modules,
-  the attempt's process imports its entrypoint and evaluates its annotations, and at-fork hooks run. So an attempt
-  whose own process ends, or is not ready within the preparing deadline, before `Start` is not dropped: it is
-  accepted (if it was not yet) and fails on `Start` as the task's own failure, with retry, as an entrypoint that
-  cannot be loaded does. What is left of its process is ended. During preparation only what happens where no process
-  of the attempt existed, or where the agent itself failed, is the platform's: no runner host forked it, no random
-  id, the spool cannot record it. The agent's preparing deadline (`OSTRO_ACCEPT_MS`, 8 s from the assignment's
-  arrival) ends before the core's accept deadline (10 s from the assignment's commit), so by default an attempt that
+  the attempt's process imports its entrypoint and evaluates its annotations, and at-fork hooks run. The task's
+  function does not run before `Start`. So an attempt whose own process ends before `Start`, or whose identified
+  process is not ready within the preparing deadline, is not dropped: it is accepted (if it was not yet) and fails on
+  `Start` as the task's own failure, with retry, as an entrypoint that cannot be loaded does. The failure is
+  reported only once the identified process and all it started are gone. An attempt with no process identified by
+  the deadline (none forked, its lookup failed or is pending, the host said nothing) is dropped and assigned again at
+  no cost, as before: the agent can neither end nor confirm a process it has not identified, and its own failure to
+  find one is not the task's doing. A process the agent never identified is neither ended nor tracked (0010).
+- During preparation only what happens where no process of the attempt was identified, or where the agent itself
+  failed, is the platform's: no runner host forked it, no random id. The spool that cannot record an attempt fails it
+  after `Start`, also as the platform's.
+- The agent's preparing deadline (`OSTRO_ACCEPT_MS`, 8 s from the assignment's arrival) ends before the core's
+  accept deadline (10 s from its decision to assign, which comes before the commit), so by default an attempt that
   hangs while prepared spends the task's retry. The gap reopens only when the deadline is configured at or above the
-  core's, or when the assignment and `Accepted` together take longer than the difference: the core then gives the
-  attempt up first and assigns it again at no cost.
-- A flow module whose import ends the runner host itself makes every attempt of that agent fail as the platform's
-  until the host is back: isolation between flows on one agent is not built.
+  core's, or when the commit, the assignment and `Accepted` together take longer than the difference: the core then
+  gives the attempt up first and assigns it again at no cost. The wait for `Start` after `Accepted` is a separate
+  setting (`OSTRO_START_MS`, 10 s): a `Start` implies a committed `Running`, so it is not tied to the preparing
+  deadline.
+- A flow module whose import ends or hangs the runner host gets every attempt of that agent that waits to be forked
+  dropped and assigned again at no cost, without bound, while the host is down: isolation between flows on one agent
+  is not built.
 - Nothing a task process sends can set `infra`; what a task does can. A task runs as the agent's user, so it can end
   its agent or change its spool, and the restarted agent then reports the platform's failure for it. It can also
   stop its agent (`SIGSTOP`): the core then suspects its attempts and spends the platform's budget, whether or not

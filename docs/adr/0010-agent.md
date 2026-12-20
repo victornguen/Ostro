@@ -29,7 +29,7 @@ A result is written to the spool and synced before it is sent. It is sent again 
 until the core answers `Settled`, also after a `Kill`, and it survives a restart of the agent
 (`a_result_is_sent_until_settled_after_a_kill_and_across_a_restart`). A file is written whole: to a side file, synced,
 renamed, and the directory synced. Writes run on a thread of their own, in order, so a hung disk holds up no kill and no
-renewal; an attempt whose start record cannot be written is not renewed and ends within the accept window. The spool
+renewal; an attempt whose start record cannot be written is not renewed and ends within the start window. The spool
 also keeps a record of every attempt whose user code was started, and the newest epoch seen, so that messages of a
 deposed leader are dropped after a restart too.
 
@@ -97,6 +97,12 @@ would no longer be counted.
   connection close before the task's.
 - An agent rolled back in place to a version before the failure's cause re-sends a spooled failure without its cause
   and reason, and it arrives as the task's own.
+- A process whose attempt ended before the agent identified it as its runner host's child (its root exited, its
+  connection closed, or the preparing deadline passed first) is neither ended nor tracked: it holds no slot, and
+  neither shutdown nor the next agent knows it. It never gets its start line, so the task's function does not run in
+  it, but what its imports started may.
+- A `Start` that arrives after the agent's wait for it (`OSTRO_START_MS`) is dropped. The core then holds the
+  attempt's slot until the lease and its margin end, and counts it against the platform's budget.
 - A deposed leader can still send `Renewed` before the agent has heard the new epoch.
 - No authentication on the runner socket beyond its mode (0600, in a 0700 directory) and a random id per attempt,
   compared in constant time; the runner host is accepted only if it is the process the agent started.
