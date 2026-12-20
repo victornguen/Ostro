@@ -1,53 +1,33 @@
-# FAILOVERS=4 FAILOVER_STANDBY=async cargo test --release -p ostro-server --locked --test failover inv5_inv6_inv7_inv9_runs_survive_postgres_failovers -- --nocapture
-# on commit b9a700f; started 2026-12-19T23:58:27Z
-     Running tests/failover.rs (target/release/build/ostro-server/1d9d7b8583bdcec8/out/failover-1d9d7b8583bdcec8)
+# FAILOVERS=4 FAILOVER_STANDBY=async cargo test --release -p ostro-server --locked --test failover postgres_failovers_under_load_gated_by_failovers -- --nocapture
+# on commit f181c7d, clean tree; started 2026-12-20T11:44:51Z; run under nice -n 10
 
 running 1 test
-test inv5_inv6_inv7_inv9_runs_survive_postgres_failovers has been running for over 60 seconds
-failover 0: a killed; b promoted after 461.82ms, the address moved after 469.87ms, first commit after 520.40ms in epoch 1 (was 1); a is a async standby after 1.24s
+test postgres_failovers_under_load_gated_by_failovers has been running for over 60 seconds
+failover 0: a killed; b promoted after 451.92ms, the address moved after 459.63ms, first commit after 510.23ms in epoch 1 (was 1); a is a async standby after 1.21s
 
-thread 'inv5_inv6_inv7_inv9_runs_survive_postgres_failovers' (35519857) panicked at crates/server/tests/failover.rs:194:5:
-lost: ["the trigger of run447 was answered with run 4294967752", "the trigger of run448 was answered with run 4294967753", "Assign Token { run: 4294967752, task: 0, attempt: 1, nonce: 17041560468135821230 } was sent", "Assign Token { run: 4294967751, task: 5, attempt: 1, nonce: 397684945189379463 } was sent", "Assign Token { run: 4294967752, task: 1, attempt: 1, nonce: 14999691474905652333 } was sent", "Assign Token { run: 4294967752, task: 3, attempt: 1, nonce: 13208000474040548977 } was sent", "Assign Token { run: 4294967753, task: 0, attempt: 1, nonce: 6732226152251236945 } was sent", "Start Token { run: 4294967752, task: 0, attempt: 1, nonce: 17041560468135821230 } was sent", "Start Token { run: 4294967751, task: 5, attempt: 1, nonce: 397684945189379463 } was sent", "Start Token { run: 4294967752, task: 1, attempt: 1, nonce: 14999691474905652333 } was sent", "Start Token { run: 4294967752, task: 3, attempt: 1, nonce: 13208000474040548977 } was sent", "Start Token { run: 4294967753, task: 0, attempt: 1, nonce: 6732226152251236945 } was sent", "the success of Token { run: 4294967750, task: 5, attempt: 1, nonce: 5342326698348695937 } was settled", "the success of Token { run: 4294967751, task: 1, attempt: 1, nonce: 494344009953442686 } was settled", "the success of Token { run: 4294967751, task: 3, attempt: 1, nonce: 13452377172855347676 } was settled", "the success of Token { run: 4294967752, task: 0, attempt: 1, nonce: 17041560468135821230 } was settled", "the success of Token { run: 4294967751, task: 5, attempt: 1, nonce: 397684945189379463 } was settled", "Assign Token { run: 4294967752, task: 2, attempt: 1, nonce: 3441195527807693627 } was sent", "Assign Token { run: 4294967752, task: 4, attempt: 1, nonce: 17321895609339466054 } was sent", "Start Token { run: 4294967752, task: 2, attempt: 1, nonce: 3441195527807693627 } was sent", "Start Token { run: 4294967752, task: 4, attempt: 1, nonce: 17321895609339466054 } was sent", "the success of Token { run: 4294967751, task: 4, attempt: 1, nonce: 6355982407037328183 } was settled", "the success of Token { run: 4294967751, task: 2, attempt: 1, nonce: 14177116813039531124 } was settled"], see $TMPDIR/ostro_test_server_pg_failover_13382
+thread 'postgres_failovers_under_load_gated_by_failovers' (44467448) panicked at crates/server/tests/cluster/mod.rs:1002:5:
+lost: ["the trigger of run445 was answered with run 4294967750", "Assign Token { run: 4294967749, task: 2, attempt: 1, nonce: 4504228248188254700 } was sent", "Assign Token { run: 4294967749, task: 4, attempt: 1, nonce: 9503549299378818472 } was sent", "Assign Token { run: 4294967750, task: 2, attempt: 1, nonce: 15826613327873955485 } was sent", "Assign Token { run: 4294967750, task: 4, attempt: 1, nonce: 6251914392148788856 } was sent", "Assign Token { run: 4294967713, task: 5, attempt: 1, nonce: 5098120342714223237 } was sent", "Start Token { run: 4294967749, task: 2, attempt: 1, nonce: 4504228248188254700 } was sent", "Start Token { run: 4294967749, task: 4, attempt: 1, nonce: 9503549299378818472 } was sent", "Start Token { run: 4294967750, task: 2, attempt: 1, nonce: 15826613327873955485 } was sent", "Start Token { run: 4294967750, task: 4, attempt: 1, nonce: 6251914392148788856 } was sent", "Start Token { run: 4294967713, task: 5, attempt: 1, nonce: 5098120342714223237 } was sent", "the success of Token { run: 4294967749, task: 2, attempt: 1, nonce: 4504228248188254700 } was settled", "the success of Token { run: 4294967749, task: 4, attempt: 1, nonce: 9503549299378818472 } was settled", "the success of Token { run: 4294967713, task: 1, attempt: 1, nonce: 6558631245372860160 } was settled", "Assign Token { run: 4294967749, task: 1, attempt: 1, nonce: 8209139216899050406 } was sent", "Assign Token { run: 4294967749, task: 3, attempt: 1, nonce: 5045068613741168845 } was sent", "Assign Token { run: 4294967750, task: 0, attempt: 1, nonce: 1506941875419700647 } was sent", "Assign Token { run: 4294967749, task: 5, attempt: 1, nonce: 15300509206516551653 } was sent", "Assign Token { run: 4294967750, task: 1, attempt: 1, nonce: 15841507243641670987 } was sent", "Assign Token { run: 4294967750, task: 3, attempt: 1, nonce: 2528710442187223239 } was sent", "Start Token { run: 4294967749, task: 1, attempt: 1, nonce: 8209139216899050406 } was sent", "Start Token { run: 4294967749, task: 3, attempt: 1, nonce: 5045068613741168845 } was sent", "Start Token { run: 4294967750, task: 0, attempt: 1, nonce: 1506941875419700647 } was sent", "Start Token { run: 4294967749, task: 5, attempt: 1, nonce: 15300509206516551653 } was sent", "Start Token { run: 4294967750, task: 1, attempt: 1, nonce: 15841507243641670987 } was sent", "Start Token { run: 4294967750, task: 3, attempt: 1, nonce: 2528710442187223239 } was sent", "the success of Token { run: 4294967749, task: 0, attempt: 1, nonce: 1623512194274882622 } was settled", "the success of Token { run: 4294967748, task: 5, attempt: 1, nonce: 12041004243860372619 } was settled", "the success of Token { run: 4294967749, task: 1, attempt: 1, nonce: 8209139216899050406 } was settled", "the success of Token { run: 4294967749, task: 3, attempt: 1, nonce: 5045068613741168845 } was settled", "the success of Token { run: 4294967750, task: 0, attempt: 1, nonce: 1506941875419700647 } was settled"], see $TMPDIR/ostro_test_server_pg_failover_15018
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 the Postgres pair is left up to be looked into; `scripts/pg_pair.sh down` removes it
-test inv5_inv6_inv7_inv9_runs_survive_postgres_failovers ... FAILED
+test postgres_failovers_under_load_gated_by_failovers ... FAILED
 
 failures:
 
 failures:
-    inv5_inv6_inv7_inv9_runs_survive_postgres_failovers
+    postgres_failovers_under_load_gated_by_failovers
 
-test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 128.83s
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 128.86s
 
 error: test failed, to rerun pass `-p ostro-server --test failover`
-# exit 101, 131 s, ended 2026-12-20T00:00:38Z
+# exit 101, 130 s, ended 2026-12-20T11:47:01Z
 # Load average sampled every 30 s during the run (1, 5, 15 min):
-# (The script's filter left the samples out: the run crossed midnight UTC. The four samples taken during it, copied
-# from the script's load file:)
-23:58:48 { 6.07 6.51 6.75 }
-23:59:18 { 6.18 6.48 6.73 }
-23:59:48 { 5.45 6.29 6.65 }
-00:00:18 { 7.03 6.56 6.73 }
-
-# Added by hand after the test failed, from the pair it left up. On the new primary (a):
-$ select pg_is_in_recovery()
-f
-$ select epoch, last_seq from core_lease
-2|12271
-$ select run_key, run_id from run_key where run_key in ('run445','run446','run447','run448','run449') order by run_id
-run445|4294967750
-run446|4294967751
-$ select max(run_id), count(*) from run_key
-4294967751|455
-$ select max(seq), count(*) from fact
-12271|12271
-
-# The servers' logs after the second failover (the failed test left them in $TMPDIR):
-server0.log:2026-12-20T00:00:33.640453Z  WARN ostro_server::leader: the journal refused a batch: error communicating with database: expected to read 5 bytes, got 0 bytes at EOF epoch=1 facts=task_succeeded, task_succeeded, task_succeeded, ...
-server0.log:2026-12-20T00:00:34.063963Z  WARN ostro_server::node: stepped down: epoch 1 cannot write: another core has taken the lease, or the journal moved
-server1.log:2026-12-20T00:00:38.218903Z  INFO ostro_server::node: took the lease epoch=2 last_seq=12271
-
-$ scripts/pg_pair.sh waits a
-0 lines of the log of ostro-gate-pg-a match 'wait for synchronous replication'
-$ scripts/pg_pair.sh waits b
-0 lines of the log of ostro-gate-pg-b match 'wait for synchronous replication'
+2026-12-20T11:45:13 { 4.69 5.67 9.64 }
+2026-12-20T11:45:43 { 5.61 5.77 9.54 }
+2026-12-20T11:46:13 { 5.85 5.82 9.42 }
+2026-12-20T11:46:43 { 6.65 6.03 9.37 }
+# The servers' logs after the second failover (the failed test left them in $TMPDIR): every step-down, takeover and refused batch.
+server0.log:2026-12-20T11:44:55.041472Z  INFO ostro_server::node: took the lease epoch=1 last_seq=0
+server0.log:2026-12-20T11:45:55.273863Z  WARN ostro_server::leader: the journal refused a batch: error communicating with database: expected to read 5 bytes, got 0 bytes at EOF epoch=1 facts=task_succeeded, task_ready, task_ready, task_ready, task_ready, task_assigned, task_assigned, task_assigned, task_assigned
+server0.log:2026-12-20T11:46:56.363145Z  WARN ostro_server::leader: the journal refused a batch: error communicating with database: expected to read 5 bytes, got 0 bytes at EOF epoch=1 facts=task_succeeded, run_finished
+server0.log:2026-12-20T11:46:56.833623Z  WARN ostro_server::node: stepped down: epoch 1 cannot write: another core has taken the lease, or the journal moved
+server1.log:2026-12-20T11:47:00.987076Z  INFO ostro_server::node: took the lease epoch=2 last_seq=12198

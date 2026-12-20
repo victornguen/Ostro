@@ -1,0 +1,39 @@
+# host: 2026-12-20T12:59:15Z load { 7.81 23.05 24.01 }; commit 8b3c01ecbc6d0107e3e28f6817ccfaf9cc558cce; tracked sources clean: 0 changed
+# scripts/old_binary.sh b11d361c1a322afba7fb000f751935644c741cdd DIR release
+# old binary: release b11d361c1a322afba7fb000f751935644c741cdd
+# host before the test: 2026-12-20T12:59:38Z load { 11.30 22.71 23.87 }
+# UPGRADE_OLD_SERVER=<old binary> cargo test --release -p ostro-server --locked --test upgrade -- --nocapture --test-threads=1
+
+running 1 test
+test a_rolling_upgrade_under_load_a_roll_back_and_an_old_node_after_activation ... old server: <old>/ostro-server, commit b11d361c1a322afba7fb000f751935644c741cdd
+new server: target/release/ostro-server
+2 upgrade: nodes of New started from snapshots [(1, Some(985)), (2, Some(985))] (node, seq); node 2 took the lease at seq 1069; the latest snapshot then, seq 985, was written -103 ms after the roll began (before it, if negative); no node of New started earlier
+3 roll-back: nodes of Old started from snapshots [(0, Some(1941)), (1, Some(1941))] (node, seq); node 1 took the lease at seq 2017; the latest snapshot then, seq 1941, was written -81 ms after the roll began (before it, if negative); no node of Old started earlier
+3 forward again: nodes of New started from snapshots [(0, Some(2714)), (2, Some(2714))] (node, seq); node 2 took the lease at seq 2752; the latest snapshot then, seq 2714, was written 5 ms after the roll began (before it, if negative); no node of New started earlier
+4: FeatureEnabled at seq 2792; old node 0: 2026-12-20T13:00:21.505851Z ERROR ostro_server::node: stopped following the journal and will not lead: seq 2792: unknown fact kind `feature_enabled`
+5: old node 0 restarted: 2026-12-20T13:00:31.334975Z ERROR ostro_server::node: stopped following the journal and will not lead: the snapshot at seq 3176 cannot be read: unknown field `reason`, expected one of `state`, `attempts`, `user_failures`, `infra_failures`, `token`, `agent`, `suspected`, `ready_at`, `retry_at`, `outputs` at line 1 column 31989
+5: nobody led for 12.06225325s with both new nodes down; node 2 leads after its restart
+247 runs, 1482 tasks, 1540 attempts ran, 6907 facts; failures without a reason before the feature, by the build that led: {Old: 13, New: 8}; with a reason after it: 37; 9 takeovers; leaders by seq: [(0, Old), (1069, New), (2017, Old), (2752, New)]
+0 attempts suspected, all assigned in the spell 1797771657928..=1797771660931 ms; 1 assignments abandoned, each across a takeover; 7 attempts longer than their lease succeeded first time, 6 of them across a change of the leading build, 7 across the activation
+2 upgrade: standby 1 stopped: next commit after 24 ms
+2 upgrade: standby 2 stopped: next commit after 5 ms
+2 upgrade: leader 0 stopped: next commit after 108 ms
+3 roll-back: standby 0 stopped: next commit after 24 ms
+3 roll-back: standby 1 stopped: next commit after 111 ms
+3 roll-back: leader 2 stopped: next commit after 111 ms
+3 forward again: standby 0 stopped: next commit after 20 ms
+3 forward again: standby 2 stopped: next commit after 9 ms
+3 forward again: leader 1 stopped: next commit after 175 ms
+4 a new standby stopped for an old one: next commit after 87 ms
+5 the stopped old node restarted: next commit after 69 ms
+5 kill 0: leader 2 killed: next commit after 5049 ms
+5 kill 1: leader 1 killed: next commit after 5001 ms
+5 kill 2: leader 2 killed: next commit after 5078 ms
+5 kill 3: leader 1 killed: next commit after 5032 ms
+5 kill 4: leader 2 killed: next commit after 5071 ms
+ms from a leader's kill to the next commit: min 5002, p50 5050, p95 5071, p99 5071, max 5078
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 117.02s
+
+# exit 0; host after: 2026-12-20T13:01:45Z load { 6.20 16.90 21.39 }

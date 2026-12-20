@@ -1,0 +1,292 @@
+# Ending many attempts at once, with the production grace: every run, in the order run. Each is one `docker run` of
+# the agent's gated measurement in the Linux container (release build) from a `git archive` of the commit named in
+# its `# commit` line. Lines that start with `#` were written by the script that ran the test; cargo's build lines are
+# left out. From the eighth run on the script also printed the VM's out-of-memory counter and free memory, and would
+# have printed the agent's log had a run failed. One more run is left out: it mounted the container's temporary
+# directory from the host, on which the agent could not take its lock (`Invalid argument`), and never attached.
+
+## a50
+# host: 2026-12-20T12:26:19Z load { 6.81 8.72 9.54 }
+# commit: 8b3c01ecbc6d0107e3e28f6817ccfaf9cc558cce (git archive, no working tree)
+# KILL_ATTEMPTS=50 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 3.98 5.74 5.32 8/377 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09); open files 1048576; processes unlimited; kill: bash: line 1: kill: -version: invalid signal specification
+
+running 1 test
+50 attempts of 3 processes (150 in all), 0 bystanders, 155 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10086, p50 10101, p95 10104, max 10104; all ended in 10104 ms
+table reads and runs of kill: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 12.75s
+
+# vm after: loadavg 3.15 5.43 5.23 1/385 946; processes left: 4
+# exit 0; host after: 2026-12-20T12:26:40Z load { 6.65 8.56 9.47 }
+
+
+## a200
+# host: 2026-12-20T12:27:26Z load { 6.54 8.25 9.30 }
+# commit: 8b3c01ecbc6d0107e3e28f6817ccfaf9cc558cce (git archive, no working tree)
+# KILL_ATTEMPTS=200 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 1.79 4.75 5.00 11/400 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09); open files 1048576; processes unlimited; kill: bash: line 1: kill: -version: invalid signal specification
+
+running 1 test
+200 attempts of 3 processes (600 in all), 0 bystanders, 605 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10595, p50 10686, p95 10694, max 10694; all ended in 10694 ms
+table reads and runs of kill: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 21.20s
+
+# vm after: loadavg 25.92 9.69 6.61 1/399 3392; processes left: 4
+# exit 0; host after: 2026-12-20T12:27:52Z load { 14.86 9.98 9.89 }
+
+
+## a500
+# host: 2026-12-20T12:27:52Z load { 14.86 9.98 9.89 }
+# commit: 8b3c01ecbc6d0107e3e28f6817ccfaf9cc558cce (git archive, no working tree)
+# KILL_ATTEMPTS=500 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 25.92 9.69 6.61 4/398 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09); open files 1048576; processes unlimited; kill: bash: line 1: kill: -version: invalid signal specification
+
+running 1 test
+500 attempts of 3 processes (1500 in all), 0 bystanders, 1505 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 13297, p50 14248, p95 14284, max 14285; all ended in 14285 ms
+table reads and runs of kill: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 46.28s
+
+# vm after: loadavg 79.20 23.88 11.43 2/395 7701; processes left: 4
+# exit 0; host after: 2026-12-20T12:28:45Z load { 33.80 14.63 11.54 }
+
+
+## a1000
+# host: 2026-12-20T12:28:45Z load { 33.80 14.63 11.54 }
+# commit: 8b3c01ecbc6d0107e3e28f6817ccfaf9cc558cce (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 79.20 23.88 11.43 8/398 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09); open files 1048576; processes unlimited; kill: bash: line 1: kill: -version: invalid signal specification
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 3 processes (3000 in all), 0 bystanders, 3005 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 25817, p50 27542, p95 27621, max 27625; all ended in 27625 ms
+table reads and runs of kill: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 92.68s
+
+# vm after: loadavg 124.81 44.63 19.44 1/393 14973; processes left: 4
+# exit 0; host after: 2026-12-20T12:30:23Z load { 46.34 21.11 14.18 }
+
+
+## a1000b2000
+# host: 2026-12-20T12:30:30Z load { 42.95 20.83 14.12 }
+# commit: 8b3c01ecbc6d0107e3e28f6817ccfaf9cc558cce (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_BYSTANDERS=2000 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 105.62 43.16 19.23 6/397 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09); open files 1048576; processes unlimited; kill: bash: line 1: kill: -version: invalid signal specification
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+
+thread 'measure_ending_many_attempts_at_once' (99) panicked at crates/agent/tests/agent.rs:857:78:
+called `Result::unwrap()` on an `Err` value: Status { code: Unknown, message: "h2 protocol error: error reading a body from connection", source: Some(Error { inner: Status { code: Unknown, message: "h2 protocol error: error reading a body from connection", source: Some(hyper::Error(Body, Error { kind: Io(Kind(ConnectionReset)) })) } }) }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test measure_ending_many_attempts_at_once ... FAILED
+
+failures:
+
+failures:
+    measure_ending_many_attempts_at_once
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 52 filtered out; finished in 101.44s
+
+error: test failed, to rerun pass `-p ostro-agent --test agent`
+# vm after: loadavg 123.84 57.74 26.47 1/2392 13734; processes left: 2004
+# exit 101; host after: 2026-12-20T12:32:19Z load { 55.31 26.90 17.00 }
+
+
+## a1000c8
+# host: 2026-12-20T12:32:19Z load { 55.31 26.90 17.00 }
+# commit: 8b3c01ecbc6d0107e3e28f6817ccfaf9cc558cce (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_CHILDREN=8 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 123.84 57.74 26.47 4/393 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09); open files 1048576; processes unlimited; kill: bash: line 1: kill: -version: invalid signal specification
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+
+thread 'measure_ending_many_attempts_at_once' (99) panicked at crates/agent/tests/agent.rs:857:78:
+called `Result::unwrap()` on an `Err` value: Status { code: Unknown, message: "h2 protocol error: error reading a body from connection", source: Some(Error { inner: Status { code: Unknown, message: "h2 protocol error: error reading a body from connection", source: Some(hyper::Error(Body, Error { kind: Io(Kind(ConnectionReset)) })) } }) }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test measure_ending_many_attempts_at_once ... FAILED
+
+failures:
+
+failures:
+    measure_ending_many_attempts_at_once
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 52 filtered out; finished in 143.77s
+
+error: test failed, to rerun pass `-p ostro-agent --test agent`
+# vm after: loadavg 215.17 94.12 42.86 1/390 23953; processes left: 4
+# exit 101; host after: 2026-12-20T12:34:49Z load { 66.89 35.65 21.61 }
+
+
+## a1000-2
+# host: 2026-12-20T12:34:49Z load { 66.89 35.65 21.61 }
+# commit: 8b3c01ecbc6d0107e3e28f6817ccfaf9cc558cce (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 215.17 94.12 42.86 4/391 7 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09); open files 1048576; processes unlimited; kill: bash: line 1: kill: -version: invalid signal specification
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 3 processes (3000 in all), 0 bystanders, 3005 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 25566, p50 27721, p95 27751, max 27755; all ended in 27755 ms
+table reads and runs of kill: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 94.22s
+
+# vm after: loadavg 151.68 96.60 48.36 1/388 14770; processes left: 4
+# exit 0; host after: 2026-12-20T12:36:30Z load { 52.55 35.60 22.91 }
+
+
+## a1000b2000-2
+# host: 2026-12-20T12:39:14Z load { 7.85 22.49 19.70 }
+# commit: 8b3c01ecbc6d0107e3e28f6817ccfaf9cc558cce (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_BYSTANDERS=2000 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 9.65 55.59 40.48 6/388 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09); open files 1048576; processes unlimited; kill: kill from procps-ng 4.0.2; oom_kill 0; mem MemTotal: 4260916 kB MemAvailable: 3333592 kB 
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 3 processes (3000 in all), 2000 bystanders, 5005 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 32124, p50 40337, p95 40871, max 41385; all ended in 41385 ms
+table reads and runs of kill: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 108.42s
+
+# vm after: loadavg 156.38 80.55 50.24 1/389 17062; processes left: 4; oom_kill 0; mem MemAvailable: 3309268 kB
+# exit 0; host after: 2026-12-20T12:41:08Z load { 67.52 33.78 24.08 }
+
+
+## a1000c8-2
+# host: 2026-12-20T12:44:40Z load { 7.90 19.48 19.98 }
+# commit: 8b3c01ecbc6d0107e3e28f6817ccfaf9cc558cce (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_CHILDREN=8 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 4.47 39.27 39.86 10/387 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09); open files 1048576; processes unlimited; kill: kill from procps-ng 4.0.2; oom_kill 0; mem MemTotal: 4260916 kB MemAvailable: 3325764 kB 
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 9 processes (9000 in all), 0 bystanders, 9005 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 33482, p50 62459, p95 62469, max 62476; all ended in 62476 ms
+table reads and runs of kill: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 157.70s
+
+# vm after: loadavg 174.32 79.84 53.52 1/385 33331; processes left: 4; oom_kill 0; mem MemAvailable: 3231324 kB
+# exit 0; host after: 2026-12-20T12:47:24Z load { 66.30 34.49 25.49 }
+
+
+## a1000c8-3
+# host: 2026-12-20T12:50:50Z load { 6.71 19.71 21.04 }
+# commit: 8b3c01ecbc6d0107e3e28f6817ccfaf9cc558cce (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_CHILDREN=8 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 5.25 39.57 42.70 5/389 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09); open files 1048576; processes unlimited; kill: kill from procps-ng 4.0.2; oom_kill 0; mem MemTotal: 4260916 kB MemAvailable: 3364320 kB 
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 9 processes (9000 in all), 0 bystanders, 9005 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 54483, p50 55188, p95 55544, max 64496; all ended in 64496 ms
+table reads and runs of kill: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 159.91s
+
+# vm after: loadavg 107.60 61.03 49.38 1/384 33477; processes left: 4; oom_kill 0; mem MemAvailable: 3239720 kB
+# exit 0; host after: 2026-12-20T12:53:36Z load { 58.89 33.09 25.84 }
+
+
+## a1000c8-4
+# host: 2026-12-20T12:53:36Z load { 58.89 33.09 25.84 }
+# commit: 8b3c01ecbc6d0107e3e28f6817ccfaf9cc558cce (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_CHILDREN=8 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 107.60 61.03 49.38 6/386 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09); open files 1048576; processes unlimited; kill: kill from procps-ng 4.0.2; oom_kill 0; mem MemTotal: 4260916 kB MemAvailable: 3457424 kB 
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 9 processes (9000 in all), 0 bystanders, 9005 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 52029, p50 61553, p95 61553, max 61560; all ended in 61560 ms
+table reads and runs of kill: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 156.45s
+
+# vm after: loadavg 171.63 90.90 61.03 1/385 33375; processes left: 4; oom_kill 0; mem MemAvailable: 3266188 kB
+# exit 0; host after: 2026-12-20T12:56:23Z load { 56.26 37.14 28.30 }
+

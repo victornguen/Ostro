@@ -1,0 +1,29 @@
+# host: 2026-12-20T13:04:20Z load { 6.16 12.41 18.78 }; commit 3977d872011c6db668f7b5fdf6ff753cd55303f4
+# python3 scripts/sim_mutants.py
+an effect goes out before its batch is committed: caught by invariant 2
+model self-test: the journal ignores the epoch: caught by invariant 3
+model self-test: the journal ignores the previous sequence number, and the check that restates it is off: caught by invariant 4, invariant 9
+the agent, not the core, starts user code on its own accept: caught by invariant 5
+the core sends Start without TaskRunning in its batch: caught by invariant 5
+an agent starts an attempt after its accept deadline: caught by invariant 6, invariant 9
+an agent prepares an attempt again after it let it go: caught by invariant 6, invariant 9
+an agent kills its task half a lease after the last renewal: caught by invariant 10
+an agent kills its task a margin after its lease: caught by invariant 6, invariant 9
+a woken agent never kills what outran its lease: caught by invariant 6
+an agent counts a renewal from its acknowledgement's arrival: caught by invariant 6, invariant 9
+the core suspects an attempt without the margin after its lease: caught by invariant 6, invariant 9
+the core does not extend an attempt's lease on its renewal: caught by invariant 10, invariant 6, invariant 9
+a result with a stale token is accepted: caught by invariant 4, invariant 7
+the core kills every running attempt an agent reports on reconnecting: caught by invariant 10
+the limit index forgets the slots of a cancelling task: caught by invariant 9
+the key of a finished run is forgotten at once: caught by invariant 8
+fold ignores that an attempt started: caught by invariant 4
+fold drops the outputs of a success: caught by invariant 4
+fold counts a failure in user code as one of the infrastructure: caught by invariant 4
+a success whose outputs are not the declared ones is accepted: caught by a success of Token { run
+a failure its agent reports as not the task's is charged to the task's retries: caught by invariant 4
+before its feature, a failure its agent calls not the task's is charged to the platform: caught by invariant 4
+a failure's reason is written before its feature is enabled: caught by invariant 4
+time may go back: no clamp in the core and no check in fold: caught by invariant 11
+messages of an older connection of an agent are taken (fenced by token and agent in the core): SURVIVED
+# exit 0; host after: 2026-12-20T13:09:01Z load { 112.97 57.93 36.64 }

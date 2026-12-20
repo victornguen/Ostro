@@ -1,32 +1,35 @@
 # Gate: leader kills and Postgres failovers under load
 
-**Result: passed.** Measured on 2026-12-19 and 2026-12-20 (23:21 to 00:00 UTC) on commit `a1751f7`. No other build,
-test or measurement was started on the machine meanwhile; the load samples below show what it was doing. An earlier
-run of the same campaign on `f2ea082` also passed and is not the evidence.
+**Result: passed.** Measured on 2026-12-20 (11:08 to 11:47 UTC) on commit `f181c7d`, clean tree, each test under
+`nice -n 10`. No other build, test or measurement was started on the machine meanwhile; the load samples below show
+what it was doing. Earlier campaigns on `a1751f7` and `f2ea082` also passed and are not the evidence.
+
+The commits after `f181c7d`, up to the one that holds this document, change nothing this campaign runs: the agent (the
+campaign's agents are the test kit's), one test of the core, a comment in the protocol file, and documents.
 
 | | Postgres failovers, synchronous standby | Leader kills on the same synchronous pair | Negative: asynchronous standby |
 | --- | --- | --- | --- |
 | What was done | 20 failovers: 10 at a moment that differs each time, 10 with the standby cut off 200 ms before the kill | 100 SIGKILLs of the leading server | 4 asked for; stopped at the 2nd, the first with the standby cut off 200 ms before the kill, where acknowledged facts were lost |
-| Duration | 1,282 s | 913 s | 131 s |
-| Runs, all succeeded | 4,625 | 2,296 | |
-| Tasks, each succeeded once | 27,750 | 13,776 | |
-| Facts in the journal | 124,882 | 62,119 | |
-| Takeovers | 10: every failover with the standby cut off, each after `the outcome of a commit is unknown`. In the other 10 the leader's batch was refused before `COMMIT`, tried again, and the same leader went on | 100 | 1: the leader was fenced (`epoch 1 cannot write: ... the journal moved`) |
-| Kill to the first commit on the new primary (failovers) or to the next lease (kills), ms | without the cut: 503 to 534 (p50 517); with it: 4,729 to 4,864 (p50 4,786) | min 4,967, p50 5,024, p95 5,086, max 5,115 | |
-| Without a synchronous standby after the promotion, ms | without the cut: 874 to 989; with it: 5,035 to 5,260 | | |
-| Acknowledged facts missing, attempts run twice, overlapping attempts, slots exceeded, self-kills | 0, 0, 0, 0, 0 | 0, 0, 0, 0, 0 | 23 missing on the new primary: 2 triggers, 7 `Assign`, 7 `Start`, 7 settled successes |
+| Duration | 1,287 s | 907 s | 130 s |
+| Runs, all succeeded | 4,623 | 2,278 | |
+| Tasks, each succeeded once | 27,738 | 13,668 | |
+| Facts in the journal | 124,834 | 61,661 | |
+| Takeovers | 11: the 10 failovers with the standby cut off and one kill at a moment of its own (failover 4), each after `the outcome of a commit is unknown`. In the other 9 the leader's batch was refused before `COMMIT`, tried again, and the same leader went on | 100 | 1: the leader was fenced (`epoch 1 cannot write: ... the journal moved`) |
+| Kill to the first commit on the new primary (failovers) or to the next lease (kills), ms | without the cut: 497 to 533 (p50 511) in the 9 where the leader went on, 5,046 in failover 4; with it: 4,740 to 4,899 (p50 4,766) | min 4,949, p50 5,025, p95 5,090, max 5,105 | |
+| Without a synchronous standby after the promotion, ms | where the leader went on: 718 to 977; after a takeover: 4,922 to 5,260 | | |
+| Acknowledged facts missing, attempts run twice, overlapping attempts, slots exceeded, self-kills | 0, 0, 0, 0, 0 | 0, 0, 0, 0, 0 | 31 missing on the new primary: 1 trigger, 11 `Assign`, 11 `Start`, 8 settled successes |
 | Lines matching `wait for synchronous replication` in the Postgres logs | 0 (counted by the test) | 0 on each node (`scripts/pg_pair.sh waits`) | not applicable: no commit waits for an asynchronous standby |
-| Load average of the machine, 1 min, sampled every 30 s | 4.30 to 8.55; the highest at the start (23:21:47) | 4.95 to 12.47; above 10 only at 23:43:48 and 23:44:18, the first minute | 5.45 to 7.03 |
+| Load average of the machine, 1 min, sampled every 30 s | 4.22 to 8.49; above 8 only at 11:10:12, 11:10:42 and 11:16:42 | 4.13 to 7.91 | 4.69 to 6.65 |
 
 Raw output: [failovers](raw/gate-failover-sync.txt), [leader kills](raw/gate-leader-kills.txt),
 [asynchronous standby](raw/gate-failover-async.txt), [a commit waiting for a missing standby](raw/gate-commit-wait.txt),
-and an earlier attempt at the leader kills, on `f2ea082` with the test kit's changes not yet committed, that the old
-stuck rule failed ([raw](raw/gate-leader-kills-backlog.txt)), where the rate in the stuck rule's bound comes from. In the raw files the
+and an earlier attempt at the leader kills, on `f2ea082` (its raw file names that commit `defd46e`, the hash it had
+then) with the test kit's changes not yet committed, that the old stuck rule failed
+([raw](raw/gate-leader-kills-backlog.txt)), where the rate in the stuck rule's bound comes from. In the raw files the
 build directory and the temporary directory are shortened to `target/` and `$TMPDIR/`, and cargo's build lines are left
-out; what follows a `#` line was added by the run's script, as that line says, except in the asynchronous file, which
-says what was added by hand: the load samples, which the script's filter dropped because the run crossed midnight UTC,
-and what the pair and the servers held after the test failed. Every load figure here is taken from the samples in each
-file.
+out; what follows a `#` line was added by the run's script, as that line says. The asynchronous file ends with the
+servers' log lines, read from the directory the failed test left. Every load figure here is taken from the samples in
+each file.
 
 ## Setup
 
@@ -70,10 +73,7 @@ file.
 ## Method
 
 `FAILOVERS=20 cargo test --release -p ostro-server --locked --test failover
-inv5_inv6_inv7_inv9_runs_survive_postgres_failovers -- --nocapture`
-
-That is the name the test had when this was run, and the raw files show it; it is now
-`postgres_failovers_under_load_gated_by_failovers`.
+postgres_failovers_under_load_gated_by_failovers -- --nocapture`
 
 Each failover, in this order:
 
@@ -155,9 +155,12 @@ or overlapped another, and never more than 8 tasks ran at once (8 at some moment
 In the 10 failovers with the standby cut off, the primary died while the leader waited in `COMMIT` for the standby. The
 leader could not know whether that batch was recorded, stepped down (`the outcome of a commit is unknown`), and a server
 took the lease in a new epoch 4.7 to 4.9 s after the kill (the rest of the 5 s lease), on the new primary, from what
-its journal said; in 6 of the 10 it was the server that had just stepped down. In the other 10 the leader logged `the journal refused a batch` (a batch that fails before `COMMIT`
-leaves nothing behind), tried it again on the new primary and went on in the same term about half a second after the
-kill. The raw output ends with every step-down, takeover and refused batch from the servers' logs.
+its journal said. One kill without the cut, failover 4, also caught a commit in flight (`terminating connection due to
+unexpected postmaster exit`): the leader stepped down the same way and a server took the lease 5.0 s after the kill. In
+4 of these 11 takeovers it was the server that had just stepped down. In the other 9 failovers the leader logged `the
+journal refused a batch` (a batch that fails before `COMMIT` leaves nothing behind), tried it again on the new primary
+and went on in the same term about half a second after the kill. The raw output ends with every step-down, takeover and
+refused batch from the servers' logs.
 
 **Leader kills on the synchronous pair: passed,** with the same checks, the acknowledged facts at the end, and the pair
 still synchronous afterwards. In an earlier attempt on `f2ea082` the old rule, a fixed 120 s from the start of the wait,
@@ -166,26 +169,25 @@ faster than its 8 slots finish them, and working off the backlog took longer tha
 ([raw](raw/gate-leader-kills-backlog.txt)). The rule now bounds the wait by the work left (see Method), with the rate
 per task and slot taken from that file.
 
-**Asynchronous standby: acknowledged facts were lost, as expected.** The first failover, at a random moment, lost
+**Asynchronous standby: acknowledged facts were lost, as expected.** The first failover, at a moment of its own, lost
 nothing. At the second, with the standby cut off 200 ms before the kill, the primary had answered without the standby,
-and the comparison on the new primary reported 23 facts lost, all four kinds it checks:
+and the comparison on the new primary reported 31 items lost, of all four kinds it checks:
 
-- the triggers of `run447` and `run448`, answered with runs 4294967752 and 4294967753: the new primary's `run_key` has
-  `run445` and `run446` and neither of these;
-- 7 `Assign` and the 7 `Start` of the same attempts (runs 4294967751 to 4294967753);
-- 7 successes answered `Settled` (runs 4294967750 to 4294967752).
+- the trigger of `run445`, answered with run 4294967750;
+- 11 `Assign` and the 11 `Start` of the same attempts (runs 4294967713, 4294967749 and 4294967750);
+- 8 successes answered `Settled` (runs 4294967713 and 4294967748 to 4294967750).
 
 The leader's batch in flight was cut off with its connection (`the journal refused a batch`). Tried again on the new
 primary, it failed the fence, because that journal no longer ended where the leader had left it, and the leader stepped
-down (`epoch 1 cannot write`). Another server took the lease 4 s later at seq 12,271, where the new primary's journal
+down (`epoch 1 cannot write`). Another server took the lease 4 s later at seq 12,198, where the new primary's journal
 ended. So no leader wrote past the hole, but what clients and agents had been told was gone. This is what the
-synchronous standby is for. The raw file ends with what the new primary held and the servers' log lines, read after the
-test failed.
+synchronous standby is for. The raw file ends with the servers' log lines; what the new primary held was not read this
+time.
 
 ## The window without a synchronous standby
 
 From the promotion until the rebuilt node streams synchronously (step 5 to step 9) the new primary commits alone:
-874 to 989 ms when the leader went on, 5,035 to 5,260 ms when it stepped down. The kit rebuilds the old primary only
+718 to 977 ms when the leader went on, 4,922 to 5,260 ms when it stepped down. The kit rebuilds the old primary only
 after the first commit on the new one, so the window includes the wait for a takeover. A second failure in that window
 (the new primary dies before its standby is back) can lose acknowledged commits, and is outside what this campaign
 claims. Here the database is small, so `pg_basebackup` takes about a second; with a real journal it takes as long as
@@ -217,12 +219,13 @@ standby is down.
 - Load: a trigger every 250 ms (every 50 ms in the leader-kill test); 3.6 runs a second were created in the failovers
   and 2.5 in the leader kills (runs over duration), of six empty tasks each, in 8 slots; far
   below production rates.
-- Only 10 failovers caught a commit in flight, all made so by cutting the standby off; a kill at a random moment did
-  not catch one in 10 tries (11 with the asynchronous run).
-- "Unknown, but the commit did land": the cut keeps the standby from receiving the commit in flight, so in every
-  failover with a takeover that commit is missing on the new primary. A failover where the standby has the commit and
-  the primary dies before its acknowledgement reaches the leader was never produced. The leader kills cover the
-  reading side of that case: a killed leader's last commit may or may not have landed.
+- Only 11 failovers caught a commit in flight: 10 made so by cutting the standby off, and one kill at a moment of its
+  own (failover 4) out of 10 (11 with the asynchronous run).
+- "Unknown, but the commit did land": the cut keeps the standby from receiving the commit in flight, so in the 10
+  failovers with the cut that commit is missing on the new primary. In failover 4 the standby was not cut off and may
+  have had the commit; that was not looked at. So a failover where the standby has the commit and the primary dies
+  before its acknowledgement reaches the leader is not shown to have been produced. The leader kills cover the reading
+  side of that case: a killed leader's last commit may or may not have landed.
 - The negative was stopped at its first loss; how often an asynchronous standby loses facts is not measured.
 - The agents are played by the test kit, in the test's own process (`TestAgent` in
   `crates/server/tests/cluster/mod.rs`). They never die or restart: servers are killed, agents are not. They reconnect

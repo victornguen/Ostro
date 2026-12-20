@@ -105,8 +105,11 @@ because it allows 10 s where the agent's retry is 3 s.
 
 The agent kills a task when its lease ends (soft signal, then stop and kill after at most 10 s; the agent refuses a
 longer `OSTRO_KILL_AFTER_MS`). The design **assumes the process is gone within 30 s of the lease end**, while the core
-waits 60 s before it suspects the attempt. The 30 s is not measured; the 10 s cap on the grace is all that bounds it. If
-it is wrong, two attempts of one task can run at once. The simulator draws kill times up to 30 s and no longer.
+waits 60 s before it suspects the attempt. Only the 10 s cap on the grace bounds it, and measured it does not hold at
+the capacity the agent allows: one agent ending 1,000 attempts at once took 28 to 64 s, depending on the processes on
+the machine, and under 15 s up to 500 attempts ([measured](../evidence/agent-kill-timing.md)). Where it is wrong, two
+attempts of one task can run at once. The simulator draws kill times up to 30 s and no longer. What to do about it is
+not decided.
 
 A machine that is frozen or suspended is the same case: the agent counts the suspended time once it wakes (0010) and
 kills then, which may be later than the margin. The simulator models this as an overrun after a freeze, accepts it only

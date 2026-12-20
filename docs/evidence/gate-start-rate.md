@@ -1,9 +1,45 @@
 # Gate: start rate with real agents
 
-**Result, as seen: met in 4 of 5 runs with two agents of capacity 100 and in 3 of 3 with four of 50; never with one
+**Result: met in 17 of 18 runs with two or more agents; one miss is not explained.** Measured on 2026-12-20 (11:52 to
+12:25 UTC) on commit `8b3c01e`, from an archive of that commit, in the Linux container, release build, on the
+synchronous pair. At 1,000 tasks per second asked for 30 s (30,000 empty tasks of the SDK); the gate asks for 1,000
+starts per second with p95 under 500 ms:
+
+| Agents × capacity | Asked per second | Runs that met it | Started per second | p95 `TaskReady` → `TaskRunning` | p95 `TaskRunning` → first line | p95 `TaskReady` → first line |
+| --- | --- | --- | --- | --- | --- | --- |
+| 4 × 50 | 1,000 | 6 of 6 | 1,001 | 32 to 55 | 25 to 46 | 53 to 107 |
+| 2 × 100 | 1,000 | 11 of 12 | 1,001 in the 11; 888 in the other | 38 to 41 in the 11; 3,320 | 23 to 30 in the 11; 237 | 55 to 61 in the 11; 3,430 |
+| 1 × 200 | 1,000 | 1 of 3 | 886, 890, 1,000 | 3,668, 3,573, 61 | 22, 22, 23 | 3,685, 3,588, 80 |
+| 1 × 200 | 600 | 3 of 3 (of 600) | 601 | 48 to 49 | 20 to 21 | 64 to 66 |
+
+ms; each task ran exactly once and every run succeeded, in every run here, the ones that missed the rate included.
+The host's 1-minute load average was 6.2 to 9.8 before each run and 7.1 to 15.0 after (14 cores); the development
+containers were stopped. Raw: [every run](raw/gate-start-rate-final.txt).
+
+- **How the runs were ordered.** A warm-up, then six rounds of 2 × 100 and 4 × 50 with the one-agent runs in the first
+  three rounds (the order is the raw file's). Run 5 of 2 × 100 missed. Runs 7 to 12 of 2 × 100 were added because of
+  it, to see how often it happens; they were not planned and all six met the gate.
+- **The miss** (run 5 of 2 × 100): 13 seconds at 900 to 1,118 `TaskRunning` a second, then stalls and bursts, 122 to
+  1,347 in a second; started 888 per second, p95 `TaskReady` → first line 3,430 ms. In that run alone the tasks' own
+  start was slow too (`TaskRunning` → first line p95 237 ms, against 23 to 30). The test's container used more CPU
+  than in the runs that passed (up to 914% of a CPU in its samples, against about 600%), Postgres less in the stalls.
+  The agents and the servers logged no warning and no error. The host's load before it (8.6) was like the others'. The
+  earlier campaign had one miss of the same kind in five runs of this configuration (below). Not explained; counted.
+- **One agent is not enough at 1,000 per second:** two of three runs started 886 and 890 per second, the third 1,000.
+  At 600 asked one agent kept up in 3 of 3. The limit is the agent's one runner host (below).
+- The pair answered `b -> a: streaming sync` before the first run, after run 6 and after the last; neither node's log
+  has a line with `wait for synchronous replication`.
+- The commit measured is the one before the commit that holds this document, which adds documents only.
+
+## The earlier campaign: how the limit was found and removed
+
+What follows was measured earlier the same day and is kept as the record of where the time went. Its numbers are of
+earlier trees, on a busier machine, and are not the result above.
+
+**As seen then: met in 4 of 5 runs with two agents of capacity 100 and in 3 of 3 with four of 50; never with one
 agent.** On a busy machine, with one miss not explained, and with the code before the cut of
-[0014](../adr/0014-batched-spool-writes.md) (below). Measured on 2026-12-20 in the Linux container, release build, on
-the synchronous pair. At 1,000 tasks per second asked for 30 s (30,000 empty tasks of the SDK):
+[0014](../adr/0014-batched-spool-writes.md) (below). In the Linux container, release build, on the synchronous pair.
+At 1,000 tasks per second asked for 30 s (30,000 empty tasks of the SDK):
 
 | Agents × capacity, after the change | Runs | Started per second | p95 `TaskReady` → `TaskRunning` | p95 `TaskRunning` → first line | p95 `TaskReady` → first line |
 | --- | --- | --- | --- | --- | --- |
@@ -15,13 +51,12 @@ the synchronous pair. At 1,000 tasks per second asked for 30 s (30,000 empty tas
 ms; each task ran exactly once and every run succeeded, in every run here. Before the change no configuration came
 near: 215 to 646 started per second, p95 `TaskReady` → first line 15 to 101 s, the same with one agent or four.
 
-**What was measured.** Every run of the campaign and the sweep ran on `30671db` with `crates/agent/src/spool.rs`
+**What was measured then.** Every run of the campaign and the sweep ran on `30671db` with `crates/agent/src/spool.rs`
 replaced by one of the variants below; the batch measured as "after" is the batch of 0014 before its per-attempt cut.
 One later run ran on `30671db` with the final `spool.rs` (the cut included), and one on `d890b83`, which includes the
 three runner commits named next, with the later changes to `start_rate.rs` and the spool's tests ("Runs on later trees",
-below). The commit that holds this document also sits on three commits to the Python runner and its tests (`96aa9cc`,
-`ba8c713`, `2cbda81`; 75 lines of `python/ostro/runner.py`), which no run of the campaign or the sweep included. No
-number here is of the committed tree except the last run, which is one run.
+below). Three later commits to the Python runner and its tests (`96aa9cc`, `ba8c713`, `2cbda81`; 75 lines of
+`python/ostro/runner.py`) were in no run of the campaign or the sweep. The final round above includes all of it.
 
 - **The cap:** the agent's spool. Each attempt cost six syncs, written one file at a time by one thread; at about 400
   tasks per second (466, instrumented) that thread was busy 99% of the time and a record waited about 30 ms behind the
@@ -44,7 +79,7 @@ number here is of the committed tree except the last run, which is one run.
   changes the runner host and its protocol with the agent, which this change leaves alone. Until then, one agent per
   machine was not enough; two and four were enough in the runs above.
 
-### Every run at 1,000 per second asked
+### Every run of the earlier campaign at 1,000 per second asked
 
 Started per second, p95 `TaskReady` → first line in ms, and the host's 1-minute load average before → after each run
 (14 cores). In bold the runs that met the gate. Rounds 1 to 3 of each configuration were interleaved (all variants of
@@ -78,16 +113,17 @@ still meet the gate. `TaskReady` → `TaskRunning` is on one clock and is not af
 Raw output: [runs](raw/gate-start-rate-runs.txt), [where the time goes](raw/gate-start-rate-steps.txt),
 [the disk](raw/gate-start-rate-fsync.txt), [macOS](raw/gate-start-rate-macos.txt). In them the checkout, the build
 directory and the temporary directory are shortened, cargo's build lines and the per-thread CPU samples are left out
-(the shares they gave are in the steps file), and what follows a `#` line was added by the run's script.
+(the shares they gave are in the steps file), and what follows a `#` line was added by the run's script. These four
+files name commits by the hashes they had then: `98eea1f` is `30671db` here, and `bb75951` is `d890b83`.
 
 ## Setup
 
 - Machine: Apple M4 Pro, 14 cores, 24 GB, macOS 27.2.1, shared with other work: its load average is next to every run.
   Docker Desktop, engine 29.10.2, one Linux VM (kernel 7.0.14-linuxkit) with 14 CPUs and 4.06 GiB of memory.
 - Everything measured runs in the VM (macOS: see what was not measured): the test, its three servers and its agents in
-  one container (Debian 12, rustc 1.100.1, Python 3.12.16, release build, the source mounted read-only), Postgres in two
-  more. The agents' directories were on the container's own file system: overlay on the VM's virtual disk, which both
-  Postgres nodes share. Whether a sync there reaches the host's device, or only the VM's disk image, was not checked:
+  one container (Debian 12, rustc 1.100.1 in the earlier campaign and 1.100.0, the pinned one, in the final round,
+  Python 3.12.16, release build, the source mounted read-only), Postgres in two more. The agents' directories were on
+  the container's own file system: overlay on the VM's virtual disk, which both Postgres nodes share. Whether a sync there reaches the host's device, or only the VM's disk image, was not checked:
   a sync's cost here may be lower than on a real machine's disk.
 - Postgres 17.12, the synchronous pair of `scripts/pg_pair.sh up sync` (`synchronous_commit = on`, one synchronous
   standby; the settings are listed in `gate-failover.md`). Checked synchronous before and after the measurements:
@@ -232,14 +268,13 @@ close behind, busy 88% of the time.
 
 ## What was not measured
 
-- A quiet machine. Every run here shared the machine with other work (load averages 8 to 97 on 14 cores); the same
-  configuration varied by up to a factor of two between rounds (4 × 50 before: 315 to 646 per second). The variants
-  are compared within a round.
+- A quiet machine. The final round ran with nothing else started by this work, at load averages of 6 to 15 on 14
+  cores; the earlier campaign shared the machine with other work (8 to 97), and the same configuration varied by up
+  to a factor of two between its rounds (4 × 50 before: 315 to 646 per second).
+- Why one run in twelve of 2 × 100 missed, and how often that happens: 1 of 12 here, 1 of 5 earlier.
 - Whether a sync on the container's overlay reaches the host's device: the disk under every number here is the VM's
   virtual disk, as it is.
-- The committed tree beyond one run: the campaign measured the batch before the cut of 0014 was added, on `30671db`.
-- The runner changes of `96aa9cc`, `ba8c713` and `2cbda81` under load: the runner host they change is what limits one
-  agent now; only the last run here includes them.
+- Where the time goes on the committed tree: the step counts below are of the earlier trees.
 - Tasks that do more than print a line, other flows, or values by reference: every task here is an empty one of the
   SDK, inline values only.
 - More agents per machine than four, more than 200 slots, or agents on separate machines with disks of their own.

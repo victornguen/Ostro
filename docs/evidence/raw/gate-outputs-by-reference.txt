@@ -1,0 +1,17 @@
+# host: 2026-12-20T13:02:00Z load { 5.48 16.22 21.07 }
+# commit: 8b3c01ecbc6d0107e3e28f6817ccfaf9cc558cce (git archive, no working tree)
+# cargo test --release -p ostro-server --locked --test python -- --test-threads=1 --nocapture
+# vm: nproc 14 loadavg 0.65 29.15 42.32 2/384 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09) Python 3.12.16
+
+running 4 tests
+test inv13_a_table_passes_by_reference_and_the_reader_gets_the_accepted_version ... ok
+test sdk_flow_passes_values_retries_and_outlives_its_leader ... ok
+test sdk_tasks_past_their_timeout_end_on_the_soft_signal_or_the_kill ... `stuck` ended 2014..2031 ms after TaskRunning, failed after 2038
+`stubborn` ended 5012..5030 ms after TaskRunning, failed after 5044
+ok
+test warm_starts ... SKIPPED: WARM_RUNS is not set
+ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 28.65s
+
+# exit 0; host after: 2026-12-20T13:02:38Z load { 4.75 14.71 20.29 }

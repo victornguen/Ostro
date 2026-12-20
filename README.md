@@ -51,11 +51,24 @@ without Airflow installed.
 Some tests are measurements and do nothing unless asked; their headers say how. `FAILOVERS=N` runs the Postgres
 failover campaign on a Docker pair from `scripts/pg_pair.sh`, `KILLS=N` sets the number of leader kills (3 by default),
 `UPGRADE_OLD_SERVER` names the older server that `scripts/old_binary.sh` builds for the rolling-upgrade test (CI sets
-it), and `REAL_RATE`, `LOAD_RATE` and `WARM_RUNS` size the start-rate, load and warm-start measurements.
+it), `REAL_RATE`, `LOAD_RATE` and `WARM_RUNS` size the start-rate, load and warm-start measurements, and
+`KILL_ATTEMPTS` runs the agent's measurement of ending many attempts at once.
 `python3 scripts/sim_mutants.py` breaks the system on purpose, one rule at a time, in a copy of the repository, and
 checks that the simulator notices.
 
 ## Where things are written down
 
-Decisions are in `docs/adr`: 0007 to 0014 describe the current design. Measurements are in `docs/evidence`; the raw
-output of the two gate documents is in `docs/evidence/raw`. The project's rules are in `AGENTS.md`.
+Decisions are in `docs/adr`: 0007 to 0014 describe the current design. Measurements are in `docs/evidence`, with
+their raw output in `docs/evidence/raw`:
+
+| Gate | Result | Document |
+| --- | --- | --- |
+| 1,000 task starts a second, p95 under 500 ms, synchronous replication | met in 17 of 18 runs with two or more agents; one agent is not enough | `gate-start-rate.md` |
+| 100 leader kills and 20 Postgres failovers under load | passed | `gate-failover.md` |
+| 10 million simulated runs with faults | passed | `gate-simulator.md` |
+| A rolling upgrade with a new fact kind under load | passed, one run | `gate-upgrade.md` |
+| Outputs by reference between Python tasks, typed and pinned | passed, as a check | `gate-outputs-by-reference.md` |
+| The 20 hardest flows ported | blocked: no flow repository was available | |
+
+`agent-kill-timing.md` measures an assumption the design rests on and finds that it does not hold at the largest
+capacity an agent allows. The project's rules are in `AGENTS.md`.

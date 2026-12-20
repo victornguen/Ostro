@@ -1,0 +1,41 @@
+# 2026-12-20T10:55:01Z commit f181c7d6987add149e7984a0af1cddc488978060 (clean tree); rustc 1.100.0 (0ef1bc386 2026-11-09); Apple M4 Pro, 14 cores; macOS 27.2.1; load before: { 6.44 7.36 15.41 }
+# command: ./target/release/ostro-sim 560000 0
+560000 simulations in 531.1s on 14 threads: Stats {
+    runs: 13517908,
+    runs_with_tasks: 10841448,
+    facts: 261949128,
+    takeovers: 13838105,
+    unknown_commits: 8003702,
+    abandoned: 10721178,
+    suspected: 466763,
+    late_accepted: 6261,
+    late_rejected: 34955,
+    started: 31357986,
+    self_kills: 343125,
+    lost: 385033,
+    overruns: 54519,
+    faults: 0,
+    enabled: 196562,
+    infra_reported: 6043,
+    journal: 2723795958804914467,
+}
+25454 simulated flow runs per second
+      531.07 real      6648.04 user        42.12 sys
+            59392000  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+                4727  page reclaims
+                   0  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+             7553308  involuntary context switches
+      82661359907878  instructions retired
+      23193242533628  cycles elapsed
+            37044704  peak memory footprint
+# exit 0; 2026-12-20T11:03:53Z; load after: { 163.02 124.74 75.49 }
