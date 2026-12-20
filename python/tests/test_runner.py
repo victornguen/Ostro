@@ -1,6 +1,7 @@
 """The runner, started for real, with the test playing the agent on its Unix socket."""
 
 import contextlib
+import io
 import json
 import os
 import secrets
@@ -14,17 +15,20 @@ import tempfile
 import textwrap
 import threading
 import time
+import typing
 import unittest
+import unittest.mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import ostro
-from ostro import Table, compile_flow, flow
+from ostro import Table, compile_flow, flow, runner
 from ostro.runtime import Context
 from ostro.types import describe
 
 from tests.flows import orders_by_reference, runner_tasks
+from tests.flows.runner_tasks import Row
 
 PYTHON = Path(__file__).resolve().parent.parent
 
@@ -755,9 +759,12 @@ class ByReference(unittest.TestCase):
     def test_a_url_that_cannot_be_used_fails_with_retry_and_is_not_quoted(self):
         numbers = b"[1,2,3]"
         reads = stored("values", {"codec": "json", "type": describe(list[int])}, numbers)
-        for url in (
-            "http://[::1/bucket/k?X-Amz-Signature=0123abcd",
-            "http://127.0.0.1:abc/bucket/k?X-Amz-Signature=0123abcd",
+        # Unparsable, a port that is no number, and a space that the request line refuses: the
+        # error for that one quotes the whole URL, so a printed traceback would leak it.
+        for url, says in (
+            ("http://[::1/bucket/k?X-Amz-Signature=0123abcd", "a URL that cannot be used"),
+            ("http://127.0.0.1:abc/bucket/k?X-Amz-Signature=0123abcd", "a URL that cannot be used"),
+            ("http://127.0.0.1:9/bucket/k x?X-Amz-Signature=0123abcd", "no answer (InvalidURL)"),
         ):
             for name, inputs, kind, field in [
                 ("gives_ref", [], "write_url", "output"),
@@ -772,7 +779,7 @@ class ByReference(unittest.TestCase):
                     retry, reason = failure(answer)
                     self.assertTrue(retry)
                     self.assertIn("storage failed", reason)
-                    self.assertIn("a URL that cannot be used", reason)
+                    self.assertIn(says, reason)
                     no_url_in(self, reason)
                     for part in ("0123abcd", "abc", "[::1"):
                         self.assertNotIn(part, reason)
@@ -851,23 +858,6 @@ class ByReference(unittest.TestCase):
         # The rows within the reference's size reach the task; none past it.
         self.assertEqual(self.marker.read_text().splitlines(), ["0", "1", "2"])
 
-    def test_tables_already_opened_are_closed_when_a_later_input_fails(self):
-        rows = self.write_rows(2)
-        inputs = [
-            stored("left", table_schema(runner_tasks.Row), rows),
-            stored("right", {"codec": "json", "type": describe(list[int])}, b"[1]"),
-        ]
-        # `right` is not in the store: 404.
-        answer, _ = self.serve("joins", inputs, {"left": "out/return", "right": "missing"})
-        retry, reason = failure(answer)
-        self.assertTrue(retry)
-        self.assertIn("status 404", reason)
-        # The task process lives on until its socket closes: only a close of its own ends the GET.
-        deadline = time.monotonic() + 5
-        while self.store.connections and time.monotonic() < deadline:
-            time.sleep(0.02)
-        self.assertEqual(self.store.connections, 0, "the table's connection is still open")
-
     def test_a_body_shorter_than_its_reference_fails_with_retry(self):
         rows = self.write_rows(3)
         last = len(rows.splitlines(keepends=True)[-1])
@@ -929,6 +919,94 @@ class ByReference(unittest.TestCase):
         )
         self.assertIn("result", answer)
         self.assertEqual(self.store.objects["/bucket/out/return"], b"[0,1,7,8]")
+
+
+class InProcess(unittest.TestCase):
+    """The runner's reading functions called in this process, where what they do can be watched."""
+
+    @staticmethod
+    def rows(n: int) -> list[bytes]:
+        return [
+            json.dumps(
+                {"id": i, "name": f"r{i}", "day": "2026-01-01"}, separators=(",", ":")
+            ).encode()
+            + b"\n"
+            for i in range(n)
+        ]
+
+    def test_reads_take_at_most_one_byte_past_the_references_size(self):
+        rows = self.rows(5)
+        size = sum(map(len, rows[:3]))
+        # One byte more (a bare newline, which a row check alone would call a bad row, not a
+        # body longer than its reference), and far more.
+        for extra in (b"\n", b"".join(rows[3:])):
+            with self.subTest(extra=extra):
+                response = Watched(b"".join(rows[:3]) + extra)
+                seen = []
+                with self.assertRaises(runner._RetryError) as caught:
+                    seen.extend(row.id for row in runner._Rows._read("rows", Row, size, response))
+                self.assertIn(f"more than {size} bytes", str(caught.exception))
+                self.assertEqual(seen, [0, 1, 2], "rows past the reference reached the task")
+                self.assertEqual(response.reach, size + 1)
+        value = b"[1,2,3]"
+        for extra in (b" ", b" " * 1000):
+            with self.subTest(extra=len(extra)):
+                response = Watched(value + extra)
+                with self.assertRaises(runner._RetryError) as caught:
+                    runner._read_whole("values", response, len(value))
+                self.assertIn(f"more than {len(value)} bytes", str(caught.exception))
+                self.assertEqual(response.reach, len(value) + 1)
+        response = Watched(value)
+        self.assertEqual(runner._read_whole("values", response, len(value)), value)
+        self.assertEqual(response.reach, len(value) + 1)
+
+    def test_tables_already_opened_are_closed_when_a_later_input_fails(self):
+        store = Store(self)
+        store.objects["/bucket/rows"] = b"".join(self.rows(2))
+
+        class Asked:
+            def url(self, _kind: str, _field: str, name: str) -> str:
+                return store.url("rows" if name == "left" else "missing")
+
+        inputs = [
+            stored("left", table_schema(Row), store.objects["/bucket/rows"]),
+            stored("right", {"codec": "json", "type": describe(list[int])}, b"[1]"),
+        ]
+        fn = runner_tasks.joins.fn
+        start = {"inputs": inputs, "attempt": 1, "idempotency_key": "k", "partition": None}
+        closed = []
+        original = runner._Rows.close
+
+        def close(table) -> None:
+            closed.append(table)
+            original(table)
+
+        with unittest.mock.patch.object(runner._Rows, "close", close):
+            answer = runner._run(Asked(), fn, typing.get_type_hints(fn), start | {"params": {}})
+        retry, reason = failure(answer)
+        self.assertTrue(retry)
+        self.assertIn("status 404", reason)
+        self.assertEqual(len(closed), 1, "the table opened for `left` was not closed")
+
+
+class Watched:
+    """A response body that remembers how far into it it was asked to read."""
+
+    def __init__(self, body: bytes) -> None:
+        self.body = io.BytesIO(body)
+        self.reach = 0
+
+    def asked(self, size: int | None) -> None:
+        far = self.body.tell() + (size if size is not None and size >= 0 else 1 << 62)
+        self.reach = max(self.reach, far)
+
+    def readline(self, size: int = -1) -> bytes:
+        self.asked(size)
+        return self.body.readline(size)
+
+    def read(self, size: int | None = None) -> bytes:
+        self.asked(size)
+        return self.body.read(size)
 
 
 class Waits(unittest.TestCase):

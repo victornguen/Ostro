@@ -177,8 +177,8 @@ def _typed(
     if name not in hints:
         c.problem("no type annotation", node, param)
         return None
-    annotation, inline = unref(hints[name])
     try:
+        annotation, inline = unref(hints[name])
         descriptor = describe(annotation)
     except UnsupportedTypeError as error:
         c.problem(str(error), node, param)

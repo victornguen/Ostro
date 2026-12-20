@@ -76,6 +76,11 @@ PLAIN_JSON = (object, typing.Any)
 def unref(annotation: object) -> tuple[object, bool]:
     """The annotation without `Ref`, and whether the value travels inline."""
     if typing.get_origin(annotation) is Ref:
+        # A type alias takes any number of arguments at run time; only a type checker counts them.
+        if len(typing.get_args(annotation)) != 1:
+            raise UnsupportedTypeError(
+                f"`{render_annotation(annotation)}`: Ref takes exactly one type"
+            )
         return typing.get_args(annotation)[0], False
     return annotation, True
 

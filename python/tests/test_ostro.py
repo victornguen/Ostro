@@ -38,7 +38,7 @@ from ostro import (
 from ostro.__main__ import main
 from ostro.compiler import MAX_TASKS, canonical
 from ostro.schedule import cron_problem
-from ostro.types import UnsupportedTypeError, accepts, describe, fits, mismatch
+from ostro.types import UnsupportedTypeError, accepts, describe, fits, mismatch, unref
 
 from tests.flows import hourly, nightly, sales, typed
 
@@ -345,6 +345,20 @@ class Types(unittest.TestCase):
             with self.assertRaises(TypeError, msg=wrong):
                 describe(wrong)
 
+    def test_ref_takes_exactly_one_type(self):
+        # Python accepts any number of arguments to the alias; only a type checker counts them.
+        with self.assertRaisesRegex(UnsupportedTypeError, "Ref takes exactly one type"):
+            unref(Ref[int, str])
+
+        @flow(namespace="n")
+        def two() -> None:
+            two_refs()
+
+        self.assertEqual(
+            problems(two),
+            ["flow `two`, task `two_refs`: `Ref[int, str]`: Ref takes exactly one type"],
+        )
+
     def test_a_record_that_contains_itself_is_refused(self):
         with self.assertRaisesRegex(UnsupportedTypeError, "record `Tree` contains itself"):
             describe(Tree)
@@ -465,6 +479,11 @@ def wants_table(rows: Ref[Table[Point]]) -> None:
 @task
 def wants_labelled(rows: Ref[Table[Labelled]]) -> None:
     del rows
+
+
+@task
+def two_refs() -> Ref[int, str]:
+    raise NotImplementedError
 
 
 @task

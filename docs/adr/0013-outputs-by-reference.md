@@ -184,11 +184,13 @@ row object per line, each ended by a newline; anything else as one JSON document
   as the task's own with a retry: nothing a task process says may be the platform's (0012). An upload is tried again
   without running the function again. The socket timeout bounds a store that goes silent, not one that answers
   slowly: only the task's own timeout bounds that, and nothing does for a task without one. A URL that cannot be
-  parsed or connected to fails at once, the same way, told by the error's type.
+  parsed (a bad host or port) fails at once, the same way, told by the error's type; a refused connection, a host
+  that does not resolve, or a URL the request line refuses (one with a space) counts as no answer and is tried 3 times.
 - A URL is a credential: no failure reason, exception message or log line of the runner holds one or its query. A
   storage failure is told as the status, or "no answer" with the error's type, and the output's or input's name. The
   runner's tests check the reasons and everything the task processes write to stdout and stderr, on write and on read,
-  for a 403, a 5xx, a reset, a line that is no HTTP status, a store that never answers and a URL that cannot be used.
+  for a 403, a 5xx, a reset, a line that is no HTTP status, a store that never answers, and URLs that cannot be used,
+  one of them with a space, whose error message quotes the whole URL.
 - To a type checker `Ref[T]` is `T` (a type alias) and `Table[Row]` is a protocol for an iterable of `Row`, so a task
   returns a generator or a list of rows, and iterates its input's rows, without a cast; a wrong return is still an
   error to it. At run time both only describe the value, as before.

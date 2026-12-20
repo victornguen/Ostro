@@ -516,21 +516,27 @@ def _fetch(
             _Rows(name, typing.get_args(annotation)[0], ref["size"], connection, response)
         )
         return tables[-1]
-    size = ref["size"]
     try:
-        # One byte past the reference's size is enough to know the body is not what it says.
-        body = response.read(size + 1)
-    except (OSError, http.client.HTTPException) as error:
-        raise _RetryError(_lost(name, error)) from None
+        body = _read_whole(name, response, ref["size"])
     finally:
         connection.close()
-    if len(body) != size:
-        raise _RetryError(_wrong_size(name, len(body), size))
     try:
         value = json.loads(body)
     except (ValueError, RecursionError):
         raise _UnfitError(f"input `{name}`: what storage holds is not JSON") from None
     return _decode(annotation, value, f"input `{name}`")
+
+
+def _read_whole(name: str, response: typing.BinaryIO, size: int) -> bytes:
+    """The body of a non-table input, which must be `size` bytes. One byte past it is enough
+    to know the body is not what the reference says, so no more is read."""
+    try:
+        body = response.read(size + 1)
+    except (OSError, http.client.HTTPException) as error:
+        raise _RetryError(_lost(name, error)) from None
+    if len(body) != size:
+        raise _RetryError(_wrong_size(name, len(body), size))
+    return body
 
 
 class _Rows:
