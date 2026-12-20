@@ -96,6 +96,10 @@ revised here. Test names start with `inv<N>_`; crates in brackets.
 8. A key creates one run: `inv8_a_key_creates_one_run` (core), `inv8_a_run_key_is_stored_once` (store). Narrower than
    the design's wording, which adds that at most one generation of a flow and partition is active. Generations are not
    built in this phase: every run is generation 1 (`crates/core/src/leader/runs.rs`), so that half has no test.
+   A scheduled run's key is the text of its due instant, and that form is the schedule's: a client's trigger with a
+   key the schedule could print is refused as invalid (`a_client_cannot_use_the_text_of_a_scheduled_key`). The
+   schedule looks for its key only among the keys in memory, so a client's run with such a key would later make the
+   schedule write a second one, which the journal refuses.
 9. Limit holders never exceed capacity: `inv9_limit_holders_never_exceed_capacity` (core).
 10. Running tasks survive an outage of the control plane of up to three quarters of their lease less a margin: the
     `inv10_` tests in the agent and in the simulator. Narrower than the design's wording, which has an outage shorter

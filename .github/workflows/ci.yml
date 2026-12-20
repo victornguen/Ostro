@@ -30,7 +30,8 @@ jobs:
       OSTRO_TEST_S3_SECRET: ostrotest123
       # The older server of the rolling-upgrade test: a commit of this repository from before the `FeatureEnabled` fact
       # existed, so that a node built from it stops at that fact. Built by `scripts/old_binary.sh` from the history,
-      # which the checkout below fetches whole.
+      # which the checkout below fetches whole: the commit must stay reachable from a branch or a tag that the
+      # checkout fetches. A merge that squashes or rebases this history loses it, and the value must move then.
       OLD_SERVER_COMMIT: "b11d361c1a322afba7fb000f751935644c741cdd"
     services:
       postgres: &postgres

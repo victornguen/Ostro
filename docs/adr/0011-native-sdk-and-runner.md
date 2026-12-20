@@ -34,7 +34,8 @@ Airflow compatibility, if it comes, is a later layer on top of this core, not pa
 - **Values.** A task has at most one output, named `return`. Values are JSON typed by descriptors: scalars, `list`,
   `optional`, `enum`, `record` (`Schema` or a dataclass) and `table`. A reader accepts a writer that has every field it
   names (extra writer fields are fine; enum values may shrink; `int` may feed `float`). An enum value belongs to the
-  type by value and by JSON kind, as the runner's reader decides it: `true` is not 1 and 1 is not 1.0. An enum value
+  type by value and by JSON kind, as the runner's reader decides it: `true` is not 1 and 1 is not 1.0 (inside a list
+  or an object that is an enum's value they compare as Python does, so `[true]` is `[1]`). An enum value
   that JSON cannot return as it was (a set, an object, `nan`, `inf`, a tuple) is a compile problem. A value up to 4,096
   bytes of JSON travels inline in the journal. Mappings are described only as JSON, so their value types are not
   compared across an edge.
