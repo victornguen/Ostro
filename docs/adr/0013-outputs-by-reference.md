@@ -2,10 +2,10 @@
 
 Status: accepted, 2026-12-20. The points marked provisional below are not yet confirmed by the owner.
 
-This is the first half of the data plane. An attempt can now get a write URL for an output it declared by reference
-and a read URL for an input it was given by reference, and the reference its agent reports is built from the store's
-own answer. The runner and the SDK do not use it yet: the runner still fails without retry an attempt with a value by
-reference (0011), so nothing changes end to end.
+The data plane. An attempt can get a write URL for an output it declared by reference and a read URL for an input it
+was given by reference, and the reference its agent reports is built from the store's own answer. The runner uses
+them: a value declared `Ref[...]` goes from one Python task to the next through storage, checked structurally against
+the reader's type and pinned to the version the writer's attempt wrote ("The runner's side" below).
 
 ## Decision
 
@@ -144,8 +144,8 @@ ran"), and the task runs again, its side effects with it. Waiting for storage at
 attempt's kill and every renewal; keeping the loop running for such attempts alone is the upgrade, if a stop during
 a store fault becomes common.
 
-Not covered: the task's own `PUT` or `GET` through a URL, once the runner uses them. A store outage or a skewed clock
-then fails the task in its own code, which spends its own retries. That is open for the runner's side.
+The task's own `PUT` or `GET` through a URL is the task's: a store outage or a skewed clock there fails the task, with
+a retry, and spends its own retries (see the runner's side).
 
 **An agent without storage** refuses, while preparing it and before any process is forked, an attempt that declares
 an output by reference or carries an input by reference: on `Start` it fails as the platform's
@@ -156,6 +156,34 @@ retry usually comes back to it: every agent of a pool that runs flows with value
 such an agent is refused on the connection.
 
 **The spool** keeps a result's references across a restart of the agent, as it keeps every field of a result.
+
+**The runner's side.** A value is stored as JSON, each value encoded as it is inline: a `Table[Row]` as JSON lines, one
+row object per line, each ended by a newline; anything else as one JSON document. The schema a task answers is
+`{"codec": "jsonl" | "json", "type": DESCRIPTOR}`, with the descriptor of the declared type as the compiler writes it.
+
+- An output declared `Ref[T]`: its schema is known from the annotation, so one over `SCHEMA_MAX` fails the task
+  without retry before its code runs. After the function returns, the value is checked against `T` as an inline value
+  is and written to an unnamed temporary file (a table row by row: the function may return any iterable of rows, which
+  is consumed once and never held whole), so the file is gone however the process ends. Then the task asks for the
+  write URL and `PUT`s the file with `Host` and `Content-Length` only, and answers the output's name and schema.
+- An input passed by reference: before the function runs, its stored schema is parsed and checked against the
+  parameter's type with the compiler's own structural check (a writer's extra column passes); a schema that does not
+  parse, a codec the runner does not read, or a type the parameter does not accept fails the task without retry,
+  naming the input and the difference, before anything is read. Every input is checked before any is read. Then the
+  task asks for the read URL and `GET`s it before the function runs. A non-table value is read and decoded whole; a
+  table is handed to the function as an iterator of rows decoded from the response as it is iterated. A row that does
+  not fit fails the task without retry, and a body shorter than the reference's size (a store that closed early) fails
+  it with a retry; both are the runner's verdict, which stands even if the function caught what was raised.
+- One request at a time on the connection, each answered before the next is sent, and none before `start`. A `refused`
+  answer, or a line the runner does not know while it waits (an agent of another version), fails the task without
+  retry; no answer within 60 s fails it with a retry. A storage call has a 300 s socket timeout; no answer or a 5xx is
+  tried 3 times with the same URL (pauses of 0.5 and 1 s), and then, or at once for any other status, the attempt fails
+  as the task's own with a retry: nothing a task process says may be the platform's (0012). An upload is tried again
+  without running the function again.
+- A URL is a credential: no failure reason, exception message or log line of the runner holds one or its query. A
+  storage failure is told as the status, or "no answer" with the error's type, and the output's or input's name.
+- A ref given for a parameter not declared `Ref[...]`, a value given inline for one that is, and an inline `Table`
+  fail the task without retry. The compiler already refuses such edges in a flow it compiles.
 
 ## Provisional
 
@@ -170,7 +198,8 @@ such an agent is refused on the connection.
 - A standby of the version before reads everything a leader of this version writes: the kinds and fields are the
   same. During a rolling upgrade the same answer may be accepted by an old leader and refused by a new one.
 - An agent of the version before ignores the new fields of `Work`: it hands out no URL and its runner refuses values
-  by reference, as before.
+  by reference, as before. A runner of this version under such an agent gets no answer to its URL request (the agent
+  skips the line), so the attempt fails, with a retry, after 60 s.
 - An agent of this version under a leader of the version before gets no declaration: it hands out no write URL (no
   output is declared by reference), refuses an answer with a schema, and passes inline answers on as before.
 
@@ -178,7 +207,8 @@ such an agent is refused on the connection.
 
 TLS to the store (a proxy, or a TLS connector, is the deployment's), retention and garbage collection of stored
 objects and versions, lineage records, references to objects outside the agent's bucket, a schema registry,
-multipart upload, the checksum bound into the write URL, and the runner and SDK side (the next step).
+multipart upload, the checksum bound into the write URL, a check of the bytes a task reads against the reference's
+checksum (only their count is checked), and a codec other than JSON.
 
 ## What a deployment must provide
 
@@ -228,6 +258,20 @@ multipart upload, the checksum bound into the write URL, and the runner and SDK 
   started without the storage settings; on Linux, the known gap above. CI runs the store (`rustfs/rustfs:1.0.1`) as
   a service of the `rust` job, and waits until it refuses an anonymous request. The tests set buckets up with
   `curl --aws-sigv4` and an explicit `x-amz-content-sha256` header, seen to work with curl 8.7.1 and 7.88.1.
+- Runner (`python/tests/test_runner.py`, the real runner host with the test as the agent and a stand-in store from the
+  standard library): a table and a non-table value written and read back, the upload's headers, a narrower reader, a
+  reader needing a column the writer lacks failing before its code runs and before anything is asked, unknown codecs
+  and schemas that do not parse, a schema over the bound, refusals on write and on read, lines the runner does not
+  know, a 5xx tried again with the same URL without running the code again, 503s and 403 and 404 failing with a retry
+  and no URL in the reason, a store and an agent that never answer (the waits shortened by
+  `tests/flows/runner_short.py`), a body cut short, a row that does not fit even when the task catches it, a returned
+  row that does not fit, no temporary file left on success or failure, and one request at a time.
+- End to end, through three servers, the agent binary, the runner and the store
+  (`inv13_a_table_passes_by_reference_and_the_reader_gets_the_accepted_version` in `crates/server/tests/python.rs`,
+  with the store variables as above): the journal's reference equals what the store answers and holds none of the
+  rows; the reader, held back by a limit while the test overwrites the object, returns the count and digest of the
+  version that was accepted; a reader whose deployed code needs a column the writer lacks fails without retry, naming
+  the column, without running; no log and no fact holds a signed URL or the secret.
 
 ## Not measured
 

@@ -6,13 +6,17 @@ Every task's first line prints a stamp to stdout, which lands in the agent's fil
 so none can hang the test. Importing this module does nothing else.
 """
 
+import hashlib
+import json
 import os
 import signal
 import time
+from collections.abc import Iterator
 from datetime import timedelta
+from typing import cast
 
 import ostro
-from ostro import Retry, flow, task
+from ostro import Limit, Ref, Retry, Schema, Table, flow, task
 
 LONGEST = timedelta(seconds=60)
 # How long `slow` runs: well beyond a takeover (a 5 s lease, then the election), so that it still
@@ -95,3 +99,64 @@ def fan(n: int) -> None:
     """WIDTH tasks that only stamp: the warm-start measurement."""
     for number in range(WIDTH):
         warm.named(f"warm_{number}")(n)
+
+
+class Sale(Schema):
+    id: int
+    label: str
+    amount: int
+
+
+class RegionalSale(Schema):
+    id: int
+    label: str
+    amount: int
+    region: str
+
+
+# Holds the reader back while the test overwrites what the writer stored: the test sets it to 0
+# before the run and back to 1 after the overwrite.
+GATE = Limit("e2e-ref-gate", 1)
+
+
+@task(timeout=LONGEST)
+def write_sales(n: int) -> Ref[Table[Sale]]:
+    _stamp("write_sales")
+    rows = (Sale(id=i, label=f"e2e-row-{i}", amount=10 * i) for i in range(n))
+    return cast("Ref[Table[Sale]]", rows)
+
+
+def _summary(rows: Iterator[Schema]) -> dict[str, object]:
+    """The count of the rows and the SHA-256 of them as the runner stores them, so that the test
+    can compare it with the stored object."""
+    digest, count = hashlib.sha256(), 0
+    for row in rows:
+        line = json.dumps(vars(row), ensure_ascii=False, separators=(",", ":"))
+        digest.update(line.encode() + b"\n")
+        count += 1
+    return {"count": count, "digest": digest.hexdigest()}
+
+
+@task(timeout=LONGEST, retry=Retry(max_attempts=2, delay=timedelta(0)), limits=[GATE])
+def count_sales(rows: Ref[Table[Sale]]) -> dict[str, object]:
+    _stamp("count_sales")
+    return _summary(cast("Iterator[Sale]", rows))
+
+
+@task(timeout=LONGEST)
+def count_regions(rows: Ref[Table[RegionalSale]]) -> dict[str, object]:
+    """In no flow: the test points `by_ref_drifted`'s reader at it in the compiled flow, as
+    deployed code that drifted from what was compiled. It needs a column the writer lacks."""
+    _stamp("count_regions")
+    return _summary(cast("Iterator[RegionalSale]", rows))
+
+
+@flow(namespace="test")
+def by_ref(n: int) -> None:
+    """A table passed by reference through storage."""
+    count_sales(write_sales(n))
+
+
+@flow(namespace="test")
+def by_ref_drifted(n: int) -> None:
+    count_sales(write_sales(n))

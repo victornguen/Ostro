@@ -15,20 +15,26 @@ import does not work in a task: in a task process it points at /dev/null.
 
 import contextlib
 import enum
+import http.client
 import importlib
 import inspect
 import io
+import itertools
 import json
 import os
+import queue
 import select
 import signal
 import socket
 import sys
+import tempfile
 import threading
+import time
 import traceback
 import types
 import typing
-from collections.abc import Callable, Iterable
+import urllib.parse
+from collections.abc import Callable, Iterable, Iterator
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -37,22 +43,47 @@ from typing import Any, NoReturn
 from . import runtime
 from .authoring import Task
 from .compiler import I64, OUTPUT, encode, too_big
-from .types import PLAIN_JSON, SCALARS, Table, UnsupportedTypeError, describe, fits, render, unref
+from .types import (
+    PLAIN_JSON,
+    SCALARS,
+    Descriptor,
+    Table,
+    UnsupportedTypeError,
+    describe,
+    fits,
+    mismatch,
+    render,
+    unref,
+)
 
 SOCKET = "OSTRO_RUNNER_SOCKET"
 # Larger values travel by reference, through object storage.
 LONGEST_VALUE = 4096
+# The core refuses a longer schema of a value by reference; it is the only text of one a task gives.
+SCHEMA_MAX = 16384
 LONGEST_REASON = 2000
 CHUNK = 65536
 # stdin, stdout and stderr: a task's output goes where the agent sent the host's.
 KEPT = 3
-WAITS = "values by reference wait for the data plane"
+# So that a lost agent or store fails the task instead of hanging it until its timeout.
+ANSWER_WAIT = 60.0
+HTTP_WAIT = 300.0
+# Between the tries of a storage request that got no answer or a 5xx: three tries in all.
+PAUSES = (0.5, 1.0)
+# How a value by reference is stored: a table as JSON lines, one row object per line; anything
+# else as one JSON document. Both encode values as inline values are encoded.
+TABLE_CODEC, VALUE_CODEC = "jsonl", "json"
 
 type Message = dict[str, Any]
 
 
 class _UnfitError(ValueError):
     """A value the declared types do not allow: a retry would get the same."""
+
+
+class _RetryError(Exception):
+    """Trouble another attempt may not meet: storage that failed, an agent that did not answer.
+    The task's own failure all the same: nothing a task process says may be the platform's."""
 
 
 def host(modules: list[str]) -> None:
@@ -173,9 +204,9 @@ def _task(id: str, entrypoint: str) -> None:
     if line is None:
         return
     start = json.loads(line)["start"]
-    # From here the socket's close ends the process, also while the function runs.
-    threading.Thread(target=_exit_on_close, args=(agent,), daemon=True).start()
-    answer = _run(fn, hints, start)
+    answers: queue.Queue[bytes] = queue.Queue()
+    threading.Thread(target=_listen, args=(agent, answers), daemon=True).start()
+    answer = _run(_Agent(agent, answers), fn, hints, start)
     # Before the answer: the agent may end the process at once, and os._exit does not flush.
     _flush()
     _say(agent, answer)
@@ -211,14 +242,18 @@ def _resolve(entrypoint: str) -> tuple[Callable[..., object], dict[str, object]]
     return fn, hints
 
 
-def _run(fn: Callable[..., object], hints: dict[str, object], start: Message) -> Message:
+def _run(
+    agent: "_Agent", fn: Callable[..., object], hints: dict[str, object], start: Message
+) -> Message:
     returns, inline = unref(hints["return"])
+    tables: list[_Rows] = []
     try:
-        if not inline:
-            raise _UnfitError(f"the output is declared Ref[...]: {WAITS}")
-        bound = _arguments(fn, hints, start["inputs"])
+        schema = None if inline else _schema(returns)
+        bound = _arguments(agent, fn, hints, start["inputs"], tables)
     except _UnfitError as error:
         return _failure(retry=False, reason=str(error))
+    except _RetryError as error:
+        return _failure(retry=True, reason=str(error))
     runtime.enter(
         runtime.Context(
             attempt=start["attempt"],
@@ -229,29 +264,100 @@ def _run(fn: Callable[..., object], hints: dict[str, object], start: Message) ->
     )
     try:
         value = fn(*bound.args, **bound.kwargs)
+        answer = _answer(agent, returns, schema, value)
+    except _UnfitError as error:
+        answer = _failure(retry=False, reason=str(error))
+    except _RetryError as error:
+        answer = _failure(retry=True, reason=str(error))
     except BaseException as error:  # noqa: BLE001 - whatever the task raises fails the attempt
-        return _failure(retry=True, reason=_reason(error))
+        answer = _failure(retry=True, reason=_reason(error))
+    finally:
+        for table in tables:
+            table.close()
+    # The runner's own verdict on an input stands even if the task caught what its rows raised.
+    return next((table.verdict for table in tables if table.verdict is not None), answer)
+
+
+def _answer(agent: "_Agent", returns: object, schema: Message | None, value: object) -> Message:
+    """The result for what the function returned, stored first if it is declared Ref[...]. A
+    function that returns rows lazily, from an input's rows say, runs on in here."""
     if returns in (None, types.NoneType):
         return {"result": {"outputs": []}}
-    try:
-        encoded = _encode(returns, value)
-    except _UnfitError as error:
-        return _failure(retry=False, reason=str(error))
-    return {"result": {"outputs": [{"name": OUTPUT, "value": encoded}]}}
+    if schema is None:
+        return {"result": {"outputs": [{"name": OUTPUT, "value": _encode(returns, value)}]}}
+    _store(agent, schema, value)
+    return {"result": {"outputs": [{"name": OUTPUT, "schema": schema}]}}
+
+
+def _schema(returns: object) -> Message:
+    """What the agent is told of an output it stored: the codec and the declared type. Known
+    before the function runs, so one over the core's bound fails the task before its code runs."""
+    descriptor = describe(returns)
+    codec = TABLE_CODEC if descriptor["kind"] == "table" else VALUE_CODEC
+    schema: Message = {"codec": codec, "type": descriptor}
+    size = len(_dumps(schema).encode())
+    if size > SCHEMA_MAX:
+        raise _UnfitError(
+            f"the schema of output `{OUTPUT}` is {size} bytes of JSON, more than the "
+            f"{SCHEMA_MAX} the platform keeps"
+        )
+    return schema
+
+
+def _store(agent: "_Agent", schema: Message, value: object) -> None:
+    """Writes the value to storage through a URL the agent gives. The rows of a table go to an
+    unnamed temporary file one at a time, so they are never all in memory, and the file is gone
+    however the process ends."""
+    descriptor = schema["type"]
+    with tempfile.TemporaryFile() as file:
+        if descriptor["kind"] == "table":
+            row = {"kind": "record", "fields": descriptor["columns"]}
+            try:
+                rows = iter(value)  # type: ignore[call-overload]
+            except TypeError:
+                raise _UnfitError(
+                    f"a table is returned as an iterable of rows, not {type(value).__name__}"
+                ) from None
+            for number, item in enumerate(rows):
+                file.write(_json_text(row, item, f"row {number}") + b"\n")
+        else:
+            file.write(_json_text(descriptor, value, "the return value"))
+        size = file.tell()
+        url = agent.url("write_url", "output", OUTPUT)
+        connection, _ = _call("PUT", url, f"the upload of output `{OUTPUT}`", (file, size))
+        connection.close()
 
 
 def _arguments(
-    fn: Callable[..., object], hints: dict[str, object], inputs: list[Message]
+    agent: "_Agent",
+    fn: Callable[..., object],
+    hints: dict[str, object],
+    inputs: list[Message],
+    tables: list["_Rows"],
 ) -> inspect.BoundArguments:
+    """The function's arguments. Every input is checked before any is read from storage: one
+    that does not fit fails the task before anything else is asked."""
     signature = inspect.signature(fn)
     values: dict[str, object] = {}
+    stored: list[tuple[str, object, Message]] = []
     for given in inputs:
         name = given["name"]
-        if "ref" in given:
-            raise _UnfitError(f"input `{name}` is passed by reference: {WAITS}")
         if name not in signature.parameters:
             raise _UnfitError(f"input `{name}` is not a parameter of the task")
-        values[name] = _decode(unref(hints[name])[0], given["value"], f"input `{name}`")
+        annotation, inline = unref(hints[name])
+        if "ref" in given:
+            if inline:
+                raise _UnfitError(
+                    f"input `{name}` is passed by reference, but its parameter is not Ref[...]"
+                )
+            _check_stored(name, annotation, given["ref"])
+            stored.append((name, annotation, given["ref"]))
+        elif not inline:
+            raise _UnfitError(f"input `{name}` is declared Ref[...] but came inline")
+        else:
+            values[name] = _decode(annotation, given["value"], f"input `{name}`")
+    for name, annotation, ref in stored:
+        values[name] = _fetch(agent, name, annotation, ref, tables)
     only = inspect.Parameter.POSITIONAL_ONLY
     params = signature.parameters.values()
     args = [values.pop(p.name) for p in params if p.kind is only and p.name in values]
@@ -272,7 +378,7 @@ def _decode(annotation: object, value: object, where: str) -> object:
     if origin is list and type(value) is list:
         return [_decode(args[0], item, f"{where}, item {n}") for n, item in enumerate(value)]
     if origin is Table:
-        raise _UnfitError(f"{where} is a table, which travels by reference: {WAITS}")
+        raise _UnfitError(f"{where} is a table, which travels only by reference, as Ref[...]")
     if annotation in SCALARS:
         return _scalar(annotation, value, where)
     if isinstance(annotation, type) and issubclass(annotation, enum.Enum):
@@ -345,24 +451,225 @@ def _encode(annotation: object, value: object) -> object:
     """The return value as JSON, written as the compiler writes constants."""
     descriptor = describe(annotation)
     if descriptor["kind"] == "table":
-        raise _UnfitError(f"the output is a table, which travels by reference: {WAITS}")
+        raise _UnfitError("the output is a table, which travels only by reference, as Ref[...]")
+    text = _json_text(descriptor, value, "the return value")
+    if len(text) > LONGEST_VALUE:
+        raise _UnfitError(
+            f"the return value is {len(text)} bytes of JSON, more than the {LONGEST_VALUE} a "
+            "value may have inline: declare it Ref[...] to pass it through storage"
+        )
+    return json.loads(text)
+
+
+def _json_text(descriptor: Descriptor, value: object, where: str) -> bytes:
+    """A value of the declared type as JSON text, written as the compiler writes constants."""
     if (why := fits(descriptor, value)) is not None:
-        raise _UnfitError(f"the return value does not fit {render(descriptor)}: {why}")
+        raise _UnfitError(f"{where} does not fit {render(descriptor)}: {why}")
     try:
         encoded = encode(value)
-        size = len(_dumps(encoded).encode())
+        text = _dumps(encoded).encode()
     except UnicodeEncodeError as error:
-        raise _UnfitError(f"the return value holds a lone surrogate: {error}") from error
+        raise _UnfitError(f"{where} holds a lone surrogate: {error}") from error
     except (TypeError, ValueError) as error:
-        raise _UnfitError(f"the return value is not JSON: {error}") from error
+        raise _UnfitError(f"{where} is not JSON: {error}") from error
     if too_big(encoded):
-        raise _UnfitError("the return value holds an integer outside the 64-bit signed range")
-    if size > LONGEST_VALUE:
-        raise _UnfitError(
-            f"the return value is {size} bytes of JSON, more than the {LONGEST_VALUE} a value "
-            f"may have inline: {WAITS}"
+        raise _UnfitError(f"{where} holds an integer outside the 64-bit signed range")
+    return text
+
+
+# What the stored schema of an input may hold, read from text another task process wrote.
+_UNREADABLE = (KeyError, TypeError, ValueError, AttributeError, AssertionError, RecursionError)
+
+
+def _check_stored(name: str, annotation: object, ref: Message) -> None:
+    """Whether what was stored for an input may be read as its parameter's type: structurally,
+    as the compiler checks an edge. Asks nothing, so a mismatch fails the task before it reads."""
+    where = f"input `{name}`"
+    reader = describe(annotation)
+    try:
+        schema = json.loads(ref["schema_json"])
+        codec, writer = schema["codec"], schema["type"]
+        if codec not in (TABLE_CODEC, VALUE_CODEC):
+            raise _UnfitError(f"{where} is stored as {codec!r}, a codec this runner cannot read")
+        if (codec == TABLE_CODEC) != (writer["kind"] == "table"):
+            raise _UnfitError(f"{where}: its stored schema does not parse")
+        why = mismatch(reader, writer)
+        if why is None and (reader["kind"] == "table") != (codec == TABLE_CODEC):
+            why = f"expected {render(reader)}, got {render(writer)}"
+    except _UnfitError:
+        raise
+    except _UNREADABLE:
+        raise _UnfitError(f"{where}: its stored schema does not parse") from None
+    if why is not None:
+        raise _UnfitError(f"{where} was stored as a type its parameter does not accept: {why}")
+
+
+def _fetch(
+    agent: "_Agent", name: str, annotation: object, ref: Message, tables: list["_Rows"]
+) -> object:
+    """An input by reference: a table as rows read as the task iterates, anything else whole."""
+    url = agent.url("read_url", "input", name)
+    connection, response = _call("GET", url, f"the download of input `{name}`")
+    if typing.get_origin(annotation) is Table:
+        tables.append(
+            _Rows(name, typing.get_args(annotation)[0], ref["size"], connection, response)
         )
-    return encoded
+        return tables[-1]
+    try:
+        body = response.read()
+    except (OSError, http.client.HTTPException) as error:
+        raise _RetryError(_lost(name, error)) from None
+    finally:
+        connection.close()
+    if len(body) != ref["size"]:
+        raise _RetryError(_short_read(name, len(body), ref["size"]))
+    try:
+        value = json.loads(body)
+    except (ValueError, RecursionError):
+        raise _UnfitError(f"input `{name}`: what storage holds is not JSON") from None
+    return _decode(annotation, value, f"input `{name}`")
+
+
+class _Rows:
+    """The rows of a table input, each decoded and checked as the task iterates: they are never
+    all in memory. What goes wrong is kept as the runner's verdict, which stands even if the task
+    catches what was raised."""
+
+    def __init__(
+        self,
+        name: str,
+        row: object,
+        size: int,
+        connection: http.client.HTTPConnection,
+        response: http.client.HTTPResponse,
+    ) -> None:
+        self.verdict: Message | None = None
+        self._connection = connection
+        self._rows = self._read(name, row, size, response)
+
+    def __iter__(self) -> "_Rows":
+        return self
+
+    def __next__(self) -> object:
+        try:
+            return next(self._rows)
+        except (_UnfitError, _RetryError) as error:
+            if self.verdict is None:
+                self.verdict = _failure(retry=isinstance(error, _RetryError), reason=str(error))
+            raise
+
+    def close(self) -> None:
+        self._connection.close()
+
+    @staticmethod
+    def _read(
+        name: str, row: object, size: int, response: http.client.HTTPResponse
+    ) -> Iterator[object]:
+        read = 0
+        for number in itertools.count():
+            try:
+                line = response.readline()
+            except (OSError, http.client.HTTPException) as error:
+                raise _RetryError(_lost(name, error)) from None
+            if not line:
+                break
+            read += len(line)
+            # Every row ends with a newline: one cut short is the store's doing, not a bad row.
+            if not line.endswith(b"\n") and read != size:
+                raise _RetryError(_short_read(name, read, size))
+            where = f"input `{name}`, row {number}"
+            try:
+                value = json.loads(line)
+            except (ValueError, RecursionError):
+                raise _UnfitError(f"{where} is not JSON") from None
+            yield _decode(row, value, where)
+        # A store that closes early ends the body without an error: a short table is not a table.
+        if read != size:
+            raise _RetryError(_short_read(name, read, size))
+
+
+def _lost(name: str, error: BaseException) -> str:
+    return f"storage stopped answering while input `{name}` was read ({type(error).__name__})"
+
+
+def _short_read(name: str, read: int, size: int) -> str:
+    return f"storage gave {read} bytes of input `{name}`, whose reference says {size}"
+
+
+class _Agent:
+    """The task process's connection after `start`. One request at a time: each is answered
+    before the next is sent, and nothing else is asked."""
+
+    def __init__(self, sock: socket.socket, answers: "queue.Queue[bytes]") -> None:
+        self._sock, self._answers = sock, answers
+
+    def url(self, kind: str, field: str, name: str) -> str:
+        """The URL the agent gives for `{kind: {field: name}}`. Never logged or put in an error:
+        it is a credential for as long as it works."""
+        _say(self._sock, {kind: {field: name}})
+        asked = f"a URL for {field} `{name}`"
+        try:
+            line = self._answers.get(timeout=ANSWER_WAIT)
+        except queue.Empty:
+            raise _RetryError(f"the agent did not answer {asked} within {ANSWER_WAIT} s") from None
+        try:
+            message = json.loads(line)
+        except (ValueError, RecursionError):
+            message = None
+        if isinstance(message, dict) and len(message) == 1:
+            given, refused = message.get(kind), message.get("refused")
+            if (
+                isinstance(given, dict)
+                and given.keys() == {field, "url"}
+                and given[field] == name
+                and isinstance(given["url"], str)
+            ):
+                return given["url"]
+            if isinstance(refused, dict) and isinstance(refused.get("reason"), str):
+                raise _UnfitError(f"the agent refused {asked}: {refused['reason']}")
+        # Not quoted: it may hold a URL.
+        raise _UnfitError(
+            f"the agent answered {asked} with a line this runner does not know; "
+            "the agent may be of another version"
+        )
+
+
+def _call(
+    method: str, url: str, what: str, body: tuple[typing.IO[bytes], int] | None = None
+) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
+    """The store's 2xx answer to one request through a URL the agent gave, and its connection,
+    which the caller closes. No answer or a 5xx is tried again with the same URL; any other
+    status is not, since the same request would get it again. Only `Host` and, for a body,
+    `Content-Length` are sent: the store refuses an unsigned `x-amz-` header. A failure names
+    `what`, never the URL."""
+    parts = urllib.parse.urlsplit(url)
+    target = parts.path + (f"?{parts.query}" if parts.query else "")
+    why = ""
+    for pause in (*PAUSES, None):
+        connection = http.client.HTTPConnection(parts.netloc, timeout=HTTP_WAIT)
+        try:
+            connection.putrequest(method, target, skip_accept_encoding=True)
+            if body is not None:
+                connection.putheader("Content-Length", str(body[1]))
+            connection.endheaders()
+            if body is not None:
+                body[0].seek(0)
+                connection.send(body[0])
+            response = connection.getresponse()
+        except (OSError, ValueError, http.client.HTTPException) as error:
+            # The type only: the message of some, such as InvalidURL, quotes the URL.
+            connection.close()
+            why = f"no answer ({type(error).__name__})"
+        else:
+            if 200 <= response.status < 300:  # noqa: PLR2004 - HTTP's success range
+                return connection, response
+            connection.close()
+            why = f"status {response.status}"
+            if response.status < 500:  # noqa: PLR2004 - HTTP's server errors
+                break
+        if pause is not None:
+            time.sleep(pause)
+    raise _RetryError(f"storage failed {what}: {why}")
 
 
 def _expected(annotation: object) -> str:
@@ -423,8 +730,12 @@ def _wait_for_close(sock: socket.socket) -> None:
             pass
 
 
-def _exit_on_close(sock: socket.socket) -> None:
-    _wait_for_close(sock)
+def _listen(sock: socket.socket, answers: "queue.Queue[bytes]") -> None:
+    """Takes every line the agent says after `start`, for the request waiting for its answer. The
+    socket's close ends the process, also while the function runs."""
+    with contextlib.suppress(OSError):
+        while (line := _line(sock)) is not None:
+            answers.put(line)
     os._exit(0)
 
 

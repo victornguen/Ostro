@@ -1141,8 +1141,17 @@ pub struct RealAgent {
 }
 
 impl RealAgent {
-    /// `grace`: how long the agent waits between the soft signal and the kill when it ends a task.
-    pub fn start(cluster: &Cluster, python: &str, module: &str, pool: &str, capacity: u32, grace: Duration) -> Self {
+    /// `grace`: how long the agent waits between the soft signal and the kill when it ends a task. `env`: more of the
+    /// agent's settings.
+    pub fn start(
+        cluster: &Cluster,
+        python: &str,
+        module: &str,
+        pool: &str,
+        capacity: u32,
+        grace: Duration,
+        env: &[(&str, String)],
+    ) -> Self {
         // Short: the runner's socket is in it, and a Unix socket's path has at most about 104 bytes.
         let directory = cluster.directory.join("a");
         let log = cluster.directory.join("agent.log");
@@ -1153,6 +1162,7 @@ impl RealAgent {
         command.env("OSTRO_AGENT", "real").env("OSTRO_AGENT_DIR", &directory);
         command.env("OSTRO_SERVERS", cluster.addresses().join(",")).env("OSTRO_POOL", pool);
         command.env("OSTRO_CAPACITY", capacity.to_string()).env("OSTRO_KILL_AFTER_MS", grace.as_millis().to_string());
+        command.envs(env.iter().map(|(name, value)| (name, value)));
         command.stdin(Stdio::null()).stdout(output.try_clone().unwrap()).stderr(output);
         Self { child: command.spawn().unwrap(), directory, log, ended: false }
     }

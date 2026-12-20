@@ -1,14 +1,17 @@
 //! End to end: flows written with the Python SDK and compiled by it (`python/tests/flows/end_to_end.py`), run by three
 //! servers and the real agent, whose runner host runs their tasks. Needs `TEST_DATABASE_URL` and `OSTRO_TEST_PYTHON`.
-//! `WARM_RUNS` (runs of 50 tasks) turns on a smoke measurement of warm starts, which otherwise does nothing.
-#![allow(clippy::unwrap_used, clippy::panic, clippy::print_stdout)]
+//! `WARM_RUNS` (runs of 50 tasks) turns on a smoke measurement of warm starts, which otherwise does nothing. Values by
+//! reference also need the local store: `OSTRO_TEST_S3`, `OSTRO_TEST_S3_KEY` and `OSTRO_TEST_S3_SECRET`.
+#![allow(clippy::unwrap_used, clippy::panic, clippy::print_stdout, clippy::disallowed_types)]
 
 mod cluster;
 
 use std::collections::HashMap;
+use std::path::Path;
+use std::process::Command;
 use std::time::Duration;
 
-use ostro_core::fact::{Cause, Fact, RunEnd, Value};
+use ostro_core::fact::{Cause, Fact, Ref, RunEnd, Value};
 use ostro_core::ir::Flow;
 use serde_json::{Value as Json, json};
 use tokio::time::{Instant, sleep};
@@ -24,9 +27,9 @@ const POOL: &str = "e2e";
 /// The agent's wait between the soft signal and the kill, where a test does not need another.
 const GRACE: Duration = Duration::from_secs(1);
 
-/// Three servers with the module's flows and limits, and one real agent. `None`, after saying why, without the
-/// services.
-async fn start(name: &str, capacity: u32, grace: Duration) -> Option<(Cluster, RealAgent)> {
+/// Three servers with the module's flows and limits, and one real agent with more settings `env`. `None`, after saying
+/// why, without the services.
+async fn start(name: &str, capacity: u32, grace: Duration, env: &[(&str, String)]) -> Option<(Cluster, RealAgent)> {
     if std::env::var_os("TEST_DATABASE_URL").is_none() {
         skip("TEST_DATABASE_URL is not set");
         return None;
@@ -41,7 +44,7 @@ async fn start(name: &str, capacity: u32, grace: Duration) -> Option<(Cluster, R
     for ir in flows.into_values() {
         put_flow(&addresses, ir).await;
     }
-    let agent = RealAgent::start(&cluster, &python, MODULE, POOL, capacity, grace);
+    let agent = RealAgent::start(&cluster, &python, MODULE, POOL, capacity, grace, env);
     Some((cluster, agent))
 }
 
@@ -112,7 +115,7 @@ fn stamps_of(agent: &RealAgent, what: &str) -> Vec<Stamp> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sdk_flow_passes_values_retries_and_outlives_its_leader() {
-    let Some((mut cluster, mut agent)) = start("py_chain", 4, GRACE).await else { return };
+    let Some((mut cluster, mut agent)) = start("py_chain", 4, GRACE, &[]).await else { return };
     let addresses = cluster.addresses();
     // The other tests here run with the feature off, so that both forms of a failure run end to end.
     enable_feature(&addresses, "failure-cause").await;
@@ -188,7 +191,7 @@ async fn gone(stamps: &[&Stamp], within: Duration) -> Vec<(i128, i128)> {
 async fn sdk_tasks_past_their_timeout_end_on_the_soft_signal_or_the_kill() {
     // Longer than the 1 s elsewhere, so that ending on the soft signal and ending on the kill lie well apart.
     let grace = Duration::from_secs(3);
-    let Some((cluster, mut agent)) = start("py_tmo", 4, grace).await else { return };
+    let Some((cluster, mut agent)) = start("py_tmo", 4, grace, &[]).await else { return };
     let addresses = cluster.addresses();
     let (offset, _) = clock_offset(&cluster).await;
     let run = trigger_with(&addresses, "hangs", "one", "").await.run;
@@ -266,7 +269,7 @@ async fn warm_starts() {
         return;
     }
     let width = 50;
-    let Some((cluster, mut agent)) = start("py_warm", width, GRACE).await else { return };
+    let Some((cluster, mut agent)) = start("py_warm", width, GRACE, &[]).await else { return };
     let addresses = cluster.addresses();
     let (offset, uncertainty) = clock_offset(&cluster).await;
     let mut triggers = tokio::task::JoinSet::new();
@@ -320,5 +323,190 @@ async fn warm_starts() {
     println!("ms from TaskReady to the function's first line (with fork and queueing): {}", percentiles(from_ready));
     let left = agent.stop();
     assert!(left.is_empty(), "left running: {left:?}");
+    std::fs::remove_dir_all(&cluster.directory).unwrap();
+}
+
+// Values by reference.
+
+/// The local store of the test kit: endpoint, key and secret. `None` without it, after saying so (which fails in CI).
+fn store() -> Option<(String, String, String)> {
+    let found = ["OSTRO_TEST_S3", "OSTRO_TEST_S3_KEY", "OSTRO_TEST_S3_SECRET"].map(|name| std::env::var(name).ok());
+    if let [Some(endpoint), Some(key), Some(secret)] = found {
+        return Some((endpoint, key, secret));
+    }
+    skip("OSTRO_TEST_S3, OSTRO_TEST_S3_KEY and OSTRO_TEST_S3_SECRET are not set");
+    None
+}
+
+/// `curl` signing with the test keys, as the agent's store tests do: the status, then what it printed. Some curl
+/// versions do not send the payload hash and the store refuses the request without it.
+fn signed(store: &(String, String, String), args: &[&str]) -> (u16, String) {
+    let user = format!("{}:{}", store.1, store.2);
+    let output = Command::new("curl")
+        .args(["-s", "--path-as-is", "-w", "\n%{http_code}", "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", &user])
+        .args(["-H", "x-amz-content-sha256: UNSIGNED-PAYLOAD"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "curl failed: {}", String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8(output.stdout).unwrap();
+    let (body, status) = text.rsplit_once('\n').unwrap();
+    (status.trim().parse().unwrap(), body.to_owned())
+}
+
+/// A versioned bucket of the test's own, and the agent's settings for it.
+fn bucket(store: &(String, String, String), name: &str) -> (String, Vec<(&'static str, String)>) {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() % 1_000_000_000;
+    let bucket = format!("ostro-{name}-{}-{nanos}", std::process::id());
+    assert_eq!(signed(store, &["-X", "PUT", &format!("{}/{bucket}", store.0)]).0, 200);
+    let enable = r#"<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>"#;
+    // `versioning=`: curl 7.88.1 signs a query key that has no `=` differently from the store.
+    let versioning = format!("{}/{bucket}?versioning=", store.0);
+    assert_eq!(signed(store, &["-X", "PUT", "--data-binary", enable, &versioning]).0, 200);
+    let env = vec![
+        ("OSTRO_S3_ENDPOINT", store.0.clone()),
+        ("OSTRO_S3_BUCKET", bucket.clone()),
+        ("OSTRO_S3_REGION", "us-east-1".to_owned()),
+        ("OSTRO_S3_KEY", store.1.clone()),
+        ("OSTRO_S3_SECRET", store.2.clone()),
+    ];
+    (bucket, env)
+}
+
+/// What the store says of the newest version at `url`: version id, ETag without quotes, size.
+fn head(store: &(String, String, String), url: &str) -> (String, String, u64) {
+    let (status, headers) = signed(store, &["-I", url]);
+    assert_eq!(status, 200, "{headers}");
+    let header = |name: &str| {
+        let found = headers.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name).then(|| value.trim().to_owned())
+        });
+        found.unwrap_or_else(|| panic!("no {name} in {headers}"))
+    };
+    (header("x-amz-version-id"), header("etag").trim_matches('"').to_owned(), header("content-length").parse().unwrap())
+}
+
+/// The count and SHA-256 of the rows in `file`, a table as the runner stores it: one row per line.
+fn summary(python: &str, file: &Path) -> Json {
+    let script = "import hashlib, sys; data = open(sys.argv[1], 'rb').read(); \
+                  print(data.count(b'\\n'), hashlib.sha256(data).hexdigest())";
+    let output = Command::new(python).args(["-c", script]).arg(file).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8(output.stdout).unwrap();
+    let (count, digest) = text.trim().split_once(' ').unwrap();
+    json!({"count": count.parse::<u64>().unwrap(), "digest": digest})
+}
+
+/// The outputs of the accepted result of task `id` of the run, if there is one yet.
+fn succeeded(journal: &[(i64, Fact)], flow: &Flow, run: i64, id: &str) -> Option<Vec<Value>> {
+    let position = flow.position(id).unwrap();
+    journal.iter().find_map(|(_, fact)| match fact {
+        Fact::TaskSucceeded { token, outputs, .. } if token.run == run && token.task == position => {
+            Some(outputs.iter().map(|data| data.value.clone()).collect())
+        }
+        _ => None,
+    })
+}
+
+/// A table written by one task and read by the next passes through storage. The journal holds the reference the
+/// agent built from the store's own answer, and none of the rows; the reader reads the version that was accepted,
+/// although the test overwrote the object at the same key while a limit held the reader back. A reader whose code
+/// needs a column the writer did not write fails without retry before its code runs. No log and no fact holds a
+/// signed URL or the storage secret.
+#[tokio::test(flavor = "multi_thread")]
+async fn inv13_a_table_passes_by_reference_and_the_reader_gets_the_accepted_version() {
+    let Some(store) = store() else { return };
+    let Some(python) = test_python() else { return };
+    let (bucket, env) = bucket(&store, "e2e");
+    let Some((cluster, mut agent)) = start("py_ref", 4, GRACE, &env).await else { return };
+    let addresses = cluster.addresses();
+    enable_feature(&addresses, "failure-cause").await;
+    set_limit(&addresses, "e2e-ref-gate", 0).await;
+    let run = trigger_with(&addresses, "by_ref", "one", r#"{"n": 5}"#).await.run;
+
+    // The writer's result is accepted while the reader waits for the limit.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let (journal, outputs) = loop {
+        let journal = cluster.journal().await;
+        let flow = registered(&journal, "by_ref");
+        if let Some(outputs) = succeeded(&journal, &flow, run, "write_sales") {
+            break (journal, outputs);
+        }
+        agent.check_alive();
+        assert!(Instant::now() < deadline, "the writer did not succeed:\n{}\n{}", agent.log(), agent.output());
+        sleep(Duration::from_millis(200)).await;
+    };
+    let [Value::Ref(stored)] = &outputs[..] else { panic!("not one output by reference: {outputs:?}") };
+    let Ref { uri, version_id, checksum, size, schema } = stored.clone();
+    let key = uri.strip_prefix(&format!("s3://{bucket}/")).unwrap().to_owned();
+    let object = format!("{}/{bucket}/{key}", store.0);
+    let (newest, etag, length) = head(&store, &object);
+    assert_eq!(
+        (version_id.as_str(), checksum.as_str(), size),
+        (newest.as_str(), format!("etag:{etag}").as_str(), length)
+    );
+    let columns = json!({"id": {"kind": "int"}, "label": {"kind": "str"}, "amount": {"kind": "int"}});
+    assert_eq!(schema, json!({"codec": "jsonl", "type": {"kind": "table", "columns": columns}}));
+    let first = cluster.directory.join("first.jsonl");
+    let versioned = format!("{object}?versionId={version_id}");
+    assert_eq!(signed(&store, &["-o", first.to_str().unwrap(), &versioned]).0, 200);
+    let written = summary(&python, &first);
+    assert_eq!(written["count"], 5);
+    assert!(!format!("{journal:?}").contains("e2e-row"), "the journal holds bytes of the rows");
+
+    // Other rows at the same key: a new version, which the accepted reference must not read.
+    let other = "{\"id\":100,\"label\":\"overwritten\",\"amount\":1}\n";
+    assert_eq!(signed(&store, &["-X", "PUT", "--data-binary", other, &object]).0, 200);
+    assert_ne!(head(&store, &object).0, version_id, "the overwrite made no new version");
+    // Only now may the reader start: until here the limit held it back.
+    let journal = cluster.journal().await;
+    let reader = registered(&journal, "by_ref").position("count_sales").unwrap();
+    let started = journal.iter().any(|(_, fact)| match fact {
+        Fact::TaskAssigned { token, .. } => token.run == run && token.task == reader,
+        Fact::TaskRunning { run: r, task, .. } => *r == run && *task == reader,
+        _ => false,
+    });
+    assert!(!started, "the reader started before the overwrite");
+    set_limit(&addresses, "e2e-ref-gate", 1).await;
+
+    let (end, journal) = finished(&cluster, &mut agent, run, Duration::from_secs(60)).await;
+    let directory = cluster.directory.display();
+    assert_eq!(end, RunEnd::Succeeded, "see {directory}:\n{}", agent.output());
+    let flow = registered(&journal, "by_ref");
+    let read = succeeded(&journal, &flow, run, "count_sales").unwrap();
+    assert_eq!(read, [Value::Inline(written)], "the reader did not read what the writer wrote");
+
+    // Deployed code that drifted from what was compiled: the reader's code needs a column the writer lacks.
+    let compiled = std::fs::read_to_string(cluster.directory.join("ir/by_ref_drifted.json")).unwrap();
+    let mut ir: Json = serde_json::from_str(&compiled).unwrap();
+    let version = format!("{}-drifted", ir["version"].as_str().unwrap());
+    ir["version"] = json!(version);
+    let reader = ir["tasks"].as_array_mut().unwrap().iter_mut().find(|task| task["id"] == "count_sales").unwrap();
+    reader["entrypoint"] = json!(format!("{MODULE}:count_regions"));
+    put_flow(&addresses, ir.to_string()).await;
+    let drifted = trigger_with(&addresses, "by_ref_drifted", "one", r#"{"n": 2}"#).await.run;
+    let (end, journal) = finished(&cluster, &mut agent, drifted, Duration::from_secs(60)).await;
+    assert_eq!(end, RunEnd::Failed, "see {directory}");
+    let flow = registered(&journal, "by_ref_drifted");
+    assert_eq!(flow.version(), version);
+    let failed = failures(&journal, &flow, drifted, "count_sales");
+    assert!(matches!(failed[..], [(Cause::User, None, Some(_))]), "{failed:?}");
+    let reason = failed[0].2.clone().unwrap();
+    assert!(reason.contains("input `rows`") && reason.contains("column `region` is missing"), "{reason}");
+    assert!(stamps_of(&agent, "count_regions").is_empty(), "the reader's code ran:\n{}", agent.output());
+
+    let mut texts = vec![("the journal".to_owned(), format!("{journal:?}"))];
+    texts.push(("the agent's log".to_owned(), agent.log()));
+    texts.push(("the tasks' output".to_owned(), agent.output()));
+    for number in 0..cluster.servers.len() {
+        texts.push((format!("server {number}'s log"), cluster.log(number)));
+    }
+    for (what, text) in texts {
+        assert!(!text.contains("X-Amz-Signature"), "{what} holds a signed URL");
+        assert!(!text.contains(store.2.as_str()), "{what} holds the storage secret");
+    }
+    let left = agent.stop();
+    assert!(left.is_empty(), "left running: {left:?}, see {directory}");
     std::fs::remove_dir_all(&cluster.directory).unwrap();
 }

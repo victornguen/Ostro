@@ -10,10 +10,13 @@ import sys
 import tempfile
 import time
 import types
+import weakref
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
+from typing import cast
 
 import ostro
 from ostro import Ref, Schema, Table, flow, task
@@ -203,7 +206,113 @@ def raw() -> bytes:
 
 @task
 def gives_ref() -> Ref[list[int]]:
-    raise AssertionError("a task whose output waits for the data plane must not run")
+    return cast("Ref[list[int]]", [1, 2, 3])
+
+
+@task
+def sums(values: Ref[list[int]]) -> int:
+    return sum(cast("list[int]", values))
+
+
+class Row(Schema):
+    id: int
+    name: str
+    day: date
+
+
+class Narrow(Schema):
+    id: int
+
+
+class Wider(Schema):
+    id: int
+    name: str
+    day: date
+    price: Decimal
+
+
+# More than the core keeps of a schema: 400 columns of long names.
+Huge = dataclasses.make_dataclass("Huge", [(f"column_{n:04}_{'x' * 40}", int) for n in range(400)])
+
+
+def _ran(marker: str) -> None:
+    """Leaves a line in `marker` for each run of a task's code."""
+    with Path(marker).open("a") as file:
+        file.write("ran\n")
+
+
+# `Ref[...]` and `Table[...]` only describe a value to the compiler and the runner, so a type
+# checker is told what the runner passes and takes.
+@task
+def gives_rows(n: int, marker: str) -> Ref[Table[Row]]:
+    _ran(marker)
+    return cast("Ref[Table[Row]]", _one_at_a_time(n))
+
+
+def _one_at_a_time(n: int) -> Iterator[Row]:
+    """Rows made lazily, which fail if the runner still holds the one before the last it took:
+    it must write each away before it takes the next."""
+    made: list[weakref.ref[Row]] = []
+    for i in range(n):
+        if i >= 2 and made[i - 2]() is not None:
+            raise AssertionError(f"the runner holds row {i - 2} while it takes row {i}")
+        row = Row(id=i, name=f"row {i} ☃", day=date(2026, 1, i + 1))
+        made.append(weakref.ref(row))
+        yield row
+
+
+@task
+def streams(rows: Ref[Table[Row]], marker: str) -> int:
+    """Leaves the marker once it has the first row: the stand-in store sends the rest only then."""
+    count = 0
+    for _ in cast("Iterator[Row]", rows):
+        if count == 0:
+            _ran(marker)
+        count += 1
+    return count
+
+
+@task
+def gives_bad_rows() -> Ref[Table[Row]]:
+    return cast("Ref[Table[Row]]", [Row(id=1, name="fine", day=date(2026, 1, 1)), {"id": "one"}])
+
+
+@task
+def gives_huge(marker: str) -> Ref[Table[Huge]]:  # type: ignore[valid-type]
+    _ran(marker)
+    return cast("Ref[Table[Huge]]", [])  # type: ignore[valid-type]
+
+
+@task
+def reads_rows(rows: Ref[Table[Row]]) -> dict[str, object]:
+    each = cast("Iterator[Row]", rows)
+    seen = [[_exact(row, Row).id, row.name, _exact(row.day, date).isoformat()] for row in each]
+    return {"iterator": iter(each) is each, "rows": seen}
+
+
+@task
+def swallows(rows: Ref[Table[Row]]) -> int:
+    try:
+        return len(list(cast("Iterator[Row]", rows)))
+    except Exception:  # noqa: BLE001 - the runner's verdict on the rows must stand all the same
+        return -1
+
+
+@task
+def reads_narrow(rows: Ref[Table[Narrow]]) -> list[int]:
+    return [_exact(row, Narrow).id for row in cast("Iterator[Narrow]", rows)]
+
+
+@task
+def reads_wider(rows: Ref[Table[Wider]], marker: str) -> int:
+    _ran(marker)
+    return len(list(cast("Iterator[Wider]", rows)))
+
+
+@task
+def joins(left: Ref[Table[Row]], right: Ref[list[int]]) -> Ref[list[int]]:
+    ids = [row.id for row in cast("Iterator[Row]", left)] + cast("list[int]", right)
+    return cast("Ref[list[int]]", ids)
 
 
 @task
