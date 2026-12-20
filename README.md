@@ -63,12 +63,13 @@ their raw output in `docs/evidence/raw`:
 
 | Gate | Result | Document |
 | --- | --- | --- |
-| 1,000 task starts a second, p95 under 500 ms, synchronous replication | met in 17 of 18 runs with two or more agents; one agent is not enough | `gate-start-rate.md` |
+| 1,000 task starts a second, p95 under 500 ms, synchronous replication | met in 17 of 18 runs with two or more agents, and in 9 of 9 after a later change to the agent; one agent is not enough | `gate-start-rate.md` |
 | 100 leader kills and 20 Postgres failovers under load | passed | `gate-failover.md` |
 | 10 million simulated runs with faults | passed | `gate-simulator.md` |
 | A rolling upgrade with a new fact kind under load | passed, one run | `gate-upgrade.md` |
 | Outputs by reference between Python tasks, typed and pinned | passed, as a check | `gate-outputs-by-reference.md` |
 | The 20 hardest flows ported | blocked: no flow repository was available | |
 
-`agent-kill-timing.md` measures an assumption the design rests on and finds that it does not hold at the largest
-capacity an agent allows. The project's rules are in `AGENTS.md`.
+`agent-kill-timing.md` measures an assumption the design rests on: that an agent ends its tasks in time. It did not
+hold at the largest capacity an agent allows, and holds in every run since the agent shares its reads of the process
+table. The project's rules are in `AGENTS.md`.

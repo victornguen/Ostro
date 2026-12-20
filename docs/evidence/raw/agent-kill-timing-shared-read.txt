@@ -1,0 +1,291 @@
+# Ending many attempts at once, with the production grace, after the agent began to share its reads of the process
+# table: every run, in the order run. Each is one `docker run` of the agent's gated measurement in the Linux container
+# (release build) from a `git archive` of the commit named in its `# sources` line. Lines that start with `#` were
+# written by the script that ran the test; cargo's build lines are left out. The script would have printed the
+# agent's log after each run: the test removes it when it passes, as it did every time, and the five lines in which
+# the script says that it found no log are left out.
+
+## a50
+# host: 2026-12-20T19:11:12Z load { 7.35 7.76 7.09 }
+# sources: 736117cdf60ee69ec690960f4cb582f531139c5b (git archive, no working tree)
+# KILL_ATTEMPTS=50 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 0.13 0.19 0.19 5/389 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal: 4260916 kB MemAvailable: 3144428 kB 
+
+running 1 test
+50 attempts of 3 processes (150 in all), 0 bystanders, 155 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10069, p50 10096, p95 10100, max 10100; all ended in 10100 ms
+table reads and runs of kill: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 12.52s
+
+# vm after: loadavg 0.62 0.29 0.22 3/391 963; processes left: 4; oom_kill 0; mem MemAvailable: 3061664 kB
+# exit 0; host after: 2026-12-20T19:11:50Z load { 8.51 8.02 7.21 }
+
+## a200
+# host: 2026-12-20T19:12:00Z load { 7.90 7.90 7.18 }
+# sources: 736117cdf60ee69ec690960f4cb582f531139c5b (git archive, no working tree)
+# KILL_ATTEMPTS=200 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 0.68 0.32 0.23 5/394 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal: 4260916 kB MemAvailable: 3143120 kB 
+
+running 1 test
+200 attempts of 3 processes (600 in all), 0 bystanders, 605 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10124, p50 10142, p95 10150, max 10151; all ended in 10151 ms
+table reads and runs of kill: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 21.91s
+
+# vm after: loadavg 0.45 0.31 0.23 1/391 2978; processes left: 4; oom_kill 0; mem MemAvailable: 3041092 kB
+# exit 0; host after: 2026-12-20T19:12:52Z load { 7.28 7.78 7.18 }
+
+## a500
+# host: 2026-12-20T19:12:52Z load { 7.28 7.78 7.18 }
+# sources: 736117cdf60ee69ec690960f4cb582f531139c5b (git archive, no working tree)
+# KILL_ATTEMPTS=500 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 0.45 0.31 0.23 20/393 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal: 4260916 kB MemAvailable: 3131824 kB 
+
+running 1 test
+500 attempts of 3 processes (1500 in all), 0 bystanders, 1505 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10175, p50 10281, p95 10295, max 10296; all ended in 10296 ms
+table reads and runs of kill: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 41.61s
+
+# vm after: loadavg 0.51 0.35 0.25 1/393 7258; processes left: 4; oom_kill 0; mem MemAvailable: 2985628 kB
+# exit 0; host after: 2026-12-20T19:14:00Z load { 5.51 7.20 7.01 }
+
+## a1000-1
+# host: 2026-12-20T19:14:00Z load { 5.51 7.20 7.01 }
+# sources: 736117cdf60ee69ec690960f4cb582f531139c5b (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 0.51 0.35 0.25 3/395 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal: 4260916 kB MemAvailable: 3266048 kB 
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 3 processes (3000 in all), 0 bystanders, 3005 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10326, p50 10600, p95 10651, max 10655; all ended in 10655 ms
+table reads and runs of kill: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 77.58s
+
+# vm after: loadavg 0.69 0.45 0.30 6/391 14238; processes left: 4; oom_kill 0; mem MemAvailable: 3087080 kB
+# exit 0; host after: 2026-12-20T19:15:41Z load { 5.34 6.58 6.78 }
+
+## a1000b2000-1
+# host: 2026-12-20T19:15:41Z load { 5.34 6.58 6.78 }
+# sources: 736117cdf60ee69ec690960f4cb582f531139c5b (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_BYSTANDERS=2000 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 0.69 0.45 0.30 6/394 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal: 4260916 kB MemAvailable: 3268324 kB 
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 3 processes (3000 in all), 2000 bystanders, 5005 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10457, p50 10738, p95 10766, max 10770; all ended in 10770 ms
+table reads and runs of kill: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 76.79s
+
+# vm after: loadavg 0.97 0.59 0.36 1/392 16217; processes left: 4; oom_kill 0; mem MemAvailable: 3177124 kB
+# exit 0; host after: 2026-12-20T19:17:20Z load { 6.04 6.69 6.82 }
+
+## a1000c8-1
+# host: 2026-12-20T19:17:20Z load { 6.04 6.69 6.82 }
+# sources: 736117cdf60ee69ec690960f4cb582f531139c5b (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_CHILDREN=8 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 0.97 0.59 0.36 6/392 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal: 4260916 kB MemAvailable: 3218604 kB 
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 9 processes (9000 in all), 0 bystanders, 9005 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10784, p50 11171, p95 11198, max 11202; all ended in 11202 ms
+table reads and runs of kill: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 103.44s
+
+# vm after: loadavg 1.05 0.71 0.44 1/388 32350; processes left: 4; oom_kill 0; mem MemAvailable: 3087692 kB
+# exit 0; host after: 2026-12-20T19:19:30Z load { 5.33 6.16 6.58 }
+
+## a1000-2
+# host: 2026-12-20T19:19:30Z load { 5.33 6.16 6.58 }
+# sources: 736117cdf60ee69ec690960f4cb582f531139c5b (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 1.05 0.71 0.44 6/391 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal: 4260916 kB MemAvailable: 3303104 kB 
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 3 processes (3000 in all), 0 bystanders, 3005 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10285, p50 10551, p95 10618, max 10622; all ended in 10622 ms
+table reads and runs of kill: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 77.05s
+
+# vm after: loadavg 0.78 0.67 0.45 1/387 14383; processes left: 4; oom_kill 0; mem MemAvailable: 3110788 kB
+# exit 0; host after: 2026-12-20T19:21:08Z load { 5.57 6.13 6.53 }
+
+## a1000b2000-2
+# host: 2026-12-20T19:21:08Z load { 5.57 6.13 6.53 }
+# sources: 736117cdf60ee69ec690960f4cb582f531139c5b (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_BYSTANDERS=2000 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 0.78 0.67 0.45 7/390 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal: 4260916 kB MemAvailable: 3292840 kB 
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 3 processes (3000 in all), 2000 bystanders, 5005 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10525, p50 10689, p95 10747, max 10751; all ended in 10751 ms
+table reads and runs of kill: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 78.45s
+
+# vm after: loadavg 1.01 0.75 0.50 1/389 16420; processes left: 4; oom_kill 0; mem MemAvailable: 3208008 kB
+# exit 0; host after: 2026-12-20T19:22:47Z load { 5.32 5.87 6.38 }
+
+## a1000c8-2
+# host: 2026-12-20T19:22:47Z load { 5.32 5.87 6.38 }
+# sources: 736117cdf60ee69ec690960f4cb582f531139c5b (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_CHILDREN=8 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 1.01 0.75 0.50 6/392 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal: 4260916 kB MemAvailable: 3408256 kB 
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 9 processes (9000 in all), 0 bystanders, 9005 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10986, p50 11115, p95 11145, max 11149; all ended in 11149 ms
+table reads and runs of kill: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 105.33s
+
+# vm after: loadavg 0.97 0.80 0.55 1/389 32221; processes left: 4; oom_kill 0; mem MemAvailable: 3251508 kB
+# exit 0; host after: 2026-12-20T19:24:53Z load { 4.71 5.48 6.15 }
+
+## a1000-3
+# host: 2026-12-20T19:24:53Z load { 4.71 5.48 6.15 }
+# sources: 736117cdf60ee69ec690960f4cb582f531139c5b (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 0.97 0.80 0.55 8/391 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal: 4260916 kB MemAvailable: 3395536 kB 
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 3 processes (3000 in all), 0 bystanders, 3005 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10315, p50 10601, p95 10637, max 10641; all ended in 10641 ms
+table reads and runs of kill: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 76.54s
+
+# vm after: loadavg 0.67 0.72 0.55 1/390 14293; processes left: 4; oom_kill 0; mem MemAvailable: 3310444 kB
+# exit 0; host after: 2026-12-20T19:26:30Z load { 4.50 5.09 5.92 }
+
+## a1000b2000-3
+# host: 2026-12-20T19:26:30Z load { 4.50 5.09 5.92 }
+# sources: 736117cdf60ee69ec690960f4cb582f531139c5b (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_BYSTANDERS=2000 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 0.67 0.72 0.55 4/393 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal: 4260916 kB MemAvailable: 3371164 kB 
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 3 processes (3000 in all), 2000 bystanders, 5005 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10617, p50 10714, p95 10754, max 10757; all ended in 10757 ms
+table reads and runs of kill: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 77.57s
+
+# vm after: loadavg 0.97 0.81 0.59 1/390 16234; processes left: 4; oom_kill 0; mem MemAvailable: 3225232 kB
+# exit 0; host after: 2026-12-20T19:28:08Z load { 5.05 5.16 5.86 }
+
+## a1000c8-3
+# host: 2026-12-20T19:28:08Z load { 5.05 5.16 5.86 }
+# sources: 736117cdf60ee69ec690960f4cb582f531139c5b (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_CHILDREN=8 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 0.97 0.81 0.59 6/392 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal: 4260916 kB MemAvailable: 3318320 kB 
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 9 processes (9000 in all), 0 bystanders, 9005 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 11027, p50 11176, p95 11205, max 11209; all ended in 11209 ms
+table reads and runs of kill: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out; finished in 104.50s
+
+# vm after: loadavg 0.92 0.80 0.62 1/391 32197; processes left: 4; oom_kill 0; mem MemAvailable: 3174852 kB
+# exit 0; host after: 2026-12-20T19:30:29Z load { 4.31 4.82 5.61 }

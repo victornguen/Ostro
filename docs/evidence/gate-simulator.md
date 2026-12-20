@@ -62,8 +62,8 @@ by invariant 1.
   server's tests and [gate-failover.md](gate-failover.md) cover the real ones.
 - The agents are the simulator's own, written from the protocol's rules, not the agent's code (`crates/agent`).
 - Kills that take longer than the design assumes. A simulated agent ends its task within 30 s of the lease's end. The
-  real agent took longer when it ended 1,000 attempts at once ([agent-kill-timing.md](agent-kill-timing.md)); no seed
-  has that case.
+  real agent took longer when it ended 1,000 attempts at once, until it shared its reads of the process table
+  ([agent-kill-timing.md](agent-kill-timing.md)); no seed has that case.
 - The counts are of one range of seeds. Another range gives other counts. They are not split by kind of seed: how
   many of the runs finished in the nine seeds in ten with random faults, and how many in the tenth with its one
   outage, was not counted.

@@ -1,7 +1,8 @@
 # Gate: start rate with real agents
 
-**Result: met in 17 of 18 runs with two or more agents; one miss is not explained.** Measured on 2026-12-20 (11:52 to
-12:25 UTC) on commit `8b3c01e`, from an archive of that commit, in the Linux container, release build, on the
+**Result: met in 17 of 18 runs with two or more agents; one miss is not explained. After a later change to the agent,
+met in 9 of 9 ([below](#after-the-agent-began-to-share-its-reads-of-the-process-table)).** Measured on 2026-12-20
+(11:52 to 12:25 UTC) on commit `8b3c01e`, from an archive of that commit, in the Linux container, release build, on the
 synchronous pair. At 1,000 tasks per second asked for 30 s (30,000 empty tasks of the SDK); the gate asks for 1,000
 starts per second with p95 under 500 ms:
 
@@ -29,7 +30,35 @@ containers were stopped. Raw: [every run](raw/gate-start-rate-final.txt).
   At 600 asked one agent kept up in 3 of 3. The limit is the agent's one runner host (below).
 - The pair answered `b -> a: streaming sync` before the first run, after run 6 and after the last; neither node's log
   has a line with `wait for synchronous replication`.
-- The commit measured is the one before the commit that holds this document, which adds documents only.
+- The commit measured is the one before the commit that first held this result, which added documents only.
+
+## After the agent began to share its reads of the process table
+
+Commit `736117c` changes the start path: the lookup of a task's process at its start, and the two reads of its end,
+now share the agent's reads of the process table with every other task of that agent
+([agent-kill-timing.md](agent-kill-timing.md) says why). The result above is of the code before it, so a shorter set
+was run on `736117c` the same way, on 2026-12-20 (19:31 to 19:51 UTC):
+
+| Agents × capacity | Asked per second | Runs that met it | Started per second | p95 `TaskReady` → `TaskRunning` | p95 `TaskRunning` → first line | p95 `TaskReady` → first line |
+| --- | --- | --- | --- | --- | --- | --- |
+| 4 × 50 | 1,000 | 3 of 3 | 1,001 | 31 to 34 | 23 to 25 | 51 to 53 |
+| 2 × 100 | 1,000 | 6 of 6 | 1,001 | 38 to 39 | 23 to 30 | 55 to 60 |
+| 1 × 200 | 1,000 | 1 of 3 | 1,000, 962, 895 | 61, 1,103, 3,398 | 22, 22, 20 | 80, 1,119, 3,414 |
+
+ms; each task ran exactly once and every run succeeded. The warm-up before them, two agents of 100, also met it
+(1,001 per second, p95 `TaskReady` → first line 65 ms); it is not counted. The host's 1-minute load average was 5.3 to
+9.2 before each run and 6.9 to 9.2 after; the development containers were stopped. The pair answered `b -> a:
+streaming sync` before the first run and after the last, and neither node's log has a line with `wait for synchronous
+replication`. Raw: [every run](raw/gate-start-rate-shared-read.txt).
+
+- **The result is the same.** Two or more agents met the gate in every run, and one agent did not at 1,000 per second.
+  The two one-agent runs that missed fell short steadily, with 834 to 1,067 `TaskRunning` in every whole second and
+  no stalls. The earlier campaign traced one agent's limit to its one runner host (below).
+- **The test's container used less CPU.** The largest of its samples in a run (`docker stats`, one about every 7 s)
+  was 525 to 554% of a CPU with two agents (594 to 663% in the eleven runs that met the gate before), 566 to 601% with
+  four (631 to 711%) and 480 to 519% with one (551 to 597%).
+- **The miss of two agents did not recur in these seven runs, which says little.** Both campaigns before had one,
+  2 runs of 17 in all; at that rate seven runs without one are to be expected about four times in ten.
 
 ## The earlier campaign: how the limit was found and removed
 

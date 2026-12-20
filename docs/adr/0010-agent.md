@@ -111,10 +111,13 @@ would no longer be counted.
   group that is not the task's.
 - The core gives work to the least loaded agent, so it prefers one whose attempts cannot be confirmed.
 - A kill takes the grace plus four or five reads of the process table and three runs of `kill`, each a process of its
-  own outside Linux's reads. Measured only on a development machine, by delaying the read: the end of a task that
-  ignores the soft signal moves by about four reads (each read delayed by 1 s: 4.2 s later, one run per value). Not
-  measured on Linux under load: `measure_ending_many_attempts_at_once` (run with `KILL_ATTEMPTS` set) times the end
-  of many attempts at once, and has only been tried on a shared development machine.
+  own outside Linux's reads. By delaying the read on a development machine, the end of a task that ignores the soft
+  signal moves by about four reads (each read delayed by 1 s: 4.2 s later, one run per value). The reads are made
+  one at a time and shared: every end and every lookup of a new task's process waits for a read that began after it
+  asked, and all that asked before a read began get that one. So a read costs the same however many tasks end
+  together, and a read that hangs holds up every end and every lookup; nothing bounds how long one may take. On Linux
+  1,000 attempts ending at once took 0.6 to 1.2 s beyond the grace ([measured](../evidence/agent-kill-timing.md));
+  before the reads were shared it took 17.6 to 54.5 s.
 - No privilege separation: tasks run as the agent's user. A task can therefore end its agent, and the restarted agent
   reports a platform failure for it (0012), or stop it (`SIGSTOP`), and the core then suspects its attempts and
   spends the platform's budget whether or not the feature is enabled: bounded by the platform's budget, closed only
