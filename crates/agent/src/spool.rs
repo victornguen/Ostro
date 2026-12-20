@@ -5,7 +5,7 @@
 //! The writes run on a thread of their own, in the order they were asked for (see `writer`): a slow or hung disk
 //! must not hold up the agent's timers, since no write is needed to decide a kill.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -98,34 +98,124 @@ impl Spool {
         Ok((spool, Earlier { results: held.into_values().collect(), running: records, host, epoch }))
     }
 
-    /// Before the attempt's user code starts.
-    pub fn record(&self, record: &Record) -> io::Result<()> {
-        write(&self.running.join(name(record.key)), &serde_json::to_vec(record)?)
+    /// Does `writes` in the order asked for, and says how each went, in the same order. They are cut into runs in
+    /// which no attempt and not the epoch comes twice, each done as one batch after the one before: a batch puts all
+    /// its files before it removes any, which keeps the order asked for only while no two of its writes touch one file.
+    pub fn apply(&self, writes: &[Write]) -> Vec<io::Result<()>> {
+        let mut done = Vec::with_capacity(writes.len());
+        let (mut start, mut touched) = (0, HashSet::new());
+        for (at, write) in writes.iter().enumerate() {
+            if !touched.insert(target(write)) {
+                done.extend(self.batch(&writes[start..at]));
+                (start, touched) = (at, HashSet::from([target(write)]));
+            }
+        }
+        done.extend(self.batch(&writes[start..]));
+        done
+    }
+
+    /// Does `writes`, none of which touch one file, as one batch. Every file is written whole and synced and renamed
+    /// into place; then each directory that took one is synced once, which makes every rename into it durable; only
+    /// then is anything removed. So everything the batch wrote is on disk before it returns, and a record never goes
+    /// before its attempt's result is on disk: should the agent stop before a result the disk refused is settled, the
+    /// record has the next agent report a failure.
+    fn batch(&self, writes: &[Write]) -> Vec<io::Result<()>> {
+        let files: Vec<Option<(&Path, PathBuf, Vec<u8>)>> = writes
+            .iter()
+            .map(|write| {
+                let (directory, file, content) = match write {
+                    Write::Record(record) => (&self.running, name(record.key), serde_json::to_vec(record).ok()?),
+                    Write::Finish(result) => (&self.results, name(result_key(result)), result.encode_to_vec()),
+                    Write::Epoch(epoch) => (&self.directory, EPOCH.to_owned(), serde_json::to_vec(epoch).ok()?),
+                    Write::Unrecord(_) | Write::Forget(_) => return None,
+                };
+                Some((directory.as_path(), directory.join(file), content))
+            })
+            .collect();
+        let synced = synced_side_by_side(&files);
+        let mut done: Vec<(Option<&Path>, io::Result<()>)> = writes
+            .iter()
+            .zip(files.iter().zip(synced))
+            .map(|(write, (file, synced))| match file {
+                Some((directory, path, _)) => (Some(*directory), synced.and_then(|()| renamed(path))),
+                None if matches!(write, Write::Unrecord(_) | Write::Forget(_)) => (None, Ok(())),
+                None => (None, Err(io::Error::other("cannot encode it"))),
+            })
+            .collect();
+        let mut directories: Vec<&Path> = done.iter().filter(|(_, put)| put.is_ok()).filter_map(|(d, _)| *d).collect();
+        directories.sort_unstable();
+        directories.dedup();
+        for directory in directories {
+            if let Err(error) = sync_directory(directory) {
+                for (_, put) in done.iter_mut().filter(|(into, put)| *into == Some(directory) && put.is_ok()) {
+                    *put = Err(io::Error::new(error.kind(), error.to_string()));
+                }
+            }
+        }
+        let mut removed = false;
+        for (write, (_, put)) in writes.iter().zip(&done) {
+            let key = match write {
+                Write::Finish(result) if put.is_ok() => result_key(result),
+                Write::Unrecord(key) => *key,
+                Write::Forget(key) => {
+                    drop(fs::remove_file(self.results.join(name(*key))));
+                    *key
+                }
+                Write::Record(_) | Write::Finish(_) | Write::Epoch(_) => continue,
+            };
+            let record = self.running.join(name(key));
+            note("removed", &record);
+            drop(fs::remove_file(record));
+            removed = true;
+        }
+        if removed {
+            drop(sync_directory(&self.running));
+        }
+        done.into_iter().map(|(_, put)| put).collect()
+    }
+
+    fn one(&self, write: Write) -> io::Result<()> {
+        self.apply(&[write]).pop().unwrap_or(Ok(()))
     }
 
     /// The attempt's processes are gone and nothing will be reported.
     pub fn unrecord(&self, key: Key) {
-        drop(fs::remove_file(self.running.join(name(key))));
-        drop(sync_directory(&self.running));
+        drop(self.one(Write::Unrecord(key)));
     }
 
-    /// The record goes only once the result is on disk: should the agent stop before a result the disk refused is
-    /// settled, the record has the next agent report a failure.
+    /// The record goes only once the result is on disk.
     pub fn finish(&self, result: &proto::Result) -> io::Result<()> {
-        let key = result.token.as_ref().map(key).unwrap_or_default();
-        write(&self.results.join(name(key)), &result.encode_to_vec())?;
-        self.unrecord(key);
-        Ok(())
+        self.one(Write::Finish(result.clone()))
+    }
+
+    #[cfg(test)]
+    pub fn record(&self, record: &Record) -> io::Result<()> {
+        self.one(Write::Record(record.clone()))
     }
 
     /// The core has settled it. The record is there still when the result could not be written.
+    #[cfg(test)]
     pub fn forget(&self, key: Key) {
-        drop(fs::remove_file(self.results.join(name(key))));
-        self.unrecord(key);
+        drop(self.one(Write::Forget(key)));
     }
 
+    #[cfg(test)]
     pub fn save_epoch(&self, epoch: i64) -> io::Result<()> {
-        write(&self.directory.join(EPOCH), &serde_json::to_vec(&epoch)?)
+        self.one(Write::Epoch(epoch))
+    }
+}
+
+fn result_key(result: &proto::Result) -> Key {
+    result.token.as_ref().map(key).unwrap_or_default()
+}
+
+/// The attempt whose files a write touches, or `None` for the epoch.
+fn target(write: &Write) -> Option<Key> {
+    match write {
+        Write::Record(record) => Some(record.key),
+        Write::Finish(result) => Some(result_key(result)),
+        Write::Unrecord(key) | Write::Forget(key) => Some(*key),
+        Write::Epoch(_) => None,
     }
 }
 
@@ -134,6 +224,7 @@ pub enum Write {
     Record(Record),
     Unrecord(Key),
     Finish(proto::Result),
+    /// The core has settled it.
     Forget(Key),
     Epoch(i64),
 }
@@ -152,40 +243,36 @@ pub struct Disk {
     pub thread: JoinHandle<()>,
 }
 
-/// Runs the writes on a thread of their own, one after another in the order they were asked for, so a later write
-/// never overtakes an earlier one for the same attempt.
+/// Runs the writes on a thread of their own, in the order they were asked for, so a later write never overtakes an
+/// earlier one for the same attempt. What queues while the disk syncs goes to `Spool::apply` together: a sync of a
+/// directory then covers every write of a batch, and none is answered before the last sync of all.
 pub fn writer(spool: Spool) -> io::Result<Disk> {
     let (writes, mut queue) = mpsc::unbounded_channel();
     let (done, written) = mpsc::unbounded_channel();
     let thread = std::thread::Builder::new().name("spool".into()).spawn(move || {
-        while let Some(write) = queue.blocking_recv() {
-            let answer = match write {
-                Write::Record(record) => {
-                    let recorded = spool.record(&record).map_err(|error| error.to_string());
-                    Some(Written::Recorded(record.key, recorded))
-                }
-                Write::Unrecord(key) => {
-                    spool.unrecord(key);
-                    None
-                }
-                Write::Finish(result) => {
-                    if let Err(error) = spool.finish(&result) {
-                        error!(key = ?result.token, "cannot keep a result on disk, only in memory: {error}");
+        while let Some(first) = queue.blocking_recv() {
+            let mut batch = vec![first];
+            while let Ok(write) = queue.try_recv() {
+                batch.push(write);
+            }
+            let outcomes = spool.apply(&batch);
+            for (write, outcome) in batch.into_iter().zip(outcomes) {
+                let answer = match write {
+                    Write::Record(record) => Written::Recorded(record.key, outcome.map_err(|error| error.to_string())),
+                    Write::Finish(result) => {
+                        if let Err(error) = outcome {
+                            error!(key = ?result.token, "cannot keep a result on disk, only in memory: {error}");
+                        }
+                        Written::Finished(result)
                     }
-                    Some(Written::Finished(result))
-                }
-                Write::Forget(key) => {
-                    spool.forget(key);
-                    None
-                }
-                Write::Epoch(epoch) => {
-                    if let Err(error) = spool.save_epoch(epoch) {
-                        error!("cannot keep the epoch on disk: {error}");
+                    Write::Epoch(_) => {
+                        if let Err(error) = outcome {
+                            error!("cannot keep the epoch on disk: {error}");
+                        }
+                        continue;
                     }
-                    None
-                }
-            };
-            if let Some(answer) = answer {
+                    Write::Unrecord(_) | Write::Forget(_) => continue,
+                };
                 drop(done.send(answer));
             }
         }
@@ -204,17 +291,83 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
 
 /// All or nothing, even if the process or the machine dies halfway.
 fn write(path: &Path, content: &[u8]) -> io::Result<()> {
-    let partial = path.with_extension("part");
-    let mut file = File::create(&partial)?;
+    put(path, content)?;
+    path.parent().map_or(Ok(()), sync_directory)
+}
+
+/// Whole or not at all under its name once its directory is synced: the content is synced before the rename.
+fn put(path: &Path, content: &[u8]) -> io::Result<()> {
+    synced_part(path, content)?;
+    renamed(path)
+}
+
+fn renamed(path: &Path) -> io::Result<()> {
+    fs::rename(path.with_extension("part"), path)?;
+    note("renamed", path);
+    Ok(())
+}
+
+/// The content in a side file next to `path`, synced.
+fn synced_part(path: &Path, content: &[u8]) -> io::Result<()> {
+    let mut file = File::create(path.with_extension("part"))?;
     io::Write::write_all(&mut file, content)?;
     file.sync_all()?;
-    fs::rename(partial, path)?;
-    path.parent().map_or(Ok(()), sync_directory)
+    note("synced", path);
+    Ok(())
+}
+
+/// At most this many threads sync the files of one batch.
+const SYNCING: usize = 16;
+
+/// `synced_part` of each file, on up to `SYNCING` threads: the file system commits syncs that wait at the same time
+/// together, where one after another each waits for a commit of its own.
+fn synced_side_by_side(files: &[Option<(&Path, PathBuf, Vec<u8>)>]) -> Vec<io::Result<()>> {
+    let sync = |file: &Option<(&Path, PathBuf, Vec<u8>)>| {
+        file.as_ref().map_or(Ok(()), |(_, path, content)| synced_part(path, content))
+    };
+    if files.iter().flatten().count() < 2 {
+        return files.iter().map(sync).collect();
+    }
+    let chunk = files.len().div_ceil(SYNCING).max(1);
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = files
+            .chunks(chunk)
+            .map(|files| {
+                (
+                    files,
+                    std::thread::Builder::new().spawn_scoped(scope, move || files.iter().map(sync).collect::<Vec<_>>()),
+                )
+            })
+            .collect();
+        threads
+            .into_iter()
+            .flat_map(|(files, thread)| match thread {
+                Ok(thread) => thread
+                    .join()
+                    .unwrap_or_else(|_| files.iter().map(|_| Err(io::Error::other("a sync failed"))).collect()),
+                // No thread: synced here instead.
+                Err(_) => files.iter().map(sync).collect(),
+            })
+            .collect()
+    })
 }
 
 /// Makes a rename or a removal in it durable.
 fn sync_directory(directory: &Path) -> io::Result<()> {
-    File::open(directory)?.sync_all()
+    File::open(directory)?.sync_all()?;
+    note("synced", directory);
+    Ok(())
+}
+
+/// What the disk has done, in order, for the tests to check against what is answered.
+#[cfg(test)]
+static DONE: std::sync::Mutex<Vec<(&str, PathBuf)>> = std::sync::Mutex::new(Vec::new());
+
+fn note(what: &'static str, path: &Path) {
+    #[cfg(test)]
+    DONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((what, path.to_owned()));
+    #[cfg(not(test))]
+    let _ = (what, path);
 }
 
 /// What the file holds, if it is what its name says. Nothing else is ever sent or used. Such a file is moved to
@@ -369,6 +522,125 @@ mod tests {
         drop(spool);
         let (_reopened, earlier) = reopen(&directory);
         assert_eq!(earlier.results, [result]);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn at(done: &[String], entry: &str) -> usize {
+        done.iter().position(|done| done == entry).unwrap_or_else(|| panic!("no {entry}: {done:?}"))
+    }
+
+    /// What the disk did under `directory`, in order, as `what file` with the path below it.
+    fn done_under(directory: &Path) -> Vec<String> {
+        let done = DONE.lock().unwrap();
+        let under = done.iter().filter_map(|(what, path)| Some((what, path.strip_prefix(directory).ok()?)));
+        under.map(|(what, path)| format!("{what} {}", path.display())).collect()
+    }
+
+    /// A removal and then a put of one attempt in one batch end with the put on disk, as one after the other would.
+    #[test]
+    fn a_removal_then_a_put_of_one_attempt_in_one_batch_keeps_the_put() {
+        let directory = directory("removal-put");
+        let (spool, _) = Spool::open(&directory).unwrap();
+        let (recorded, finished) = ((1, 0, 1, 9), (2, 0, 1, 9));
+        spool.record(&record(recorded)).unwrap();
+        let writes = [
+            Write::Unrecord(recorded),
+            Write::Record(record(recorded)),
+            Write::Forget(finished),
+            Write::Finish(result(finished)),
+        ];
+        assert!(spool.apply(&writes).iter().all(Result::is_ok));
+        drop(spool);
+        let (_reopened, earlier) = reopen(&directory);
+        assert_eq!((earlier.running, earlier.results), (vec![record(recorded)], vec![result(finished)]));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_put_then_a_removal_of_one_attempt_in_one_batch_ends_removed() {
+        let directory = directory("put-removal");
+        let (spool, _) = Spool::open(&directory).unwrap();
+        let (unrecorded, finished) = ((1, 0, 1, 9), (2, 0, 1, 9));
+        let writes = [
+            Write::Record(record(unrecorded)),
+            Write::Unrecord(unrecorded),
+            Write::Record(record(finished)),
+            Write::Finish(result(finished)),
+        ];
+        assert!(spool.apply(&writes).iter().all(Result::is_ok));
+        drop(spool);
+        let (_reopened, earlier) = reopen(&directory);
+        assert_eq!((earlier.running, earlier.results), (vec![], vec![result(finished)]));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn two_results_of_one_attempt_in_one_batch_leave_the_second_whole() {
+        let directory = directory("two-results");
+        let (spool, _) = Spool::open(&directory).unwrap();
+        let key = (1, 0, 1, 9);
+        let first = result(key);
+        // `result` asks for a retry; this one does not.
+        let outcome = proto::result::Outcome::Failure(proto::Failure::default());
+        let second = proto::Result { outcome: Some(outcome), ..first.clone() };
+        let done = spool.apply(&[Write::Finish(first), Write::Finish(second.clone())]);
+        assert!(done.iter().all(Result::is_ok), "{done:?}");
+        drop(spool);
+        assert_eq!(reopen(&directory).1.results, [second]);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_batch_of_several_epochs_keeps_the_last() {
+        let directory = directory("epochs");
+        let (spool, _) = Spool::open(&directory).unwrap();
+        let done = spool.apply(&[Write::Epoch(5), Write::Epoch(6), Write::Epoch(7)]);
+        assert!(done.iter().all(Result::is_ok), "{done:?}");
+        drop(spool);
+        assert_eq!(reopen(&directory).1.epoch, 7);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// Writes that queue together share each directory's sync, and every one of them is on disk (its content synced,
+    /// renamed, its directory synced after that) before any is answered, so before any start line goes out. A record
+    /// goes only after its result's directory is synced.
+    #[test]
+    fn a_batch_is_on_disk_before_any_of_it_is_answered() {
+        let directory = directory("batch");
+        let (spool, _) = Spool::open(&directory).unwrap();
+        let keys: Vec<Key> = (1..=8).map(|n| (n, 0, 1, 9)).collect();
+        spool.record(&record(keys[0])).unwrap();
+        let mut writes: Vec<Write> = keys[1..].iter().map(|key| Write::Record(record(*key))).collect();
+        writes.push(Write::Finish(result(keys[0])));
+        let before = done_under(&directory).len();
+        assert!(spool.apply(&writes).iter().all(Result::is_ok));
+        let done = done_under(&directory).split_off(before);
+        let step = |entry: &str| at(&done, entry);
+        let synced_running = step("synced running");
+        assert_eq!(done.iter().filter(|done| *done == "synced running").count(), 2, "{done:?}");
+        for key in &keys[1..] {
+            let file = format!("running/{}", name(*key));
+            assert!(step(&format!("synced {file}")) < step(&format!("renamed {file}")), "{done:?}");
+            assert!(step(&format!("renamed {file}")) < synced_running, "{done:?}");
+        }
+        let removed = step(&format!("removed running/{}", name(keys[0])));
+        assert!(step("synced results") < removed && synced_running < removed, "{done:?}");
+        assert_eq!(done.last().map(String::as_str), Some("synced running"), "the removal is not synced: {done:?}");
+
+        // Through the writer, however the writes fall into batches.
+        let mut disk = writer(spool).unwrap();
+        let keys: Vec<Key> = (11..=18).map(|n| (n, 0, 1, 9)).collect();
+        for key in &keys {
+            disk.writes.send(Write::Record(record(*key))).unwrap();
+        }
+        for _ in &keys {
+            let Some(Written::Recorded(key, Ok(()))) = disk.written.blocking_recv() else { panic!("not recorded") };
+            let done = done_under(&directory);
+            let renamed = at(&done, &format!("renamed running/{}", name(key)));
+            assert!(done[renamed..].iter().any(|done| done == "synced running"), "answered before on disk: {done:?}");
+        }
+        drop(disk.writes);
+        disk.thread.join().unwrap();
         fs::remove_dir_all(directory).unwrap();
     }
 

@@ -1,0 +1,169 @@
+# macOS, the same synchronous pair from the host, one agent of 50 at 200 per second asked, 10 s.
+# mac-base = 98eea1f. mac-final and -2: the change, both failed (one task each). The agent's log and the runner's
+# output (the task stamps left out) of the two failures follow. mac-final-3, -4: the change and the patch to the
+# runner at the end of this file, which is not part of it. Then the race on its own: bin script at the end.
+
+=== mac-base-r200-a1c50.txt
+# host: 2026-12-20T07:34:06Z 10:34  up 9 days, 50 mins, 8 users, load averages: 11.35 12.64 14.53
+
+running 1 test
+release build; 1 agents of capacity 50; 40 runs of 50 tasks: 2000 tasks
+asked for 200/s: triggered 200/s; first to last first line: 33 tasks started per second
+clock offset database - machine 0.6 ms, read within 3.3 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 149, p50 23081, p95 46880, p99 48942, max 49747
+ms from TaskRunning to the function's first line: min 30, p50 693, p95 818, p99 877, max 915
+ms from TaskReady to the function's first line: min 186, p50 23723, p95 47545, p99 49750, max 50536
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 80.08s
+
+# host after: 10:35  up 9 days, 51 mins, 8 users, load averages: 15.70 13.67 14.73
+
+=== mac-final-r200-a1c50.txt
+# host: 2026-12-20T07:35:32Z 10:35  up 9 days, 51 mins, 8 users, load averages: 15.70 13.67 14.73
+
+running 1 test
+
+thread 'start_rate' (41258563) panicked at crates/server/tests/start_rate.rs:87:5:
+runs did not succeed: [4294967304], see $TMPDIR/ostro_test_server_rate_44655
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+start_rate --- FAILED
+
+failures:
+
+failures:
+    start_rate
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 66.20s
+
+error: test failed, to rerun pass `-p ostro-server --test start_rate`
+# host after: 10:36  up 9 days, 52 mins, 8 users, load averages: 19.36 15.11 15.19
+
+=== mac-final-r200-a1c50-2.txt
+# host: 2026-12-20T07:37:09Z 10:37  up 9 days, 53 mins, 8 users, load averages: 15.41 14.55 14.98
+
+running 1 test
+
+thread 'start_rate' (41406297) panicked at crates/server/tests/start_rate.rs:87:5:
+runs did not succeed: [4294967323], see $TMPDIR/ostro_test_server_rate_79730
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+start_rate --- FAILED
+
+failures:
+
+failures:
+    start_rate
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 74.14s
+
+error: test failed, to rerun pass `-p ostro-server --test start_rate`
+# host after: 10:38  up 9 days, 54 mins, 8 users, load averages: 20.59 16.22 15.57
+
+=== mac-final-r200-a1c50-3.txt
+# host: 2026-12-20T07:39:36Z 10:39  up 9 days, 55 mins, 8 users, load averages: 15.21 15.27 15.24
+
+running 1 test
+release build; 1 agents of capacity 50; 40 runs of 50 tasks: 2000 tasks
+asked for 200/s: triggered 200/s; first to last first line: 34 tasks started per second
+clock offset database - machine -2.1 ms, read within 2.3 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 227, p50 17176, p95 46095, p99 48890, max 50125
+ms from TaskRunning to the function's first line: min 25, p50 122, p95 201, p99 229, max 285
+ms from TaskReady to the function's first line: min 316, p50 17276, p95 46272, p99 49065, max 50226
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 75.17s
+
+# host after: 10:40  up 9 days, 57 mins, 8 users, load averages: 18.89 16.88 15.89
+
+=== mac-final-r200-a1c50-4.txt
+# host: 2026-12-20T07:40:53Z 10:40  up 9 days, 57 mins, 8 users, load averages: 18.89 16.88 15.89
+
+running 1 test
+release build; 1 agents of capacity 50; 40 runs of 50 tasks: 2000 tasks
+asked for 200/s: triggered 200/s; first to last first line: 37 tasks started per second
+clock offset database - machine 1.5 ms, read within 4.8 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 89, p50 13205, p95 40339, p99 43668, max 44926
+ms from TaskRunning to the function's first line: min 29, p50 136, p95 242, p99 303, max 386
+ms from TaskReady to the function's first line: min 145, p50 13379, p95 40435, p99 43923, max 45058
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 74.19s
+
+# host after: 10:42  up 9 days, 58 mins, 8 users, load averages: 23.73 19.27 16.90
+
+=== mac-failed/real0.log
+2026-12-20T07:35:39.894218Z  INFO ostro_agent: started agent="real0"
+2026-12-20T07:35:39.895683Z  INFO ostro_agent::agent: attached address="http://127.0.0.1:55995"
+2026-12-20T07:35:39.946347Z  INFO ostro_agent::runner: runner host started pid=44764
+2026-12-20T07:35:40.013344Z  INFO ostro_agent::agent: the runner host connected pid=Some(44764)
+2026-12-20T07:35:49.514859Z  INFO ostro_agent::agent: it fails on Start: its process ended, flooded its queue or was not ready while it was prepared key=(4294967304, 9, 1, 16977595155204677164)
+2026-12-20T07:35:49.777114Z  WARN ostro_agent::agent: the attempt fails key=(4294967304, 9, 1, 16977595155204677164) infra=false
+2026-12-20T07:36:29.731679Z  INFO ostro_agent::agent: stopping: ending every task
+
+=== mac-failed/processes-without-stamps.txt
+Traceback (most recent call last):
+  File "python/ostro/runner.py", line 152, in _child
+    os.setpgid(0, 0)
+PermissionError: [Errno 1] Operation not permitted
+
+=== mac-failed-2/real0.log
+2026-12-20T07:37:16.274208Z  INFO ostro_agent: started agent="real0"
+2026-12-20T07:37:16.276669Z  INFO ostro_agent::agent: attached address="http://127.0.0.1:56808"
+2026-12-20T07:37:16.321439Z  INFO ostro_agent::runner: runner host started pid=79819
+2026-12-20T07:37:16.349485Z  INFO ostro_agent::agent: the runner host connected pid=Some(79819)
+2026-12-20T07:37:54.597402Z  INFO ostro_agent::agent: it fails on Start: its process ended, flooded its queue or was not ready while it was prepared key=(4294967323, 44, 1, 12902022569556729383)
+2026-12-20T07:37:54.909528Z  WARN ostro_agent::agent: the attempt fails key=(4294967323, 44, 1, 12902022569556729383) infra=false
+2026-12-20T07:38:11.549271Z  INFO ostro_agent::agent: stopping: ending every task
+
+=== mac-failed-2/processes-without-stamps.txt
+Traceback (most recent call last):
+  File "python/ostro/runner.py", line 152, in _child
+    os.setpgid(0, 0)
+PermissionError: [Errno 1] Operation not permitted
+
+=== setpgid race, 3 runs of 3,000 forks
+3000 forks: child setpgid EPERM while leading its group 155, EPERM not leading 0, ok 2845
+3000 forks: child setpgid EPERM while leading its group 164, EPERM not leading 1, ok 2835
+3000 forks: child setpgid EPERM while leading its group 128, EPERM not leading 0, ok 2872
+
+=== the script
+"""Parent and child both put the child in a group of its own, as the runner host does. Counts the child's EPERMs and
+whether the child led its group when it got one."""
+import os, sys
+n = int(sys.argv[1]); eperm_leading = eperm_not = 0
+r, w = os.pipe()
+for _ in range(n):
+    pid = os.fork()
+    if pid == 0:
+        os.close(r)
+        try:
+            os.setpgid(0, 0); code = b"o"
+        except PermissionError:
+            code = b"L" if os.getpgid(0) == os.getpid() else b"N"
+        os.write(w, code); os._exit(0)
+    try:
+        os.setpgid(pid, pid)
+    except (ProcessLookupError, PermissionError):
+        pass
+os.close(w)
+data = b""
+while chunk := os.read(r, 65536): data += chunk
+for pid in range(n): os.wait()
+print(f"{n} forks: child setpgid EPERM while leading its group {data.count(b'L')}, EPERM not leading {data.count(b'N')}, ok {data.count(b'o')}")
+
+=== the patch, not kept
+diff --git a/python/ostro/runner.py b/python/ostro/runner.py
+index 8ec34b4..7691269 100644
+--- a/python/ostro/runner.py
++++ b/python/ostro/runner.py
+@@ -149,7 +149,12 @@ def _fork(agent: socket.socket, id: str, entrypoint: str) -> None:
+ def _child(host_connection: socket.socket, id: str, entrypoint: str) -> NoReturn:
+     code = 0
+     try:
+-        os.setpgid(0, 0)
++        try:
++            os.setpgid(0, 0)
++        except PermissionError:
++            # macOS refuses it at times while the host's own call makes this process lead its group.
++            if os.getpgid(0) != os.getpid():
++                raise
+         signal.set_wakeup_fd(-1)
+         signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+         host_connection.close()

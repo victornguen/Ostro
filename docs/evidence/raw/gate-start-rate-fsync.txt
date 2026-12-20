@@ -1,0 +1,39 @@
+# The disk from the container, in Python: per file, written, synced, renamed, and its directory synced.
+
+=== fsync-linux-container.txt
+/tmp/fs1: 500 atomic writes (2 fsyncs each): 0.576 ms per write, 0.288 ms per fsync
+/tmp/fs1: 500 removals + dir fsync: 0.194 ms each
+/tmp/fs2: 500 atomic writes (2 fsyncs each): 0.437 ms per write, 0.218 ms per fsync
+/tmp/fs2: 500 removals + dir fsync: 0.185 ms each
+overlay        overlay 1055761844 44084956 957973464   5% /
+
+=== fsync-batch-linux-container.txt
+1.14 1.86 1.52 4/419 7
+   one_by_one batch   1: 0.731 ms per write
+   one_by_one batch   8: 0.687 ms per write
+   one_by_one batch  32: 0.555 ms per write
+        batch batch   1: 0.509 ms per write
+        batch batch   8: 0.408 ms per write
+        batch batch  32: 0.399 ms per write
+batch_threads batch   1: 0.739 ms per write
+batch_threads batch   8: 0.237 ms per write
+batch_threads batch  32: 0.173 ms per write
+   one_by_one batch   1: 0.632 ms per write
+   one_by_one batch   8: 0.509 ms per write
+   one_by_one batch  32: 0.400 ms per write
+        batch batch   1: 0.406 ms per write
+        batch batch   8: 0.265 ms per write
+        batch batch  32: 0.257 ms per write
+batch_threads batch   1: 0.477 ms per write
+batch_threads batch   8: 0.190 ms per write
+batch_threads batch  32: 0.165 ms per write
+   one_by_one batch   1: 0.407 ms per write
+   one_by_one batch   8: 0.409 ms per write
+   one_by_one batch  32: 0.400 ms per write
+        batch batch   1: 0.492 ms per write
+        batch batch   8: 0.337 ms per write
+        batch batch  32: 0.320 ms per write
+batch_threads batch   1: 0.591 ms per write
+batch_threads batch   8: 0.225 ms per write
+batch_threads batch  32: 0.171 ms per write
+

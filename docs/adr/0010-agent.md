@@ -28,10 +28,10 @@ attempts; the agent refuses a capacity above 1,000 at start.
 A result is written to the spool and synced before it is sent. It is sent again every 5 s and after every reconnect,
 until the core answers `Settled`, also after a `Kill`, and it survives a restart of the agent
 (`a_result_is_sent_until_settled_after_a_kill_and_across_a_restart`). A file is written whole: to a side file, synced,
-renamed, and the directory synced. Writes run on a thread of their own, in order, so a hung disk holds up no kill and no
-renewal; an attempt whose start record cannot be written is not renewed and ends within the start window. The spool
-also keeps a record of every attempt whose user code was started, and the newest epoch seen, so that messages of a
-deposed leader are dropped after a restart too.
+renamed, and the directory synced (since 0014 the writes queued together share their directory syncs). Writes run on
+a thread of their own, in order, so a hung disk holds up no kill and no renewal; an attempt whose start record cannot
+be written is not renewed and ends within the start window. The spool also keeps a record of every attempt whose user
+code was started, and the newest epoch seen, so that messages of a deposed leader are dropped after a restart too.
 
 A restarted agent first ends everything its records name, and the runner host. A record that has a result next to it
 stands as that result; a record without one is reported as a failure that may be retried, because user code ran and the
@@ -134,5 +134,7 @@ would no longer be counted.
 
 ## Not measured
 
-No timing of this agent is recorded in `docs/evidence`: start rate, spool cost and kill time are open. Its tests that
-end processes use real ones.
+The start rate, the spool's cost and the time an attempt holds its slot are measured in
+`docs/evidence/gate-start-rate.md`; the spool's one-write-at-a-time cap found there is changed by 0014. The kill path
+was timed only on empty tasks (about 22 ms from the result to the processes gone) and not under tasks that resist the
+soft signal. Its tests that end processes use real ones.

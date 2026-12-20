@@ -1071,7 +1071,17 @@ pub async fn settle(
 pub fn percentiles(mut values: Vec<f64>) -> String {
     values.sort_by(f64::total_cmp);
     let at = |share: f64| values[((values.len() - 1) as f64 * share) as usize];
-    format!("min {:.0}, p50 {:.0}, p95 {:.0}, max {:.0}", at(0.0), at(0.5), at(0.95), at(1.0))
+    format!("min {:.0}, p50 {:.0}, p95 {:.0}, p99 {:.0}, max {:.0}", at(0.0), at(0.5), at(0.95), at(0.99), at(1.0))
+}
+
+/// The database's clock minus this machine's, in ms, and within how many ms it was read: the core's times come from
+/// the database's clock.
+pub async fn clock_offset(cluster: &Cluster) -> (f64, f64) {
+    let wall = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() * 1e3;
+    let before = wall();
+    let database: f64 = cluster.count("select (extract(epoch from clock_timestamp()) * 1000)::bigint").await as f64;
+    let after = wall();
+    (database - (before + after) / 2.0, after - before)
 }
 
 /// The repository's Python project. The runner host runs in it, so that it imports flow modules from it.
@@ -1152,14 +1162,31 @@ impl RealAgent {
         grace: Duration,
         env: &[(&str, String)],
     ) -> Self {
+        Self::start_as(cluster, "real", python, module, pool, capacity, grace, env)
+    }
+
+    /// `start`, for one of several agents: each has its own `name`, directory and log.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_as(
+        cluster: &Cluster,
+        name: &str,
+        python: &str,
+        module: &str,
+        pool: &str,
+        capacity: u32,
+        grace: Duration,
+        env: &[(&str, String)],
+    ) -> Self {
         // Short: the runner's socket is in it, and a Unix socket's path has at most about 104 bytes.
-        let directory = cluster.directory.join("a");
-        let log = cluster.directory.join("agent.log");
+        let (directory, log) = match name {
+            "real" => (cluster.directory.join("a"), cluster.directory.join("agent.log")),
+            _ => (cluster.directory.join(name), cluster.directory.join(format!("{name}.log"))),
+        };
         let output = OpenOptions::new().create(true).append(true).open(&log).unwrap();
         let mut command = Command::new(agent_binary());
         // No wrapper: the agent accepts the host only from the process it started.
         command.args([python, "-m", "ostro.runner", module]).current_dir(python_project());
-        command.env("OSTRO_AGENT", "real").env("OSTRO_AGENT_DIR", &directory);
+        command.env("OSTRO_AGENT", name).env("OSTRO_AGENT_DIR", &directory);
         command.env("OSTRO_SERVERS", cluster.addresses().join(",")).env("OSTRO_POOL", pool);
         command.env("OSTRO_CAPACITY", capacity.to_string()).env("OSTRO_KILL_AFTER_MS", grace.as_millis().to_string());
         command.envs(env.iter().map(|(name, value)| (name, value)));

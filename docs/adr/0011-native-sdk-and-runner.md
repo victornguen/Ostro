@@ -98,4 +98,7 @@ longer be warm.
 
 ## Not measured
 
-Nothing is recorded in `docs/evidence` about warm starts or fork time of this runner.
+Fork time of this runner, empty tasks, on Linux: `docs/evidence/gate-start-rate.md`. Reading the fork line took 0.15 ms
+and forking and saying so 0.5 ms at p50; one runner host forks one task at a time, and at about 800 forks a second it
+used 88% of a CPU and was what limited one agent. Warm starts with tasks that import more than the SDK were not
+measured.

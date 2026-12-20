@@ -1,0 +1,403 @@
+# Instrumented runs: the run's output, then what a script made of the agent's debug lines (one per step, with the
+# attempt's token), the runner host's and the task process's step lines, the spool's write times, the counters the
+# agent printed when it stopped, and the threads' CPU read from /proc every 2 s. The logs themselves are not kept
+# here (12 to 41 MB each). steps-* = 98eea1f, fix1-steps = the batch, files synced one after another, fix2-steps =
+# the change as committed.
+
+=== steps-r300-a1c50.txt
+# host: 2026-12-20T05:02:07Z  8:02  up 8 days, 22:18, 2 users, load averages: 6.57 9.51 9.13
+# commit: 98eea1f + working tree; diff stat:
+ 6 files changed, 66 insertions(+), 14 deletions(-)
+# test: start_rate -e REAL_RATE=300 -e REAL_SECONDS=20 -e THREADS=1 -e RUST_LOG=info,ostro_agent=debug -e REAL_KEEP=/keep/steps-r300 
+# vm: nproc 14 loadavg 0.43 1.58 1.16 4/418 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 50; 120 runs of 50 tasks: 6000 tasks
+asked for 300/s: triggered 300/s; first to last first line: 302 tasks started per second
+clock offset database - machine 1.7 ms, read within 5.1 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 15, p50 33, p95 54, p99 59, max 68
+ms from TaskRunning to the function's first line: min 19, p50 27, p95 34, p99 38, max 47
+ms from TaskReady to the function's first line: min 35, p50 62, p95 86, p99 91, max 110
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 32.26s
+
+# vm after: loadavg 2.76 1.98 1.32 2/418 27618
+# exit 0; host after:  8:03  up 8 days, 22:19, 2 users, load averages: 8.46 9.57 9.18
+
+=== steps-r300-a1c50.analysis.txt
+2026-12-20T05:02:59.760879Z  INFO ostro_agent::agent: STEP counters syncs=36004 reads=18002 kills=6000 loops=90027
+ms between consecutive steps of one attempt (all attempts):
+            assigned -> fork_asked         n  6000  min    0.00  p50    0.00  p95    0.02  p99    0.05  max    3.25
+          fork_asked -> host_line_begun    n  6000  min    0.06  p50   15.51  p95   36.76  p99   41.14  max   50.81
+     host_line_begun -> host_line_read     n  6000  min    0.09  p50    0.15  p95    0.29  p99    0.42  max    1.32
+      host_line_read -> host_forked_said   n  6000  min    0.27  p50    0.50  p95    0.86  p99    1.09  max    2.27
+    host_forked_said -> forked             n  6000  min   -0.45  p50    0.02  p95    0.07  p99    0.28  max    3.05
+              forked -> child_runs         n  6000  min   -2.12  p50    0.49  p95    0.62  p99    0.71  max    1.86
+          child_runs -> hello              n  6000  min    0.09  p50    0.14  p95    0.22  p99    0.47  max    6.41
+               hello -> identified         n  6000  min   -1.76  p50   -0.33  p95   -0.09  p99    0.17  max    7.66
+          identified -> child_ready_said   n  6000  min   -7.43  p50    0.56  p95    0.77  p99    0.90  max    3.43
+    child_ready_said -> ready              n  6000  min   -0.07  p50    0.03  p95    0.08  p99    0.22  max    6.05
+               ready -> accepted           n  6000  min    0.00  p50    0.01  p95    0.02  p99    0.06  max    7.42
+            accepted -> start              n  6000  min    3.20  p50   10.08  p95   14.69  p99   15.68  max   23.52
+               start -> recorded           n  6000  min    0.96  p50   13.32  p95   19.56  p99   23.89  max   29.96
+            recorded -> first_line         n  6000  min    0.32  p50    0.45  p95    0.62  p99    0.82  max    2.13
+          first_line -> result             n  6000  min    0.07  p50    0.11  p95    0.19  p99    0.31  max    2.55
+              result -> dead               n  6000  min   20.61  p50   21.58  p95   22.28  p99   22.64  max   30.81
+                dead -> finished           n  6000  min    5.49  p50   16.10  p95   21.68  p99   27.79  max   41.44
+            finished -> settled            n  6000  min    2.43  p50    9.30  p95   13.78  p99   14.53  max   28.33
+            assigned -> accepted           n  6000  min    1.84  p50   17.34  p95   38.56  p99   43.23  max   52.53
+               start -> first_line         n  6000  min    1.52  p50   13.82  p95   20.00  p99   24.37  max   30.46
+            assigned -> first_line         n  6000  min   16.85  p50   42.57  p95   66.10  p99   72.00  max   88.34
+              forked -> identified         n  6000  min    0.15  p50    0.31  p95    0.45  p99    0.72  max    8.16
+               hello -> ready              n  6000  min    0.00  p50    0.26  p95    0.34  p99    0.41  max    3.22
+              result -> dead               n  6000  min   20.61  p50   21.58  p95   22.28  p99   22.64  max   30.81
+                dead -> finished           n  6000  min    5.49  p50   16.10  p95   21.68  p99   27.79  max   41.44
+            finished -> settled            n  6000  min    2.43  p50    9.30  p95   13.78  p99   14.53  max   28.33
+            assigned -> settled            n  6000  min   50.21  p50   89.65  p95  115.85  p99  122.44  max  134.58
+spool thread, ms per write by kind:
+      epoch n     1  min    4.71  p50    4.71  p95    4.71  p99    4.71  max    4.71  sum 5 ms
+     record n  6000  min    0.36  p50    0.80  p95    1.35  p99    1.69  max    8.14  sum 5125 ms
+     finish n  6000  min    0.49  p50    0.73  p95    1.14  p99    1.38  max   25.55  sum 4745 ms
+     forget n  6000  min    0.14  p50    0.20  p95    0.36  p99    0.43  max    5.40  sum 1391 ms
+  writes waiting behind the one taken: n 18001  min    0.00  p50   19.00  p95   34.00  p99   38.00  max   47.00
+one attempt in the middle of the run ('4294967357', '0', '1', '312815107921634514'): ms since assigned
+            assigned     0.00
+          fork_asked     0.06
+     host_line_begun     0.13
+      host_line_read     0.25
+    host_forked_said     0.85
+              forked     0.86
+          child_runs     1.46
+               hello     1.62
+          identified     1.10
+    child_ready_said     1.92
+               ready     1.94
+            accepted     1.95
+               start    16.09
+            recorded    17.64
+          first_line    18.18
+              result    18.39
+                dead    39.85
+            finished    57.18
+             settled    71.46
+busiest threads, CPU share over the sampled span (100 = one CPU):
+    22.2%  pid 273 tid 273 python
+     6.2%  pid 256 tid 272 spool
+     4.7%  pid 256 tid 256 ostro-agent
+     3.3%  pid 256 tid 259 tokio-rt-worker
+     3.1%  pid 256 tid 257 tokio-rt-worker
+     2.9%  pid 256 tid 265 tokio-rt-worker
+     2.7%  pid 256 tid 263 tokio-rt-worker
+     1.9%  pid 256 tid 261 tokio-rt-worker
+     1.5%  pid 256 tid 639 tokio-rt-worker
+     1.5%  pid 256 tid 638 tokio-rt-worker
+     1.5%  pid 256 tid 636 tokio-rt-worker
+     1.5%  pid 256 tid 635 tokio-rt-worker
+     1.5%  pid 256 tid 634 tokio-rt-worker
+     1.5%  pid 256 tid 633 tokio-rt-worker
+     1.5%  pid 256 tid 631 tokio-rt-worker
+
+=== steps-r1000-a1c50.txt
+# host: 2026-12-20T05:03:46Z  8:03  up 8 days, 22:19, 2 users, load averages: 8.69 9.47 9.15
+# commit: 98eea1f + working tree; diff stat:
+ 6 files changed, 66 insertions(+), 14 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=20 -e THREADS=1 -e RUST_LOG=info,ostro_agent=debug -e REAL_KEEP=/keep/steps-r1000 
+# vm: nproc 14 loadavg 1.42 1.73 1.26 4/416 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 50; 400 runs of 50 tasks: 20000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 466 tasks started per second
+clock offset database - machine 5.3 ms, read within 12.4 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 16, p50 11439, p95 21780, p99 22748, max 22990
+ms from TaskRunning to the function's first line: min 21, p50 46, p95 57, p99 76, max 120
+ms from TaskReady to the function's first line: min 38, p50 11486, p95 21822, p99 22791, max 23030
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 71.99s
+
+# vm after: loadavg 2.38 2.02 1.41 2/418 86535
+# exit 0; host after:  8:05  up 8 days, 22:21, 2 users, load averages: 7.84 9.00 9.00
+
+=== steps-r1000-a1c50.analysis.txt
+2026-12-20T05:04:54.081096Z  INFO ostro_agent::agent: STEP counters syncs=120004 reads=60002 kills=20000 loops=300052
+ms between consecutive steps of one attempt (all attempts):
+            assigned -> fork_asked         n 20000  min    0.00  p50    0.00  p95    0.03  p99    0.05  max    1.56
+          fork_asked -> host_line_begun    n 20000  min   -0.15  p50    2.13  p95    5.40  p99    7.09  max   36.65
+     host_line_begun -> host_line_read     n 20000  min    0.09  p50    0.13  p95    0.31  p99    0.48  max    1.42
+      host_line_read -> host_forked_said   n 20000  min    0.27  p50    0.57  p95    0.91  p99    1.21  max    2.50
+    host_forked_said -> forked             n 20000  min   -0.62  p50    0.02  p95    0.06  p99    0.20  max    1.67
+              forked -> child_runs         n 20000  min   -1.06  p50    0.48  p95    0.63  p99    0.95  max    3.87
+          child_runs -> hello              n 20000  min    0.09  p50    0.14  p95    0.23  p99    0.47  max    2.81
+               hello -> identified         n 20000  min   -4.41  p50   -0.33  p95   -0.11  p99    0.10  max    4.01
+          identified -> child_ready_said   n 20000  min   -3.73  p50    0.56  p95    0.78  p99    1.24  max    7.09
+    child_ready_said -> ready              n 20000  min   -0.17  p50    0.03  p95    0.07  p99    0.17  max    2.43
+               ready -> accepted           n 20000  min    0.00  p50    0.01  p95    0.02  p99    0.05  max    3.68
+            accepted -> start              n 20000  min    2.43  p50    8.21  p95   12.14  p99   14.34  max   73.49
+               start -> recorded           n 20000  min    1.22  p50   30.33  p95   40.97  p99   57.71  max   96.56
+            recorded -> first_line         n 20000  min    0.31  p50    0.44  p95    0.61  p99    0.84  max    3.06
+          first_line -> result             n 20000  min    0.06  p50    0.11  p95    0.19  p99    0.47  max    2.60
+              result -> dead               n 20000  min   20.69  p50   21.53  p95   22.20  p99   22.63  max   26.63
+                dead -> finished           n 20000  min    2.44  p50   30.40  p95   42.09  p99   60.97  max   97.93
+            finished -> settled            n 20000  min    2.37  p50   10.74  p95   14.05  p99   14.99  max   76.80
+            assigned -> accepted           n 20000  min    1.48  p50    3.79  p95    7.01  p99    8.91  max   38.36
+               start -> first_line         n 20000  min    1.74  p50   30.78  p95   41.49  p99   58.40  max   96.98
+            assigned -> first_line         n 20000  min   17.08  p50   42.70  p95   54.82  p99   73.71  max  118.87
+              forked -> identified         n 20000  min    0.14  p50    0.29  p95    0.40  p99    0.62  max    4.67
+               hello -> ready              n 20000  min    0.00  p50    0.26  p95    0.35  p99    0.46  max    3.23
+              result -> dead               n 20000  min   20.69  p50   21.53  p95   22.20  p99   22.63  max   26.63
+                dead -> finished           n 20000  min    2.44  p50   30.40  p95   42.09  p99   60.97  max   97.93
+            finished -> settled            n 20000  min    2.37  p50   10.74  p95   14.05  p99   14.99  max   76.80
+            assigned -> settled            n 20000  min   69.87  p50  105.48  p95  129.81  p99  148.21  max  178.35
+spool thread, ms per write by kind:
+      epoch n     1  min    1.23  p50    1.23  p95    1.23  p99    1.23  max    1.23  sum 1 ms
+     record n 20000  min    0.33  p50    0.64  p95    1.16  p99    1.77  max   42.57  sum 14286 ms
+     finish n 20000  min    0.49  p50    0.93  p95    1.83  p99    4.16  max   44.13  sum 21596 ms
+     forget n 20000  min    0.15  p50    0.28  p95    0.59  p99    0.95  max    4.48  sum 6588 ms
+  writes waiting behind the one taken: n 60001  min    0.00  p50   41.00  p95   50.00  p99   54.00  max   65.00
+one attempt in the middle of the run ('4294967497', '0', '1', '14465321215173792524'): ms since assigned
+            assigned     0.00
+          fork_asked     0.00
+     host_line_begun     4.14
+      host_line_read     4.33
+    host_forked_said     4.88
+              forked     4.89
+          child_runs     5.40
+               hello     5.54
+          identified     5.21
+    child_ready_said     5.80
+               ready     5.84
+            accepted     5.85
+               start    15.95
+            recorded    44.80
+          first_line    45.22
+              result    45.33
+                dead    67.01
+            finished    98.08
+             settled   109.84
+busiest threads, CPU share over the sampled span (100 = one CPU):
+    37.1%  pid 187 tid 187 python
+    10.1%  pid 170 tid 186 spool
+     7.6%  pid 170 tid 170 ostro-agent
+     5.0%  pid 170 tid 182 tokio-rt-worker
+     4.6%  pid 170 tid 183 tokio-rt-worker
+     4.4%  pid 170 tid 175 tokio-rt-worker
+     3.8%  pid 170 tid 547 tokio-rt-worker
+     3.8%  pid 170 tid 174 tokio-rt-worker
+     3.8%  pid 170 tid 181 tokio-rt-worker
+     3.7%  pid 170 tid 540 tokio-rt-worker
+     3.7%  pid 170 tid 538 tokio-rt-worker
+     3.7%  pid 170 tid 484 tokio-rt-worker
+     3.7%  pid 170 tid 546 tokio-rt-worker
+     3.7%  pid 170 tid 545 tokio-rt-worker
+     3.7%  pid 170 tid 542 tokio-rt-worker
+
+=== fix1-steps-r1000-a1c50.txt
+# host: 2026-12-20T05:14:16Z  8:14  up 8 days, 22:30, 2 users, load averages: 5.64 8.98 9.12
+# commit: 98eea1f + working tree; diff stat:
+ 6 files changed, 164 insertions(+), 58 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=20 -e THREADS=1 -e RUST_LOG=info,ostro_agent=debug -e REAL_KEEP=/keep/fix1-steps-r1000 
+# vm: nproc 14 loadavg 0.44 1.52 1.42 7/419 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 50; 400 runs of 50 tasks: 20000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 699 tasks started per second
+clock offset database - machine 1.0 ms, read within 3.5 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 22, p50 4262, p95 8150, p99 8601, max 8688
+ms from TaskRunning to the function's first line: min 9, p50 23, p95 33, p99 42, max 76
+ms from TaskReady to the function's first line: min 46, p50 4286, p95 8178, p99 8623, max 8707
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 58.06s
+
+# vm after: loadavg 2.25 1.87 1.55 2/419 85185
+# exit 0; host after:  8:15  up 8 days, 22:31, 2 users, load averages: 6.47 8.48 8.91
+
+=== fix1-steps-r1000-a1c50.analysis.txt
+2026-12-20T05:15:13.390420Z  INFO ostro_agent::agent: STEP counters syncs=50143 reads=60002 kills=20000 loops=300038
+ms between consecutive steps of one attempt (all attempts):
+            assigned -> fork_asked         n 20000  min    0.00  p50    0.00  p95    0.02  p99    0.04  max    0.78
+          fork_asked -> host_line_begun    n 20000  min    0.01  p50    5.05  p95   15.66  p99   20.41  max   47.70
+     host_line_begun -> host_line_read     n 20000  min    0.09  p50    0.13  p95    0.30  p99    0.49  max   10.24
+      host_line_read -> host_forked_said   n 20000  min    0.25  p50    0.54  p95    0.94  p99    1.34  max   10.49
+    host_forked_said -> forked             n 20000  min   -0.80  p50    0.02  p95    0.31  p99    1.01  max    8.00
+              forked -> child_runs         n 20000  min   -3.05  p50    0.48  p95    0.69  p99    1.20  max    8.97
+          child_runs -> hello              n 20000  min    0.09  p50    0.15  p95    0.53  p99    1.16  max    9.99
+               hello -> identified         n 20000  min   -8.45  p50   -0.34  p95    0.03  p99    0.56  max    4.07
+          identified -> child_ready_said   n 20000  min   -3.84  p50    0.57  p95    0.83  p99    1.44  max   10.68
+    child_ready_said -> ready              n 20000  min   -1.02  p50    0.03  p95    0.28  p99    0.94  max    3.93
+               ready -> accepted           n 20000  min    0.00  p50    0.01  p95    0.03  p99    0.37  max    3.79
+            accepted -> start              n 20000  min    2.61  p50    9.21  p95   15.33  p99   17.50  max   50.79
+               start -> recorded           n 20000  min    0.69  p50    9.81  p95   17.49  p99   22.43  max   58.17
+            recorded -> first_line         n 20000  min    0.39  p50    0.67  p95    1.22  p99    2.02  max   11.08
+          first_line -> result             n 20000  min    0.06  p50    0.17  p95    0.59  p99    1.07  max    3.35
+              result -> dead               n 20000  min   20.80  p50   22.56  p95   24.31  p99   25.72  max   33.50
+                dead -> finished           n 20000  min    0.66  p50    9.23  p95   17.62  p99   24.26  max   63.43
+            finished -> settled            n 20000  min    2.49  p50   10.28  p95   15.47  p99   16.99  max   47.20
+            assigned -> accepted           n 20000  min    1.50  p50    6.71  p95   17.42  p99   22.44  max   49.36
+               start -> first_line         n 20000  min    1.24  p50   10.56  p95   18.39  p99   24.30  max   59.31
+            assigned -> first_line         n 20000  min   10.16  p50   27.62  p95   42.26  p99   53.19  max   81.43
+              forked -> identified         n 20000  min    0.14  p50    0.29  p95    0.72  p99    1.43  max   10.60
+               hello -> ready              n 20000  min    0.00  p50    0.26  p95    0.42  p99    0.90  max   10.35
+              result -> dead               n 20000  min   20.80  p50   22.56  p95   24.31  p99   25.72  max   33.50
+                dead -> finished           n 20000  min    0.66  p50    9.23  p95   17.62  p99   24.26  max   63.43
+            finished -> settled            n 20000  min    2.49  p50   10.28  p95   15.47  p99   16.99  max   47.20
+            assigned -> settled            n 20000  min   47.27  p50   70.62  p95   88.87  p99  104.28  max  130.81
+spool thread, ms per write by kind:
+      batch n  4753  min    0.27  p50    5.30  p95   11.40  p99   14.55  max   52.54  sum 26426 ms
+  writes waiting behind the one taken (old) or writes per batch (new): n  4753  min    1.00  p50   11.00  p95   29.00  p99   35.00  max   46.00
+one attempt in the middle of the run ('4294967497', '0', '1', '7185735709873630000'): ms since assigned
+            assigned     0.00
+          fork_asked     0.01
+     host_line_begun    10.77
+      host_line_read    10.91
+    host_forked_said    11.39
+              forked    11.41
+          child_runs    11.82
+               hello    11.96
+          identified    11.70
+    child_ready_said    12.15
+               ready    12.18
+            accepted    12.19
+               start    16.08
+            recorded    23.83
+          first_line    24.83
+              result    25.02
+                dead    49.19
+            finished    64.29
+             settled    71.62
+busiest threads, CPU share over the sampled span (100 = one CPU):
+    52.8%  pid 228 tid 228 python
+    10.0%  pid 211 tid 227 spool
+     8.8%  pid 211 tid 211 ostro-agent
+     2.8%  pid 211 tid 217 tokio-rt-worker
+     2.8%  pid 211 tid 635 tokio-rt-worker
+     2.8%  pid 211 tid 535 tokio-rt-worker
+     2.8%  pid 211 tid 902 tokio-rt-worker
+     2.8%  pid 211 tid 901 tokio-rt-worker
+     2.8%  pid 211 tid 634 tokio-rt-worker
+     2.8%  pid 211 tid 633 tokio-rt-worker
+     2.8%  pid 211 tid 580 tokio-rt-worker
+     2.8%  pid 211 tid 540 tokio-rt-worker
+     2.8%  pid 211 tid 533 tokio-rt-worker
+     2.8%  pid 211 tid 1521 tokio-rt-worker
+     2.8%  pid 211 tid 3493 tokio-rt-worker
+
+=== fix2-steps-r1000-a1c200.txt
+# host: 2026-12-20T05:26:25Z  8:26  up 8 days, 22:42, 2 users, load averages: 12.24 12.51 11.03
+# commit: 98eea1f + working tree; diff stat:
+ 6 files changed, 281 insertions(+), 61 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=20 -e REAL_CAPACITY=200 -e THREADS=1 -e RUST_LOG=info,ostro_agent=debug -e REAL_KEEP=/keep/fix2-steps-a1c200 
+# vm: nproc 14 loadavg 5.71 5.77 3.87 6/414 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 200; 400 runs of 50 tasks: 20000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 809 tasks started per second
+clock offset database - machine 0.9 ms, read within 3.5 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 12, p50 1822, p95 4417, p99 4714, max 4784
+ms from TaskRunning to the function's first line: min 9, p50 18, p95 26, p99 47, max 235
+ms from TaskReady to the function's first line: min 26, p50 1842, p95 4434, p99 4733, max 4808
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 55.55s
+
+# vm after: loadavg 4.75 5.47 3.92 3/418 131869
+# exit 0; host after:  8:27  up 8 days, 22:44, 2 users, load averages: 9.02 11.45 10.76
+
+=== fix2-steps-r1000-a1c200.analysis.txt
+2026-12-20T05:27:21.600539Z  INFO ostro_agent::agent: STEP counters syncs=54472 reads=60002 kills=20000 loops=300033
+ms between consecutive steps of one attempt (all attempts):
+            assigned -> fork_asked         n 20000  min    0.00  p50    0.00  p95    0.02  p99    0.05  max    0.50
+          fork_asked -> host_line_begun    n 20000  min    0.05  p50  189.03  p95  224.03  p99  237.42  max  252.04
+     host_line_begun -> host_line_read     n 20000  min    0.09  p50    0.35  p95    0.74  p99    1.02  max    8.73
+      host_line_read -> host_forked_said   n 20000  min    0.26  p50    0.65  p95    1.10  p99    1.47  max   10.28
+    host_forked_said -> forked             n 20000  min   -0.70  p50    0.04  p95    0.57  p99    1.32  max   11.87
+              forked -> child_runs         n 20000  min  -11.04  p50    0.47  p95    0.74  p99    1.18  max   10.94
+          child_runs -> hello              n 20000  min    0.09  p50    0.19  p95    0.76  p99    1.60  max   12.69
+               hello -> identified         n 20000  min  -12.93  p50   -0.31  p95    0.30  p99    0.93  max   13.96
+          identified -> child_ready_said   n 20000  min  -16.30  p50    0.51  p95    0.83  p99    1.37  max   10.21
+    child_ready_said -> ready              n 20000  min   -0.68  p50    0.04  p95    0.53  p99    1.31  max   12.04
+               ready -> accepted           n 20000  min    0.00  p50    0.01  p95    0.11  p99    0.66  max   11.40
+            accepted -> start              n 20000  min    3.17  p50   11.39  p95   16.99  p99   26.47  max  197.23
+               start -> recorded           n 20000  min    0.75  p50    4.47  p95    8.47  p99   25.77  max  191.29
+            recorded -> first_line         n 20000  min    0.39  p50    0.71  p95    1.48  p99    3.92  max   15.28
+          first_line -> result             n 20000  min    0.06  p50    0.20  p95    0.83  p99    1.81  max   32.17
+              result -> dead               n 20000  min   20.92  p50   22.65  p95   24.81  p99   33.68  max   75.66
+                dead -> finished           n 20000  min    1.08  p50    4.76  p95    9.86  p99   18.43  max  197.30
+            finished -> settled            n 20000  min    2.93  p50   12.30  p95   16.50  p99   21.11  max  196.34
+            assigned -> accepted           n 20000  min    1.78  p50  191.31  p95  226.60  p99  239.84  max  254.53
+               start -> first_line         n 20000  min    1.21  p50    5.23  p95    9.62  p99   28.32  max  192.22
+            assigned -> first_line         n 20000  min   13.79  p50  207.57  p95  246.49  p99  262.88  max  433.50
+              forked -> identified         n 20000  min    0.17  p50    0.35  p95    1.01  p99    1.83  max   15.68
+               hello -> ready              n 20000  min    0.00  p50    0.26  p95    0.52  p99    1.14  max   11.18
+              result -> dead               n 20000  min   20.92  p50   22.65  p95   24.81  p99   33.68  max   75.66
+                dead -> finished           n 20000  min    1.08  p50    4.76  p95    9.86  p99   18.43  max  197.30
+            finished -> settled            n 20000  min    2.93  p50   12.30  p95   16.50  p99   21.11  max  196.34
+            assigned -> settled            n 20000  min   51.56  p50  247.45  p95  288.82  p99  315.28  max  536.35
+spool thread, ms per write by kind:
+      batch n  7296  min    0.36  p50    2.84  p95    5.25  p99    7.65  max  190.71  sum 21822 ms
+  writes waiting behind the one taken (old) or writes per batch (new): n  7296  min    1.00  p50    6.00  p95   21.00  p99   30.00  max  154.00
+one attempt in the middle of the run ('4294967497', '0', '1', '13512285015674896872'): ms since assigned
+            assigned     0.00
+          fork_asked     0.02
+     host_line_begun   200.33
+      host_line_read   200.61
+    host_forked_said   201.13
+              forked   201.61
+          child_runs   202.12
+               hello   202.30
+          identified   202.00
+    child_ready_said   202.60
+               ready   202.61
+            accepted   202.62
+               start   216.08
+            recorded   221.40
+          first_line   222.53
+              result   222.73
+                dead   246.73
+            finished   251.69
+             settled   260.85
+busiest threads, CPU share over the sampled span (100 = one CPU):
+    87.8%  pid 227 tid 227 python
+    15.4%  pid 211 tid 211 ostro-agent
+     9.1%  pid 211 tid 228 spool
+     3.8%  pid 211 tid 222 tokio-rt-worker
+     3.6%  pid 211 tid 215 tokio-rt-worker
+     3.5%  pid 211 tid 221 tokio-rt-worker
+     3.2%  pid 211 tid 219 tokio-rt-worker
+     2.8%  pid 211 tid 220 tokio-rt-worker
+     2.8%  pid 211 tid 212 tokio-rt-worker
+     2.7%  pid 211 tid 213 tokio-rt-worker
+     2.5%  pid 211 tid 225 tokio-rt-worker
+     2.4%  pid 211 tid 216 tokio-rt-worker
+     2.3%  pid 211 tid 218 tokio-rt-worker
+     2.2%  pid 159 tid 197 tokio-rt-worker
+     2.0%  pid 159 tid 187 tokio-rt-worker
+
+##### warm_starts, the burst measurement of python.rs, with the change and the step lines; then the agent's first lines
+=== warm-r40-fix2.txt
+# host: 2026-12-20T05:28:21Z  8:28  up 8 days, 22:44, 2 users, load averages: 7.65 10.84 10.56
+# commit: 98eea1f + working tree; diff stat:
+ 5 files changed, 277 insertions(+), 61 deletions(-)
+# test: python -e WARM_RUNS=40 -e RUST_LOG=info,ostro_agent=debug warm_starts
+# vm: nproc 14 loadavg 2.65 4.86 3.77 1/416 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test warm_starts ... release build; 40 runs of 50 tasks, agent capacity 50: 2000 tasks
+clock offset database - machine 0.8 ms, read within 2.6 ms
+first TaskReady to last first line: 667.3 tasks started per second
+ms from the journal's TaskRunning to the function's first line: min 10, p50 18, p95 24, p99 28, max 31
+ms from TaskReady to the function's first line (with fork and queueing): min 473, p50 946, p95 1330, p99 1423, max 1445
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 6.41s
+
+# vm after: loadavg 1.68 4.41 3.65 1/417 12806
+# exit 0; host after:  8:28  up 8 days, 22:45, 2 users, load averages: 8.80 10.81 10.56
+
+=== the agent's log of that run, its first lines
+1:2026-12-20T05:28:47.187128Z  INFO ostro_agent: started agent="real"
+2:2026-12-20T05:28:47.191941Z  INFO ostro_agent::runner: runner host started pid=230
+4:2026-12-20T05:28:47.260517Z  INFO ostro_agent::agent: the runner host connected pid=Some(230)
+5:2026-12-20T05:28:47.621300Z  INFO ostro_agent::agent: attached address="http://127.0.0.1:39943"
+6:2026-12-20T05:28:47.644953Z DEBUG ostro_agent::agent: STEP assigned key=(4294967297, 0, 1, 12228574682855743000)

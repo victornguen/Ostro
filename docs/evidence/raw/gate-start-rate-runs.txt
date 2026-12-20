@@ -1,0 +1,1781 @@
+# Every start_rate run of the start-rate gate, in the order of the document. Lines starting with '#' were added
+# by the run's script: the host's load average and the VM's, before and after. Cargo's build lines are left out.
+# Variants: base = 98eea1f, fix1-clean = the batch with its files synced one after another, final = as committed.
+
+##### Interleaved campaign, rounds 1-3 (and runs 4-5 of final 2x100)
+=== run2-base-r1000-a1c200-1.txt
+# host: 2026-12-20T05:55:35Z  8:55  up 8 days, 23:11, 7 users, load averages: 19.40 46.20 45.38
+# commit: 98eea1f + working tree; diff stat:
+ 2 files changed, 33 insertions(+), 15 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=1 -e REAL_CAPACITY=200 
+# vm: nproc 14 loadavg 0.83 4.59 5.37 8/466 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 200; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 215 tasks started per second
+clock offset database - machine 1.3 ms, read within 2.5 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 19, p50 33254, p95 100691, p99 107496, max 109588
+ms from TaskRunning to the function's first line: min 19, p50 331, p95 1359, p99 1826, max 2201
+ms from TaskReady to the function's first line: min 38, p50 33676, p95 100999, p99 109477, max 109751
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 182.81s
+
+# vm after: loadavg 4.03 4.53 5.19 1/464 120241
+# exit 0; host after:  8:59  up 8 days, 23:15, 7 users, load averages: 17.60 31.69 39.28
+
+=== run2-base-r1000-a1c200-2.txt
+# host: 2026-12-20T06:24:26Z  9:24  up 8 days, 23:40, 7 users, load averages: 23.98 32.33 35.26
+# commit: 98eea1f + working tree; diff stat:
+ 2 files changed, 33 insertions(+), 15 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=1 -e REAL_CAPACITY=200 
+# vm: nproc 14 loadavg 0.96 2.23 3.02 5/462 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 200; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 285 tasks started per second
+clock offset database - machine 2.3 ms, read within 5.9 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 7, p50 21355, p95 67581, p99 73051, max 75196
+ms from TaskRunning to the function's first line: min 20, p50 233, p95 1218, p99 1599, max 2090
+ms from TaskReady to the function's first line: min 41, p50 21550, p95 68939, p99 73758, max 75456
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 146.95s
+
+# vm after: loadavg 2.76 2.89 3.16 1/432 120248
+# exit 0; host after:  9:27  up 8 days, 23:43, 7 users, load averages: 27.04 30.33 33.87
+
+=== run2-base-r1000-a1c200-3.txt
+# host: 2026-12-20T06:43:45Z  9:43  up 8 days, 23:59, 8 users, load averages: 29.55 28.78 29.97
+# commit: 98eea1f + working tree; diff stat:
+ 2 files changed, 33 insertions(+), 15 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=1 -e REAL_CAPACITY=200 
+# vm: nproc 14 loadavg 1.48 4.27 4.02 6/459 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 200; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 416 tasks started per second
+clock offset database - machine 0.3 ms, read within 2.0 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 8, p50 19771, p95 39744, p99 41542, max 41954
+ms from TaskRunning to the function's first line: min 19, p50 224, p95 275, p99 309, max 394
+ms from TaskReady to the function's first line: min 38, p50 19970, p95 39993, p99 41780, max 42142
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 115.26s
+
+# vm after: loadavg 2.81 3.88 3.92 3/463 120254
+# exit 0; host after:  9:46  up 9 days, 2 mins, 8 users, load averages: 20.67 27.60 29.45
+
+=== run2-final-r1000-a1c200-1.txt
+# host: 2026-12-20T06:07:38Z  9:07  up 8 days, 23:23, 7 users, load averages: 24.46 30.08 35.70
+# commit: 98eea1f + working tree; diff stat:
+ 3 files changed, 258 insertions(+), 62 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=1 -e REAL_CAPACITY=200 
+# vm: nproc 14 loadavg 0.60 1.77 3.72 8/456 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 200; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 771 tasks started per second
+clock offset database - machine 1.2 ms, read within 2.1 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 9, p50 4505, p95 8550, p99 8896, max 9001
+ms from TaskRunning to the function's first line: min 9, p50 21, p95 35, p99 50, max 207
+ms from TaskReady to the function's first line: min 40, p50 4525, p95 8579, p99 8914, max 9024
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 83.30s
+
+# vm after: loadavg 4.22 3.01 3.96 2/460 185319
+# exit 0; host after:  9:09  up 8 days, 23:25, 7 users, load averages: 30.42 30.97 35.37
+
+=== run2-final-r1000-a1c200-2.txt
+# host: 2026-12-20T06:30:25Z  9:30  up 8 days, 23:46, 7 users, load averages: 24.38 28.11 32.24
+# commit: 98eea1f + working tree; diff stat:
+ 3 files changed, 258 insertions(+), 62 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=1 -e REAL_CAPACITY=200 
+# vm: nproc 14 loadavg 2.28 2.61 2.98 2/423 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 200; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 812 tasks started per second
+clock offset database - machine 0.9 ms, read within 3.1 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 10, p50 3268, p95 6597, p99 6921, max 7016
+ms from TaskRunning to the function's first line: min 9, p50 20, p95 28, p99 38, max 69
+ms from TaskReady to the function's first line: min 26, p50 3288, p95 6621, p99 6947, max 7036
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 78.52s
+
+# vm after: loadavg 4.08 3.37 3.22 1/421 188632
+# exit 0; host after:  9:32  up 8 days, 23:48, 7 users, load averages: 33.83 30.88 32.86
+
+=== run2-final-r1000-a1c200-3.txt
+# host: 2026-12-20T06:50:05Z  9:50  up 9 days, 6 mins, 8 users, load averages: 23.79 28.82 29.74
+# commit: 98eea1f + working tree; diff stat:
+ 3 files changed, 258 insertions(+), 62 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=1 -e REAL_CAPACITY=200 
+# vm: nproc 14 loadavg 0.98 3.75 4.00 3/472 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 200; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 843 tasks started per second
+clock offset database - machine 1.1 ms, read within 2.2 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 15, p50 2072, p95 5117, p99 5610, max 5672
+ms from TaskRunning to the function's first line: min 11, p50 21, p95 41, p99 122, max 206
+ms from TaskReady to the function's first line: min 35, p50 2095, p95 5140, p99 5670, max 5710
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 79.39s
+
+# vm after: loadavg 5.31 4.71 4.33 1/435 180638
+# exit 0; host after:  9:51  up 9 days, 8 mins, 8 users, load averages: 20.27 26.63 28.80
+
+=== run2-base-r1000-a1c50-1.txt
+# host: 2026-12-20T07:00:36Z 10:00  up 9 days, 16 mins, 8 users, load averages: 15.17 27.02 30.65
+# commit: 98eea1f + working tree; diff stat:
+ 2 files changed, 33 insertions(+), 15 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=1 -e REAL_CAPACITY=50 
+# vm: nproc 14 loadavg 7.79 7.13 5.69 9/435 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 50; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 310 tasks started per second
+clock offset database - machine 1.1 ms, read within 2.4 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 18, p50 19615, p95 60860, p99 65022, max 66716
+ms from TaskRunning to the function's first line: min 27, p50 47, p95 115, p99 704, max 1265
+ms from TaskReady to the function's first line: min 46, p50 19660, p95 60901, p99 65067, max 66754
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 138.40s
+
+# vm after: loadavg 3.23 5.61 5.35 2/727 120242
+# exit 0; host after: 10:03  up 9 days, 19 mins, 8 users, load averages: 9.10 19.98 27.14
+
+=== run2-base-r1000-a1c50-2.txt
+# host: 2026-12-20T07:09:15Z 10:09  up 9 days, 25 mins, 8 users, load averages: 11.14 13.72 21.56
+# commit: 98eea1f + working tree; diff stat:
+ 2 files changed, 33 insertions(+), 15 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=1 -e REAL_CAPACITY=50 
+# vm: nproc 14 loadavg 7.17 6.54 5.85 2/724 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 50; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 249 tasks started per second
+clock offset database - machine 1.1 ms, read within 2.1 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 21, p50 34093, p95 83925, p99 89091, max 90247
+ms from TaskRunning to the function's first line: min 19, p50 53, p95 422, p99 844, max 1409
+ms from TaskReady to the function's first line: min 40, p50 34148, p95 84010, p99 89152, max 90559
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 164.81s
+
+# vm after: loadavg 3.32 5.32 5.51 1/749 120241
+# exit 0; host after: 10:12  up 9 days, 28 mins, 8 users, load averages: 10.36 12.01 19.24
+
+=== run2-base-r1000-a1c50-3.txt
+# host: 2026-12-20T07:18:55Z 10:18  up 9 days, 35 mins, 8 users, load averages: 22.61 16.01 18.16
+# commit: 98eea1f + working tree; diff stat:
+ 2 files changed, 33 insertions(+), 15 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=1 -e REAL_CAPACITY=50 
+# vm: nproc 14 loadavg 6.01 6.45 6.03 8/751 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 50; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 415 tasks started per second
+clock offset database - machine 1.2 ms, read within 3.1 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 21, p50 21400, p95 39876, p99 41816, max 42380
+ms from TaskRunning to the function's first line: min 25, p50 46, p95 73, p99 94, max 170
+ms from TaskReady to the function's first line: min 46, p50 21457, p95 39912, p99 41876, max 42413
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 115.03s
+
+# vm after: loadavg 3.51 5.38 5.69 3/750 120238
+# exit 0; host after: 10:21  up 9 days, 37 mins, 8 users, load averages: 14.08 15.36 17.59
+
+=== run2-final-r1000-a1c50-1.txt
+# host: 2026-12-20T07:03:21Z 10:03  up 9 days, 19 mins, 8 users, load averages: 9.81 19.95 27.09
+# commit: 98eea1f + working tree; diff stat:
+ 3 files changed, 258 insertions(+), 62 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=1 -e REAL_CAPACITY=50 
+# vm: nproc 14 loadavg 3.37 5.60 5.34 7/727 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 50; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 800 tasks started per second
+clock offset database - machine 0.7 ms, read within 3.0 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 21, p50 3123, p95 5970, p99 7486, max 7575
+ms from TaskRunning to the function's first line: min 7, p50 16, p95 24, p99 30, max 265
+ms from TaskReady to the function's first line: min 43, p50 3138, p95 5989, p99 7505, max 7587
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 78.68s
+
+# vm after: loadavg 6.81 6.45 5.68 1/751 188723
+# exit 0; host after: 10:05  up 9 days, 21 mins, 8 users, load averages: 8.48 16.86 25.10
+
+=== run2-final-r1000-a1c50-2.txt
+# host: 2026-12-20T07:12:23Z 10:12  up 9 days, 28 mins, 8 users, load averages: 10.36 12.01 19.24
+# commit: 98eea1f + working tree; diff stat:
+ 3 files changed, 258 insertions(+), 62 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=1 -e REAL_CAPACITY=50 
+# vm: nproc 14 loadavg 3.32 5.32 5.51 9/749 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 50; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 582 tasks started per second
+clock offset database - machine 0.9 ms, read within 3.0 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 18, p50 6495, p95 18246, p99 20628, max 21622
+ms from TaskRunning to the function's first line: min 9, p50 21, p95 93, p99 196, max 801
+ms from TaskReady to the function's first line: min 40, p50 6607, p95 18485, p99 20754, max 21636
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 93.12s
+
+# vm after: loadavg 5.58 5.95 5.74 1/742 184780
+# exit 0; host after: 10:14  up 9 days, 30 mins, 8 users, load averages: 11.24 12.13 18.35
+
+=== run2-final-r1000-a1c50-3.txt
+# host: 2026-12-20T07:21:15Z 10:21  up 9 days, 37 mins, 8 users, load averages: 14.08 15.36 17.59
+# commit: 98eea1f + working tree; diff stat:
+ 3 files changed, 258 insertions(+), 62 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=1 -e REAL_CAPACITY=50 
+# vm: nproc 14 loadavg 3.51 5.38 5.69 5/752 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 50; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 783 tasks started per second
+clock offset database - machine 0.7 ms, read within 3.2 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 21, p50 3742, p95 7722, p99 8239, max 8393
+ms from TaskRunning to the function's first line: min 8, p50 18, p95 27, p99 35, max 54
+ms from TaskReady to the function's first line: min 41, p50 3759, p95 7741, p99 8256, max 8403
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 80.33s
+
+# vm after: loadavg 4.94 5.74 5.81 1/751 189363
+# exit 0; host after: 10:22  up 9 days, 38 mins, 8 users, load averages: 12.92 14.92 17.21
+
+=== run2-base-r1000-a2c100-1.txt
+# host: 2026-12-20T06:09:50Z  9:09  up 8 days, 23:26, 7 users, load averages: 24.93 29.69 34.81
+# commit: 98eea1f + working tree; diff stat:
+ 2 files changed, 33 insertions(+), 15 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=2 -e REAL_CAPACITY=100 
+# vm: nproc 14 loadavg 3.38 2.89 3.90 4/464 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 340 tasks started per second
+clock offset database - machine 1.3 ms, read within 2.2 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 9, p50 15379, p95 53051, p99 56577, max 58081
+ms from TaskRunning to the function's first line: min 18, p50 208, p95 815, p99 1565, max 2033
+ms from TaskReady to the function's first line: min 36, p50 15594, p95 53264, p99 57800, max 58248
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 131.38s
+
+# vm after: loadavg 3.68 3.50 3.98 1/462 120277
+# exit 0; host after:  9:12  up 8 days, 23:28, 7 users, load averages: 37.88 32.28 34.95
+
+=== run2-base-r1000-a2c100-2.txt
+# host: 2026-12-20T06:33:50Z  9:33  up 8 days, 23:50, 7 users, load averages: 23.73 28.10 31.54
+# commit: 98eea1f + working tree; diff stat:
+ 2 files changed, 33 insertions(+), 15 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=2 -e REAL_CAPACITY=100 
+# vm: nproc 14 loadavg 0.77 2.41 2.89 4/419 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 273 tasks started per second
+clock offset database - machine 2.3 ms, read within 5.3 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 7, p50 33830, p95 75120, p99 78004, max 79719
+ms from TaskRunning to the function's first line: min 23, p50 232, p95 1514, p99 1679, max 4766
+ms from TaskReady to the function's first line: min 43, p50 34057, p95 75362, p99 78744, max 79875
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 153.06s
+
+# vm after: loadavg 3.61 3.34 3.18 1/418 120273
+# exit 0; host after:  9:36  up 8 days, 23:53, 8 users, load averages: 26.40 28.09 30.92
+
+=== run2-base-r1000-a2c100-3.txt
+# host: 2026-12-20T06:51:51Z  9:51  up 9 days, 8 mins, 8 users, load averages: 20.27 26.63 28.80
+# commit: 98eea1f + working tree; diff stat:
+ 2 files changed, 33 insertions(+), 15 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=2 -e REAL_CAPACITY=100 
+# vm: nproc 14 loadavg 4.88 4.63 4.31 7/434 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 414 tasks started per second
+clock offset database - machine 1.1 ms, read within 3.2 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 7, p50 25608, p95 40622, p99 41907, max 42275
+ms from TaskRunning to the function's first line: min 22, p50 201, p95 431, p99 517, max 689
+ms from TaskReady to the function's first line: min 41, p50 25789, p95 40859, p99 42158, max 42483
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 145.19s
+
+# vm after: loadavg 11.99 6.87 5.14 19/530 120277
+# exit 0; host after:  9:54  up 9 days, 11 mins, 8 users, load averages: 96.73 46.13 35.69
+
+=== run2-final-r1000-a2c100-1.txt
+# host: 2026-12-20T06:20:42Z  9:20  up 8 days, 23:36, 7 users, load averages: 30.52 37.72 37.46
+# commit: 98eea1f + working tree; diff stat:
+ 3 files changed, 258 insertions(+), 62 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=2 -e REAL_CAPACITY=100 
+# vm: nproc 14 loadavg 1.00 2.16 3.13 10/460 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 1001 tasks started per second
+clock offset database - machine 0.5 ms, read within 2.1 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 7, p50 29, p95 46, p99 55, max 76
+ms from TaskRunning to the function's first line: min 7, p50 23, p95 35, p99 52, max 109
+ms from TaskReady to the function's first line: min 20, p50 52, p95 74, p99 94, max 162
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 76.17s
+
+# vm after: loadavg 4.10 3.10 3.37 2/467 187898
+# exit 0; host after:  9:22  up 8 days, 23:38, 7 users, load averages: 34.05 36.17 36.84
+
+=== run2-final-r1000-a2c100-2.txt
+# host: 2026-12-20T06:39:04Z  9:39  up 8 days, 23:55, 8 users, load averages: 22.44 25.57 29.48
+# commit: 98eea1f + working tree; diff stat:
+ 3 files changed, 258 insertions(+), 62 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=2 -e REAL_CAPACITY=100 
+# vm: nproc 14 loadavg 8.77 5.57 4.00 4/423 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 1002 tasks started per second
+clock offset database - machine 5.5 ms, read within 10.7 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 5, p50 29, p95 76, p99 255, max 332
+ms from TaskRunning to the function's first line: min -18, p50 1, p95 39, p99 81, max 271
+ms from TaskReady to the function's first line: min -4, p50 36, p95 135, p99 294, max 360
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 75.74s
+
+# vm after: loadavg 9.07 7.00 4.69 2/466 186704
+# exit 0; host after:  9:40  up 8 days, 23:56, 8 users, load averages: 30.04 27.71 29.90
+
+=== run2-final-r1000-a2c100-3.txt
+# host: 2026-12-20T06:58:51Z  9:58  up 9 days, 15 mins, 8 users, load averages: 13.46 31.82 32.63
+# commit: 98eea1f + working tree; diff stat:
+ 3 files changed, 258 insertions(+), 62 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=2 -e REAL_CAPACITY=100 
+# vm: nproc 14 loadavg 5.56 5.82 5.11 3/464 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 810 tasks started per second
+clock offset database - machine 6.4 ms, read within 13.9 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 14, p50 5106, p95 7419, p99 7601, max 7678
+ms from TaskRunning to the function's first line: min 27, p50 75, p95 271, p99 763, max 1333
+ms from TaskReady to the function's first line: min 61, p50 5231, p95 7495, p99 7677, max 7738
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 80.69s
+
+# vm after: loadavg 8.29 7.22 5.71 1/434 147325
+# exit 0; host after: 10:00  up 9 days, 16 mins, 8 users, load averages: 15.17 27.02 30.65
+
+=== run2-final-r1000-a2c100-4.txt
+# host: 2026-12-20T07:28:06Z 10:28  up 9 days, 44 mins, 8 users, load averages: 8.92 12.37 15.42
+# commit: 98eea1f + working tree; diff stat:
+ 3 files changed, 258 insertions(+), 62 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=2 -e REAL_CAPACITY=100 
+# vm: nproc 14 loadavg 0.59 3.86 5.15 8/775 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 1001 tasks started per second
+clock offset database - machine 1.1 ms, read within 3.0 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 8, p50 30, p95 54, p99 80, max 129
+ms from TaskRunning to the function's first line: min 9, p50 24, p95 53, p99 80, max 127
+ms from TaskReady to the function's first line: min 23, p50 54, p95 105, p99 142, max 209
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 76.20s
+
+# vm after: loadavg 5.53 5.14 5.51 3/779 186432
+# exit 0; host after: 10:29  up 9 days, 45 mins, 8 users, load averages: 11.81 12.66 15.24
+
+=== run2-final-r1000-a2c100-5.txt
+# host: 2026-12-20T07:29:32Z 10:29  up 9 days, 45 mins, 8 users, load averages: 11.81 12.66 15.24
+# commit: 98eea1f + working tree; diff stat:
+ 3 files changed, 258 insertions(+), 62 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=2 -e REAL_CAPACITY=100 
+# vm: nproc 14 loadavg 5.53 5.14 5.51 14/779 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 1000 tasks started per second
+clock offset database - machine 3.8 ms, read within 7.9 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 6, p50 26, p95 41, p99 50, max 101
+ms from TaskRunning to the function's first line: min 13, p50 24, p95 31, p99 41, max 110
+ms from TaskReady to the function's first line: min 27, p50 51, p95 66, p99 86, max 142
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 72.93s
+
+# vm after: loadavg 7.87 6.22 5.87 1/757 190504
+# exit 0; host after: 10:30  up 9 days, 47 mins, 8 users, load averages: 9.17 11.81 14.70
+
+=== run2-base-r1000-a4c50-1.txt
+# host: 2026-12-20T07:05:06Z 10:05  up 9 days, 21 mins, 8 users, load averages: 8.48 16.86 25.10
+# commit: 98eea1f + working tree; diff stat:
+ 2 files changed, 33 insertions(+), 15 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=4 -e REAL_CAPACITY=50 
+# vm: nproc 14 loadavg 6.27 6.34 5.65 3/751 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 4 agents of capacity 50; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 369 tasks started per second
+clock offset database - machine 0.4 ms, read within 2.0 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 13, p50 25415, p95 47724, p99 50937, max 51388
+ms from TaskRunning to the function's first line: min 18, p50 144, p95 1185, p99 1555, max 2133
+ms from TaskReady to the function's first line: min 40, p50 25548, p95 47882, p99 51101, max 51499
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 124.85s
+
+# vm after: loadavg 3.96 5.74 5.54 1/746 120343
+# exit 0; host after: 10:07  up 9 days, 23 mins, 8 users, load averages: 8.74 13.94 22.58
+
+=== run2-base-r1000-a4c50-2.txt
+# host: 2026-12-20T07:14:24Z 10:14  up 9 days, 30 mins, 8 users, load averages: 11.24 12.13 18.35
+# commit: 98eea1f + working tree; diff stat:
+ 2 files changed, 33 insertions(+), 15 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=4 -e REAL_CAPACITY=50 
+# vm: nproc 14 loadavg 5.58 5.95 5.74 4/741 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 4 agents of capacity 50; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 315 tasks started per second
+clock offset database - machine 0.9 ms, read within 2.4 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 16, p50 24859, p95 60754, p99 64038, max 65333
+ms from TaskRunning to the function's first line: min 15, p50 161, p95 1219, p99 1483, max 1760
+ms from TaskReady to the function's first line: min 38, p50 25003, p95 60896, p99 65209, max 65454
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 141.49s
+
+# vm after: loadavg 4.91 6.19 5.90 1/749 120339
+# exit 0; host after: 10:17  up 9 days, 33 mins, 8 users, load averages: 10.43 11.57 17.02
+
+=== run2-base-r1000-a4c50-3.txt
+# host: 2026-12-20T07:22:45Z 10:22  up 9 days, 38 mins, 8 users, load averages: 12.92 14.92 17.21
+# commit: 98eea1f + working tree; diff stat:
+ 2 files changed, 33 insertions(+), 15 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=4 -e REAL_CAPACITY=50 
+# vm: nproc 14 loadavg 4.94 5.74 5.81 7/751 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 4 agents of capacity 50; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 646 tasks started per second
+clock offset database - machine 0.9 ms, read within 2.2 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 10, p50 7436, p95 15308, p99 16152, max 16401
+ms from TaskRunning to the function's first line: min 17, p50 135, p95 193, p99 222, max 247
+ms from TaskReady to the function's first line: min 39, p50 7561, p95 15434, p99 16319, max 16505
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 89.44s
+
+# vm after: loadavg 5.80 6.18 5.98 1/745 120337
+# exit 0; host after: 10:24  up 9 days, 40 mins, 8 users, load averages: 11.84 14.42 16.78
+
+=== run2-final-r1000-a4c50-1.txt
+# host: 2026-12-20T07:07:35Z 10:07  up 9 days, 23 mins, 8 users, load averages: 8.74 13.94 22.58
+# commit: 98eea1f + working tree; diff stat:
+ 3 files changed, 258 insertions(+), 62 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=4 -e REAL_CAPACITY=50 
+# vm: nproc 14 loadavg 3.96 5.74 5.54 8/748 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 4 agents of capacity 50; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 1001 tasks started per second
+clock offset database - machine 1.7 ms, read within 3.4 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 6, p50 25, p95 35, p99 40, max 79
+ms from TaskRunning to the function's first line: min 10, p50 21, p95 27, p99 35, max 70
+ms from TaskReady to the function's first line: min 29, p50 47, p95 57, p99 64, max 117
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 72.15s
+
+# vm after: loadavg 7.17 6.54 5.85 1/724 205548
+# exit 0; host after: 10:09  up 9 days, 25 mins, 8 users, load averages: 11.14 13.72 21.56
+
+=== run2-final-r1000-a4c50-2.txt
+# host: 2026-12-20T07:17:11Z 10:17  up 9 days, 33 mins, 8 users, load averages: 10.43 11.57 17.02
+# commit: 98eea1f + working tree; diff stat:
+ 3 files changed, 258 insertions(+), 62 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=4 -e REAL_CAPACITY=50 
+# vm: nproc 14 loadavg 5.39 6.27 5.93 4/749 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 4 agents of capacity 50; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 1000 tasks started per second
+clock offset database - machine 1.8 ms, read within 5.0 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 4, p50 28, p95 101, p99 163, max 246
+ms from TaskRunning to the function's first line: min 10, p50 25, p95 71, p99 99, max 156
+ms from TaskReady to the function's first line: min 29, p50 52, p95 175, p99 238, max 312
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 75.74s
+
+# vm after: loadavg 6.01 6.45 6.03 1/751 200998
+# exit 0; host after: 10:18  up 9 days, 35 mins, 8 users, load averages: 22.61 16.01 18.16
+
+=== run2-final-r1000-a4c50-3.txt
+# host: 2026-12-20T07:24:24Z 10:24  up 9 days, 40 mins, 8 users, load averages: 11.84 14.42 16.78
+# commit: 98eea1f + working tree; diff stat:
+ 3 files changed, 258 insertions(+), 62 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=4 -e REAL_CAPACITY=50 
+# vm: nproc 14 loadavg 5.80 6.18 5.98 5/746 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 4 agents of capacity 50; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 1001 tasks started per second
+clock offset database - machine 1.3 ms, read within 3.3 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 7, p50 26, p95 44, p99 59, max 105
+ms from TaskRunning to the function's first line: min 10, p50 23, p95 45, p99 65, max 127
+ms from TaskReady to the function's first line: min 29, p50 49, p95 86, p99 118, max 174
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 75.07s
+
+# vm after: loadavg 5.06 6.01 5.94 1/752 204175
+# exit 0; host after: 10:25  up 9 days, 42 mins, 8 users, load averages: 13.27 14.42 16.57
+
+=== run2-fix1-clean-r1000-a1c200-1.txt
+# host: 2026-12-20T05:59:08Z  8:59  up 8 days, 23:15, 7 users, load averages: 17.60 31.69 39.28
+# commit: 98eea1f + working tree; diff stat:
+ 3 files changed, 258 insertions(+), 62 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=1 -e REAL_CAPACITY=200 
+# vm: nproc 14 loadavg 4.03 4.53 5.19 3/469 8 kernel 7.0.14-linuxkit
+   --> crates/agent/src/spool.rs:294:7
+    |
+294 | const SYNCING: usize = 16;
+    |       ^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   --> crates/agent/src/spool.rs:298:4
+    |
+298 | fn synced_side_by_side(files: &[Option<(&Path, PathBuf, Vec<u8>)>]) -> Vec<io::Result<()>> {
+    |    ^^^^^^^^^^^^^^^^^^^
+
+
+running 1 test
+test start_rate ... warning: constant `SYNCING` is never used
+   --> crates/agent/src/spool.rs:294:7
+    |
+294 | const SYNCING: usize = 16;
+    |       ^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   --> crates/agent/src/spool.rs:298:4
+    |
+298 | fn synced_side_by_side(files: &[Option<(&Path, PathBuf, Vec<u8>)>]) -> Vec<io::Result<()>> {
+    |    ^^^^^^^^^^^^^^^^^^^
+
+release build; 1 agents of capacity 200; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 418 tasks started per second
+clock offset database - machine 2.3 ms, read within 4.5 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 10, p50 15194, p95 39592, p99 41591, max 41825
+ms from TaskRunning to the function's first line: min 18, p50 125, p95 720, p99 1439, max 2821
+ms from TaskReady to the function's first line: min 45, p50 15290, p95 39700, p99 41720, max 41896
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 113.60s
+
+# vm after: loadavg 5.32 5.37 5.43 1/432 120310
+# exit 0; host after:  9:01  up 8 days, 23:17, 7 users, load averages: 31.61 33.82 39.07
+
+=== run2-fix1-clean-r1000-a1c200-2.txt
+# host: 2026-12-20T06:28:20Z  9:28  up 8 days, 23:44, 7 users, load averages: 22.61 28.83 33.08
+# commit: 98eea1f + working tree; diff stat:
+ 3 files changed, 258 insertions(+), 62 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=1 -e REAL_CAPACITY=200 
+# vm: nproc 14 loadavg 1.01 2.36 2.96 6/432 8 kernel 7.0.14-linuxkit
+   --> crates/agent/src/spool.rs:294:7
+    |
+294 | const SYNCING: usize = 16;
+    |       ^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   --> crates/agent/src/spool.rs:298:4
+    |
+298 | fn synced_side_by_side(files: &[Option<(&Path, PathBuf, Vec<u8>)>]) -> Vec<io::Result<()>> {
+    |    ^^^^^^^^^^^^^^^^^^^
+
+
+running 1 test
+test start_rate ... warning: constant `SYNCING` is never used
+   --> crates/agent/src/spool.rs:294:7
+    |
+294 | const SYNCING: usize = 16;
+    |       ^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   --> crates/agent/src/spool.rs:298:4
+    |
+298 | fn synced_side_by_side(files: &[Option<(&Path, PathBuf, Vec<u8>)>]) -> Vec<io::Result<()>> {
+    |    ^^^^^^^^^^^^^^^^^^^
+
+release build; 1 agents of capacity 200; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 625 tasks started per second
+clock offset database - machine 4.6 ms, read within 10.8 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 18, p50 7332, p95 14506, p99 17830, max 18015
+ms from TaskRunning to the function's first line: min 21, p50 119, p95 166, p99 255, max 1587
+ms from TaskReady to the function's first line: min 65, p50 7447, p95 14640, p99 17967, max 18121
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 88.56s
+
+# vm after: loadavg 2.69 2.70 3.02 4/433 120302
+# exit 0; host after:  9:30  up 8 days, 23:46, 7 users, load averages: 27.08 28.74 32.51
+
+=== run2-fix1-clean-r1000-a1c200-3.txt
+# host: 2026-12-20T06:46:08Z  9:46  up 9 days, 2 mins, 8 users, load averages: 20.67 27.60 29.45
+# commit: 98eea1f + working tree; diff stat:
+ 3 files changed, 258 insertions(+), 62 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=1 -e REAL_CAPACITY=200 
+# vm: nproc 14 loadavg 2.81 3.88 3.92 9/463 8 kernel 7.0.14-linuxkit
+   --> crates/agent/src/spool.rs:294:7
+    |
+294 | const SYNCING: usize = 16;
+    |       ^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   --> crates/agent/src/spool.rs:298:4
+    |
+298 | fn synced_side_by_side(files: &[Option<(&Path, PathBuf, Vec<u8>)>]) -> Vec<io::Result<()>> {
+    |    ^^^^^^^^^^^^^^^^^^^
+
+
+running 1 test
+test start_rate ... warning: constant `SYNCING` is never used
+   --> crates/agent/src/spool.rs:294:7
+    |
+294 | const SYNCING: usize = 16;
+    |       ^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   --> crates/agent/src/spool.rs:298:4
+    |
+298 | fn synced_side_by_side(files: &[Option<(&Path, PathBuf, Vec<u8>)>]) -> Vec<io::Result<()>> {
+    |    ^^^^^^^^^^^^^^^^^^^
+
+release build; 1 agents of capacity 200; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 683 tasks started per second
+clock offset database - machine 1.4 ms, read within 2.4 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 8, p50 7047, p95 13233, p99 13776, max 13948
+ms from TaskRunning to the function's first line: min 18, p50 108, p95 164, p99 194, max 258
+ms from TaskReady to the function's first line: min 33, p50 7152, p95 13332, p99 13872, max 14041
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 85.86s
+
+# vm after: loadavg 7.47 5.67 4.58 1/500 120310
+# exit 0; host after:  9:48  up 9 days, 4 mins, 8 users, load averages: 30.48 29.34 29.91
+
+=== run2-fix1-clean-r1000-a2c100-1.txt
+# host: 2026-12-20T06:15:30Z  9:15  up 8 days, 23:31, 7 users, load averages: 37.33 34.97 35.61
+# commit: 98eea1f + working tree; diff stat:
+ 3 files changed, 258 insertions(+), 62 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=2 -e REAL_CAPACITY=100 
+# vm: nproc 14 loadavg 0.29 2.06 3.34 3/469 8 kernel 7.0.14-linuxkit
+   --> crates/agent/src/spool.rs:294:7
+    |
+294 | const SYNCING: usize = 16;
+    |       ^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   --> crates/agent/src/spool.rs:298:4
+    |
+298 | fn synced_side_by_side(files: &[Option<(&Path, PathBuf, Vec<u8>)>]) -> Vec<io::Result<()>> {
+    |    ^^^^^^^^^^^^^^^^^^^
+
+
+running 1 test
+test start_rate ... warning: constant `SYNCING` is never used
+   --> crates/agent/src/spool.rs:294:7
+    |
+294 | const SYNCING: usize = 16;
+    |       ^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   --> crates/agent/src/spool.rs:298:4
+    |
+298 | fn synced_side_by_side(files: &[Option<(&Path, PathBuf, Vec<u8>)>]) -> Vec<io::Result<()>> {
+    |    ^^^^^^^^^^^^^^^^^^^
+
+   --> crates/agent/src/spool.rs:294:7
+    |
+294 | const SYNCING: usize = 16;
+    |       ^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   --> crates/agent/src/spool.rs:298:4
+    |
+298 | fn synced_side_by_side(files: &[Option<(&Path, PathBuf, Vec<u8>)>]) -> Vec<io::Result<()>> {
+    |    ^^^^^^^^^^^^^^^^^^^
+
+release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 531 tasks started per second
+clock offset database - machine 2.2 ms, read within 6.4 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 10, p50 12121, p95 25425, p99 26282, max 26488
+ms from TaskRunning to the function's first line: min 28, p50 138, p95 280, p99 567, max 912
+ms from TaskReady to the function's first line: min 52, p50 12247, p95 25551, p99 26382, max 26584
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 101.37s
+
+# vm after: loadavg 4.74 3.41 3.68 2/467 120345
+# exit 0; host after:  9:17  up 8 days, 23:33, 7 users, load averages: 54.50 44.26 39.27
+
+=== run2-fix1-clean-r1000-a2c100-2.txt
+# host: 2026-12-20T06:37:11Z  9:37  up 8 days, 23:53, 8 users, load averages: 23.91 27.42 30.61
+# commit: 98eea1f + working tree; diff stat:
+ 3 files changed, 258 insertions(+), 62 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=2 -e REAL_CAPACITY=100 
+# vm: nproc 14 loadavg 2.59 3.13 3.11 3/422 8 kernel 7.0.14-linuxkit
+   --> crates/agent/src/spool.rs:294:7
+    |
+294 | const SYNCING: usize = 16;
+    |       ^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   --> crates/agent/src/spool.rs:298:4
+    |
+298 | fn synced_side_by_side(files: &[Option<(&Path, PathBuf, Vec<u8>)>]) -> Vec<io::Result<()>> {
+    |    ^^^^^^^^^^^^^^^^^^^
+
+
+running 1 test
+test start_rate ... warning: constant `SYNCING` is never used
+   --> crates/agent/src/spool.rs:294:7
+    |
+294 | const SYNCING: usize = 16;
+    |       ^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   --> crates/agent/src/spool.rs:298:4
+    |
+298 | fn synced_side_by_side(files: &[Option<(&Path, PathBuf, Vec<u8>)>]) -> Vec<io::Result<()>> {
+    |    ^^^^^^^^^^^^^^^^^^^
+
+   --> crates/agent/src/spool.rs:294:7
+    |
+294 | const SYNCING: usize = 16;
+    |       ^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   --> crates/agent/src/spool.rs:298:4
+    |
+298 | fn synced_side_by_side(files: &[Option<(&Path, PathBuf, Vec<u8>)>]) -> Vec<io::Result<()>> {
+    |    ^^^^^^^^^^^^^^^^^^^
+
+release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 728 tasks started per second
+clock offset database - machine 1.4 ms, read within 3.9 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 9, p50 3933, p95 10532, p99 11062, max 11243
+ms from TaskRunning to the function's first line: min 21, p50 104, p95 172, p99 279, max 468
+ms from TaskReady to the function's first line: min 50, p50 4032, p95 10654, p99 11170, max 11324
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 84.99s
+
+# vm after: loadavg 8.77 5.57 4.00 1/422 120337
+# exit 0; host after:  9:39  up 8 days, 23:55, 8 users, load averages: 22.44 25.57 29.48
+
+=== run2-fix1-clean-r1000-a2c100-3.txt
+# host: 2026-12-20T06:57:02Z  9:57  up 9 days, 13 mins, 8 users, load averages: 24.79 40.77 35.55
+# commit: 98eea1f + working tree; diff stat:
+ 3 files changed, 258 insertions(+), 62 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=2 -e REAL_CAPACITY=100 
+# vm: nproc 14 loadavg 3.04 5.67 4.98 4/450 8 kernel 7.0.14-linuxkit
+   --> crates/agent/src/spool.rs:294:7
+    |
+294 | const SYNCING: usize = 16;
+    |       ^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   --> crates/agent/src/spool.rs:298:4
+    |
+298 | fn synced_side_by_side(files: &[Option<(&Path, PathBuf, Vec<u8>)>]) -> Vec<io::Result<()>> {
+    |    ^^^^^^^^^^^^^^^^^^^
+
+
+running 1 test
+test start_rate ... warning: constant `SYNCING` is never used
+   --> crates/agent/src/spool.rs:294:7
+    |
+294 | const SYNCING: usize = 16;
+    |       ^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   --> crates/agent/src/spool.rs:298:4
+    |
+298 | fn synced_side_by_side(files: &[Option<(&Path, PathBuf, Vec<u8>)>]) -> Vec<io::Result<()>> {
+    |    ^^^^^^^^^^^^^^^^^^^
+
+   --> crates/agent/src/spool.rs:294:7
+    |
+294 | const SYNCING: usize = 16;
+    |       ^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+   --> crates/agent/src/spool.rs:298:4
+    |
+298 | fn synced_side_by_side(files: &[Option<(&Path, PathBuf, Vec<u8>)>]) -> Vec<io::Result<()>> {
+    |    ^^^^^^^^^^^^^^^^^^^
+
+release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 816 tasks started per second
+clock offset database - machine 0.7 ms, read within 2.0 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 9, p50 5029, p95 6634, p99 6720, max 6828
+ms from TaskRunning to the function's first line: min 26, p50 101, p95 134, p99 159, max 231
+ms from TaskReady to the function's first line: min 55, p50 5112, p95 6717, p99 6825, max 6907
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 80.65s
+
+# vm after: loadavg 5.56 5.82 5.11 1/461 120329
+# exit 0; host after:  9:58  up 9 days, 15 mins, 8 users, load averages: 13.46 31.82 32.63
+
+##### Container CPU of the 2x100 runs after the change
+=== run2-final-r1000-a2c100-1.txt.stats (docker stats every 5 s: time, container, CPU, memory; the test's own container is named test here; other work's containers left out)
+09:20:47 test 4.69% 47.07MiB / 4.064GiB
+09:20:47 ostro-gate-pg-b 0.07% 42.91MiB / 4.064GiB
+09:20:47 ostro-gate-pg-a 0.00% 59.96MiB / 4.064GiB
+09:20:47 ostro-dev-s3 0.10% 127.5MiB / 4.064GiB
+09:20:47 ostro-dev-pg 1.08% 43.48MiB / 4.064GiB
+09:20:54 test 13.26% 179.9MiB / 4.064GiB
+09:20:54 ostro-gate-pg-b 0.03% 42.91MiB / 4.064GiB
+09:20:54 ostro-gate-pg-a 0.00% 59.91MiB / 4.064GiB
+09:20:54 ostro-dev-s3 0.15% 128MiB / 4.064GiB
+09:20:54 ostro-dev-pg 0.36% 43.04MiB / 4.064GiB
+09:21:01 test 103.96% 384.9MiB / 4.064GiB
+09:21:01 ostro-gate-pg-b 0.03% 42.95MiB / 4.064GiB
+09:21:01 ostro-gate-pg-a 0.00% 59.82MiB / 4.064GiB
+09:21:01 ostro-dev-s3 0.02% 127.6MiB / 4.064GiB
+09:21:01 ostro-dev-pg 0.00% 25.68MiB / 4.064GiB
+09:21:09 test 0.85% 536.8MiB / 4.064GiB
+09:21:09 ostro-gate-pg-b 1.74% 43.73MiB / 4.064GiB
+09:21:09 ostro-gate-pg-a 1.22% 84.39MiB / 4.064GiB
+09:21:09 ostro-dev-s3 0.03% 127.3MiB / 4.064GiB
+09:21:09 ostro-dev-pg 0.29% 25.81MiB / 4.064GiB
+09:21:16 test 624.04% 624MiB / 4.064GiB
+09:21:16 ostro-gate-pg-b 2.21% 44.54MiB / 4.064GiB
+09:21:16 ostro-gate-pg-a 15.18% 86.79MiB / 4.064GiB
+09:21:16 ostro-dev-s3 0.02% 127.9MiB / 4.064GiB
+09:21:16 ostro-dev-pg 0.44% 25.78MiB / 4.064GiB
+09:21:23 test 708.18% 648.8MiB / 4.064GiB
+09:21:23 ostro-gate-pg-b 2.93% 45.17MiB / 4.064GiB
+09:21:23 ostro-gate-pg-a 18.51% 89.16MiB / 4.064GiB
+09:21:23 ostro-dev-s3 0.01% 127.4MiB / 4.064GiB
+09:21:23 ostro-dev-pg 0.48% 26.36MiB / 4.064GiB
+09:21:30 test 639.81% 668.2MiB / 4.064GiB
+09:21:30 ostro-gate-pg-b 2.36% 45.07MiB / 4.064GiB
+09:21:30 ostro-gate-pg-a 21.25% 90.26MiB / 4.064GiB
+09:21:30 ostro-dev-s3 0.02% 128.2MiB / 4.064GiB
+09:21:30 ostro-dev-pg 0.30% 26.69MiB / 4.064GiB
+09:21:37 test 618.78% 650.2MiB / 4.064GiB
+09:21:37 ostro-gate-pg-b 2.39% 45.91MiB / 4.064GiB
+09:21:37 ostro-gate-pg-a 20.68% 91.01MiB / 4.064GiB
+09:21:37 ostro-dev-s3 0.01% 128.6MiB / 4.064GiB
+09:21:37 ostro-dev-pg 0.28% 26.19MiB / 4.064GiB
+09:21:44 test 99.82% 604.8MiB / 4.064GiB
+09:21:44 ostro-gate-pg-b 0.02% 45.71MiB / 4.064GiB
+09:21:44 ostro-gate-pg-a 1.23% 91.56MiB / 4.064GiB
+09:21:44 ostro-dev-s3 0.43% 128.9MiB / 4.064GiB
+09:21:44 ostro-dev-pg 0.31% 26.58MiB / 4.064GiB
+09:21:51 test 100.68% 601.9MiB / 4.064GiB
+09:21:51 ostro-gate-pg-b 0.03% 45.77MiB / 4.064GiB
+09:21:51 ostro-gate-pg-a 1.33% 92.18MiB / 4.064GiB
+09:21:51 ostro-dev-s3 0.01% 128.6MiB / 4.064GiB
+09:21:51 ostro-dev-pg 0.29% 26.17MiB / 4.064GiB
+09:21:58 test 99.74% 600.9MiB / 4.064GiB
+09:21:58 ostro-gate-pg-b 0.02% 45.04MiB / 4.064GiB
+09:21:58 ostro-gate-pg-a 1.12% 91.28MiB / 4.064GiB
+09:21:58 ostro-dev-s3 0.02% 128.1MiB / 4.064GiB
+09:21:58 ostro-dev-pg 0.28% 26.34MiB / 4.064GiB
+09:22:05 test 99.10% 574.4MiB / 4.064GiB
+09:22:05 ostro-gate-pg-b 0.04% 45.13MiB / 4.064GiB
+09:22:05 ostro-gate-pg-a 1.28% 91.76MiB / 4.064GiB
+09:22:05 ostro-dev-s3 0.01% 128.3MiB / 4.064GiB
+09:22:05 ostro-dev-pg 0.28% 25.98MiB / 4.064GiB
+09:22:12 test 99.41% 574.4MiB / 4.064GiB
+09:22:12 ostro-gate-pg-b 0.08% 45.42MiB / 4.064GiB
+09:22:12 ostro-gate-pg-a 1.15% 92.02MiB / 4.064GiB
+09:22:12 ostro-dev-s3 0.03% 128.1MiB / 4.064GiB
+09:22:12 ostro-dev-pg 0.29% 26.14MiB / 4.064GiB
+09:22:19 test 99.26% 575.3MiB / 4.064GiB
+09:22:19 ostro-gate-pg-b 0.07% 45.67MiB / 4.064GiB
+09:22:19 ostro-gate-pg-a 1.16% 91.53MiB / 4.064GiB
+09:22:19 ostro-dev-s3 0.08% 128.6MiB / 4.064GiB
+09:22:19 ostro-dev-pg 0.00% 26.04MiB / 4.064GiB
+
+=== run2-final-r1000-a2c100-2.txt.stats (docker stats every 5 s: time, container, CPU, memory; the test's own container is named test here; other work's containers left out)
+09:39:09 test 36.06% 78.55MiB / 4.064GiB
+09:39:09 ostro-gate-pg-b 0.01% 43.84MiB / 4.064GiB
+09:39:09 ostro-gate-pg-a 0.00% 69.6MiB / 4.064GiB
+09:39:09 ostro-dev-s3 0.12% 159.8MiB / 4.064GiB
+09:39:09 ostro-dev-pg 0.37% 24.8MiB / 4.064GiB
+09:39:17 test 13.69% 201.4MiB / 4.064GiB
+09:39:17 ostro-gate-pg-b 0.01% 43.84MiB / 4.064GiB
+09:39:17 ostro-gate-pg-a 0.00% 69.94MiB / 4.064GiB
+09:39:17 ostro-dev-s3 0.18% 160.3MiB / 4.064GiB
+09:39:17 ostro-dev-pg 1.93% 25.2MiB / 4.064GiB
+09:39:24 test 57.14% 503.5MiB / 4.064GiB
+09:39:24 ostro-gate-pg-b 0.01% 44.11MiB / 4.064GiB
+09:39:24 ostro-gate-pg-a 0.01% 68.71MiB / 4.064GiB
+09:39:24 ostro-dev-s3 0.22% 160.3MiB / 4.064GiB
+09:39:24 ostro-dev-pg 0.40% 25.52MiB / 4.064GiB
+09:39:31 test 1.34% 492.4MiB / 4.064GiB
+09:39:31 ostro-gate-pg-b 1.62% 45.47MiB / 4.064GiB
+09:39:31 ostro-gate-pg-a 14.12% 96.39MiB / 4.064GiB
+09:39:31 ostro-dev-s3 0.02% 160.2MiB / 4.064GiB
+09:39:31 ostro-dev-pg 0.31% 25.68MiB / 4.064GiB
+09:39:38 test 588.71% 573.7MiB / 4.064GiB
+09:39:38 ostro-gate-pg-b 2.03% 46.14MiB / 4.064GiB
+09:39:38 ostro-gate-pg-a 20.27% 96.54MiB / 4.064GiB
+09:39:38 ostro-dev-s3 0.02% 160.5MiB / 4.064GiB
+09:39:38 ostro-dev-pg 0.30% 25.32MiB / 4.064GiB
+09:39:45 test 655.97% 580.2MiB / 4.064GiB
+09:39:45 ostro-gate-pg-b 2.08% 46.9MiB / 4.064GiB
+09:39:45 ostro-gate-pg-a 19.90% 117.9MiB / 4.064GiB
+09:39:45 ostro-dev-s3 0.02% 160.9MiB / 4.064GiB
+09:39:45 ostro-dev-pg 0.43% 24.87MiB / 4.064GiB
+09:39:52 test 692.48% 626.5MiB / 4.064GiB
+09:39:52 ostro-gate-pg-b 2.37% 47.36MiB / 4.064GiB
+09:39:52 ostro-gate-pg-a 21.66% 118.3MiB / 4.064GiB
+09:39:52 ostro-dev-s3 0.03% 161.1MiB / 4.064GiB
+09:39:52 ostro-dev-pg 0.32% 25.27MiB / 4.064GiB
+09:40:00 test 640.10% 600.5MiB / 4.064GiB
+09:40:00 ostro-gate-pg-b 2.24% 47.61MiB / 4.064GiB
+09:40:00 ostro-gate-pg-a 20.35% 119.3MiB / 4.064GiB
+09:40:00 ostro-dev-s3 0.08% 161.3MiB / 4.064GiB
+09:40:00 ostro-dev-pg 0.00% 25.24MiB / 4.064GiB
+09:40:07 test 101.31% 565.2MiB / 4.064GiB
+09:40:07 ostro-gate-pg-b 0.02% 47.7MiB / 4.064GiB
+09:40:07 ostro-gate-pg-a 1.40% 119.5MiB / 4.064GiB
+09:40:07 ostro-dev-s3 0.01% 161.3MiB / 4.064GiB
+09:40:07 ostro-dev-pg 0.00% 24.95MiB / 4.064GiB
+09:40:14 test 100.93% 561MiB / 4.064GiB
+09:40:14 ostro-gate-pg-b 0.02% 47.7MiB / 4.064GiB
+09:40:14 ostro-gate-pg-a 1.39% 119.7MiB / 4.064GiB
+09:40:14 ostro-dev-s3 0.27% 161.3MiB / 4.064GiB
+09:40:14 ostro-dev-pg 0.31% 25.68MiB / 4.064GiB
+09:40:21 test 101.66% 560.5MiB / 4.064GiB
+09:40:21 ostro-gate-pg-b 0.03% 47.7MiB / 4.064GiB
+09:40:21 ostro-gate-pg-a 1.05% 119.4MiB / 4.064GiB
+09:40:21 ostro-dev-s3 0.01% 161.3MiB / 4.064GiB
+09:40:21 ostro-dev-pg 0.30% 25.06MiB / 4.064GiB
+09:40:28 test 101.86% 528.2MiB / 4.064GiB
+09:40:28 ostro-gate-pg-b 0.03% 47.7MiB / 4.064GiB
+09:40:28 ostro-gate-pg-a 1.11% 120MiB / 4.064GiB
+09:40:28 ostro-dev-s3 0.01% 161.3MiB / 4.064GiB
+09:40:28 ostro-dev-pg 0.32% 25.11MiB / 4.064GiB
+09:40:35 test 102.13% 528.9MiB / 4.064GiB
+09:40:35 ostro-gate-pg-b 0.03% 47.79MiB / 4.064GiB
+09:40:35 ostro-gate-pg-a 2.64% 119.8MiB / 4.064GiB
+09:40:35 ostro-dev-s3 0.03% 161.3MiB / 4.064GiB
+09:40:35 ostro-dev-pg 0.75% 25.08MiB / 4.064GiB
+09:40:42 test 98.71% 526.2MiB / 4.064GiB
+09:40:42 ostro-gate-pg-b 0.03% 47.33MiB / 4.064GiB
+09:40:42 ostro-gate-pg-a 1.24% 119.8MiB / 4.064GiB
+09:40:42 ostro-dev-s3 0.02% 159MiB / 4.064GiB
+09:40:42 ostro-dev-pg 0.28% 24.88MiB / 4.064GiB
+
+=== run2-final-r1000-a2c100-3.txt.stats (docker stats every 5 s: time, container, CPU, memory; the test's own container is named test here; other work's containers left out)
+09:58:56 test 43.08% 60.62MiB / 4.064GiB
+09:58:56 ostro-gate-pg-b 0.01% 40.71MiB / 4.064GiB
+09:58:56 ostro-gate-pg-a 0.01% 53.41MiB / 4.064GiB
+09:58:56 ostro-dev-s3 0.03% 145.5MiB / 4.064GiB
+09:58:56 ostro-dev-pg 0.30% 33.33MiB / 4.064GiB
+09:59:03 test 11.86% 154.7MiB / 4.064GiB
+09:59:03 ostro-gate-pg-b 0.01% 30.21MiB / 4.064GiB
+09:59:03 ostro-gate-pg-a 0.01% 48.97MiB / 4.064GiB
+09:59:03 ostro-dev-s3 0.02% 62.48MiB / 4.064GiB
+09:59:03 ostro-dev-pg 0.36% 19.15MiB / 4.064GiB
+09:59:10 test 62.06% 124.4MiB / 4.064GiB
+09:59:10 ostro-gate-pg-b 0.02% 14.12MiB / 4.064GiB
+09:59:10 ostro-gate-pg-a 0.01% 28.47MiB / 4.064GiB
+09:59:10 ostro-dev-s3 0.64% 97.61MiB / 4.064GiB
+09:59:10 ostro-dev-pg 0.45% 14.8MiB / 4.064GiB
+09:59:17 test 269.47% 672.2MiB / 4.064GiB
+09:59:17 ostro-gate-pg-b 1.29% 24.15MiB / 4.064GiB
+09:59:17 ostro-gate-pg-a 8.62% 79.85MiB / 4.064GiB
+09:59:17 ostro-dev-s3 0.35% 160.8MiB / 4.064GiB
+09:59:17 ostro-dev-pg 0.75% 26.91MiB / 4.064GiB
+09:59:24 test 892.33% 779.8MiB / 4.064GiB
+09:59:24 ostro-gate-pg-b 3.75% 29.66MiB / 4.064GiB
+09:59:24 ostro-gate-pg-a 19.61% 86.2MiB / 4.064GiB
+09:59:24 ostro-dev-s3 0.41% 180.7MiB / 4.064GiB
+09:59:24 ostro-dev-pg 0.45% 28.41MiB / 4.064GiB
+09:59:31 test 883.51% 779.9MiB / 4.064GiB
+09:59:31 ostro-gate-pg-b 2.75% 34.18MiB / 4.064GiB
+09:59:31 ostro-gate-pg-a 19.39% 97.45MiB / 4.064GiB
+09:59:31 ostro-dev-s3 0.24% 181.3MiB / 4.064GiB
+09:59:31 ostro-dev-pg 0.47% 30.67MiB / 4.064GiB
+09:59:38 test 280.85% 859.5MiB / 4.064GiB
+09:59:38 ostro-gate-pg-b 0.79% 38.62MiB / 4.064GiB
+09:59:38 ostro-gate-pg-a 5.72% 100.1MiB / 4.064GiB
+09:59:38 ostro-dev-s3 0.07% 181.5MiB / 4.064GiB
+09:59:38 ostro-dev-pg 0.41% 31.91MiB / 4.064GiB
+09:59:46 test 319.13% 727.5MiB / 4.064GiB
+09:59:46 ostro-gate-pg-b 2.24% 42.27MiB / 4.064GiB
+09:59:46 ostro-gate-pg-a 13.50% 102.2MiB / 4.064GiB
+09:59:46 ostro-dev-s3 0.21% 205.8MiB / 4.064GiB
+09:59:46 ostro-dev-pg 0.43% 33.3MiB / 4.064GiB
+09:59:53 test 840.89% 772.6MiB / 4.064GiB
+09:59:53 ostro-gate-pg-b 2.65% 44.46MiB / 4.064GiB
+09:59:53 ostro-gate-pg-a 20.92% 103.8MiB / 4.064GiB
+09:59:53 ostro-dev-s3 0.01% 206.1MiB / 4.064GiB
+09:59:53 ostro-dev-pg 0.00% 34.63MiB / 4.064GiB
+10:00:00 test 100.81% 606.8MiB / 4.064GiB
+10:00:00 ostro-gate-pg-b 0.02% 45.16MiB / 4.064GiB
+10:00:00 ostro-gate-pg-a 0.87% 104.2MiB / 4.064GiB
+10:00:00 ostro-dev-s3 0.02% 206.3MiB / 4.064GiB
+10:00:00 ostro-dev-pg 0.00% 35.86MiB / 4.064GiB
+10:00:07 test 101.36% 600.3MiB / 4.064GiB
+10:00:07 ostro-gate-pg-b 0.02% 45.16MiB / 4.064GiB
+10:00:07 ostro-gate-pg-a 1.01% 104.4MiB / 4.064GiB
+10:00:07 ostro-dev-s3 0.01% 206.3MiB / 4.064GiB
+10:00:07 ostro-dev-pg 0.32% 36.09MiB / 4.064GiB
+10:00:15 test 96.11% 564.4MiB / 4.064GiB
+10:00:15 ostro-gate-pg-b 0.02% 45.02MiB / 4.064GiB
+10:00:15 ostro-gate-pg-a 1.49% 104.8MiB / 4.064GiB
+10:00:15 ostro-dev-s3 0.01% 206.2MiB / 4.064GiB
+10:00:15 ostro-dev-pg 0.30% 35.8MiB / 4.064GiB
+10:00:22 test 100.80% 562.6MiB / 4.064GiB
+10:00:22 ostro-gate-pg-b 0.02% 45.02MiB / 4.064GiB
+10:00:22 ostro-gate-pg-a 1.17% 105.2MiB / 4.064GiB
+10:00:22 ostro-dev-s3 0.03% 206.2MiB / 4.064GiB
+10:00:22 ostro-dev-pg 0.28% 35.52MiB / 4.064GiB
+10:00:30 test 101.15% 563.6MiB / 4.064GiB
+10:00:30 ostro-gate-pg-b 0.03% 45.02MiB / 4.064GiB
+10:00:30 ostro-gate-pg-a 1.24% 105.1MiB / 4.064GiB
+10:00:30 ostro-dev-s3 0.10% 206.2MiB / 4.064GiB
+10:00:30 ostro-dev-pg 0.00% 35.74MiB / 4.064GiB
+
+=== run2-final-r1000-a2c100-4.txt.stats (docker stats every 5 s: time, container, CPU, memory; the test's own container is named test here; other work's containers left out)
+10:28:11 test 91.27% 600.2MiB / 4.064GiB
+10:28:11 ostro-gate-pg-b 0.02% 40.95MiB / 4.064GiB
+10:28:11 ostro-gate-pg-a 0.01% 55MiB / 4.064GiB
+10:28:11 ostro-dev-s3 0.03% 71.82MiB / 4.064GiB
+10:28:11 ostro-dev-pg 0.36% 34.85MiB / 4.064GiB
+10:28:18 test 640.43% 528.3MiB / 4.064GiB
+10:28:18 ostro-gate-pg-b 2.46% 43.32MiB / 4.064GiB
+10:28:18 ostro-gate-pg-a 18.13% 95.08MiB / 4.064GiB
+10:28:18 ostro-dev-s3 0.04% 69.42MiB / 4.064GiB
+10:28:18 ostro-dev-pg 0.15% 36.21MiB / 4.064GiB
+10:28:25 test 640.82% 642.9MiB / 4.064GiB
+10:28:25 ostro-gate-pg-b 2.47% 43.79MiB / 4.064GiB
+10:28:25 ostro-gate-pg-a 16.75% 95.97MiB / 4.064GiB
+10:28:25 ostro-dev-s3 0.03% 69.44MiB / 4.064GiB
+10:28:25 ostro-dev-pg 0.32% 34.79MiB / 4.064GiB
+10:28:32 test 674.61% 593.2MiB / 4.064GiB
+10:28:32 ostro-gate-pg-b 2.64% 43.98MiB / 4.064GiB
+10:28:32 ostro-gate-pg-a 17.61% 96.75MiB / 4.064GiB
+10:28:32 ostro-dev-s3 0.03% 69.45MiB / 4.064GiB
+10:28:32 ostro-dev-pg 0.38% 35.16MiB / 4.064GiB
+10:28:39 test 644.48% 644.8MiB / 4.064GiB
+10:28:39 ostro-gate-pg-b 2.51% 44.71MiB / 4.064GiB
+10:28:39 ostro-gate-pg-a 18.17% 98.79MiB / 4.064GiB
+10:28:39 ostro-dev-s3 0.11% 69.95MiB / 4.064GiB
+10:28:39 ostro-dev-pg 0.00% 34.41MiB / 4.064GiB
+10:28:47 test 611.67% 580.8MiB / 4.064GiB
+10:28:47 ostro-gate-pg-b 2.29% 45.31MiB / 4.064GiB
+10:28:47 ostro-gate-pg-a 16.61% 99.14MiB / 4.064GiB
+10:28:47 ostro-dev-s3 0.10% 72.65MiB / 4.064GiB
+10:28:47 ostro-dev-pg 0.39% 35.36MiB / 4.064GiB
+10:28:54 test 101.07% 583.5MiB / 4.064GiB
+10:28:54 ostro-gate-pg-b 0.02% 43.64MiB / 4.064GiB
+10:28:54 ostro-gate-pg-a 0.93% 100.1MiB / 4.064GiB
+10:28:54 ostro-dev-s3 0.12% 72.92MiB / 4.064GiB
+10:28:54 ostro-dev-pg 0.00% 34.74MiB / 4.064GiB
+10:29:01 test 101.27% 580.2MiB / 4.064GiB
+10:29:01 ostro-gate-pg-b 0.02% 43.39MiB / 4.064GiB
+10:29:01 ostro-gate-pg-a 0.97% 99.97MiB / 4.064GiB
+10:29:01 ostro-dev-s3 0.02% 71.69MiB / 4.064GiB
+10:29:01 ostro-dev-pg 0.37% 34.41MiB / 4.064GiB
+10:29:08 test 101.45% 581.6MiB / 4.064GiB
+10:29:08 ostro-gate-pg-b 0.04% 44.13MiB / 4.064GiB
+10:29:08 ostro-gate-pg-a 1.03% 99.98MiB / 4.064GiB
+10:29:08 ostro-dev-s3 0.02% 71.69MiB / 4.064GiB
+10:29:08 ostro-dev-pg 0.35% 34.55MiB / 4.064GiB
+10:29:15 test 101.03% 551MiB / 4.064GiB
+10:29:15 ostro-gate-pg-b 0.74% 44.13MiB / 4.064GiB
+10:29:15 ostro-gate-pg-a 8.51% 99.79MiB / 4.064GiB
+10:29:15 ostro-dev-s3 0.01% 71.7MiB / 4.064GiB
+10:29:15 ostro-dev-pg 0.33% 34.41MiB / 4.064GiB
+10:29:22 test 101.35% 551.5MiB / 4.064GiB
+10:29:22 ostro-gate-pg-b 0.02% 43.91MiB / 4.064GiB
+10:29:22 ostro-gate-pg-a 1.11% 99.71MiB / 4.064GiB
+10:29:22 ostro-dev-s3 0.02% 71.7MiB / 4.064GiB
+10:29:22 ostro-dev-pg 0.40% 34.78MiB / 4.064GiB
+10:29:29 test 100.85% 550.5MiB / 4.064GiB
+10:29:29 ostro-gate-pg-b 0.02% 43.9MiB / 4.064GiB
+10:29:29 ostro-gate-pg-a 0.97% 101MiB / 4.064GiB
+10:29:29 ostro-dev-s3 0.07% 72.2MiB / 4.064GiB
+10:29:29 ostro-dev-pg 0.32% 34.69MiB / 4.064GiB
+
+=== run2-final-r1000-a2c100-5.txt.stats (docker stats every 5 s: time, container, CPU, memory; the test's own container is named test here; other work's containers left out)
+10:29:37 test 46.13% 418.6MiB / 4.064GiB
+10:29:37 ostro-gate-pg-b 1.74% 43MiB / 4.064GiB
+10:29:37 ostro-gate-pg-a 13.64% 74.55MiB / 4.064GiB
+10:29:37 ostro-dev-s3 0.06% 64.09MiB / 4.064GiB
+10:29:37 ostro-dev-pg 0.49% 20.4MiB / 4.064GiB
+10:29:44 test 576.48% 454.6MiB / 4.064GiB
+10:29:44 ostro-gate-pg-b 2.19% 44.61MiB / 4.064GiB
+10:29:44 ostro-gate-pg-a 15.00% 78.61MiB / 4.064GiB
+10:29:44 ostro-dev-s3 0.71% 93.75MiB / 4.064GiB
+10:29:44 ostro-dev-pg 0.00% 21.23MiB / 4.064GiB
+10:29:51 test 597.08% 425.7MiB / 4.064GiB
+10:29:51 ostro-gate-pg-b 2.21% 44.76MiB / 4.064GiB
+10:29:51 ostro-gate-pg-a 15.57% 81.98MiB / 4.064GiB
+10:29:51 ostro-dev-s3 0.02% 92.19MiB / 4.064GiB
+10:29:51 ostro-dev-pg 0.52% 22.84MiB / 4.064GiB
+10:29:59 test 581.50% 475.5MiB / 4.064GiB
+10:29:59 ostro-gate-pg-b 2.15% 45.38MiB / 4.064GiB
+10:29:59 ostro-gate-pg-a 18.86% 83.81MiB / 4.064GiB
+10:29:59 ostro-dev-s3 0.06% 92.68MiB / 4.064GiB
+10:29:59 ostro-dev-pg 0.00% 22.35MiB / 4.064GiB
+10:30:06 test 665.99% 449.2MiB / 4.064GiB
+10:30:06 ostro-gate-pg-b 2.57% 45.41MiB / 4.064GiB
+10:30:06 ostro-gate-pg-a 22.70% 85.04MiB / 4.064GiB
+10:30:06 ostro-dev-s3 0.03% 92.43MiB / 4.064GiB
+10:30:06 ostro-dev-pg 0.00% 22.73MiB / 4.064GiB
+10:30:13 test 101.31% 436.5MiB / 4.064GiB
+10:30:13 ostro-gate-pg-b 0.02% 45.31MiB / 4.064GiB
+10:30:13 ostro-gate-pg-a 1.22% 86.09MiB / 4.064GiB
+10:30:13 ostro-dev-s3 0.03% 92.21MiB / 4.064GiB
+10:30:13 ostro-dev-pg 0.35% 23.94MiB / 4.064GiB
+10:30:20 test 101.44% 435.7MiB / 4.064GiB
+10:30:20 ostro-gate-pg-b 0.04% 44.73MiB / 4.064GiB
+10:30:20 ostro-gate-pg-a 1.29% 86.61MiB / 4.064GiB
+10:30:20 ostro-dev-s3 0.03% 92.96MiB / 4.064GiB
+10:30:20 ostro-dev-pg 0.32% 24.57MiB / 4.064GiB
+10:30:27 test 100.92% 436MiB / 4.064GiB
+10:30:27 ostro-gate-pg-b 0.02% 44.73MiB / 4.064GiB
+10:30:27 ostro-gate-pg-a 1.13% 86.49MiB / 4.064GiB
+10:30:27 ostro-dev-s3 0.01% 92.71MiB / 4.064GiB
+10:30:27 ostro-dev-pg 0.00% 24.88MiB / 4.064GiB
+10:30:34 test 100.86% 411.2MiB / 4.064GiB
+10:30:34 ostro-gate-pg-b 0.04% 44.98MiB / 4.064GiB
+10:30:34 ostro-gate-pg-a 1.13% 87.06MiB / 4.064GiB
+10:30:34 ostro-dev-s3 0.09% 93.45MiB / 4.064GiB
+10:30:34 ostro-dev-pg 0.33% 24.57MiB / 4.064GiB
+10:30:41 test 100.92% 353.8MiB / 4.064GiB
+10:30:41 ostro-gate-pg-b 0.03% 44.21MiB / 4.064GiB
+10:30:41 ostro-gate-pg-a 1.22% 85.3MiB / 4.064GiB
+10:30:41 ostro-dev-s3 10.46% 94.36MiB / 4.064GiB
+10:30:41 ostro-dev-pg 0.30% 24.02MiB / 4.064GiB
+10:30:48 test 101.23% 354.4MiB / 4.064GiB
+10:30:48 ostro-gate-pg-b 0.02% 44.48MiB / 4.064GiB
+10:30:48 ostro-gate-pg-a 1.12% 87.16MiB / 4.064GiB
+10:30:48 ostro-dev-s3 0.02% 96.55MiB / 4.064GiB
+10:30:48 ostro-dev-pg 0.26% 24.52MiB / 4.064GiB
+
+##### One agent of 200 slots, at 600 and 700 per second asked
+=== sweep-final-r600-a1c200-1.txt
+# host: 2026-12-20T07:30:52Z 10:30  up 9 days, 47 mins, 8 users, load averages: 9.17 11.81 14.70
+# commit: 98eea1f + working tree; diff stat:
+ 3 files changed, 258 insertions(+), 62 deletions(-)
+# test: start_rate -e REAL_RATE=600 -e REAL_SECONDS=30 -e REAL_AGENTS=1 -e REAL_CAPACITY=200 
+# vm: nproc 14 loadavg 7.32 6.13 5.84 7/757 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 200; 360 runs of 50 tasks: 18000 tasks
+asked for 600/s: triggered 600/s; first to last first line: 600 tasks started per second
+clock offset database - machine 1.1 ms, read within 2.2 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 4, p50 30, p95 52, p99 62, max 83
+ms from TaskRunning to the function's first line: min 8, p50 17, p95 25, p99 32, max 49
+ms from TaskReady to the function's first line: min 20, p50 48, p95 71, p99 85, max 114
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 58.49s
+
+# vm after: loadavg 5.38 5.88 5.78 1/762 120066
+# exit 0; host after: 10:31  up 9 days, 48 mins, 8 users, load averages: 13.14 12.50 14.74
+
+=== sweep-final-r600-a1c200-2.txt
+# host: 2026-12-20T07:52:06Z 10:52  up 9 days,  1:08, 3 users, load averages: 14.07 14.84 14.96
+# commit: 98eea1f + working tree; diff stat:
+ 5 files changed, 270 insertions(+), 69 deletions(-)
+# test: start_rate -e REAL_RATE=600 -e REAL_SECONDS=30 -e REAL_AGENTS=1 -e REAL_CAPACITY=200 
+# vm: nproc 14 loadavg 1.30 0.96 2.30 2/423 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 200; 360 runs of 50 tasks: 18000 tasks
+asked for 600/s: triggered 600/s; first to last first line: 601 tasks started per second
+clock offset database - machine 0.9 ms, read within 3.1 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 5, p50 28, p95 49, p99 53, max 62
+ms from TaskRunning to the function's first line: min 8, p50 17, p95 21, p99 26, max 48
+ms from TaskReady to the function's first line: min 19, p50 46, p95 67, p99 70, max 88
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 56.27s
+
+# vm after: loadavg 0.91 0.93 2.19 1/423 120528
+# exit 0; host after: 10:53  up 9 days,  1:09, 3 users, load averages: 10.26 13.61 14.49
+
+=== sweep-final-r600-a1c200-3.txt
+# host: 2026-12-20T07:54:16Z 10:54  up 9 days,  1:10, 3 users, load averages: 11.54 13.40 14.35
+# commit: 98eea1f + working tree; diff stat:
+ 5 files changed, 270 insertions(+), 69 deletions(-)
+# test: start_rate -e REAL_RATE=600 -e REAL_SECONDS=30 -e REAL_AGENTS=1 -e REAL_CAPACITY=200 
+# vm: nproc 14 loadavg 2.78 1.56 2.33 5/428 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 200; 360 runs of 50 tasks: 18000 tasks
+asked for 600/s: triggered 600/s; first to last first line: 601 tasks started per second
+clock offset database - machine 0.5 ms, read within 2.0 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 4, p50 27, p95 47, p99 51, max 60
+ms from TaskRunning to the function's first line: min 7, p50 16, p95 20, p99 22, max 36
+ms from TaskReady to the function's first line: min 18, p50 44, p95 61, p99 68, max 77
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 56.12s
+
+# vm after: loadavg 2.15 1.61 2.29 1/427 119705
+# exit 0; host after: 10:55  up 9 days,  1:11, 3 users, load averages: 8.41 12.21 13.84
+
+=== sweep-final-r700-a1c200-1.txt
+# host: 2026-12-20T07:31:57Z 10:31  up 9 days, 48 mins, 8 users, load averages: 13.14 12.50 14.74
+# commit: 98eea1f + working tree; diff stat:
+ 3 files changed, 258 insertions(+), 62 deletions(-)
+# test: start_rate -e REAL_RATE=700 -e REAL_SECONDS=30 -e REAL_AGENTS=1 -e REAL_CAPACITY=200 
+# vm: nproc 14 loadavg 5.38 5.88 5.78 1/762 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 200; 420 runs of 50 tasks: 21000 tasks
+asked for 700/s: triggered 700/s; first to last first line: 619 tasks started per second
+clock offset database - machine 0.8 ms, read within 2.7 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 6, p50 50, p95 3058, p99 3806, max 3867
+ms from TaskRunning to the function's first line: min 8, p50 20, p95 261, p99 453, max 1130
+ms from TaskReady to the function's first line: min 20, p50 69, p95 3121, p99 3864, max 4013
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 66.51s
+
+# vm after: loadavg 8.41 7.08 6.22 2/779 126807
+# exit 0; host after: 10:33  up 9 days, 49 mins, 8 users, load averages: 14.50 13.26 14.87
+
+=== sweep-final-r700-a1c200-2.txt
+# host: 2026-12-20T07:53:10Z 10:53  up 9 days,  1:09, 3 users, load averages: 10.26 13.61 14.49
+# commit: 98eea1f + working tree; diff stat:
+ 5 files changed, 270 insertions(+), 69 deletions(-)
+# test: start_rate -e REAL_RATE=700 -e REAL_SECONDS=30 -e REAL_AGENTS=1 -e REAL_CAPACITY=200 
+# vm: nproc 14 loadavg 0.91 0.93 2.19 7/424 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 200; 420 runs of 50 tasks: 21000 tasks
+asked for 700/s: triggered 700/s; first to last first line: 701 tasks started per second
+clock offset database - machine 0.9 ms, read within 2.0 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 5, p50 29, p95 49, p99 54, max 64
+ms from TaskRunning to the function's first line: min 7, p50 16, p95 21, p99 25, max 40
+ms from TaskReady to the function's first line: min 20, p50 46, p95 65, p99 71, max 88
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 59.80s
+
+# vm after: loadavg 2.78 1.56 2.33 1/425 138597
+# exit 0; host after: 10:54  up 9 days,  1:10, 3 users, load averages: 11.54 13.40 14.35
+
+=== sweep-final-r700-a1c200-3.txt
+# host: 2026-12-20T07:55:18Z 10:55  up 9 days,  1:11, 3 users, load averages: 8.41 12.21 13.84
+# commit: 98eea1f + working tree; diff stat:
+ 5 files changed, 270 insertions(+), 69 deletions(-)
+# test: start_rate -e REAL_RATE=700 -e REAL_SECONDS=30 -e REAL_AGENTS=1 -e REAL_CAPACITY=200 
+# vm: nproc 14 loadavg 2.15 1.61 2.29 4/428 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 200; 420 runs of 50 tasks: 21000 tasks
+asked for 700/s: triggered 700/s; first to last first line: 639 tasks started per second
+clock offset database - machine 0.9 ms, read within 2.6 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 4, p50 444, p95 1969, p99 2430, max 2540
+ms from TaskRunning to the function's first line: min 8, p50 19, p95 299, p99 686, max 907
+ms from TaskReady to the function's first line: min 20, p50 504, p95 2045, p99 2558, max 2962
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 62.33s
+
+# vm after: loadavg 4.98 2.83 2.68 1/427 126409
+# exit 0; host after: 10:56  up 9 days,  1:12, 3 users, load averages: 8.44 11.39 13.39
+
+##### The committed code (with the per-attempt cut), one run
+=== sanity-cut-r1000-a2c100-1.txt
+# host: 2026-12-20T08:17:04Z 11:17  up 9 days,  1:33, 3 users, load averages: 4.59 4.84 6.87
+# commit: 98eea1f + working tree; diff stat:
+ 12 files changed, 3170 insertions(+), 70 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=2 -e REAL_CAPACITY=100 
+# vm: nproc 14 loadavg 0.10 0.17 0.80 4/417 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 1001 tasks started per second
+clock offset database - machine 1.3 ms, read within 2.5 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 7, p50 27, p95 42, p99 49, max 65
+ms from TaskRunning to the function's first line: min 10, p50 23, p95 30, p99 36, max 77
+ms from TaskReady to the function's first line: min 24, p50 51, p95 65, p99 76, max 115
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 73.20s
+
+# vm after: loadavg 4.91 2.18 1.49 1/421 182883
+# exit 0; host after: 11:18  up 9 days,  1:34, 3 users, load averages: 9.47 6.89 7.50
+
+##### Earlier single runs while the change was built (fix1 and fix2 with step counters in the agent and the runner host)
+=== base-r1000-a1c200-1.txt
+# host: 2026-12-20T04:55:37Z  7:55  up 8 days, 22:11, 2 users, load averages: 10.53 11.14 8.93
+# commit: 98eea1f + working tree; diff stat:
+ 2 files changed, 32 insertions(+), 14 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=20 -e REAL_AGENTS=1 -e REAL_CAPACITY=200 
+# vm: nproc 14 loadavg 1.15 1.34 0.69 4/419 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 200; 400 runs of 50 tasks: 20000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 417 tasks started per second
+clock offset database - machine 2.3 ms, read within 5.1 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 10, p50 12045, p95 26383, p99 27529, max 27802
+ms from TaskRunning to the function's first line: min 20, p50 221, p95 276, p99 363, max 1199
+ms from TaskReady to the function's first line: min 41, p50 12300, p95 26632, p99 27742, max 28018
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 78.08s
+
+# vm after: loadavg 2.38 1.73 0.90 1/420 80186
+# exit 0; host after:  7:57  up 8 days, 22:13, 2 users, load averages: 11.61 11.10 9.14
+
+=== base-r1000-a1c50-1.txt
+# host: 2026-12-20T04:52:06Z  7:52  up 8 days, 22:08, 2 users, load averages: 9.88 9.75 7.85
+# commit: 98eea1f + working tree; diff stat:
+ 2 files changed, 32 insertions(+), 14 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 
+# vm: nproc 14 loadavg 1.50 0.50 0.26 1/413 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 50; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 394 tasks started per second
+clock offset database - machine 2.0 ms, read within 4.5 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 18, p50 27147, p95 44253, p99 45706, max 46121
+ms from TaskRunning to the function's first line: min 19, p50 45, p95 88, p99 192, max 724
+ms from TaskReady to the function's first line: min 37, p50 27191, p95 44300, p99 45746, max 46161
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 117.09s
+
+# vm after: loadavg 2.99 1.62 0.72 2/414 120188
+# exit 0; host after:  7:54  up 8 days, 22:10, 2 users, load averages: 13.38 11.45 8.82
+
+=== base-r1000-a4c50-1.txt
+# host: 2026-12-20T04:57:16Z  7:57  up 8 days, 22:13, 2 users, load averages: 11.61 11.10 9.14
+# commit: 98eea1f + working tree; diff stat:
+ 2 files changed, 32 insertions(+), 14 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=20 -e REAL_AGENTS=4 -e REAL_CAPACITY=50 
+# vm: nproc 14 loadavg 2.38 1.73 0.90 8/420 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 4 agents of capacity 50; 400 runs of 50 tasks: 20000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 642 tasks started per second
+clock offset database - machine 1.7 ms, read within 4.6 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 12, p50 4349, p95 9043, p99 10494, max 10997
+ms from TaskRunning to the function's first line: min 16, p50 135, p95 231, p99 314, max 405
+ms from TaskReady to the function's first line: min 39, p50 4483, p95 9345, p99 10789, max 11220
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 64.46s
+
+# vm after: loadavg 5.61 3.03 1.43 1/418 80282
+# exit 0; host after:  7:58  up 8 days, 22:14, 2 users, load averages: 16.85 12.63 9.89
+
+=== base-r400-a1c50-1.txt
+# host: 2026-12-20T04:50:51Z  7:50  up 8 days, 22:07, 2 users, load averages: 13.72 10.13 7.81
+# commit: 98eea1f + working tree; diff stat:
+ 2 files changed, 32 insertions(+), 14 deletions(-)
+# test: start_rate -e REAL_RATE=400 -e REAL_SECONDS=20 
+# vm: nproc 14 loadavg 0.14 0.06 0.11 4/411 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 50; 160 runs of 50 tasks: 8000 tasks
+asked for 400/s: triggered 400/s; first to last first line: 401 tasks started per second
+clock offset database - machine 2.2 ms, read within 4.6 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 4, p50 29, p95 53, p99 81, max 116
+ms from TaskRunning to the function's first line: min 15, p50 27, p95 46, p99 64, max 79
+ms from TaskReady to the function's first line: min 22, p50 59, p95 90, p99 125, max 158
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 38.03s
+
+# vm after: loadavg 1.63 0.51 0.26 1/411 32417
+# exit 0; host after:  7:52  up 8 days, 22:08, 2 users, load averages: 10.39 9.84 7.88
+
+=== fix1-r1000-a1c200-1.txt
+# host: 2026-12-20T05:15:51Z  8:15  up 8 days, 22:32, 2 users, load averages: 5.83 8.24 8.82
+# commit: 98eea1f + working tree; diff stat:
+ 5 files changed, 159 insertions(+), 58 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=1 -e REAL_CAPACITY=200 
+# vm: nproc 14 loadavg 1.75 1.77 1.53 10/419 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 200; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 737 tasks started per second
+clock offset database - machine 1.2 ms, read within 3.0 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 7, p50 5027, p95 9990, p99 10498, max 10710
+ms from TaskRunning to the function's first line: min 17, p50 102, p95 142, p99 162, max 208
+ms from TaskReady to the function's first line: min 47, p50 5127, p95 10090, p99 10637, max 10786
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 81.14s
+
+# vm after: loadavg 6.65 3.89 2.33 1/415 120258
+# exit 0; host after:  8:17  up 8 days, 22:33, 2 users, load averages: 8.77 8.74 8.96
+
+=== fix1-r1000-a2c100-1.txt
+# host: 2026-12-20T05:17:33Z  8:17  up 8 days, 22:33, 2 users, load averages: 8.77 8.74 8.96
+# commit: 98eea1f + working tree; diff stat:
+ 5 files changed, 159 insertions(+), 58 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=2 -e REAL_CAPACITY=100 
+# vm: nproc 14 loadavg 6.65 3.89 2.33 6/417 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 894 tasks started per second
+clock offset database - machine 2.6 ms, read within 7.5 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 7, p50 1564, p95 3333, p99 3521, max 3605
+ms from TaskRunning to the function's first line: min 16, p50 90, p95 122, p99 140, max 227
+ms from TaskReady to the function's first line: min 31, p50 1656, p95 3424, p99 3626, max 3708
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 75.38s
+
+# vm after: loadavg 6.01 4.68 2.78 2/415 120295
+# exit 0; host after:  8:19  up 8 days, 22:35, 2 users, load averages: 8.61 8.81 8.96
+
+=== fix1-r1000-a4c50-1.txt
+# host: 2026-12-20T05:19:11Z  8:19  up 8 days, 22:35, 2 users, load averages: 8.61 8.81 8.96
+# commit: 98eea1f + working tree; diff stat:
+ 5 files changed, 159 insertions(+), 58 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=4 -e REAL_CAPACITY=50 
+# vm: nproc 14 loadavg 6.01 4.68 2.78 4/416 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 4 agents of capacity 50; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 1000 tasks started per second
+clock offset database - machine 0.9 ms, read within 3.2 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 4, p50 24, p95 37, p99 48, max 94
+ms from TaskRunning to the function's first line: min 11, p50 31, p95 66, p99 92, max 150
+ms from TaskReady to the function's first line: min 25, p50 55, p95 96, p99 133, max 187
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 76.64s
+
+# vm after: loadavg 5.22 4.99 3.08 1/416 120360
+# exit 0; host after:  8:20  up 8 days, 22:37, 2 users, load averages: 34.61 14.97 11.17
+
+=== fix2-r1000-a1c200-1.txt
+# host: 2026-12-20T05:22:48Z  8:22  up 8 days, 22:39, 2 users, load averages: 8.68 11.63 10.34
+# commit: 98eea1f + working tree; diff stat:
+ 5 files changed, 199 insertions(+), 61 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=1 -e REAL_CAPACITY=200 
+# vm: nproc 14 loadavg 0.76 3.36 2.71 6/414 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 200; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 844 tasks started per second
+clock offset database - machine 1.7 ms, read within 4.4 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 8, p50 2259, p95 5244, p99 5512, max 5626
+ms from TaskRunning to the function's first line: min 10, p50 20, p95 49, p99 180, max 283
+ms from TaskReady to the function's first line: min 25, p50 2276, p95 5261, p99 5535, max 5649
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 77.97s
+
+# vm after: loadavg 5.89 4.70 3.27 1/414 183702
+# exit 0; host after:  8:24  up 8 days, 22:40, 2 users, load averages: 9.96 11.56 10.48
+
+=== fix2-r1000-a2c100-1.txt
+# host: 2026-12-20T05:24:33Z  8:24  up 8 days, 22:40, 2 users, load averages: 9.96 11.56 10.48
+# commit: 98eea1f + working tree; diff stat:
+ 5 files changed, 276 insertions(+), 61 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=2 -e REAL_CAPACITY=100 
+# vm: nproc 14 loadavg 5.89 4.70 3.27 1/415 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 1001 tasks started per second
+clock offset database - machine 2.9 ms, read within 6.6 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 6, p50 26, p95 43, p99 96, max 155
+ms from TaskRunning to the function's first line: min 12, p50 23, p95 32, p99 53, max 142
+ms from TaskReady to the function's first line: min 26, p50 49, p95 68, p99 149, max 189
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 72.40s
+
+# vm after: loadavg 7.88 6.15 3.95 1/413 189657
+# exit 0; host after:  8:26  up 8 days, 22:42, 2 users, load averages: 13.50 12.76 11.08
+
+##### Agents' directories on /dev/shm, code before the change (the runner host printed its step lines)
+=== diag-shm-r1000-a1c200.txt
+# host: 2026-12-20T05:10:10Z  8:10  up 8 days, 22:26, 2 users, load averages: 19.16 10.98 9.57
+# commit: 98eea1f + working tree; diff stat:
+ 6 files changed, 66 insertions(+), 14 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=20 -e REAL_AGENTS=1 -e REAL_CAPACITY=200 -e TMPDIR=/dev/shm 
+# vm: nproc 14 loadavg 2.75 1.70 1.36 4/415 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 200; 400 runs of 50 tasks: 20000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 1000 tasks started per second
+clock offset database - machine 2.5 ms, read within 6.7 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 4, p50 39, p95 229, p99 250, max 265
+ms from TaskRunning to the function's first line: min 7, p50 14, p95 19, p99 21, max 180
+ms from TaskReady to the function's first line: min 19, p50 53, p95 242, p99 264, max 282
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 48.33s
+
+# vm after: loadavg 3.83 2.29 1.59 2/413 80223
+# exit 0; host after:  8:11  up 8 days, 22:27, 2 users, load averages: 11.90 10.47 9.48
+
+=== diag-shm-r1000-a1c50.txt
+# host: 2026-12-20T05:08:46Z  8:08  up 8 days, 22:24, 2 users, load averages: 7.03 7.80 8.46
+# commit: 98eea1f + working tree; diff stat:
+ 6 files changed, 66 insertions(+), 14 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=20 -e REAL_AGENTS=1 -e REAL_CAPACITY=50 -e TMPDIR=/dev/shm 
+# vm: nproc 14 loadavg 0.10 1.01 1.13 5/413 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 50; 400 runs of 50 tasks: 20000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 982 tasks started per second
+clock offset database - machine 0.7 ms, read within 2.1 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 16, p50 241, p95 381, p99 407, max 438
+ms from TaskRunning to the function's first line: min 5, p50 11, p95 17, p99 19, max 71
+ms from TaskReady to the function's first line: min 27, p50 253, p95 393, p99 419, max 454
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 58.77s
+
+# vm after: loadavg 2.64 1.67 1.35 1/413 80224
+# exit 0; host after:  8:10  up 8 days, 22:26, 2 users, load averages: 19.16 10.98 9.57
+
+=== diag-shm-r1000-a4c50.txt
+# host: 2026-12-20T05:11:19Z  8:11  up 8 days, 22:27, 2 users, load averages: 11.90 10.47 9.48
+# commit: 98eea1f + working tree; diff stat:
+ 6 files changed, 66 insertions(+), 14 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=20 -e REAL_AGENTS=4 -e REAL_CAPACITY=50 -e TMPDIR=/dev/shm 
+# vm: nproc 14 loadavg 3.83 2.29 1.59 7/416 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 4 agents of capacity 50; 400 runs of 50 tasks: 20000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 1002 tasks started per second
+clock offset database - machine 1.3 ms, read within 4.1 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 10, p50 24, p95 34, p99 52, max 163
+ms from TaskRunning to the function's first line: min 6, p50 15, p95 19, p99 32, max 163
+ms from TaskReady to the function's first line: min 23, p50 40, p95 51, p99 102, max 201
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 48.80s
+
+# vm after: loadavg 2.22 2.13 1.58 1/417 80334
+# exit 0; host after:  8:12  up 8 days, 22:28, 2 users, load averages: 12.07 11.00 9.77
+
+##### A first campaign of the code before, stopped when the machine's load passed 80
+=== run-base-r1000-a1c200-1.txt
+# host: 2026-12-20T05:33:42Z  8:33  up 8 days, 22:49, 7 users, load averages: 32.52 27.57 18.54
+# commit: 98eea1f + working tree; diff stat:
+ 2 files changed, 33 insertions(+), 15 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=1 -e REAL_CAPACITY=200 
+# vm: nproc 14 loadavg 4.07 3.73 3.46 5/416 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 200; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 314 tasks started per second
+clock offset database - machine 3.8 ms, read within 8.2 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 30, p50 33800, p95 63011, p99 64885, max 65388
+ms from TaskRunning to the function's first line: min 4, p50 254, p95 516, p99 1226, max 4190
+ms from TaskReady to the function's first line: min 34, p50 34020, p95 63251, p99 65114, max 65548
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 140.85s
+
+# vm after: loadavg 2.83 3.52 3.42 1/422 120200
+# exit 0; host after:  8:36  up 8 days, 22:52, 7 users, load averages: 31.47 29.23 20.83
+
+=== run-base-r1000-a1c200-2.txt
+# host: 2026-12-20T05:43:14Z  8:43  up 8 days, 22:59, 7 users, load averages: 44.56 42.30 30.10
+# commit: 98eea1f + working tree; diff stat:
+ 2 files changed, 33 insertions(+), 15 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=1 -e REAL_CAPACITY=200 
+# vm: nproc 14 loadavg 3.22 4.26 3.89 4/423 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 200; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 170 tasks started per second
+clock offset database - machine 1.0 ms, read within 3.9 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 25, p50 23316, p95 112661, p99 139116, max 144634
+ms from TaskRunning to the function's first line: min 19, p50 249, p95 2088, p99 2956, max 6005
+ms from TaskReady to the function's first line: min 44, p50 23550, p95 114568, p99 141257, max 146651
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 239.69s
+
+# vm after: loadavg 13.82 10.26 6.37 2/497 120207
+# exit 0; host after:  8:47  up 8 days, 23:03, 7 users, load averages: 87.64 70.75 45.66
+
+=== run-base-r1000-a1c50-1.txt
+# host: 2026-12-20T05:31:08Z  8:31  up 8 days, 22:47, 7 users, load averages: 44.03 21.92 14.90
+# commit: 98eea1f + working tree; diff stat:
+ 2 files changed, 33 insertions(+), 15 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=1 -e REAL_CAPACITY=50 
+# vm: nproc 14 loadavg 0.17 2.80 3.15 5/417 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 50; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 372 tasks started per second
+clock offset database - machine 0.8 ms, read within 2.6 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 20, p50 25703, p95 48029, p99 50282, max 50759
+ms from TaskRunning to the function's first line: min 21, p50 52, p95 85, p99 108, max 157
+ms from TaskReady to the function's first line: min 41, p50 25745, p95 48084, p99 50329, max 50798
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 123.28s
+
+# vm after: loadavg 4.07 3.73 3.46 1/416 120285
+# exit 0; host after:  8:33  up 8 days, 22:49, 7 users, load averages: 32.52 27.57 18.54
+
+=== run-base-r1000-a1c50-2.txt
+# host: 2026-12-20T05:40:53Z  8:40  up 8 days, 22:57, 7 users, load averages: 62.04 40.40 27.30
+# commit: 98eea1f + working tree; diff stat:
+ 2 files changed, 33 insertions(+), 15 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=1 -e REAL_CAPACITY=50 
+# vm: nproc 14 loadavg 4.59 4.56 3.90 9/426 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 1 agents of capacity 50; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 406 tasks started per second
+clock offset database - machine 2.6 ms, read within 6.8 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 19, p50 21097, p95 41755, p99 43404, max 43885
+ms from TaskRunning to the function's first line: min 22, p50 48, p95 78, p99 105, max 237
+ms from TaskReady to the function's first line: min 41, p50 21140, p95 41803, p99 43450, max 43924
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 115.71s
+
+# vm after: loadavg 3.50 4.33 3.91 1/423 120199
+# exit 0; host after:  8:43  up 8 days, 22:59, 7 users, load averages: 44.56 42.30 30.10
+
+=== run-base-r1000-a2c100-1.txt
+# host: 2026-12-20T05:36:27Z  8:36  up 8 days, 22:52, 7 users, load averages: 31.47 29.23 20.83
+# commit: 98eea1f + working tree; diff stat:
+ 2 files changed, 33 insertions(+), 15 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=2 -e REAL_CAPACITY=100 
+# vm: nproc 14 loadavg 2.83 3.52 3.42 1/422 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 431 tasks started per second
+clock offset database - machine 2.1 ms, read within 4.3 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 9, p50 21443, p95 37628, p99 39139, max 39468
+ms from TaskRunning to the function's first line: min 22, p50 209, p95 286, p99 436, max 890
+ms from TaskReady to the function's first line: min 45, p50 21631, p95 37820, p99 39334, max 39693
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 113.03s
+
+# vm after: loadavg 3.88 4.07 3.65 1/462 120232
+# exit 0; host after:  8:38  up 8 days, 22:54, 7 users, load averages: 23.56 27.24 21.30
+
+=== run-base-r1000-a2c100-2.txt
+# host: 2026-12-20T05:47:40Z  8:47  up 8 days, 23:03, 7 users, load averages: 87.64 70.75 45.66
+# commit: 98eea1f + working tree; diff stat:
+ 2 files changed, 33 insertions(+), 15 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=2 -e REAL_CAPACITY=100 
+# vm: nproc 14 loadavg 12.79 10.10 6.34 6/494 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 247 tasks started per second
+clock offset database - machine 0.8 ms, read within 3.1 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 8, p50 42544, p95 84267, p99 90450, max 91196
+ms from TaskRunning to the function's first line: min 21, p50 327, p95 757, p99 1471, max 3459
+ms from TaskReady to the function's first line: min 41, p50 42907, p95 84632, p99 90980, max 91458
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 168.89s
+
+# vm after: loadavg 4.21 7.98 6.28 1/428 120228
+# exit 0; host after:  8:51  up 8 days, 23:07, 7 users, load averages: 40.03 58.57 46.11
+
+=== run-base-r1000-a4c50-1.txt
+# host: 2026-12-20T05:38:44Z  8:38  up 8 days, 22:54, 7 users, load averages: 23.56 27.24 21.30
+# commit: 98eea1f + working tree; diff stat:
+ 2 files changed, 33 insertions(+), 15 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=4 -e REAL_CAPACITY=50 
+# vm: nproc 14 loadavg 3.57 4.00 3.63 4/464 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 4 agents of capacity 50; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 509 tasks started per second
+clock offset database - machine 2.2 ms, read within 5.3 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 8, p50 11685, p95 27552, p99 28569, max 28929
+ms from TaskRunning to the function's first line: min 22, p50 165, p95 251, p99 416, max 2989
+ms from TaskReady to the function's first line: min 43, p50 11862, p95 27734, p99 28750, max 29070
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 103.76s
+
+# vm after: loadavg 4.59 4.56 3.90 1/427 120298
+# exit 0; host after:  8:40  up 8 days, 22:57, 7 users, load averages: 62.04 40.40 27.30
+
+=== run-base-r1000-a4c50-2.txt
+# host: 2026-12-20T05:51:02Z  8:51  up 8 days, 23:07, 7 users, load averages: 40.03 58.57 46.11
+# commit: 98eea1f + working tree; diff stat:
+ 2 files changed, 33 insertions(+), 15 deletions(-)
+# test: start_rate -e REAL_RATE=1000 -e REAL_SECONDS=30 -e REAL_AGENTS=4 -e REAL_CAPACITY=50 
+# vm: nproc 14 loadavg 4.21 7.98 6.28 6/431 8 kernel 7.0.14-linuxkit
+
+running 1 test
+test start_rate ... release build; 4 agents of capacity 50; 600 runs of 50 tasks: 30000 tasks
+asked for 1000/s: triggered 1000/s; first to last first line: 441 tasks started per second
+clock offset database - machine 3.5 ms, read within 8.5 ms
+ms from TaskReady to TaskRunning, by the core's clock: min 10, p50 13159, p95 31826, p99 35620, max 37968
+ms from TaskRunning to the function's first line: min 24, p50 180, p95 305, p99 1299, max 2595
+ms from TaskReady to the function's first line: min 49, p50 13298, p95 31993, p99 36552, max 38119
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 113.34s
+
+# vm after: loadavg 4.50 7.04 6.17 1/426 120291
+# exit 0; host after:  8:53  up 8 days, 23:09, 7 users, load averages: 50.29 63.70 50.53
+
+##### The synchronous pair, checked before and after
+=== pg-pair-check-before.txt
+2026-12-20T05:31:08Z
+b -> a: streaming sync
+
+=== pg-pair-check-after.txt
+2026-12-20T08:18:40Z
+b -> a: streaming sync
+0 lines of the log of ostro-gate-pg-a match 'wait for synchronous replication'
+

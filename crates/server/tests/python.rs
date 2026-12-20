@@ -17,8 +17,8 @@ use serde_json::{Value as Json, json};
 use tokio::time::{Instant, sleep};
 
 use crate::cluster::{
-    Cluster, RealAgent, Stamp, compile, enable_feature, ends, percentiles, put_flow, runs_the_runner, set_limit, skip,
-    test_python, trigger_with,
+    Cluster, RealAgent, Stamp, clock_offset, compile, enable_feature, ends, percentiles, put_flow, runs_the_runner,
+    set_limit, skip, test_python, trigger_with,
 };
 
 const MODULE: &str = "tests.flows.end_to_end";
@@ -250,15 +250,6 @@ async fn sdk_tasks_past_their_timeout_end_on_the_soft_signal_or_the_kill() {
     let left = agent.stop();
     assert!(left.is_empty(), "left running: {left:?}, see {directory}");
     std::fs::remove_dir_all(&cluster.directory).unwrap();
-}
-
-/// The database's clock minus this machine's, in ms: the core's times come from the database's clock.
-async fn clock_offset(cluster: &Cluster) -> (f64, f64) {
-    let wall = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() * 1e3;
-    let before = wall();
-    let database: f64 = cluster.count("select (extract(epoch from clock_timestamp()) * 1000)::bigint").await as f64;
-    let after = wall();
-    (database - (before + after) / 2.0, after - before)
 }
 
 #[tokio::test(flavor = "multi_thread")]
