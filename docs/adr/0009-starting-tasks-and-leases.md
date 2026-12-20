@@ -24,10 +24,11 @@ attempt, changes nothing.
 lease plus the margin has passed:
 
 - the agent failed it, which it does only after every process of it that the agent identified, and everything those
-  started, is dead (a refusal before its process is identified waits for the agent's lookup of that process; a
-  process the lookup does not find, cannot read or has not answered for by the preparing deadline is neither
-  confirmed nor tracked, and it, or what its import code started, may still run when the retry starts: see the known
-  gaps in 0010); or
+  started, is dead (a refusal before its process is identified waits for the agent's lookup of that process, and a
+  lookup that answers after the preparing deadline but before `Start` still hands the process over to be ended
+  first; a process the lookup does not find, cannot read or never answers for is neither confirmed nor tracked, one
+  it finds only after `Start` or a `Kill` is ended but the failure may be told before that, and such a process, or
+  what its import code started, may still run when the retry starts: see the known gaps in 0010); or
 - `AgentGone` named the agent (a confirmed death; see below); or
 - `AttemptSuspected`: no renewal arrived for the lease plus `LEASE_MARGIN_MS`.
 

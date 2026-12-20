@@ -93,12 +93,13 @@ attempt's connection while the attempt is not ending, whose answer fits the queu
 line is, and so is a longer line; a request to an attempt being ended gets no answer, and neither does one whose
 answer does not fit: it fails the attempt. At most 4,096 lines may wait for a task connection to read them; a task
 that asks past that without reading fails as its own. While it runs: at once and without retry, since the same code
-would ask the same way again. Before `Start`: on `Start` and with a retry, since every refusal of a prepared attempt
-(an entrypoint that cannot be loaded, a process that ended, one not ready in time) is told on `Start` with a retry,
-through one path; a report before `Start` would be dropped by a core that holds the attempt as only assigned, and have
-it assigned again for free. A flood before the attempt's process is identified waits, unaccepted, for the agent's
-lookup of that process: found, the failure is reported only once it is gone; not found, not readable or not answered
-by the preparing deadline, the attempt fails on `Start` all the same, and that process is not ended (0010, known
+would ask the same way again. Before `Start`: on `Start` and with a retry, since every refusal while the runner
+prepares the attempt (an entrypoint that cannot be loaded, a process that ended, one not ready in time) is told on
+`Start` with a retry, through one path; a report before `Start` would be dropped by a core that holds the attempt as
+only assigned, and have it assigned again for free. A flood before the attempt's process is identified waits,
+unaccepted, for the agent's lookup of that process: found, the failure is reported only once it is gone; not found,
+not readable or not answered by the preparing deadline, the attempt fails on `Start` all the same. A process that a
+late lookup still finds before `Start` is ended before the failure is told; one never found is not ended (0010, known
 gaps). A `start` line that does not fit fails the attempt as a flood while it runs does. A URL is a credential for 15
 minutes: it is never logged; at debug the agent logs only the key it signed for.
 
@@ -211,9 +212,12 @@ multipart upload, the checksum bound into the write URL, and the runner and SDK 
   answer checked against the declaration, references kept by the spool, an agent without storage failing such an
   attempt as the platform's, a task that floods its queue before `Start` failing on `Start` (through the agent binary
   too, with its process identified before the flood and after it), a refusal before the process is identified (a
-  flood, a closed connection, a broken entrypoint) held until the lookup finds the process and reported once it is
-  gone, or refused without it when the lookup finds none, fails or is late, a `start` line that does not fit failing
-  the task, and a stop while storage is asked ending every attempt at once.
+  flood, a closed connection, a broken entrypoint, a child that exited before it connected) held until the lookup
+  finds the process and reported once it is gone, or refused without it when the lookup finds none, fails or is
+  late, and taking a process the late lookup still finds, with or without a `Start`; the first refusal kept against a
+  later `ready` or `broken`, and a refusal after `ready` kept; a process found after its attempt was dropped,
+  abandoned, killed or stopped ended with nothing told of it; a `start` line that does not fit failing the task, and
+  a stop while storage is asked ending every attempt at once.
 - Agent, with the store (`OSTRO_TEST_S3`, `OSTRO_TEST_S3_KEY`, `OSTRO_TEST_S3_SECRET`; skipped with a message without
   them, failed when `CI` is set): the versioning check; a write URL that works only for its key, its method and its
   fifteen minutes (signed in the past to test expiry); a read URL that reads only its version, a tampered `versionId`

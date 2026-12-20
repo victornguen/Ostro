@@ -102,17 +102,30 @@ would no longer be counted.
 - A process the agent never identified as its runner host's child is neither ended nor tracked: it holds no slot,
   and neither shutdown nor the next agent ends it. A refusal that comes first (its connection closed, its root
   exited, it broke the protocol, its entrypoint cannot be loaded, it flooded its queue) waits, unaccepted, for the
-  lookup of that process. But when the lookup finds no such process, cannot read the process table, has not answered
-  by the preparing deadline, or never began (the host did not say it forked), the attempt fails on `Start` without
-  it, and with no refusal it is dropped at that deadline. A process whose root exited first is rightly not found, but
-  what it started runs on. A task can also bring this about while its process lives (each seen in the code, none
-  tried): running as the agent's user, it can end its runner host before the host says it forked, so that no lookup
-  begins, or after, so that its process has another parent and the lookup, which matches the parent, finds none;
-  outside Linux it can use up the user's process limit, so that the `ps` the lookup runs cannot start; and it can
-  start enough processes that a read of the table outlasts the deadline (not measured). Its process then runs on
-  beside the retry. The next agent does wait up to 60 s for the task output file it holds, and refuses to start if it
-  remains (above). It never gets its start line, so the task's function does not run in it, but what its imports
-  started may.
+  lookup of that process. By what the lookup answers:
+  - It finds the process: the agent holds it, and a refusal, whenever it comes, is told on `Start` only once that
+    process and all it started are gone.
+  - It finds no such process: the attempt is refused at once, if it was not already, and fails on `Start` as the
+    task's own, without the process. A process whose root exited first is rightly not found, but what it started
+    runs on.
+  - It cannot read the process table: with a refusal waiting, the attempt fails on `Start` without the process; with
+    none, it waits for the preparing deadline, and is dropped there at no cost unless it is refused before then.
+  - It has not answered by the preparing deadline, or never began (the host did not say it forked): with a refusal
+    waiting, the attempt is accepted without the process and fails on `Start`; with none, it is dropped at that
+    deadline at no cost.
+  - It finds the process only after the attempt left preparation: a refused attempt not started yet takes it, and is
+    told only once it is gone, as above. An attempt dropped, abandoned by the core or held by an agent that is
+    stopping has the process ended, and nothing is told of it. An attempt killed, or already started and failing, has
+    it ended too, but its failure may be told first.
+
+  A task can also bring this about while its process lives (each seen in the code, none tried): running as the
+  agent's user, it can end its runner host before the host says it forked, so that no lookup begins, or after, so
+  that its process has another parent and the lookup, which matches the parent, finds none; outside Linux it can use
+  up the user's process limit, so that the `ps` the lookup runs cannot start; and it can start enough processes that
+  a read of the table outlasts the deadline (not measured), so that its process may run on beside the next attempt
+  until the read answers. On the other routes the lookup never finds it, and it runs on beside the next attempt. The
+  next agent does wait up to 60 s for the task output file it holds, and refuses to start if it remains (above). It
+  never gets its start line, so the task's function does not run in it, but what its imports started may.
 - A `Start` that arrives after the agent's wait for it (`OSTRO_START_MS`) is dropped. The core then holds the
   attempt's slot until the lease and its margin end, and counts it against the platform's budget.
 - A deposed leader can still send `Renewed` before the agent has heard the new epoch.

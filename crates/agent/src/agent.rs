@@ -952,7 +952,7 @@ impl Agent {
         let Some(Attempt { stage: Stage::Preparing { process: slot @ None, ready, .. }, .. }) =
             self.attempts.get_mut(&key)
         else {
-            return;
+            return self.found_late(key, process);
         };
         match process {
             Ok(Some(process)) => {
@@ -969,6 +969,24 @@ impl Agent {
                     self.accept(key);
                 }
             }
+        }
+    }
+
+    /// A lookup that answers once the attempt has left `Preparing`. A refusal accepted without its process takes it,
+    /// so that `start` or `discard` ends it before anything is told. A process of an attempt the agent no longer
+    /// holds, or already ends, is ended with nothing reported for it: the lookup tied it to the host's child by its
+    /// start, so no other process with its pid is signalled.
+    fn found_late(&mut self, key: Key, process: std::io::Result<Option<Proc>>) {
+        let Ok(Some(process)) = process else { return };
+        match self.attempts.get_mut(&key).map(|attempt| &mut attempt.stage) {
+            Some(Stage::Prepared { process: slot @ None, refusal: Some(_), .. }) => *slot = Some(process),
+            None | Some(Stage::Dying { .. } | Stage::Finished { .. }) => {
+                info!(?key, "ending a process found after its attempt was given up or ended");
+                self.end(None, Some(process), None);
+            }
+            // Not reached: one lookup runs per attempt, any process these hold came from it, and an attempt accepted
+            // without a process always holds a refusal.
+            Some(Stage::Preparing { .. } | Stage::Prepared { .. } | Stage::Running { .. }) => {}
         }
     }
 
@@ -1009,7 +1027,8 @@ impl Agent {
     /// told on `Start`. It is reported only once the process and all it started are gone: `start` ends it, or
     /// `discard` if no `Start` comes. So a refusal is held, unaccepted, until the process is identified; if the lookup
     /// finds none, fails or has not answered by the preparing deadline, it is accepted without one (see `identified`
-    /// and `tick`).
+    /// and `tick`); a process the lookup finds after that deadline, but before `Start`, is still ended first (see
+    /// `found_late`).
     fn refuse(&mut self, key: Key, reason: String) {
         let Some(attempt) = self.attempts.get_mut(&key) else { return };
         match &mut attempt.stage {
@@ -1179,12 +1198,14 @@ impl Agent {
             match &mut attempt.stage {
                 Stage::Preparing { process: Some(_), .. } => {
                     self.refuse(key, format!("it was not ready in {} ms", accept.as_millis()));
+                    self.accept(key);
                 }
-                // Refused, and its process still unknown: the refusal is the task's doing, and stays charged.
+                // Refused, and its process still unknown: the refusal is the task's doing, and stays charged. A
+                // lookup that finds the process before `Start` still hands it over (see `found_late`).
                 Stage::Preparing { ready: Some(Err(_)), .. } => self.accept(key),
                 // No process of it was identified: none was forked, its lookup failed or is pending, or the host
-                // said nothing. The agent can neither end nor confirm such a process, and its own failure to find one
-                // is not the task's doing.
+                // said nothing. The agent cannot confirm such a process gone, and its own failure to find one is not
+                // the task's doing. One that a pending lookup finds later is ended all the same.
                 Stage::Preparing { .. } => self.discard(key, "it was not prepared in time"),
                 Stage::Prepared { accepted, .. } if now >= *accepted + start => self.discard(key, "no Start came"),
                 Stage::Prepared { asked, .. } => {
@@ -1237,6 +1258,12 @@ impl Agent {
                 }
             };
             self.end(None, ended.0, ended.1);
+        }
+        // A lookup still running may find a process of an attempt just ended: it is ended too.
+        while let Some(found) = self.identifying.join_next().await {
+            if let Ok((key, process)) = found {
+                self.identified(key, process);
+            }
         }
         // An attempt that already had its answer is spooled once its processes are dead.
         while let Some(ended) = self.ending.join_next().await {
@@ -1919,6 +1946,12 @@ mod tests {
         Flood,
         Closed,
         Broken,
+        /// The host says its child exited before the task connected.
+        Exited,
+        /// A flood, and then `ready` and `broken`, which must not replace it.
+        FloodThenReady,
+        /// `ready`, and then a flood, which must replace it.
+        ReadyThenFlood,
     }
 
     /// What the lookup of its process answers.
@@ -1927,12 +1960,30 @@ mod tests {
         FindsNone,
         Fails,
         Late,
+        /// Finds it, but only after the preparing deadline accepted the attempt without it.
+        FindsAfterTheDeadline,
+    }
+
+    fn flood(agent: &mut Agent, key: Key) -> String {
+        for _ in 0..=PENDING_LINES {
+            agent.url(key, write_url("table"));
+        }
+        unread()
+    }
+
+    /// A real process, as the lookup finds it.
+    async fn found(seconds: &str) -> (tokio::process::Child, std::io::Result<Option<Proc>>) {
+        let child = tokio::process::Command::new("sleep").arg(seconds).kill_on_drop(true).spawn().unwrap();
+        let found = procs::identify(child.id().unwrap(), None).await;
+        assert!(matches!(found, Ok(Some(_))), "the lookup did not find a live child");
+        (child, found)
     }
 
     /// A task refused while its process is not identified yet: the refusal is held, unaccepted, since a failure told
     /// then could not wait for that process to end. Once the lookup finds it, it is accepted with it and reported only
-    /// after it is gone; once the lookup finds none, fails or is late, it is accepted without one. Either way it fails
-    /// as its own on `Start`, with retry: never dropped for free.
+    /// after it is gone; once the lookup finds none, fails or is late, it is accepted without one, and takes the
+    /// process if the late lookup still finds it before `Start`. Either way it fails as its own on `Start`, with
+    /// retry: never dropped for free.
     async fn held(name: &str, refused: Refused, lookup: Lookup) {
         let (mut agent, directory) = agent(name);
         agent.settings.storage = signing_only();
@@ -1945,18 +1996,13 @@ mod tests {
             forked: true,
             child: Some(4_000_003),
             process: None,
-            writer: Some(writer),
+            writer: (!matches!(refused, Refused::Exited)).then_some(writer),
             ready: None,
         };
         let (key, attempt) = attempt(1, stage);
         agent.attempts.insert(key, attempt);
         let reason = match refused {
-            Refused::Flood => {
-                for _ in 0..=PENDING_LINES {
-                    agent.url(key, write_url("table"));
-                }
-                unread()
-            }
+            Refused::Flood => flood(&mut agent, key),
             Refused::Closed => {
                 agent.process_gone(key, "its connection closed");
                 "its process ended while it was prepared: its connection closed".into()
@@ -1965,20 +2011,39 @@ mod tests {
                 agent.ready(key, Err("its entrypoint cannot be loaded".into()));
                 "its entrypoint cannot be loaded".into()
             }
+            Refused::Exited => {
+                agent.process_gone(key, "its process ended with exit status: 1");
+                "its process ended while it was prepared: its process ended with exit status: 1".into()
+            }
+            Refused::FloodThenReady => {
+                let reason = flood(&mut agent, key);
+                agent.ready(key, Ok(()));
+                agent.ready(key, Err("its entrypoint cannot be loaded".into()));
+                reason
+            }
+            Refused::ReadyThenFlood => {
+                agent.ready(key, Ok(()));
+                flood(&mut agent, key)
+            }
         };
         assert!(matches!(agent.attempts[&key].stage, Stage::Preparing { .. }), "accepted with its process unknown");
         assert!(said.try_recv().is_err(), "said something with its process unknown");
         let mut child = None;
         match lookup {
             Lookup::Finds => {
-                let sleeping = tokio::process::Command::new("sleep").arg("352").kill_on_drop(true).spawn().unwrap();
-                let found = procs::identify(sleeping.id().unwrap(), None).await;
+                let (sleeping, found) = found("352").await;
                 child = Some(sleeping);
                 agent.identified(key, found);
             }
             Lookup::FindsNone => agent.identified(key, Ok(None)),
             Lookup::Fails => agent.identified(key, Err(std::io::Error::other("the process table cannot be read"))),
             Lookup::Late => agent.tick(now + agent.settings.accept),
+            Lookup::FindsAfterTheDeadline => {
+                agent.tick(now + agent.settings.accept);
+                let (sleeping, found) = found("361").await;
+                child = Some(sleeping);
+                agent.identified(key, found);
+            }
         }
         let accepted = said.try_recv().ok().and_then(|said| said.message);
         assert!(matches!(accepted, Some(from_agent::Message::Accepted(_))), "not accepted: {accepted:?}");
@@ -2072,6 +2137,137 @@ mod tests {
         held("heldfailsflood", Refused::Flood, Lookup::Fails).await;
         held("heldfailsclosed", Refused::Closed, Lookup::Fails).await;
         held("heldfailsbroken", Refused::Broken, Lookup::Fails).await;
+    }
+
+    #[tokio::test]
+    async fn a_refusal_held_without_a_connection_stays_charged_at_the_preparing_deadline() {
+        held("heldexitedlate", Refused::Exited, Lookup::Late).await;
+    }
+
+    #[tokio::test]
+    async fn a_refusal_held_without_a_connection_stays_charged_when_the_lookup_fails() {
+        held("heldexitedfails", Refused::Exited, Lookup::Fails).await;
+    }
+
+    #[tokio::test]
+    async fn a_ready_or_broken_after_a_held_refusal_keeps_the_first_reason() {
+        held("heldthenready", Refused::FloodThenReady, Lookup::Finds).await;
+        held("heldthenreadynone", Refused::FloodThenReady, Lookup::FindsNone).await;
+    }
+
+    #[tokio::test]
+    async fn a_refusal_after_ready_survives_the_lookup_and_is_what_start_reports() {
+        held("readythenheld", Refused::ReadyThenFlood, Lookup::Finds).await;
+        held("readythenheldnone", Refused::ReadyThenFlood, Lookup::FindsNone).await;
+    }
+
+    #[tokio::test]
+    async fn a_process_found_after_the_preparing_deadline_is_ended_before_the_failure_is_told() {
+        held("foundlateflood", Refused::Flood, Lookup::FindsAfterTheDeadline).await;
+        held("foundlateclosed", Refused::Closed, Lookup::FindsAfterTheDeadline).await;
+        held("foundlatebroken", Refused::Broken, Lookup::FindsAfterTheDeadline).await;
+        held("foundlateexited", Refused::Exited, Lookup::FindsAfterTheDeadline).await;
+    }
+
+    /// A refused attempt accepted without its process at the preparing deadline takes the process a late lookup
+    /// finds, so that it is ended even when no `Start` comes.
+    #[tokio::test]
+    async fn a_process_found_after_the_preparing_deadline_is_ended_when_no_start_comes() {
+        let (mut agent, directory) = agent("foundlatenostart");
+        agent.settings.storage = signing_only();
+        let (outbound, mut said) = mpsc::channel(8);
+        agent.outbound = Some(outbound);
+        let (writer, _unread) = mpsc::channel(PENDING_LINES);
+        let now = agent.now();
+        let stage = Stage::Preparing {
+            since: now,
+            forked: true,
+            child: Some(4_000_005),
+            process: None,
+            writer: Some(writer),
+            ready: None,
+        };
+        let (key, attempt) = attempt(1, stage);
+        agent.attempts.insert(key, attempt);
+        flood(&mut agent, key);
+        agent.tick(now + agent.settings.accept);
+        let accepted = said.try_recv().ok().and_then(|said| said.message);
+        assert!(matches!(accepted, Some(from_agent::Message::Accepted(_))), "not accepted: {accepted:?}");
+        let (mut child, found) = found("362").await;
+        agent.identified(key, found);
+        agent.tick(agent.now() + agent.settings.start);
+        let ended = timeout(Duration::from_secs(10), agent.ending.join_next()).await.unwrap().unwrap().unwrap();
+        let living = child.try_wait().unwrap().is_none();
+        let kept = agent.attempts.contains_key(&key);
+        std::fs::remove_dir_all(directory).unwrap();
+        assert!(!kept, "kept with no Start");
+        assert_eq!(ended, None, "something waits to be told for an attempt given up");
+        assert!(said.try_recv().is_err(), "said more than Accepted with no Start");
+        assert!(!living, "its process outlived the attempt");
+    }
+
+    /// A lookup that answers once its attempt is given up or ended still ends the process it finds, and tells
+    /// nothing of it: an attempt abandoned by the core, one dropped at the preparing deadline, one killed.
+    #[tokio::test]
+    async fn a_process_found_after_its_attempt_was_given_up_or_ended_is_ended_and_nothing_is_told() {
+        for (name, given_up) in [("lateabandoned", 0), ("latedropped", 1), ("latekilled", 2)] {
+            let (mut agent, directory) = agent(name);
+            let (outbound, mut said) = mpsc::channel(8);
+            agent.outbound = Some(outbound);
+            let now = agent.now();
+            let stage = Stage::Preparing {
+                since: now,
+                forked: true,
+                child: Some(4_000_006),
+                process: None,
+                writer: None,
+                ready: None,
+            };
+            let (key, attempt) = attempt(1, stage);
+            agent.attempts.insert(key, attempt);
+            match given_up {
+                0 => agent.abandon(key),
+                1 => agent.tick(now + agent.settings.accept),
+                _ => agent.kill(key),
+            }
+            let (mut child, found) = found("363").await;
+            agent.identified(key, found);
+            let mut ended = Vec::new();
+            while let Some(end) = timeout(Duration::from_secs(10), agent.ending.join_next()).await.unwrap() {
+                ended.push(end.unwrap());
+            }
+            let living = child.try_wait().unwrap().is_none();
+            std::fs::remove_dir_all(directory).unwrap();
+            assert!(!living, "{name}: its process runs on");
+            let told = ended.iter().filter(|end| end.is_some()).count();
+            assert_eq!(told, usize::from(given_up == 2), "{name}: a report waits on the late process: {ended:?}");
+            assert!(said.try_recv().is_err(), "{name}: said something");
+        }
+    }
+
+    /// The agent's stop ends a process that a lookup still running finds.
+    #[tokio::test]
+    async fn a_process_found_while_the_agent_stops_is_ended() {
+        let (mut agent, directory) = agent("foundstopping");
+        let stage = Stage::Preparing {
+            since: agent.now(),
+            forked: true,
+            child: Some(4_000_007),
+            process: None,
+            writer: None,
+            ready: None,
+        };
+        let (key, attempt) = attempt(1, stage);
+        agent.attempts.insert(key, attempt);
+        let (mut child, found) = found("364").await;
+        agent.identifying.spawn(async move {
+            sleep(Duration::from_millis(50)).await;
+            (key, found)
+        });
+        timeout(Duration::from_secs(20), agent.shutdown()).await.unwrap();
+        let living = child.try_wait().unwrap().is_none();
+        std::fs::remove_dir_all(directory).unwrap();
+        assert!(!living, "its process outlived the stop");
     }
 
     /// An output in storage never goes missing from a success: with no storage to ask, the attempt is the platform's
