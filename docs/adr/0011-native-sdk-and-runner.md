@@ -68,7 +68,8 @@ connection.
 
 While its code runs, a task process may also ask for storage URLs for its values by reference, and it answers an
 output it wrote to storage with its name and schema only (0013). A value declared `Ref[...]` is written to and read
-from storage by the runner through those URLs; a table travels only that way (0013, the runner's side).
+from storage by the runner through those URLs; a table travels only that way (0013, the runner's side). A task given
+a table gets an iterator of its rows, read from storage as it is consumed: it can be read once.
 
 After it answers, the task process waits for its socket to close and then exits. The host exits when its connection
 closes. `ostro.context()` gives a running task its attempt number, its idempotency key (the same for every attempt of

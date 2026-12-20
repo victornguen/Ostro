@@ -24,7 +24,7 @@ from ostro import Table, compile_flow, flow
 from ostro.runtime import Context
 from ostro.types import describe
 
-from tests.flows import runner_tasks
+from tests.flows import orders_by_reference, runner_tasks
 
 PYTHON = Path(__file__).resolve().parent.parent
 
@@ -248,12 +248,16 @@ def alive(pid: int) -> bool:
 
 class Store:
     """A stand-in for object storage: a PUT keeps its body under the path, a GET gives it back.
-    It answers the statuses in `fail` first, in order, and nothing at all while `silent`."""
+    It answers what `fail` holds first, in order: a status, `reset` (the connection closed with no
+    answer) or `garbage` (a line that is no HTTP status); and nothing at all while `silent`."""
 
     def __init__(self, test: unittest.TestCase) -> None:
         self.objects: dict[str, bytes] = {}
-        self.fail: list[int] = []
+        self.fail: list[int | str] = []
         self.silent = False
+        # A GET's body declared 1000 bytes longer than it is: all of it is sent, then nothing more.
+        self.stall = False
+        self.connections = 0  # open now
         self.short = 0  # bytes left out of a GET's body, as a store that closes early would
         # A GET sends its first line, then the rest only once this file exists.
         self.hold: Path | None = None
@@ -267,13 +271,25 @@ class Store:
             def log_message(self, *_args) -> None:
                 pass
 
+            def setup(self) -> None:
+                super().setup()
+                store.connections += 1
+
+            def finish(self) -> None:
+                store.connections -= 1
+                super().finish()
+
             def do_PUT(self) -> None:
                 store.handle(self)
 
             def do_GET(self) -> None:
                 store.handle(self)
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        class Server(ThreadingHTTPServer):
+            def handle_error(self, *_args) -> None:
+                pass  # a client that closes early is what some tests do on purpose
+
+        self.server = Server(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         test.addCleanup(self.stop)
@@ -288,13 +304,12 @@ class Store:
         self.requests.append((request.command, request.path, dict(request.headers)))
         length = int(request.headers.get("Content-Length", 0))
         body = request.rfile.read(length) if request.command == "PUT" else b""
-        if self.silent:
-            self.released.wait(WAIT)
-            request.close_connection = True
+        if self.silent or (self.fail and isinstance(self.fail[0], str)):
+            self.misbehave(request)
             return
         status, answer = 200, b""
         if self.fail:
-            status = self.fail.pop(0)
+            status = int(self.fail.pop(0))
         elif request.command == "PUT":
             self.objects[url.path] = body
         elif url.path in self.objects:
@@ -302,8 +317,14 @@ class Store:
         else:
             status = 404
         request.send_response(status)
-        request.send_header("Content-Length", str(len(answer)))
+        request.send_header("Content-Length", str(len(answer) + (1000 if self.stall else 0)))
         request.end_headers()
+        if self.stall:
+            request.wfile.write(answer)
+            request.wfile.flush()
+            self.released.wait(WAIT)
+            request.close_connection = True
+            return
         if self.hold is not None:
             first = answer.index(b"\n") + 1
             request.wfile.write(answer[:first])
@@ -315,6 +336,14 @@ class Store:
         request.wfile.write(answer[: len(answer) - self.short])
         if self.short:
             request.close_connection = True
+
+    def misbehave(self, request: BaseHTTPRequestHandler) -> None:
+        """No answer at all, a closed connection, or a line that is no HTTP status."""
+        if self.silent:
+            self.released.wait(WAIT)
+        elif self.fail.pop(0) == "garbage":
+            request.wfile.write(b"not a status line\r\n\r\n")
+        request.close_connection = True
 
     def stop(self) -> None:
         self.released.set()
@@ -361,6 +390,14 @@ def default_answer(store: Store, reads: dict, message: dict) -> dict:
 def no_url_in(test: unittest.TestCase, reason: str) -> None:
     test.assertNotIn("X-Amz-", reason)
     test.assertNotIn("?", reason)
+
+
+def no_url_in_output(test: unittest.TestCase, agent: Agent, store: Store) -> None:
+    """Nothing the runner host and its task processes wrote to stdout and stderr holds a URL."""
+    host, port = store.server.server_address[:2]
+    output = (agent.directory / "output").read_text(errors="replace")
+    for part in ("X-Amz-", "0123abcd", f"{host}:{port}/bucket"):
+        test.assertNotIn(part, output)
 
 
 class Host(unittest.TestCase):
@@ -564,6 +601,26 @@ class ByReference(unittest.TestCase):
         # once the task has a row: the store gives up and the read fails.
         self.assertEqual(answer, returned(3))
 
+    def test_the_typed_example_flow_compiles_and_runs(self):
+        ir = compile_flow(orders_by_reference.orders_by_reference, image="sha256:0", pool="p").ir
+        self.assertEqual(
+            [task["id"] for task in ir["tasks"]], ["extract_orders", "total", "order_ids"]
+        )
+        example = Agent(self, "tests.flows.orders_by_reference")
+
+        def run(name: str, inputs) -> dict:
+            process = example.fork_at(f"tests.flows.orders_by_reference:{name}")
+            example.begin(process, inputs)
+            return serve(process, self.store, {"orders": "out/return"})[0]
+
+        answer = run("extract_orders", [value("day", "2026-12-20"), value("n", 4)])
+        schema = answer["result"]["outputs"][0]["schema"]
+        body = self.store.objects["/bucket/out/return"]
+        orders = stored("orders", schema, body)
+        self.assertEqual(run("total", [orders]), returned("1.50"))
+        self.assertEqual(run("order_ids", [orders])["result"]["outputs"][0]["name"], "return")
+        self.assertEqual(self.store.objects["/bucket/out/return"], b"[0,1,2,3]")
+
     def test_a_value_that_is_not_a_table_is_stored_as_one_json_document(self):
         answer, _ = self.serve("gives_ref")
         schema = {"codec": "json", "type": {"kind": "list", "item": {"kind": "int"}}}
@@ -681,6 +738,136 @@ class ByReference(unittest.TestCase):
                 self.assertEqual(len(self.store.requests), tries)
         self.assertEqual(list(self.agent.temporary.iterdir()), [], "a temporary file was left")
 
+    def test_no_storage_failure_puts_a_url_in_the_runners_output(self):
+        numbers = b"[1,2,3]"
+        self.store.objects["/bucket/numbers"] = numbers
+        reads = stored("values", {"codec": "json", "type": describe(list[int])}, numbers)
+        for name, inputs in [("gives_ref", []), ("sums", [reads])]:
+            for fail in ([403], [503] * 3, ["reset"] * 3, ["garbage"] * 3):
+                with self.subTest(task=name, fail=fail):
+                    self.store.fail = list(fail)
+                    answer, _ = self.serve(name, inputs, {"values": "numbers"})
+                    retry, reason = failure(answer)
+                    self.assertTrue(retry)
+                    self.assertIn("storage failed", reason)
+        no_url_in_output(self, self.agent, self.store)
+
+    def test_a_url_that_cannot_be_used_fails_with_retry_and_is_not_quoted(self):
+        numbers = b"[1,2,3]"
+        reads = stored("values", {"codec": "json", "type": describe(list[int])}, numbers)
+        for url in (
+            "http://[::1/bucket/k?X-Amz-Signature=0123abcd",
+            "http://127.0.0.1:abc/bucket/k?X-Amz-Signature=0123abcd",
+        ):
+            for name, inputs, kind, field in [
+                ("gives_ref", [], "write_url", "output"),
+                ("sums", [reads], "read_url", "input"),
+            ]:
+                with self.subTest(task=name, url=url):
+
+                    def bad(request, kind=kind, field=field, url=url):
+                        return {kind: {field: request[kind][field], "url": url}}
+
+                    answer, _ = self.serve(name, inputs, answer=bad)
+                    retry, reason = failure(answer)
+                    self.assertTrue(retry)
+                    self.assertIn("storage failed", reason)
+                    self.assertIn("a URL that cannot be used", reason)
+                    no_url_in(self, reason)
+                    for part in ("0123abcd", "abc", "[::1"):
+                        self.assertNotIn(part, reason)
+        no_url_in_output(self, self.agent, self.store)
+
+    def test_every_input_is_checked_before_any_is_read(self):
+        rows = self.write_rows(2)
+        inputs = [
+            stored("left", table_schema(runner_tasks.Row), rows),
+            stored("right", {"codec": "json", "type": describe(list[str])}, b'["a"]'),
+        ]
+        answer, asked = self.serve("joins", inputs, {"left": "out/return", "right": "x"})
+        retry, reason = failure(answer)
+        self.assertFalse(retry)
+        self.assertIn("input `right`", reason)
+        self.assertEqual(asked, [], "it asked for the good input before it checked the bad one")
+
+    def test_a_json_reader_is_not_given_a_table(self):
+        given = stored("value", table_schema(runner_tasks.Row), b"")
+        answer, asked = self.serve("reads_json", [given], {"value": "out/return"})
+        retry, reason = failure(answer)
+        self.assertFalse(retry)
+        self.assertIn("expected json, got table(", reason)
+        self.assertEqual(asked, [])
+
+    def test_a_body_whose_size_is_not_the_references_fails_with_retry(self):
+        rows = self.write_rows(3)
+        numbers = b"[1,2,3]"
+        self.store.objects["/bucket/numbers"] = numbers
+        reads = {"rows": "out/return", "values": "numbers"}
+        value_schema = {"codec": "json", "type": describe(list[int])}
+        # The store's own length agrees with what it sends; the reference says otherwise.
+        for name, given, says in [
+            ("sums", stored("values", value_schema, numbers, size=5), "more than 5 bytes"),
+            ("sums", stored("values", value_schema, numbers, size=9), "gave 7 bytes"),
+            ("reads_rows", stored("rows", table_schema(runner_tasks.Row), rows, size=999), "gave"),
+        ]:
+            with self.subTest(task=name, says=says):
+                retry, reason = failure(self.serve(name, [given], reads)[0])
+                self.assertTrue(retry, reason)
+                self.assertIn(says, reason)
+
+    def test_a_body_longer_than_its_reference_is_not_read_past_it(self):
+        rows = self.write_rows(5)
+        lines = rows.splitlines(keepends=True)
+        within = sum(len(line) for line in lines[:3])
+        # Three whole rows, then a row that does not end, and the store says 1000 bytes more come.
+        self.store.objects["/bucket/out/return"] = b"".join(lines[:3]) + lines[3][:10]
+        self.store.objects["/bucket/numbers"] = b"[1,2,3]   "
+        self.store.stall = True
+        self.marker.unlink()
+        cases = [
+            (
+                "records",
+                [
+                    stored("rows", table_schema(runner_tasks.Row), b"", size=within),
+                    value("marker", str(self.marker)),
+                ],
+                within,
+            ),
+            (
+                "sums",
+                [stored("values", {"codec": "json", "type": describe(list[int])}, b"", size=7)],
+                7,
+            ),
+        ]
+        for name, inputs, size in cases:
+            with self.subTest(task=name):
+                started = time.monotonic()
+                answer, _ = self.serve(name, inputs, {"rows": "out/return", "values": "numbers"})
+                retry, reason = failure(answer)
+                self.assertTrue(retry, reason)
+                self.assertIn(f"more than {size} bytes", reason)
+                # Had it read on, it would wait for the 1000 bytes that never come.
+                self.assertLess(time.monotonic() - started, 5)
+        # The rows within the reference's size reach the task; none past it.
+        self.assertEqual(self.marker.read_text().splitlines(), ["0", "1", "2"])
+
+    def test_tables_already_opened_are_closed_when_a_later_input_fails(self):
+        rows = self.write_rows(2)
+        inputs = [
+            stored("left", table_schema(runner_tasks.Row), rows),
+            stored("right", {"codec": "json", "type": describe(list[int])}, b"[1]"),
+        ]
+        # `right` is not in the store: 404.
+        answer, _ = self.serve("joins", inputs, {"left": "out/return", "right": "missing"})
+        retry, reason = failure(answer)
+        self.assertTrue(retry)
+        self.assertIn("status 404", reason)
+        # The task process lives on until its socket closes: only a close of its own ends the GET.
+        deadline = time.monotonic() + 5
+        while self.store.connections and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(self.store.connections, 0, "the table's connection is still open")
+
     def test_a_body_shorter_than_its_reference_fails_with_retry(self):
         rows = self.write_rows(3)
         last = len(rows.splitlines(keepends=True)[-1])
@@ -760,6 +947,14 @@ class Waits(unittest.TestCase):
         no_url_in(self, reason)
         self.assertEqual(len(store.requests), 3)
         self.assertEqual(list(agent.temporary.iterdir()), [], "a temporary file was left")
+        # The same on the read side.
+        reads = stored("values", {"codec": "json", "type": describe(list[int])}, b"[1]")
+        process = agent.fork("sums")
+        agent.begin(process, [reads])
+        retry, reason = failure(serve(process, store, {"values": "numbers"})[0])
+        self.assertTrue(retry)
+        self.assertIn("no answer (TimeoutError)", reason)
+        no_url_in_output(self, agent, store)
 
     def test_an_agent_that_never_answers_fails_the_task_not_a_hang(self):
         agent = Agent(self, "tests.flows.runner_short", MODULE)

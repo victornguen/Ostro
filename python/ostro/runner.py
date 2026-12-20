@@ -250,10 +250,11 @@ def _run(
     try:
         schema = None if inline else _schema(returns)
         bound = _arguments(agent, fn, hints, start["inputs"], tables)
-    except _UnfitError as error:
-        return _failure(retry=False, reason=str(error))
-    except _RetryError as error:
-        return _failure(retry=True, reason=str(error))
+    except (_UnfitError, _RetryError) as error:
+        # A later input failed: the tables already opened are not read.
+        for table in tables:
+            table.close()
+        return _failure(retry=isinstance(error, _RetryError), reason=str(error))
     runtime.enter(
         runtime.Context(
             attempt=start["attempt"],
@@ -313,7 +314,7 @@ def _store(agent: "_Agent", schema: Message, value: object) -> None:
         if descriptor["kind"] == "table":
             row = {"kind": "record", "fields": descriptor["columns"]}
             try:
-                rows = iter(value)  # type: ignore[call-overload]
+                rows = iter(typing.cast(Iterable[object], value))
             except TypeError:
                 raise _UnfitError(
                     f"a table is returned as an iterable of rows, not {type(value).__name__}"
@@ -515,14 +516,16 @@ def _fetch(
             _Rows(name, typing.get_args(annotation)[0], ref["size"], connection, response)
         )
         return tables[-1]
+    size = ref["size"]
     try:
-        body = response.read()
+        # One byte past the reference's size is enough to know the body is not what it says.
+        body = response.read(size + 1)
     except (OSError, http.client.HTTPException) as error:
         raise _RetryError(_lost(name, error)) from None
     finally:
         connection.close()
-    if len(body) != ref["size"]:
-        raise _RetryError(_short_read(name, len(body), ref["size"]))
+    if len(body) != size:
+        raise _RetryError(_wrong_size(name, len(body), size))
     try:
         value = json.loads(body)
     except (ValueError, RecursionError):
@@ -568,15 +571,16 @@ class _Rows:
         read = 0
         for number in itertools.count():
             try:
-                line = response.readline()
+                # Never past the reference's size: more than it is the failure, before it is read.
+                line = response.readline(size - read + 1)
             except (OSError, http.client.HTTPException) as error:
                 raise _RetryError(_lost(name, error)) from None
             if not line:
                 break
             read += len(line)
             # Every row ends with a newline: one cut short is the store's doing, not a bad row.
-            if not line.endswith(b"\n") and read != size:
-                raise _RetryError(_short_read(name, read, size))
+            if read > size or (not line.endswith(b"\n") and read != size):
+                raise _RetryError(_wrong_size(name, read, size))
             where = f"input `{name}`, row {number}"
             try:
                 value = json.loads(line)
@@ -585,15 +589,17 @@ class _Rows:
             yield _decode(row, value, where)
         # A store that closes early ends the body without an error: a short table is not a table.
         if read != size:
-            raise _RetryError(_short_read(name, read, size))
+            raise _RetryError(_wrong_size(name, read, size))
 
 
 def _lost(name: str, error: BaseException) -> str:
     return f"storage stopped answering while input `{name}` was read ({type(error).__name__})"
 
 
-def _short_read(name: str, read: int, size: int) -> str:
-    return f"storage gave {read} bytes of input `{name}`, whose reference says {size}"
+def _wrong_size(name: str, read: int, size: int) -> str:
+    """`read` is at most `size + 1`: a body longer than its reference is not read further."""
+    told = f"more than {size}" if read > size else str(read)
+    return f"storage gave {told} bytes of input `{name}`, whose reference says {size}"
 
 
 class _Agent:
@@ -642,12 +648,14 @@ def _call(
     status is not, since the same request would get it again. Only `Host` and, for a body,
     `Content-Length` are sent: the store refuses an unsigned `x-amz-` header. A failure names
     `what`, never the URL."""
-    parts = urllib.parse.urlsplit(url)
-    target = parts.path + (f"?{parts.query}" if parts.query else "")
     why = ""
     for pause in (*PAUSES, None):
-        connection = http.client.HTTPConnection(parts.netloc, timeout=HTTP_WAIT)
+        connection = None
         try:
+            # Inside: a malformed URL is the store request's failure like any other, told by type.
+            parts = urllib.parse.urlsplit(url)
+            target = parts.path + (f"?{parts.query}" if parts.query else "")
+            connection = http.client.HTTPConnection(parts.netloc, timeout=HTTP_WAIT)
             connection.putrequest(method, target, skip_accept_encoding=True)
             if body is not None:
                 connection.putheader("Content-Length", str(body[1]))
@@ -658,6 +666,9 @@ def _call(
             response = connection.getresponse()
         except (OSError, ValueError, http.client.HTTPException) as error:
             # The type only: the message of some, such as InvalidURL, quotes the URL.
+            if connection is None:
+                why = f"a URL that cannot be used ({type(error).__name__})"
+                break  # nothing was sent, and the same URL fails the same way
             connection.close()
             why = f"no answer ({type(error).__name__})"
         else:

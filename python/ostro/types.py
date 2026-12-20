@@ -8,22 +8,27 @@ import dataclasses
 import enum
 import types
 import typing
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from datetime import date, datetime
 from decimal import Decimal
 
 type Descriptor = dict[str, object]
 
 
-class Ref[T]:
-    """`Ref[T]` as an annotation: the value lives in object storage and only its reference travels.
+# `Ref[T]` as an annotation: the value lives in object storage and only its reference travels.
+# Not a type of its own: to a type checker it is `T`, and to the compiler and the runner it only
+# decides `inline` in the IR.
+type Ref[T] = T
 
-    Not a type of its own: it only decides `inline` in the IR.
+
+class Table[T](typing.Protocol):
+    """`Table[Row]`: rows with the columns of `Row`, a `Schema` subclass or a dataclass.
+
+    A task returns any iterable of rows for one. A task given one gets an iterator, read from
+    storage as it is consumed: it can be read once.
     """
 
-
-class Table[T]:
-    """`Table[Row]`: rows with the columns of `Row`, a `Schema` subclass or a dataclass."""
+    def __iter__(self) -> Iterator[T]: ...
 
 
 @typing.dataclass_transform()

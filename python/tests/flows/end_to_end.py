@@ -11,9 +11,8 @@ import json
 import os
 import signal
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable
 from datetime import timedelta
-from typing import cast
 
 import ostro
 from ostro import Limit, Ref, Retry, Schema, Table, flow, task
@@ -122,11 +121,10 @@ GATE = Limit("e2e-ref-gate", 1)
 @task(timeout=LONGEST)
 def write_sales(n: int) -> Ref[Table[Sale]]:
     _stamp("write_sales")
-    rows = (Sale(id=i, label=f"e2e-row-{i}", amount=10 * i) for i in range(n))
-    return cast("Ref[Table[Sale]]", rows)
+    return (Sale(id=i, label=f"e2e-row-{i}", amount=10 * i) for i in range(n))
 
 
-def _summary(rows: Iterator[Schema]) -> dict[str, object]:
+def _summary(rows: Iterable[Schema]) -> dict[str, object]:
     """The count of the rows and the SHA-256 of them as the runner stores them, so that the test
     can compare it with the stored object."""
     digest, count = hashlib.sha256(), 0
@@ -140,7 +138,7 @@ def _summary(rows: Iterator[Schema]) -> dict[str, object]:
 @task(timeout=LONGEST, retry=Retry(max_attempts=2, delay=timedelta(0)), limits=[GATE])
 def count_sales(rows: Ref[Table[Sale]]) -> dict[str, object]:
     _stamp("count_sales")
-    return _summary(cast("Iterator[Sale]", rows))
+    return _summary(rows)
 
 
 @task(timeout=LONGEST)
@@ -148,7 +146,7 @@ def count_regions(rows: Ref[Table[RegionalSale]]) -> dict[str, object]:
     """In no flow: the test points `by_ref_drifted`'s reader at it in the compiled flow, as
     deployed code that drifted from what was compiled. It needs a column the writer lacks."""
     _stamp("count_regions")
-    return _summary(cast("Iterator[RegionalSale]", rows))
+    return _summary(rows)
 
 
 @flow(namespace="test")

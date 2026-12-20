@@ -170,18 +170,28 @@ row object per line, each ended by a newline; anything else as one JSON document
   parameter's type with the compiler's own structural check (a writer's extra column passes); a schema that does not
   parse, a codec the runner does not read, or a type the parameter does not accept fails the task without retry,
   naming the input and the difference, before anything is read. Every input is checked before any is read. Then the
-  task asks for the read URL and `GET`s it before the function runs. A non-table value is read and decoded whole; a
-  table is handed to the function as an iterator of rows decoded from the response as it is iterated. A row that does
-  not fit fails the task without retry, and a body shorter than the reference's size (a store that closed early) fails
-  it with a retry; both are the runner's verdict, which stands even if the function caught what was raised.
+  task asks for the read URL and `GET`s it before the function runs; if a later input fails, the tables already
+  opened are closed. A non-table value is read and decoded whole; a table is handed to the function as an iterator of
+  rows decoded from the response as it is iterated, so it can be read once. A row that does not fit fails the task
+  without retry. A body whose length is not the reference's `size` fails it with a retry: one cut short (a store that
+  closed early), or one longer. Neither read takes more than `size + 1` bytes of the body, so a longer one fails as
+  soon as a byte past `size` arrives; the rows wholly within `size` have reached the function by then, none past it.
+  Both are the runner's verdict, which stands even if the function caught what was raised.
 - One request at a time on the connection, each answered before the next is sent, and none before `start`. A `refused`
   answer, or a line the runner does not know while it waits (an agent of another version), fails the task without
   retry; no answer within 60 s fails it with a retry. A storage call has a 300 s socket timeout; no answer or a 5xx is
   tried 3 times with the same URL (pauses of 0.5 and 1 s), and then, or at once for any other status, the attempt fails
   as the task's own with a retry: nothing a task process says may be the platform's (0012). An upload is tried again
-  without running the function again.
+  without running the function again. The socket timeout bounds a store that goes silent, not one that answers
+  slowly: only the task's own timeout bounds that, and nothing does for a task without one. A URL that cannot be
+  parsed or connected to fails at once, the same way, told by the error's type.
 - A URL is a credential: no failure reason, exception message or log line of the runner holds one or its query. A
-  storage failure is told as the status, or "no answer" with the error's type, and the output's or input's name.
+  storage failure is told as the status, or "no answer" with the error's type, and the output's or input's name. The
+  runner's tests check the reasons and everything the task processes write to stdout and stderr, on write and on read,
+  for a 403, a 5xx, a reset, a line that is no HTTP status, a store that never answers and a URL that cannot be used.
+- To a type checker `Ref[T]` is `T` (a type alias) and `Table[Row]` is a protocol for an iterable of `Row`, so a task
+  returns a generator or a list of rows, and iterates its input's rows, without a cast; a wrong return is still an
+  error to it. At run time both only describe the value, as before.
 - A ref given for a parameter not declared `Ref[...]`, a value given inline for one that is, and an inline `Table`
   fail the task without retry. The compiler already refuses such edges in a flow it compiles.
 

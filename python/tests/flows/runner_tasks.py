@@ -16,7 +16,6 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import cast
 
 import ostro
 from ostro import Ref, Schema, Table, flow, task
@@ -206,12 +205,12 @@ def raw() -> bytes:
 
 @task
 def gives_ref() -> Ref[list[int]]:
-    return cast("Ref[list[int]]", [1, 2, 3])
+    return [1, 2, 3]
 
 
 @task
 def sums(values: Ref[list[int]]) -> int:
-    return sum(cast("list[int]", values))
+    return sum(values)
 
 
 class Row(Schema):
@@ -241,12 +240,10 @@ def _ran(marker: str) -> None:
         file.write("ran\n")
 
 
-# `Ref[...]` and `Table[...]` only describe a value to the compiler and the runner, so a type
-# checker is told what the runner passes and takes.
 @task
 def gives_rows(n: int, marker: str) -> Ref[Table[Row]]:
     _ran(marker)
-    return cast("Ref[Table[Row]]", _one_at_a_time(n))
+    return _one_at_a_time(n)
 
 
 def _one_at_a_time(n: int) -> Iterator[Row]:
@@ -265,7 +262,7 @@ def _one_at_a_time(n: int) -> Iterator[Row]:
 def streams(rows: Ref[Table[Row]], marker: str) -> int:
     """Leaves the marker once it has the first row: the stand-in store sends the rest only then."""
     count = 0
-    for _ in cast("Iterator[Row]", rows):
+    for _ in rows:
         if count == 0:
             _ran(marker)
         count += 1
@@ -274,45 +271,60 @@ def streams(rows: Ref[Table[Row]], marker: str) -> int:
 
 @task
 def gives_bad_rows() -> Ref[Table[Row]]:
-    return cast("Ref[Table[Row]]", [Row(id=1, name="fine", day=date(2026, 1, 1)), {"id": "one"}])
+    # Wrong on purpose: the runner must refuse the second row.
+    return [Row(id=1, name="fine", day=date(2026, 1, 1)), {"id": "one"}]  # type: ignore[list-item]
 
 
 @task
 def gives_huge(marker: str) -> Ref[Table[Huge]]:  # type: ignore[valid-type]
     _ran(marker)
-    return cast("Ref[Table[Huge]]", [])  # type: ignore[valid-type]
+    return []
 
 
 @task
 def reads_rows(rows: Ref[Table[Row]]) -> dict[str, object]:
-    each = cast("Iterator[Row]", rows)
-    seen = [[_exact(row, Row).id, row.name, _exact(row.day, date).isoformat()] for row in each]
-    return {"iterator": iter(each) is each, "rows": seen}
+    seen = [[_exact(row, Row).id, row.name, _exact(row.day, date).isoformat()] for row in rows]
+    return {"iterator": iter(rows) is rows, "rows": seen}
+
+
+@task
+def records(rows: Ref[Table[Row]], marker: str) -> int:
+    """Leaves the id of each row it gets in the marker, as it gets it."""
+    count = 0
+    for row in rows:
+        with Path(marker).open("a") as file:
+            file.write(f"{row.id}\n")
+        count += 1
+    return count
+
+
+@task
+def reads_json(value: Ref[dict[str, object]]) -> int:
+    return len(value)
 
 
 @task
 def swallows(rows: Ref[Table[Row]]) -> int:
     try:
-        return len(list(cast("Iterator[Row]", rows)))
+        return len(list(rows))
     except Exception:  # noqa: BLE001 - the runner's verdict on the rows must stand all the same
         return -1
 
 
 @task
 def reads_narrow(rows: Ref[Table[Narrow]]) -> list[int]:
-    return [_exact(row, Narrow).id for row in cast("Iterator[Narrow]", rows)]
+    return [_exact(row, Narrow).id for row in rows]
 
 
 @task
 def reads_wider(rows: Ref[Table[Wider]], marker: str) -> int:
     _ran(marker)
-    return len(list(cast("Iterator[Wider]", rows)))
+    return len(list(rows))
 
 
 @task
 def joins(left: Ref[Table[Row]], right: Ref[list[int]]) -> Ref[list[int]]:
-    ids = [row.id for row in cast("Iterator[Row]", left)] + cast("list[int]", right)
-    return cast("Ref[list[int]]", ids)
+    return [row.id for row in left] + right
 
 
 @task
