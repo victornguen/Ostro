@@ -3,14 +3,15 @@
 // Not every suite uses everything.
 #![allow(clippy::unwrap_used, clippy::panic, clippy::disallowed_types, dead_code)]
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ostro_core::fact::{self, Fact};
+use ostro_core::fact::{self, Cause, Fact, RunEnd};
 use ostro_proto::v2::control_client::ControlClient;
 use ostro_proto::v2::{self as proto, FromAgent, ToAgent, from_agent, to_agent};
 use serde_json::json;
@@ -21,6 +22,9 @@ use tokio::time::{Instant, sleep};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Channel;
 use tonic::{Code, Status, Streaming};
+
+/// The server built from these sources.
+pub const SERVER: &str = env!("CARGO_BIN_EXE_ostro-server");
 
 pub struct Process(Child);
 
@@ -72,11 +76,11 @@ impl Cluster {
             skip("TEST_DATABASE_URL is not set");
             return None;
         };
-        Some(Self::start_on(&admin_url, name, env).await)
+        Some(Self::start_on(&admin_url, SERVER, name, env).await)
     }
 
-    /// `start` on the Postgres that `admin_url` names.
-    pub async fn start_on(admin_url: &str, name: &str, env: &[(&str, &str)]) -> Self {
+    /// `start` on the Postgres that `admin_url` names, with servers of `binary`.
+    pub async fn start_on(admin_url: &str, binary: &str, name: &str, env: &[(&str, &str)]) -> Self {
         let database = format!("ostro_test_server_{name}");
         let admin = PgPool::connect(admin_url).await.unwrap();
         for sql in [format!("drop database if exists {database} with (force)"), format!("create database {database}")] {
@@ -96,14 +100,19 @@ impl Cluster {
             servers: vec![],
         };
         for server in 0..3 {
-            let process = cluster.server(server);
+            let process = cluster.server_from(server, binary);
             cluster.servers.push(process);
         }
         cluster
     }
 
     pub fn server(&self, number: usize) -> Process {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_ostro-server"));
+        self.server_from(number, SERVER)
+    }
+
+    /// Server `number` from another build of `ostro-server`, as in an upgrade.
+    pub fn server_from(&self, number: usize, binary: &str) -> Process {
+        let mut command = Command::new(binary);
         command.arg("serve").env("OSTRO_DATABASE_URL", &self.url).envs(self.env.iter().cloned());
         command.env("OSTRO_LISTEN", format!("127.0.0.1:{}", self.ports[number]));
         let log = self.directory.join(format!("server{number}.log"));
@@ -453,7 +462,8 @@ struct Attempt {
 }
 
 /// An agent that speaks the protocol honestly: it prepares on Assign, runs user code (a sleep) only on Start,
-/// renews, sends its result until Settled, drops messages of an older epoch, and reconnects to the next leader.
+/// renews, sends its result until Settled, drops messages of an older epoch, and reconnects to the next leader. Every
+/// failure it sends gives a reason, which the leader drops until the `failure-cause` feature is enabled.
 pub struct TestAgent {
     pub log: Arc<Mutex<Log>>,
     task: JoinHandle<()>,
@@ -477,9 +487,29 @@ impl TestAgent {
         work: fn(&proto::Token) -> Duration,
         db: PgPool,
     ) -> Self {
+        Self::start_failing(name, capacity, addresses, work, |_| false, db)
+    }
+
+    /// `start`, and the user code of the attempts that `fails` picks ends in a failure, with retry.
+    pub fn start_failing(
+        name: &str,
+        capacity: u32,
+        addresses: Vec<String>,
+        work: fn(&proto::Token) -> Duration,
+        fails: fn(&proto::Token) -> bool,
+        db: PgPool,
+    ) -> Self {
         let log = Arc::new(Mutex::new(Log::default()));
-        let mut agent =
-            Agent { name: name.into(), capacity, work, db, log: log.clone(), attempts: HashMap::new(), renewals: 0 };
+        let mut agent = Agent {
+            name: name.into(),
+            capacity,
+            work,
+            fails,
+            db,
+            log: log.clone(),
+            attempts: HashMap::new(),
+            renewals: 0,
+        };
         let task = tokio::spawn(async move { agent.run(&addresses).await });
         Self { log, task }
     }
@@ -493,6 +523,7 @@ struct Agent {
     name: String,
     capacity: u32,
     work: fn(&proto::Token) -> Duration,
+    fails: fn(&proto::Token) -> bool,
     db: PgPool,
     log: Arc<Mutex<Log>>,
     attempts: HashMap<Key, Attempt>,
@@ -501,7 +532,7 @@ struct Agent {
 
 impl Agent {
     async fn run(&mut self, addresses: &[String]) {
-        let (done, mut finished) = mpsc::channel::<Key>(1000);
+        let (done, mut finished) = mpsc::channel::<(Key, proto::result::Outcome)>(1000);
         let mut newest = 0;
         loop {
             let (to_core, mut from_core) = self.connect(addresses).await;
@@ -526,10 +557,7 @@ impl Agent {
                         Ok(Some(message)) => self.heard(message, &mut newest, &to_core, &done).await,
                         _ => break, // the leader stepped down or died: find the next one
                     },
-                    Some(key) = finished.recv() => {
-                        let outcome = proto::result::Outcome::Success(proto::Success { outputs: vec![] });
-                        self.finish(key, outcome, &to_core).await;
-                    }
+                    Some((key, outcome)) = finished.recv() => self.finish(key, outcome, &to_core).await,
                     _ = tick.tick() => self.tick(&to_core).await,
                 }
             }
@@ -569,7 +597,7 @@ impl Agent {
         message: ToAgent,
         newest: &mut i64,
         to_core: &mpsc::Sender<FromAgent>,
-        done: &mpsc::Sender<Key>,
+        done: &mpsc::Sender<(Key, proto::result::Outcome)>,
     ) {
         if stale(*newest, &message) {
             self.log.lock().unwrap().dropped += 1;
@@ -623,9 +651,14 @@ impl Agent {
                 log.executions.push(Execution { token, start, end: None, committed, wall_ms });
                 drop(log);
                 let (done, work) = (done.clone(), (self.work)(&token));
+                let outcome = if (self.fails)(&token) {
+                    failure("the test agent fails this attempt on purpose")
+                } else {
+                    proto::result::Outcome::Success(proto::Success { outputs: vec![] })
+                };
                 attempt.code = Some(tokio::spawn(async move {
                     sleep(work).await;
-                    let _ = done.send(key(&token)).await;
+                    let _ = done.send((key(&token), outcome)).await;
                 }));
             }
             to_agent::Message::Abandon(token) => {
@@ -645,8 +678,7 @@ impl Agent {
             }
             to_agent::Message::Kill(token) => match self.attempts.get(&key(&token)).map(|attempt| attempt.phase) {
                 Some(Phase::Running) => {
-                    let outcome = proto::result::Outcome::Failure(proto::Failure { retry: true, ..Default::default() });
-                    self.finish(key(&token), outcome, to_core).await;
+                    self.finish(key(&token), failure("the leader told the test agent to kill it"), to_core).await;
                 }
                 Some(Phase::Prepared) => drop(self.attempts.remove(&key(&token))),
                 _ => {}
@@ -713,14 +745,14 @@ impl Agent {
         }
         for key in expired {
             self.log.lock().unwrap().self_kills += 1;
-            self.finish(
-                key,
-                proto::result::Outcome::Failure(proto::Failure { retry: true, ..Default::default() }),
-                to_core,
-            )
-            .await;
+            self.finish(key, failure("its lease ran out on the test agent"), to_core).await;
         }
     }
+}
+
+/// The task's own failure, with retry.
+fn failure(reason: &str) -> proto::result::Outcome {
+    proto::result::Outcome::Failure(proto::Failure { retry: true, infra: false, reason: reason.into() })
 }
 
 /// Checks the agents' logs against invariants 5, 6 and 9 and returns the most executions that ever ran at once
@@ -787,6 +819,213 @@ pub fn check_executions(journal: &[(i64, Fact)], executions: &[Execution], from:
         }
     }
     (most_after as usize, most as usize)
+}
+
+/// Every task of the flow holds one slot of it.
+pub const LIMIT: u32 = 8;
+/// extract -> four in parallel -> load
+pub const TASKS: [(&str, &[&str]); 6] = [
+    ("extract", &[]),
+    ("t1", &["extract"]),
+    ("t2", &["extract"]),
+    ("t3", &["extract"]),
+    ("t4", &["extract"]),
+    ("load", &["t1", "t2", "t3", "t4"]),
+];
+/// Runs triggered together after each disruption: their tasks are more than `LIMIT`, so the limit binds while the
+/// next leader works from what it read in the journal.
+pub const BURST: usize = 8;
+
+/// A run key and the run id its trigger was answered with.
+pub type Triggered = (String, i64);
+
+/// Triggers a run every `every` until stopped, and remembers the runs.
+pub struct Load {
+    stop: Arc<AtomicBool>,
+    runs: Arc<Mutex<Vec<Triggered>>>,
+    task: JoinHandle<()>,
+}
+
+impl Load {
+    pub fn start(addresses: &[String], every: Duration) -> Self {
+        let (stop, runs) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(Vec::new())));
+        let task = tokio::spawn({
+            let (stop, runs, addresses) = (stop.clone(), runs.clone(), addresses.to_vec());
+            async move {
+                let mut number = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    let key = format!("run{number}");
+                    let reply = trigger(&addresses, "f", &key).await;
+                    runs.lock().unwrap().push((key, reply.run));
+                    number += 1;
+                    sleep(every).await;
+                }
+            }
+        });
+        Self { stop, runs, task }
+    }
+
+    pub async fn burst(&self, addresses: &[String], name: &str) {
+        let runs = burst(addresses, name).await;
+        self.runs.lock().unwrap().extend(runs);
+    }
+
+    /// The runs triggered so far.
+    pub fn runs(&self) -> Vec<Triggered> {
+        self.runs.lock().unwrap().clone()
+    }
+
+    pub async fn stop(self) -> Vec<Triggered> {
+        self.stop.store(true, Ordering::Relaxed);
+        self.task.await.unwrap();
+        self.runs.lock().unwrap().clone()
+    }
+}
+
+/// Triggers `BURST` runs at once.
+pub async fn burst(addresses: &[String], name: &str) -> Vec<Triggered> {
+    let triggers: tokio::task::JoinSet<Triggered> = (0..BURST)
+        .map(|n| {
+            let (addresses, key) = (addresses.to_vec(), format!("{name}_{n}"));
+            async move {
+                let run = trigger(&addresses, "f", &key).await.run;
+                (key, run)
+            }
+        })
+        .collect();
+    triggers.join_all().await
+}
+
+/// What the agents were told: every `Assign` and `Start` they heard, and every success answered `Settled`.
+#[derive(Default)]
+pub struct Told {
+    pub assigned: Vec<proto::Token>,
+    pub started: Vec<proto::Token>,
+    pub settled: Vec<proto::Token>,
+}
+
+/// What a client or an agent was told is recorded but the journal lacks: the trigger answered with a run id (its
+/// `RunCreated`, with that key), an `Assign` (its `TaskAssigned`), a `Start` (the `TaskRunning` of that assignment) and
+/// a success answered `Settled` (its `TaskSucceeded`, for that very attempt: in these tests no attempt is ever
+/// replaced, though `Settled` also answers a stale one).
+pub fn lost(journal: &[(i64, Fact)], runs: &[Triggered], told: &[Told]) -> Vec<String> {
+    let (mut created, mut assigned, mut started, mut succeeded) =
+        (HashMap::new(), HashMap::new(), HashSet::new(), HashSet::new());
+    let mut latest = HashMap::new();
+    for (seq, fact) in journal {
+        match fact {
+            Fact::RunCreated { run, key, .. } => drop(created.insert(*run, key.as_str())),
+            Fact::TaskAssigned { token, .. } => {
+                assigned.insert((token.run, u32::from(token.task), token.attempt, token.nonce), *seq);
+                latest.insert((token.run, token.task), *seq);
+            }
+            Fact::TaskRunning { run, task, .. } => drop(latest.get(&(*run, *task)).map(|seq| started.insert(*seq))),
+            Fact::TaskSucceeded { token, .. } => {
+                succeeded.insert((token.run, u32::from(token.task), token.attempt, token.nonce));
+            }
+            _ => {}
+        }
+    }
+    let mut lost = Vec::new();
+    for (key, run) in runs {
+        if created.get(run).copied() != Some(key.as_str()) {
+            lost.push(format!("the trigger of {key} was answered with run {run}"));
+        }
+    }
+    for told in told {
+        let missing = told.assigned.iter().filter(|token| !assigned.contains_key(&key(token)));
+        lost.extend(missing.map(|token| format!("Assign {token:?} was sent")));
+        let missing =
+            told.started.iter().filter(|token| assigned.get(&key(token)).is_none_or(|at| !started.contains(at)));
+        lost.extend(missing.map(|token| format!("Start {token:?} was sent")));
+        let missing = told.settled.iter().filter(|token| !succeeded.contains(&key(token)));
+        lost.extend(missing.map(|token| format!("the success of {token:?} was settled")));
+    }
+    lost
+}
+
+/// Fails if anything told is missing from the journal. The journal is read after what was told, so a fact missing
+/// from it was lost, not late. Returns the journal.
+pub async fn check_acknowledged(cluster: &Cluster, runs: &[Triggered], agents: &[TestAgent]) -> Vec<(i64, Fact)> {
+    let told: Vec<Told> = agents
+        .iter()
+        .map(|agent| {
+            let log = agent.log.lock().unwrap();
+            Told {
+                assigned: log.assigned.clone(),
+                started: log.executions.iter().map(|execution| execution.token).collect(),
+                settled: log.settled.clone(),
+            }
+        })
+        .collect();
+    let journal = cluster.journal().await;
+    let lost = lost(&journal, runs, &told);
+    assert!(lost.is_empty(), "lost: {lost:?}, see {}", cluster.directory.display());
+    journal
+}
+
+/// How long `settle` waits at most for `outstanding` runs to end. 8 slots finished 1,930 tasks a minute after 100
+/// leader kills, about 250 ms per task and slot (`docs/evidence/raw/gate-leader-kills-backlog.txt`). The margin is
+/// twice that, because the machine may be shared and the 10 s tasks hold slots longer; plus the 120 s that the last
+/// run alone may take.
+pub fn settle_bound(outstanding: usize) -> Duration {
+    let per_task = Duration::from_millis(250) * 2 / LIMIT;
+    Duration::from_secs(120) + per_task * u32::try_from(outstanding * TASKS.len()).unwrap()
+}
+
+/// Checks what was acknowledged, waits until every run has finished, then checks invariants 5, 6, 7 and 9 and what was
+/// acknowledged meanwhile. Returns the journal.
+pub async fn settle(
+    cluster: &Cluster,
+    triggered: &[Triggered],
+    agents: &[TestAgent],
+    disrupted: Instant,
+) -> Vec<(i64, Fact)> {
+    check_acknowledged(cluster, triggered, agents).await;
+    let runs: Vec<i64> = triggered.iter().map(|(_, run)| *run).collect();
+    // Stuck means that no run ended for two minutes, or that the runs take longer than the work left allows: after
+    // many disruptions the load leaves a backlog that takes longer than two minutes to work off.
+    let (mut deadline, mut ended, mut bound) = (Instant::now() + Duration::from_secs(120), 0, None);
+    let journal = loop {
+        let journal = cluster.journal().await;
+        let ends = ends(&journal);
+        let now_ended = runs.iter().filter(|run| ends.contains_key(run)).count();
+        if now_ended == runs.len() {
+            break journal;
+        }
+        let bound = *bound.get_or_insert_with(|| Instant::now() + settle_bound(runs.len() - now_ended));
+        if now_ended > ended {
+            (deadline, ended) = (Instant::now() + Duration::from_secs(120), now_ended);
+        }
+        let see = cluster.directory.display();
+        assert!(Instant::now() < deadline, "runs are stuck: none ended for 120 s, see {see}");
+        assert!(Instant::now() < bound, "runs are stuck: {} of {} ended in time, see {see}", now_ended, runs.len());
+        sleep(Duration::from_millis(500)).await;
+    };
+    let ends = ends(&journal);
+    for run in &runs {
+        assert_eq!(ends[run], RunEnd::Succeeded, "run {run}, see {}", cluster.directory.display());
+    }
+    // Invariant 7: one accepted result per task.
+    let mut succeeded: HashMap<(i64, u16), usize> = HashMap::new();
+    for (_, fact) in &journal {
+        if let Fact::TaskSucceeded { token, .. } = fact {
+            *succeeded.entry((token.run, token.task)).or_default() += 1;
+        }
+    }
+    assert!(succeeded.values().all(|&count| count == 1), "invariant 7: a task succeeded twice");
+    assert_eq!(succeeded.len(), runs.len() * TASKS.len(), "a task got lost");
+
+    let executions: Vec<_> = agents.iter().flat_map(TestAgent::executions).collect();
+    // Running tasks survive a leader's loss: no attempt is started twice. Each attempt that ran either succeeded or
+    // failed as its agent reported; one lost with its leader and run again would be one execution too many.
+    let reported = journal.iter().filter(|(_, fact)| matches!(fact, Fact::TaskFailed { cause: Cause::User, .. }));
+    let ended = succeeded.len() + reported.count();
+    assert_eq!(executions.len(), ended, "attempts ran again, see {}", cluster.directory.display());
+    let (after, most) = check_executions(&journal, &executions, disrupted);
+    assert!(most <= LIMIT as usize, "invariant 9: {most} tasks ran in {LIMIT} slots");
+    assert_eq!(after, LIMIT as usize, "the limit was never full after the disruption, so it was not tested");
+    check_acknowledged(cluster, triggered, agents).await
 }
 
 /// `p50`, `p95`, ... of a list of durations, in milliseconds.

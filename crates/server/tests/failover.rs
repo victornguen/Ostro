@@ -10,96 +10,17 @@
 
 mod cluster;
 
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ostro_core::fact::{Fact, RunEnd};
+use ostro_core::fact::Fact;
 use ostro_proto::v2::{self as proto, FromAgent, from_agent};
-use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, sleep_until};
 use tonic::Code;
 
 use crate::cluster::{
-    Cluster, FakeAgent, Forwarder, Pair, TestAgent, check_executions, client, ends, flow, percentiles, put_flow,
-    set_limit, trigger,
+    Cluster, FakeAgent, Forwarder, LIMIT, Load, Pair, SERVER, TASKS, TestAgent, Told, burst, check_acknowledged,
+    client, ends, flow, lost, percentiles, put_flow, set_limit, settle, settle_bound, trigger,
 };
-
-/// Every task of the flow holds one slot of it.
-const LIMIT: u32 = 8;
-/// extract -> four in parallel -> load
-const TASKS: [(&str, &[&str]); 6] = [
-    ("extract", &[]),
-    ("t1", &["extract"]),
-    ("t2", &["extract"]),
-    ("t3", &["extract"]),
-    ("t4", &["extract"]),
-    ("load", &["t1", "t2", "t3", "t4"]),
-];
-/// Runs triggered together after each disruption: their tasks are more than `LIMIT`, so the limit binds while the
-/// next leader works from what it read in the journal.
-const BURST: usize = 8;
-
-/// A run key and the run id its trigger was answered with.
-type Triggered = (String, i64);
-
-/// Triggers a run every `every` until stopped, and remembers the runs.
-struct Load {
-    stop: Arc<AtomicBool>,
-    runs: Arc<Mutex<Vec<Triggered>>>,
-    task: JoinHandle<()>,
-}
-
-impl Load {
-    fn start(addresses: &[String], every: Duration) -> Self {
-        let (stop, runs) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(Vec::new())));
-        let task = tokio::spawn({
-            let (stop, runs, addresses) = (stop.clone(), runs.clone(), addresses.to_vec());
-            async move {
-                let mut number = 0;
-                while !stop.load(Ordering::Relaxed) {
-                    let key = format!("run{number}");
-                    let reply = trigger(&addresses, "f", &key).await;
-                    runs.lock().unwrap().push((key, reply.run));
-                    number += 1;
-                    sleep(every).await;
-                }
-            }
-        });
-        Self { stop, runs, task }
-    }
-
-    async fn burst(&self, addresses: &[String], name: &str) {
-        let runs = burst(addresses, name).await;
-        self.runs.lock().unwrap().extend(runs);
-    }
-
-    /// The runs triggered so far.
-    fn runs(&self) -> Vec<Triggered> {
-        self.runs.lock().unwrap().clone()
-    }
-
-    async fn stop(self) -> Vec<Triggered> {
-        self.stop.store(true, Ordering::Relaxed);
-        self.task.await.unwrap();
-        self.runs.lock().unwrap().clone()
-    }
-}
-
-/// Triggers `BURST` runs at once.
-async fn burst(addresses: &[String], name: &str) -> Vec<Triggered> {
-    let triggers: tokio::task::JoinSet<Triggered> = (0..BURST)
-        .map(|n| {
-            let (addresses, key) = (addresses.to_vec(), format!("{name}_{n}"));
-            async move {
-                let run = trigger(&addresses, "f", &key).await.run;
-                (key, run)
-            }
-        })
-        .collect();
-    triggers.join_all().await
-}
 
 /// In the first run of each term one task runs longer than a takeover takes, so attempts are running while the
 /// leader changes: a leader that started them again would make two attempts of one task overlap. The others are short.
@@ -119,80 +40,6 @@ async fn with_agents(cluster: Cluster, work: fn(&proto::Token) -> Duration) -> (
         .map(|n| TestAgent::start(&format!("agent{n}"), 10, addresses.clone(), work, cluster.db.clone()))
         .collect();
     (cluster, agents)
-}
-
-type Attempt = (i64, u32, u32, u64);
-
-fn attempt(token: &proto::Token) -> Attempt {
-    (token.run, token.task, token.attempt, token.nonce)
-}
-
-/// What the agents were told: every `Assign` and `Start` they heard, and every success answered `Settled`.
-#[derive(Default)]
-struct Told {
-    assigned: Vec<proto::Token>,
-    started: Vec<proto::Token>,
-    settled: Vec<proto::Token>,
-}
-
-/// What a client or an agent was told is recorded but the journal lacks: the trigger answered with a run id (its
-/// `RunCreated`, with that key), an `Assign` (its `TaskAssigned`), a `Start` (the `TaskRunning` of that assignment) and
-/// a success answered `Settled` (its `TaskSucceeded`, for that very attempt: in these tests no attempt is ever
-/// replaced, though `Settled` also answers a stale one).
-fn lost(journal: &[(i64, Fact)], runs: &[Triggered], told: &[Told]) -> Vec<String> {
-    let (mut created, mut assigned, mut started, mut succeeded) =
-        (HashMap::new(), HashMap::new(), HashSet::new(), HashSet::new());
-    let mut latest = HashMap::new();
-    for (seq, fact) in journal {
-        match fact {
-            Fact::RunCreated { run, key, .. } => drop(created.insert(*run, key.as_str())),
-            Fact::TaskAssigned { token, .. } => {
-                assigned.insert((token.run, u32::from(token.task), token.attempt, token.nonce), *seq);
-                latest.insert((token.run, token.task), *seq);
-            }
-            Fact::TaskRunning { run, task, .. } => drop(latest.get(&(*run, *task)).map(|seq| started.insert(*seq))),
-            Fact::TaskSucceeded { token, .. } => {
-                succeeded.insert((token.run, u32::from(token.task), token.attempt, token.nonce));
-            }
-            _ => {}
-        }
-    }
-    let mut lost = Vec::new();
-    for (key, run) in runs {
-        if created.get(run).copied() != Some(key.as_str()) {
-            lost.push(format!("the trigger of {key} was answered with run {run}"));
-        }
-    }
-    for told in told {
-        let missing = told.assigned.iter().filter(|token| !assigned.contains_key(&attempt(token)));
-        lost.extend(missing.map(|token| format!("Assign {token:?} was sent")));
-        let missing =
-            told.started.iter().filter(|token| assigned.get(&attempt(token)).is_none_or(|at| !started.contains(at)));
-        lost.extend(missing.map(|token| format!("Start {token:?} was sent")));
-        let missing = told.settled.iter().filter(|token| !succeeded.contains(&attempt(token)));
-        lost.extend(missing.map(|token| format!("the success of {token:?} was settled")));
-    }
-    lost
-}
-
-/// Fails if anything told is missing from the journal. The journal is read after what was told, so a fact missing
-/// from it was lost, not late. Returns the journal.
-async fn check_acknowledged(cluster: &Cluster, runs: &[Triggered], agents: &[TestAgent]) -> Vec<(i64, Fact)> {
-    let told: Vec<Told> = agents
-        .iter()
-        .map(|agent| {
-            let log = agent.log.lock().unwrap();
-            Told {
-                assigned: log.assigned.clone(),
-                started: log.executions.iter().map(|execution| execution.token).collect(),
-                settled: log.settled.clone(),
-            }
-        })
-        .collect();
-    let journal = cluster.journal().await;
-    let lost = lost(&journal, runs, &told);
-    assert!(lost.is_empty(), "lost: {lost:?}, see {}", cluster.directory.display());
-    journal
 }
 
 #[test]
@@ -229,15 +76,6 @@ fn each_kind_of_told_fact_missing_from_the_journal_is_lost() {
     }
 }
 
-/// How long `settle` waits at most for `outstanding` runs to end. 8 slots finished 1,930 tasks a minute after 100
-/// leader kills, about 250 ms per task and slot (`docs/evidence/raw/gate-leader-kills-backlog.txt`). The margin is
-/// twice that, because the machine may be shared and the 10 s tasks hold slots longer; plus the 120 s that the last
-/// run alone may take.
-fn settle_bound(outstanding: usize) -> Duration {
-    let per_task = Duration::from_millis(250) * 2 / LIMIT;
-    Duration::from_secs(120) + per_task * u32::try_from(outstanding * TASKS.len()).unwrap()
-}
-
 #[test]
 fn the_wait_for_runs_is_bounded_by_the_work_left() {
     // The backlog the first 100-kill run left, about 1,550 runs, was worked off in about 5 minutes.
@@ -246,58 +84,6 @@ fn the_wait_for_runs_is_bounded_by_the_work_left() {
     for outstanding in [2, 10, 1_000, 100_000] {
         assert!(settle_bound(outstanding) < Duration::from_secs(100) * u32::try_from(outstanding).unwrap());
     }
-}
-
-/// Checks what was acknowledged, waits until every run has finished, then checks invariants 5, 6, 7 and 9 and what was
-/// acknowledged meanwhile. Returns the journal.
-async fn settle(
-    cluster: &Cluster,
-    triggered: &[Triggered],
-    agents: &[TestAgent],
-    disrupted: Instant,
-) -> Vec<(i64, Fact)> {
-    check_acknowledged(cluster, triggered, agents).await;
-    let runs: Vec<i64> = triggered.iter().map(|(_, run)| *run).collect();
-    // Stuck means that no run ended for two minutes, or that the runs take longer than the work left allows: after
-    // many disruptions the load leaves a backlog that takes longer than two minutes to work off.
-    let (mut deadline, mut ended, mut bound) = (Instant::now() + Duration::from_secs(120), 0, None);
-    let journal = loop {
-        let journal = cluster.journal().await;
-        let ends = ends(&journal);
-        let now_ended = runs.iter().filter(|run| ends.contains_key(run)).count();
-        if now_ended == runs.len() {
-            break journal;
-        }
-        let bound = *bound.get_or_insert_with(|| Instant::now() + settle_bound(runs.len() - now_ended));
-        if now_ended > ended {
-            (deadline, ended) = (Instant::now() + Duration::from_secs(120), now_ended);
-        }
-        let see = cluster.directory.display();
-        assert!(Instant::now() < deadline, "runs are stuck: none ended for 120 s, see {see}");
-        assert!(Instant::now() < bound, "runs are stuck: {} of {} ended in time, see {see}", now_ended, runs.len());
-        sleep(Duration::from_millis(500)).await;
-    };
-    let ends = ends(&journal);
-    for run in &runs {
-        assert_eq!(ends[run], RunEnd::Succeeded, "run {run}, see {}", cluster.directory.display());
-    }
-    // Invariant 7: one accepted result per task.
-    let mut succeeded: HashMap<(i64, u16), usize> = HashMap::new();
-    for (_, fact) in &journal {
-        if let Fact::TaskSucceeded { token, .. } = fact {
-            *succeeded.entry((token.run, token.task)).or_default() += 1;
-        }
-    }
-    assert!(succeeded.values().all(|&count| count == 1), "invariant 7: a task succeeded twice");
-    assert_eq!(succeeded.len(), runs.len() * TASKS.len(), "a task got lost");
-
-    let executions: Vec<_> = agents.iter().flat_map(TestAgent::executions).collect();
-    // Running tasks survive a leader's loss: no attempt is started twice.
-    assert_eq!(executions.len(), succeeded.len(), "attempts ran again, see {}", cluster.directory.display());
-    let (after, most) = check_executions(&journal, &executions, disrupted);
-    assert!(most <= LIMIT as usize, "invariant 9: {most} tasks ran in {LIMIT} slots");
-    assert_eq!(after, LIMIT as usize, "the limit was never full after the disruption, so it was not tested");
-    check_acknowledged(cluster, triggered, agents).await
 }
 
 fn kills() -> u32 {
@@ -507,7 +293,8 @@ async fn inv5_inv6_inv7_inv9_runs_survive_postgres_failovers() {
     let (mut primary, mut standby) = ("a", "b");
     let forwarder = Forwarder::start(Pair::port(primary)).await;
     let admin = format!("postgres://postgres:postgres@127.0.0.1:{}/postgres", forwarder.port);
-    let (cluster, agents) = with_agents(Cluster::start_on(&admin, "pg_failover", &[]).await, now_and_then_long).await;
+    let (cluster, agents) =
+        with_agents(Cluster::start_on(&admin, SERVER, "pg_failover", &[]).await, now_and_then_long).await;
     let database = cluster.url.rsplit_once('/').unwrap().1.to_owned();
     let addresses = cluster.addresses();
     // Well within what the limit lets through, so that runs do not queue up over the long campaign.
