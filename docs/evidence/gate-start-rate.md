@@ -57,13 +57,19 @@ replication`. Raw: [every run](raw/gate-start-rate-shared-read.txt).
 - **The test's container used less CPU.** The largest of its samples in a run (`docker stats`, one about every 7 s)
   was 525 to 554% of a CPU with two agents (594 to 663% in the eleven runs that met the gate before), 566 to 601% with
   four (631 to 711%) and 480 to 519% with one (551 to 597%).
-- **The miss of two agents did not recur, in 20 runs of that configuration on this commit.** The seven above, and
-  thirteen more made to catch one (19:53 to 20:14 UTC, [raw](raw/gate-start-rate-diagnostic.txt)): twelve with a
-  sampler in the container beside the test (load, pressure, disk counters and CPU time by process, once a second) and
-  one before them in which the sampler did not start. All thirteen started 1,001 or 1,002 per second with p95
-  `TaskReady` → first line 55 to 59 ms; they are not counted with the gate's runs. Both campaigns before had one miss,
-  2 runs of 17 in all; at that rate 20 runs without one are to be expected about one time in twelve. So the change
-  may have removed it, and this does not show that it did.
+- **The miss of two agents did not recur, and nothing shows that the change removed it.** Thirty-one more runs of
+  two agents were made to catch one, with a sampler in the container beside the test (load, pressure, disk counters,
+  and CPU time and threads by process, once a second): thirteen on this commit (19:53 to 20:14 UTC; in the first the
+  sampler did not start) and eighteen on the commit before it, `8b3c01e` (20:18 to 20:47 UTC). All thirty-one started
+  1,000 to 1,002 per second with p95 `TaskReady` → first line 55 to 60 ms ([raw](raw/gate-start-rate-diagnostic.txt));
+  they are not counted with the gate's runs. So the code before the change missed in 2 runs of 35 over the day, and
+  the code after it in none of 20; at 2 in 35, twenty runs without a miss are to be expected about three times in
+  ten.
+- **The agents use about a quarter less CPU.** From the sampler, over the steadiest 20 s of each run: the two agents
+  together used 1.76 to 1.85 CPU-seconds a second before the change (18 runs) and 1.29 to 1.35 after it (12 runs).
+  The runner hosts with their live tasks (0.77 to 0.81) and the three servers (0.15 to 0.17) did not change. Before
+  the change the two agents had 76 to 107 threads between them at their busiest (each read of the table runs on a
+  thread of its own); after it the threads were not counted.
 - **What the earlier miss was not.** Each agent's output holds the first line of every task with its time. In the
   run that missed, both agents' starts fell in the same seconds (184 and 186 in one second, 92 and 35, 87 and 91,
   against about 500 each), so it was not one agent falling behind: the stall was before the agents, or of the whole

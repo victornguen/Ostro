@@ -1,9 +1,12 @@
 # Start rate, two agents of capacity 100: diagnostic runs made to catch a run that stalls, in the order run. The same
-# test, container, commit and pair as the runs of gate-start-rate-shared-read.txt. In the first run the sampler did
-# not start (the script named a program the container does not have), so it is a plain run. In the twelve after it a
-# sampler ran in the container beside the test, reading once a second the load, the pressure files, the disk
-# counters and the CPU time of every process. None of the thirteen stalled, so the samples show ordinary runs only and
-# are not kept here. Cargo's build lines are left out.
+# test, container and pair as the runs of gate-start-rate-shared-read.txt; each run's commit is in its lines.
+#
+# First, on the commit with the shared read: one run in which the sampler did not start (the script named a program
+# the container does not have), so it is a plain run, then twelve with a sampler in the container beside the test,
+# reading once a second the load, the pressure files, the disk counters and the CPU time and threads of every
+# process. Then eighteen with the sampler on the commit before the shared read (`old-1` to `old-18`), on a pair made
+# anew. None of the thirty-one stalled, so the samples show ordinary runs only and are not kept here. Cargo's build
+# lines are left out.
 
 ## plain
 # host: 2026-12-20T19:53:34Z load { 5.19 6.96 7.37 }
@@ -362,3 +365,507 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 # vm after: loadavg 4.12 4.91 4.67 1/347 182816
 # exit 0; host after: 2026-12-20T20:13:53Z load { 7.30 8.41 8.30 }
+
+## old-1
+# host: 2026-12-20T20:18:55Z load { 5.47 6.82 7.58 }
+# commit: 8b3c01ecbc6d0107e3e28f6817ccfaf9cc558cce (git archive, no working tree)
+# test: start_rate REAL_RATE=1000 REAL_SECONDS=30 REAL_AGENTS=2 REAL_CAPACITY=100
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 0.25 1.89 3.40 6/353 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09)
+
+running 1 test
+test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+agents' directories: overlay at /
+asked for 1000/s: triggered 1000/s; became ready at the core 1000/s over 30.0 s; first to last first line: 1001 tasks started per second
+clock offset database - machine: before -0.1 ms (read within 0.7), after 0.4 ms (read within 0.7); lines placed by 0.1
+ms from TaskReady to TaskRunning, by the core's clock: min 5, p50 24, p95 39, p99 44, max 82
+ms from TaskRunning to the function's first line: min 8, p50 19, p95 25, p99 31, max 49
+ms from TaskReady to the function's first line: min 22, p50 45, p95 57, p99 65, max 116
+TaskRunning per second, by the core's clock: [1011, 991, 1002, 996, 1000, 1001, 1020, 986, 993, 1017, 989, 994, 1027, 985, 1002, 1010, 976, 1008, 1000, 1003, 1005, 984, 1008, 1003, 993, 1018, 982, 1005, 999, 992]; whole seconds lowest Some(976), highest Some(1027)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 72.51s
+
+# vm after: loadavg 2.85 2.43 3.44 1/351 183446
+# exit 0; host after: 2026-12-20T20:20:38Z load { 10.17 8.38 8.12 }
+
+## old-2
+# host: 2026-12-20T20:20:48Z load { 9.22 8.23 8.07 }
+# commit: 8b3c01ecbc6d0107e3e28f6817ccfaf9cc558cce (git archive, no working tree)
+# test: start_rate REAL_RATE=1000 REAL_SECONDS=30 REAL_AGENTS=2 REAL_CAPACITY=100
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 2.41 2.34 3.40 6/352 9 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09)
+
+running 1 test
+test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+agents' directories: overlay at /
+asked for 1000/s: triggered 1000/s; became ready at the core 1000/s over 30.0 s; first to last first line: 1001 tasks started per second
+clock offset database - machine: before 0.5 ms (read within 0.7), after 0.3 ms (read within 0.7); lines placed by 0.4
+ms from TaskReady to TaskRunning, by the core's clock: min 6, p50 25, p95 38, p99 47, max 143
+ms from TaskRunning to the function's first line: min 10, p50 19, p95 26, p99 40, max 158
+ms from TaskReady to the function's first line: min 26, p50 45, p95 57, p99 87, max 184
+TaskRunning per second, by the core's clock: [1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1018, 983, 1012, 987, 1000, 1000, 1000, 1000, 1007, 994, 999, 1001, 999, 1000, 1027, 973, 1000, 1000, 1000, 1000, 1000, 1000]; whole seconds lowest Some(973), highest Some(1027)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 71.89s
+
+# vm after: loadavg 3.24 2.71 3.43 1/352 183045
+# exit 0; host after: 2026-12-20T20:22:20Z load { 7.61 8.26 8.11 }
+
+## old-3
+# host: 2026-12-20T20:22:20Z load { 7.61 8.26 8.11 }
+# commit: 8b3c01ecbc6d0107e3e28f6817ccfaf9cc558cce (git archive, no working tree)
+# test: start_rate REAL_RATE=1000 REAL_SECONDS=30 REAL_AGENTS=2 REAL_CAPACITY=100
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 3.24 2.71 3.43 5/351 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09)
+
+running 1 test
+test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+agents' directories: overlay at /
+asked for 1000/s: triggered 1000/s; became ready at the core 1000/s over 30.0 s; first to last first line: 1001 tasks started per second
+clock offset database - machine: before 0.4 ms (read within 0.8), after -0.2 ms (read within 0.7); lines placed by 0.1
+ms from TaskReady to TaskRunning, by the core's clock: min 6, p50 25, p95 38, p99 42, max 51
+ms from TaskRunning to the function's first line: min 8, p50 19, p95 25, p99 30, max 54
+ms from TaskReady to the function's first line: min 22, p50 45, p95 57, p99 64, max 84
+TaskRunning per second, by the core's clock: [1008, 992, 1004, 996, 1000, 1000, 1016, 984, 1000, 1002, 1000, 998, 1003, 997, 1003, 1022, 993, 982, 1000, 1000, 1000, 1000, 1000, 1003, 999, 1001, 997, 1002, 998, 1000]; whole seconds lowest Some(982), highest Some(1022)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 72.24s
+
+# vm after: loadavg 2.21 2.54 3.30 2/350 183229
+# exit 0; host after: 2026-12-20T20:23:53Z load { 7.83 8.26 8.13 }
+
+## old-4
+# host: 2026-12-20T20:23:53Z load { 7.83 8.26 8.13 }
+# commit: 8b3c01ecbc6d0107e3e28f6817ccfaf9cc558cce (git archive, no working tree)
+# test: start_rate REAL_RATE=1000 REAL_SECONDS=30 REAL_AGENTS=2 REAL_CAPACITY=100
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 2.21 2.54 3.30 9/348 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09)
+
+running 1 test
+test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+agents' directories: overlay at /
+asked for 1000/s: triggered 1000/s; became ready at the core 1000/s over 30.0 s; first to last first line: 1001 tasks started per second
+clock offset database - machine: before 0.4 ms (read within 0.9), after 0.6 ms (read within 0.7); lines placed by 0.5
+ms from TaskReady to TaskRunning, by the core's clock: min 6, p50 25, p95 38, p99 43, max 68
+ms from TaskRunning to the function's first line: min 10, p50 20, p95 27, p99 33, max 62
+ms from TaskReady to the function's first line: min 24, p50 46, p95 58, p99 68, max 104
+TaskRunning per second, by the core's clock: [1000, 1000, 1008, 996, 997, 999, 1001, 1002, 997, 1015, 985, 1000, 1003, 997, 1000, 1000, 1002, 998, 1000, 1000, 1005, 995, 1021, 979, 1000, 1023, 980, 997, 1000, 1000]; whole seconds lowest Some(979), highest Some(1023)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 72.22s
+
+# vm after: loadavg 2.72 2.70 3.29 1/346 182708
+# exit 0; host after: 2026-12-20T20:25:26Z load { 8.85 8.76 8.35 }
+
+## old-5
+# host: 2026-12-20T20:25:26Z load { 8.85 8.76 8.35 }
+# commit: 8b3c01ecbc6d0107e3e28f6817ccfaf9cc558cce (git archive, no working tree)
+# test: start_rate REAL_RATE=1000 REAL_SECONDS=30 REAL_AGENTS=2 REAL_CAPACITY=100
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 2.72 2.70 3.29 3/346 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09)
+
+running 1 test
+test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+agents' directories: overlay at /
+asked for 1000/s: triggered 1000/s; became ready at the core 1000/s over 30.0 s; first to last first line: 1001 tasks started per second
+clock offset database - machine: before 0.6 ms (read within 0.7), after 0.2 ms (read within 0.7); lines placed by 0.4
+ms from TaskReady to TaskRunning, by the core's clock: min 4, p50 25, p95 38, p99 42, max 60
+ms from TaskRunning to the function's first line: min 10, p50 20, p95 26, p99 29, max 46
+ms from TaskReady to the function's first line: min 24, p50 45, p95 57, p99 62, max 84
+TaskRunning per second, by the core's clock: [1000, 1000, 1000, 1017, 983, 1012, 1006, 984, 998, 1009, 991, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1004, 996, 1000, 1000, 1001, 1016, 983, 1005, 995, 1000, 1000]; whole seconds lowest Some(983), highest Some(1017)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 71.97s
+
+# vm after: loadavg 2.47 2.72 3.24 1/348 183080
+# exit 0; host after: 2026-12-20T20:26:58Z load { 8.03 8.76 8.40 }
+
+## old-6
+# host: 2026-12-20T20:26:58Z load { 8.03 8.76 8.40 }
+# commit: 8b3c01ecbc6d0107e3e28f6817ccfaf9cc558cce (git archive, no working tree)
+# test: start_rate REAL_RATE=1000 REAL_SECONDS=30 REAL_AGENTS=2 REAL_CAPACITY=100
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 2.47 2.72 3.24 3/348 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09)
+
+running 1 test
+test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+agents' directories: overlay at /
+asked for 1000/s: triggered 1000/s; became ready at the core 1000/s over 30.0 s; first to last first line: 1001 tasks started per second
+clock offset database - machine: before -0.2 ms (read within 0.8), after 0.3 ms (read within 0.7); lines placed by 0.1
+ms from TaskReady to TaskRunning, by the core's clock: min 5, p50 25, p95 38, p99 43, max 60
+ms from TaskRunning to the function's first line: min 10, p50 19, p95 25, p99 29, max 64
+ms from TaskReady to the function's first line: min 24, p50 45, p95 56, p99 64, max 92
+TaskRunning per second, by the core's clock: [1003, 1000, 1002, 1002, 994, 1006, 1002, 1002, 1007, 991, 993, 1001, 1010, 990, 997, 1006, 999, 1001, 1018, 994, 985, 997, 1004, 996, 1003, 1018, 981, 998, 1007, 993]; whole seconds lowest Some(981), highest Some(1018)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 72.11s
+
+# vm after: loadavg 5.22 3.93 3.64 1/348 183033
+# exit 0; host after: 2026-12-20T20:28:31Z load { 8.12 9.00 8.56 }
+
+## old-7
+# host: 2026-12-20T20:28:31Z load { 8.12 9.00 8.56 }
+# commit: 8b3c01ecbc6d0107e3e28f6817ccfaf9cc558cce (git archive, no working tree)
+# test: start_rate REAL_RATE=1000 REAL_SECONDS=30 REAL_AGENTS=2 REAL_CAPACITY=100
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 5.22 3.93 3.64 8/349 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09)
+
+running 1 test
+test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+agents' directories: overlay at /
+asked for 1000/s: triggered 1000/s; became ready at the core 1000/s over 29.9 s; first to last first line: 1001 tasks started per second
+clock offset database - machine: before 0.4 ms (read within 1.1), after 0.4 ms (read within 0.7); lines placed by 0.4
+ms from TaskReady to TaskRunning, by the core's clock: min 4, p50 25, p95 40, p99 56, max 168
+ms from TaskRunning to the function's first line: min 8, p50 20, p95 29, p99 40, max 175
+ms from TaskReady to the function's first line: min 23, p50 46, p95 60, p99 102, max 211
+TaskRunning per second, by the core's clock: [1009, 1017, 989, 985, 1024, 989, 1004, 1008, 984, 1002, 1001, 1010, 981, 1002, 1002, 995, 1014, 998, 993, 999, 1005, 996, 1004, 1001, 995, 1005, 1009, 982, 1014, 983]; whole seconds lowest Some(981), highest Some(1024)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 71.50s
+
+# vm after: loadavg 6.58 4.89 4.01 1/349 181493
+# exit 0; host after: 2026-12-20T20:30:04Z load { 9.59 9.45 8.79 }
+
+## old-8
+# host: 2026-12-20T20:30:04Z load { 9.59 9.45 8.79 }
+# commit: 8b3c01ecbc6d0107e3e28f6817ccfaf9cc558cce (git archive, no working tree)
+# test: start_rate REAL_RATE=1000 REAL_SECONDS=30 REAL_AGENTS=2 REAL_CAPACITY=100
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 6.58 4.89 4.01 3/347 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09)
+
+running 1 test
+test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+agents' directories: overlay at /
+asked for 1000/s: triggered 1000/s; became ready at the core 1000/s over 30.0 s; first to last first line: 1001 tasks started per second
+clock offset database - machine: before 0.0 ms (read within 0.8), after 0.2 ms (read within 0.7); lines placed by 0.1
+ms from TaskReady to TaskRunning, by the core's clock: min 6, p50 25, p95 38, p99 43, max 78
+ms from TaskRunning to the function's first line: min 10, p50 21, p95 27, p99 36, max 96
+ms from TaskReady to the function's first line: min 26, p50 47, p95 58, p99 72, max 128
+TaskRunning per second, by the core's clock: [1006, 1004, 993, 1002, 1002, 1000, 1000, 1004, 993, 1003, 1002, 1000, 993, 1009, 1010, 987, 1016, 986, 992, 1009, 1004, 1011, 977, 1005, 1001, 999, 992, 1010, 994, 996]; whole seconds lowest Some(977), highest Some(1016)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 72.14s
+
+# vm after: loadavg 7.00 5.84 4.44 1/345 183423
+# exit 0; host after: 2026-12-20T20:31:36Z load { 6.94 8.77 8.60 }
+
+## old-9
+# host: 2026-12-20T20:31:36Z load { 6.94 8.77 8.60 }
+# commit: 8b3c01ecbc6d0107e3e28f6817ccfaf9cc558cce (git archive, no working tree)
+# test: start_rate REAL_RATE=1000 REAL_SECONDS=30 REAL_AGENTS=2 REAL_CAPACITY=100
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 7.00 5.84 4.44 6/345 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09)
+
+running 1 test
+test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+agents' directories: overlay at /
+asked for 1000/s: triggered 1000/s; became ready at the core 1000/s over 30.0 s; first to last first line: 1001 tasks started per second
+clock offset database - machine: before 0.5 ms (read within 1.1), after 0.3 ms (read within 0.7); lines placed by 0.4
+ms from TaskReady to TaskRunning, by the core's clock: min 5, p50 25, p95 38, p99 42, max 56
+ms from TaskRunning to the function's first line: min 9, p50 19, p95 25, p99 30, max 50
+ms from TaskReady to the function's first line: min 20, p50 45, p95 56, p99 63, max 87
+TaskRunning per second, by the core's clock: [1010, 1001, 999, 1003, 989, 1022, 987, 1002, 996, 999, 997, 1008, 998, 998, 1001, 1003, 1012, 988, 997, 1000, 995, 1000, 998, 1005, 1000, 997, 1014, 988, 1001, 992]; whole seconds lowest Some(987), highest Some(1022)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 72.13s
+
+# vm after: loadavg 6.82 6.33 4.77 1/346 182856
+# exit 0; host after: 2026-12-20T20:33:11Z load { 8.48 9.03 8.73 }
+
+## old-10
+# host: 2026-12-20T20:33:11Z load { 8.48 9.03 8.73 }
+# commit: 8b3c01ecbc6d0107e3e28f6817ccfaf9cc558cce (git archive, no working tree)
+# test: start_rate REAL_RATE=1000 REAL_SECONDS=30 REAL_AGENTS=2 REAL_CAPACITY=100
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 6.82 6.33 4.77 5/345 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09)
+
+running 1 test
+test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+agents' directories: overlay at /
+asked for 1000/s: triggered 1000/s; became ready at the core 1000/s over 30.0 s; first to last first line: 1001 tasks started per second
+clock offset database - machine: before 0.6 ms (read within 1.1), after -0.2 ms (read within 0.7); lines placed by 0.2
+ms from TaskReady to TaskRunning, by the core's clock: min 5, p50 25, p95 38, p99 43, max 75
+ms from TaskRunning to the function's first line: min 8, p50 18, p95 23, p99 29, max 61
+ms from TaskReady to the function's first line: min 23, p50 44, p95 55, p99 63, max 100
+TaskRunning per second, by the core's clock: [1000, 1000, 1005, 1014, 1008, 982, 1003, 995, 998, 996, 999, 1000, 1002, 999, 1007, 1019, 982, 1003, 990, 1002, 1006, 993, 1012, 988, 1003, 1002, 1002, 996, 1011, 983]; whole seconds lowest Some(982), highest Some(1019)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 71.40s
+
+# vm after: loadavg 6.30 6.51 4.98 1/345 183069
+# exit 0; host after: 2026-12-20T20:34:43Z load { 9.26 9.41 8.91 }
+
+## old-11
+# host: 2026-12-20T20:34:44Z load { 9.26 9.41 8.91 }
+# commit: 8b3c01ecbc6d0107e3e28f6817ccfaf9cc558cce (git archive, no working tree)
+# test: start_rate REAL_RATE=1000 REAL_SECONDS=30 REAL_AGENTS=2 REAL_CAPACITY=100
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 6.30 6.51 4.98 7/346 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09)
+
+running 1 test
+test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+agents' directories: overlay at /
+asked for 1000/s: triggered 1000/s; became ready at the core 1000/s over 30.0 s; first to last first line: 1001 tasks started per second
+clock offset database - machine: before 0.2 ms (read within 0.8), after 0.5 ms (read within 0.7); lines placed by 0.3
+ms from TaskReady to TaskRunning, by the core's clock: min 5, p50 25, p95 38, p99 43, max 60
+ms from TaskRunning to the function's first line: min 10, p50 20, p95 26, p99 29, max 70
+ms from TaskReady to the function's first line: min 25, p50 46, p95 57, p99 65, max 99
+TaskRunning per second, by the core's clock: [1008, 1000, 1003, 1001, 993, 1000, 1006, 990, 1005, 1011, 991, 992, 1003, 1008, 993, 1009, 1000, 992, 1004, 998, 996, 1007, 999, 991, 1012, 994, 1006, 999, 995, 994]; whole seconds lowest Some(990), highest Some(1012)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 71.81s
+
+# vm after: loadavg 5.40 6.40 5.10 1/347 183251
+# exit 0; host after: 2026-12-20T20:36:17Z load { 8.58 9.41 8.98 }
+
+## old-12
+# host: 2026-12-20T20:36:17Z load { 8.58 9.41 8.98 }
+# commit: 8b3c01ecbc6d0107e3e28f6817ccfaf9cc558cce (git archive, no working tree)
+# test: start_rate REAL_RATE=1000 REAL_SECONDS=30 REAL_AGENTS=2 REAL_CAPACITY=100
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 5.40 6.40 5.10 8/345 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09)
+
+running 1 test
+test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+agents' directories: overlay at /
+asked for 1000/s: triggered 1000/s; became ready at the core 1000/s over 30.0 s; first to last first line: 1000 tasks started per second
+clock offset database - machine: before 0.8 ms (read within 1.1), after 0.7 ms (read within 0.8); lines placed by 0.7
+ms from TaskReady to TaskRunning, by the core's clock: min 6, p50 25, p95 38, p99 42, max 54
+ms from TaskRunning to the function's first line: min 10, p50 20, p95 26, p99 30, max 44
+ms from TaskReady to the function's first line: min 25, p50 46, p95 57, p99 63, max 82
+TaskRunning per second, by the core's clock: [1006, 1001, 994, 1006, 1002, 991, 1030, 972, 998, 1002, 1016, 992, 1019, 979, 996, 1015, 985, 1007, 998, 998, 993, 1000, 1009, 1006, 993, 1005, 987, 1003, 1009, 988]; whole seconds lowest Some(972), highest Some(1030)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 72.11s
+
+# vm after: loadavg 2.29 5.07 4.75 1/346 183138
+# exit 0; host after: 2026-12-20T20:37:50Z load { 7.90 9.09 8.90 }
+
+## old-13
+# host: 2026-12-20T20:37:50Z load { 7.90 9.09 8.90 }
+# commit: 8b3c01ecbc6d0107e3e28f6817ccfaf9cc558cce (git archive, no working tree)
+# test: start_rate REAL_RATE=1000 REAL_SECONDS=30 REAL_AGENTS=2 REAL_CAPACITY=100
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 2.29 5.07 4.75 3/345 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09)
+
+running 1 test
+test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+agents' directories: overlay at /
+asked for 1000/s: triggered 1000/s; became ready at the core 1000/s over 30.0 s; first to last first line: 1001 tasks started per second
+clock offset database - machine: before 0.2 ms (read within 1.1), after -0.2 ms (read within 0.7); lines placed by 0.0
+ms from TaskReady to TaskRunning, by the core's clock: min 6, p50 25, p95 38, p99 55, max 179
+ms from TaskRunning to the function's first line: min 9, p50 19, p95 25, p99 37, max 65
+ms from TaskReady to the function's first line: min 25, p50 45, p95 56, p99 94, max 202
+TaskRunning per second, by the core's clock: [1007, 997, 1030, 972, 1001, 1013, 980, 1005, 1005, 992, 998, 1004, 1000, 1002, 997, 1034, 963, 1000, 1010, 990, 1008, 997, 997, 1001, 1018, 987, 1003, 989, 1001, 999]; whole seconds lowest Some(963), highest Some(1034)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 71.18s
+
+# vm after: loadavg 4.20 5.16 4.82 1/346 182414
+# exit 0; host after: 2026-12-20T20:39:22Z load { 8.67 9.12 8.93 }
+
+## old-14
+# host: 2026-12-20T20:39:22Z load { 8.67 9.12 8.93 }
+# commit: 8b3c01ecbc6d0107e3e28f6817ccfaf9cc558cce (git archive, no working tree)
+# test: start_rate REAL_RATE=1000 REAL_SECONDS=30 REAL_AGENTS=2 REAL_CAPACITY=100
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 4.20 5.16 4.82 5/347 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09)
+
+running 1 test
+test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+agents' directories: overlay at /
+asked for 1000/s: triggered 1000/s; became ready at the core 1000/s over 30.0 s; first to last first line: 1001 tasks started per second
+clock offset database - machine: before 0.1 ms (read within 0.8), after 0.1 ms (read within 0.7); lines placed by 0.1
+ms from TaskReady to TaskRunning, by the core's clock: min 6, p50 25, p95 38, p99 43, max 56
+ms from TaskRunning to the function's first line: min 8, p50 20, p95 26, p99 30, max 60
+ms from TaskReady to the function's first line: min 23, p50 45, p95 57, p99 63, max 94
+TaskRunning per second, by the core's clock: [1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000, 1004, 996, 1001, 999, 1003, 997, 1000, 1004, 997, 999, 1000, 1026, 978, 996, 1008, 992, 1000, 1002, 1017, 982, 999]; whole seconds lowest Some(978), highest Some(1026)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 71.66s
+
+# vm after: loadavg 7.31 6.22 5.24 1/348 183724
+# exit 0; host after: 2026-12-20T20:40:54Z load { 9.44 9.38 9.06 }
+
+## old-15
+# host: 2026-12-20T20:40:54Z load { 9.44 9.38 9.06 }
+# commit: 8b3c01ecbc6d0107e3e28f6817ccfaf9cc558cce (git archive, no working tree)
+# test: start_rate REAL_RATE=1000 REAL_SECONDS=30 REAL_AGENTS=2 REAL_CAPACITY=100
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 7.29 6.24 5.25 7/348 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09)
+
+running 1 test
+test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+agents' directories: overlay at /
+asked for 1000/s: triggered 1000/s; became ready at the core 1000/s over 30.0 s; first to last first line: 1001 tasks started per second
+clock offset database - machine: before 0.0 ms (read within 1.1), after 0.6 ms (read within 0.7); lines placed by 0.3
+ms from TaskReady to TaskRunning, by the core's clock: min 4, p50 25, p95 38, p99 43, max 62
+ms from TaskRunning to the function's first line: min 9, p50 19, p95 24, p99 27, max 57
+ms from TaskReady to the function's first line: min 25, p50 45, p95 56, p99 62, max 95
+TaskRunning per second, by the core's clock: [1007, 999, 1004, 1017, 980, 1012, 1005, 976, 1003, 1016, 986, 1002, 999, 994, 1005, 998, 1030, 967, 1000, 1028, 979, 1000, 993, 1009, 991, 1020, 987, 1001, 1001, 991]; whole seconds lowest Some(967), highest Some(1030)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 72.16s
+
+# vm after: loadavg 2.67 4.95 4.88 1/349 183867
+# exit 0; host after: 2026-12-20T20:42:28Z load { 9.58 9.39 9.09 }
+
+## old-16
+# host: 2026-12-20T20:42:28Z load { 9.58 9.39 9.09 }
+# commit: 8b3c01ecbc6d0107e3e28f6817ccfaf9cc558cce (git archive, no working tree)
+# test: start_rate REAL_RATE=1000 REAL_SECONDS=30 REAL_AGENTS=2 REAL_CAPACITY=100
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 2.67 4.95 4.88 5/348 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09)
+
+running 1 test
+test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+agents' directories: overlay at /
+asked for 1000/s: triggered 1000/s; became ready at the core 1000/s over 30.0 s; first to last first line: 1001 tasks started per second
+clock offset database - machine: before 0.7 ms (read within 0.8), after 0.3 ms (read within 0.7); lines placed by 0.5
+ms from TaskReady to TaskRunning, by the core's clock: min 7, p50 25, p95 39, p99 50, max 168
+ms from TaskRunning to the function's first line: min 10, p50 20, p95 26, p99 36, max 172
+ms from TaskReady to the function's first line: min 25, p50 46, p95 58, p99 104, max 203
+TaskRunning per second, by the core's clock: [1000, 1008, 1002, 990, 1006, 997, 1013, 984, 1003, 997, 1000, 1000, 1003, 997, 1000, 1002, 998, 1014, 990, 999, 1007, 998, 1010, 982, 1000, 1001, 1003, 996, 1000, 1000]; whole seconds lowest Some(982), highest Some(1014)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 72.16s
+
+# vm after: loadavg 4.51 5.15 4.96 1/349 182719
+# exit 0; host after: 2026-12-20T20:44:01Z load { 8.01 9.25 9.08 }
+
+## old-17
+# host: 2026-12-20T20:44:01Z load { 8.01 9.25 9.08 }
+# commit: 8b3c01ecbc6d0107e3e28f6817ccfaf9cc558cce (git archive, no working tree)
+# test: start_rate REAL_RATE=1000 REAL_SECONDS=30 REAL_AGENTS=2 REAL_CAPACITY=100
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 4.51 5.15 4.96 8/349 8 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09)
+
+running 1 test
+test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+agents' directories: overlay at /
+asked for 1000/s: triggered 1000/s; became ready at the core 1000/s over 30.0 s; first to last first line: 1001 tasks started per second
+clock offset database - machine: before 0.6 ms (read within 0.7), after -0.0 ms (read within 0.7); lines placed by 0.3
+ms from TaskReady to TaskRunning, by the core's clock: min 4, p50 25, p95 37, p99 41, max 52
+ms from TaskRunning to the function's first line: min 8, p50 19, p95 25, p99 28, max 52
+ms from TaskReady to the function's first line: min 25, p50 45, p95 56, p99 60, max 86
+TaskRunning per second, by the core's clock: [1004, 996, 1000, 1001, 999, 1010, 990, 1001, 999, 1000, 1003, 997, 1000, 1008, 995, 1005, 992, 1022, 978, 1000, 1000, 1000, 1003, 997, 1021, 985, 994, 1007, 1007, 986]; whole seconds lowest Some(978), highest Some(1022)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 72.04s
+
+# vm after: loadavg 4.53 5.22 5.02 2/346 183131
+# exit 0; host after: 2026-12-20T20:45:33Z load { 7.76 8.99 9.00 }
+
+## old-18
+# host: 2026-12-20T20:45:33Z load { 7.76 8.99 9.00 }
+# commit: 8b3c01ecbc6d0107e3e28f6817ccfaf9cc558cce (git archive, no working tree)
+# test: start_rate REAL_RATE=1000 REAL_SECONDS=30 REAL_AGENTS=2 REAL_CAPACITY=100
+info: syncing channel updates for 1.100.0-aarch64-unknown-linux-gnu
+info: latest update on 2026-11-12 for version 1.100.0 (0ef1bc386 2026-11-09)
+info: downloading 5 components
+warn: the missing active toolchain `1.100.0-aarch64-unknown-linux-gnu` has been auto-installed
+warn: this might cause rustup commands to take longer time to finish than expected
+info: you may opt out with `RUSTUP_AUTO_INSTALL=0` or `rustup set auto-install disable`
+# vm: nproc 14 loadavg 4.53 5.22 5.02 4/346 7 kernel 7.0.14-linuxkit rustc 1.100.0 (0ef1bc386 2026-11-09)
+
+running 1 test
+test start_rate ... release build; 2 agents of capacity 100; 600 runs of 50 tasks: 30000 tasks
+agents' directories: overlay at /
+asked for 1000/s: triggered 1000/s; became ready at the core 1000/s over 30.0 s; first to last first line: 1001 tasks started per second
+clock offset database - machine: before -0.1 ms (read within 0.8), after 0.6 ms (read within 0.7); lines placed by 0.2
+ms from TaskReady to TaskRunning, by the core's clock: min 6, p50 25, p95 38, p99 42, max 60
+ms from TaskRunning to the function's first line: min 10, p50 19, p95 26, p99 31, max 48
+ms from TaskReady to the function's first line: min 24, p50 45, p95 56, p99 61, max 84
+TaskRunning per second, by the core's clock: [1001, 1009, 996, 1003, 999, 1003, 1000, 1002, 997, 990, 1027, 981, 1000, 1001, 1002, 1004, 1015, 978, 999, 999, 997, 1003, 997, 1007, 998, 996, 1014, 982, 1007, 993]; whole seconds lowest Some(978), highest Some(1027)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 71.95s
+
+# vm after: loadavg 4.59 5.25 5.05 1/347 183029
+# exit 0; host after: 2026-12-20T20:47:06Z load { 8.13 8.97 9.00 }
