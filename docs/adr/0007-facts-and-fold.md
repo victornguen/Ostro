@@ -93,7 +93,8 @@ revised here. Test names start with `inv<N>_`; crates in brackets.
 11. Journaled time never decreases: `inv11_journaled_time_never_decreases` (core).
 12. An inline value over the limit is refused: `inv12_an_inline_value_over_the_limit_is_refused` (core).
 13. An accepted reference keeps reading the version that was accepted:
-    `inv13_an_accepted_reference_reads_the_version_that_was_accepted` (agent, needs the object store; 0013).
+    `inv13_an_accepted_reference_reads_the_version_that_was_accepted` (agent, needs the object store; 0013). It holds
+    against tasks that use only their URLs: on Linux a task can read the storage secret and delete a version (0013).
 
 Also `inv5_inv6_inv7_inv9_runs_survive_leader_kills` (three servers, test agents, leader kills; needs
 `TEST_DATABASE_URL`). The simulator (`crates/sim`, test `inv2_to_inv11_hold_under_faults`) keeps its own account of the

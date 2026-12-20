@@ -1700,12 +1700,14 @@ async fn slow_store(slow: &'static str, delay: Duration, asked: std::sync::Arc<t
     endpoint
 }
 
-/// A stop while the agent asks storage about an answer keeps the success: it waits for the store, within its bound,
-/// instead of leaving the task to run again.
+/// A stop does not wait for storage: every attempt is ended within the kill-after, as for any stop, while the store
+/// still holds the agent's question. The answer being asked about is lost: the next agent reports that attempt as the
+/// platform's failure, and the task runs again.
 #[tokio::test(flavor = "multi_thread")]
-async fn sigterm_keeps_a_success_whose_outputs_storage_was_asked_about() {
+async fn sigterm_ends_every_attempt_at_once_while_storage_is_asked() {
     let asked = std::sync::Arc::new(tokio::sync::Notify::new());
-    let endpoint = slow_store("/artifacts/n/f/1/t/1-1001/", Duration::from_millis(1500), asked.clone()).await;
+    // Longer than a stop may take: a stop that waited for it would not end in `WAIT`.
+    let endpoint = slow_store("/artifacts/n/f/1/t/1-1001/", Duration::from_secs(20), asked.clone()).await;
     let env = [
         ("OSTRO_S3_ENDPOINT", endpoint.as_str()),
         ("OSTRO_S3_BUCKET", "ostro-fake"),
@@ -1714,24 +1716,64 @@ async fn sigterm_keeps_a_success_whose_outputs_storage_was_asked_about() {
         ("OSTRO_S3_SECRET", "fake-secret"),
     ];
     let mut rig = rig("stopstoring", &env).await;
-    let (mut task, pids, _) = rig.prepare(1, writes_table(), "sleep 346", 1).await;
+    let (mut task, mut pids, _) = rig.prepare(1, writes_table(), "sleep 346", 1).await;
     rig.start(1, &mut task).await;
+    let (mut other, others, _) = rig.prepare(2, work(60_000), "sleep 348", 1).await;
+    rig.start(2, &mut other).await;
+    pids.extend(others);
     task.say(&json!({"result": {"outputs": [{"name": TABLE, "schema": {}}]}})).await;
     tokio::time::timeout(WAIT, asked.notified()).await.expect("the agent did not ask the store");
+    let stopping = Instant::now();
     let status = rig.agent.terminate();
+    let took = stopping.elapsed();
     assert!(status.success(), "{status}");
     assert_eq!(living(&pids), Vec::<u32>::new(), "outlived the agent");
+    // The kill-after, the disk's work and a busy machine; far from the store's 20 s.
+    assert!(took < KILL_AFTER + Duration::from_secs(4), "the stop waited: {took:?}");
     rig.restart();
     rig.link = rig.leader.link().await;
-    assert_eq!(phases(&rig.link.up), [(1, proto::Phase::Finished)]);
-    let stored = stored_of(&rig.link.result().await);
-    assert_eq!((stored.version_id.as_str(), stored.size), ("v1", 5));
+    let mut lost = None;
+    for _ in 0..10 {
+        let result = rig.link.result().await;
+        if result.token == Some(token(1)) {
+            lost = Some(result);
+            break;
+        }
+    }
+    let lost = lost.expect("no result for the attempt storage was asked about");
+    assert_eq!(failure(&lost), Some((true, true)), "the platform's");
+    assert_eq!(reason(&lost), "its agent ended while it ran");
+}
+
+/// A task that asks without reading before `Start` is not reported at once, which the core, holding the attempt as
+/// only assigned, would drop and assign again for free: it is accepted, and fails as its own on `Start`.
+#[tokio::test]
+async fn a_task_that_floods_its_queue_before_start_fails_on_start() {
+    let mut rig = rig("floodearly", &[]).await;
+    let id = rig.fork(1, work(60_000)).await;
+    let (root, pids) = spawn("sleep 350", 1, &mut rig.pids).await;
+    rig.host.say(&json!({"forked": {"id": id, "pid": root}})).await;
+    let mut task = Line::connect(&rig.agent.socket()).await;
+    task.say(&json!({"hello": {"id": id}})).await;
+    // The queue's bound, and more than the socket's buffers hold, never read.
+    for _ in 0..12_000 {
+        task.say(&json!({"write_url": {"output": "x"}})).await;
+    }
+    assert_eq!(rig.link.accepted().await, token(1));
+    assert_eq!(results(&rig.link.during(Duration::from_millis(500)).await), 0, "reported before Start");
+    rig.link.say(EPOCH, to_agent::Message::Start(token(1))).await;
+    let result = rig.link.result().await;
+    assert_eq!(living(&pids), Vec::<u32>::new(), "reported while its process lives");
+    assert_eq!(failure(&result), Some((true, false)), "the task's");
+    assert_eq!(reason(&result), "the task left more than 4096 answers unread");
 }
 
 /// Known gap, not a wanted property. A task runs as the agent's user, and on Linux a process of that user reads the
 /// agent's environment, the storage secret in it, although the runner host and its tasks are started without it.
-/// So a URL's scope holds only against a task that does not do that. Turn this test around (the read must fail)
-/// once tasks run as another user.
+/// So a URL's scope holds only against a task that does not do that. The runner host stands in for a task here: it
+/// is what reads. Turn this test around (the read must fail) once tasks run as another user. If only the tasks the
+/// host forks move to that user and the host stays the agent's, this test stays green and proves nothing about
+/// them: the read must then come from a process of the tasks' user, forked as a task is.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn known_gap_a_task_of_the_agents_user_can_read_the_storage_secret_on_linux() {

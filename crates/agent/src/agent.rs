@@ -35,8 +35,8 @@ pub const MOST_CAPACITY: u32 = 1_000;
 const MOST_ATTEMPTS: usize = 2 * MOST_CAPACITY as usize;
 // Every fork line of the attempts the agent holds fits what the runner host may leave unread.
 const _: () = assert!(PENDING_LINES > MOST_ATTEMPTS);
-/// One bound on what storage takes to say what all of an answer's outputs hold, checked one after another: a stop
-/// waits for it, and the attempt and its slots are held no longer than this past the task's answer.
+/// One bound on what storage takes to say what all of an answer's outputs hold, checked one after another: the
+/// attempt and its slots are held no longer than this past the task's answer.
 const BUILD_MAX: Duration = Duration::from_secs(30);
 /// Tokens of attempts the agent no longer holds, so that a late `Assign` or `Start` for one is dropped.
 const REMEMBERED: usize = 100_000;
@@ -646,9 +646,12 @@ impl Agent {
                 match recorded {
                     Ok(()) => {
                         *slot = true;
-                        // A closed connection shows up as the process's end.
-                        if let Some(start) = attempt.start.take() {
-                            drop(writer.try_send(start));
+                        // A closed connection shows up as the process's end. A full one is the task's doing: it left
+                        // its answers unread before it started.
+                        if let Some(start) = attempt.start.take()
+                            && let Err(mpsc::error::TrySendError::Full(_)) = writer.try_send(start)
+                        {
+                            self.die(key, Some(failure(false, false, unread())));
                         }
                     }
                     Err(error) => {
@@ -864,11 +867,16 @@ impl Agent {
             debug!(?key, "refused a URL: {reason}");
             ToRunner::Refused { reason }
         });
+        let started = matches!(attempt.stage, Stage::Running { .. });
         // A closed connection shows up as the process's end.
         if let Err(mpsc::error::TrySendError::Full(_)) = writer.try_send(line(&answer)) {
             info!(?key, "the task asks for URLs without reading the answers");
-            let reason = format!("the task left more than {PENDING_LINES} answers unread");
-            self.die(key, Some(failure(false, false, reason)));
+            if started {
+                self.die(key, Some(failure(false, false, unread())));
+            } else {
+                // Before `Start` the core may not hold it yet: a report now would have it assigned again for free.
+                self.refuse(key, unread());
+            }
         }
     }
 
@@ -1191,12 +1199,9 @@ impl Agent {
     /// Ends every process it started and waits until they are gone. It reports nothing more: records and results
     /// stay on disk for the next start.
     async fn shutdown(mut self) {
-        // An answered success waits for storage's answer, at most `BUILD_MAX`: without it, the task would run again.
-        while let Some(built) = self.storing.join_next().await {
-            if let Ok((key, outcome)) = built {
-                self.stored(key, outcome);
-            }
-        }
+        // ponytail: an answer storage is still being asked about is lost, the platform's failure, and the task runs
+        // again; waiting for it would hold every other attempt's kill and every renewal. Keep the run loop going for
+        // such attempts alone (no new work taken) if a stop during a store fault becomes common.
         info!("stopping: ending every task");
         let keys: Vec<Key> = self.attempts.keys().copied().collect();
         for key in keys {
@@ -1256,6 +1261,10 @@ fn values(token: &proto::Token, work: &proto::Work) -> Values {
         _ => None,
     });
     Values { place, outputs: work.outputs.clone(), refs: refs.collect() }
+}
+
+fn unread() -> String {
+    format!("the task left more than {PENDING_LINES} answers unread")
 }
 
 /// The one field a URL request may hold.
@@ -1836,6 +1845,54 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    /// Before `Start` the core may still hold the attempt as only assigned: a report then would be dropped and the
+    /// attempt assigned again at no cost. A task that floods its queue before `Start` is refused instead, and fails as
+    /// its own on `Start`.
+    #[tokio::test]
+    async fn a_task_that_asks_without_reading_before_start_fails_on_start() {
+        let (mut agent, directory) = agent("unreadearly");
+        agent.settings.storage = signing_only();
+        let (writer, _unread) = mpsc::channel(PENDING_LINES);
+        let now = agent.now();
+        let stage = Stage::Preparing {
+            since: now,
+            forked: true,
+            child: None,
+            process: None,
+            writer: Some(writer),
+            ready: None,
+        };
+        let (key, attempt) = attempt(1, stage);
+        agent.attempts.insert(key, attempt);
+        for _ in 0..=PENDING_LINES {
+            agent.url(key, write_url("table"));
+        }
+        let Stage::Prepared { refusal: Some(refusal), .. } = &agent.attempts[&key].stage else {
+            panic!("not refused, to fail on Start")
+        };
+        assert_eq!((refusal.infra, refusal.reason.as_str()), (false, unread().as_str()));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A start line that a full queue cannot take is not dropped silently: the task left its answers unread.
+    #[tokio::test]
+    async fn a_start_that_does_not_fit_the_queue_fails_the_task() {
+        let (mut agent, directory) = agent("startfull");
+        let (key, mut child, _unread) = running(&mut agent, false, "349").await;
+        let Stage::Running { writer, .. } = &agent.attempts[&key].stage else { panic!("not running") };
+        while writer.try_send("unread".into()).is_ok() {}
+        agent.wrote(Written::Recorded(key, Ok(())));
+        let failed = match &agent.attempts[&key].stage {
+            Stage::Dying { report: Some(Outcome::Failure(failed)) } => {
+                Some((failed.retry, failed.infra, failed.reason.clone()))
+            }
+            _ => None,
+        };
+        drop(child.kill().await);
+        std::fs::remove_dir_all(directory).unwrap();
+        assert_eq!(failed, Some((false, false, unread())), "a start line was dropped");
+    }
+
     /// An output in storage never goes missing from a success: with no storage to ask, the attempt is the platform's
     /// failure.
     #[tokio::test]
@@ -1901,25 +1958,34 @@ mod tests {
         assert_eq!(success.outputs, [proto::Data { name: "table".into(), value }]);
     }
 
-    /// The store's answers for all of an answer's outputs have one bound: past it, the platform's failure.
+    /// The store's answers for all of an answer's outputs have one bound: past it, the platform's failure. Each answer
+    /// here comes within the bound, both together do not.
     #[tokio::test]
-    async fn storage_that_does_not_answer_is_given_up_at_one_bound_for_all_outputs() {
+    async fn storage_is_given_up_at_one_bound_for_all_outputs() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let storage = storage_at(&format!("http://{}", listener.local_addr().unwrap()));
-        let held = tokio::spawn(async move {
-            let mut open = Vec::new();
+        let slow = tokio::spawn(async move {
             loop {
-                open.push(listener.accept().await.unwrap());
+                let (mut stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 4096];
+                    drop(tokio::io::AsyncReadExt::read(&mut stream, &mut buffer).await);
+                    sleep(Duration::from_millis(300)).await;
+                    let answer = "HTTP/1.1 200 OK\r\nx-amz-version-id: v1\r\netag: \"e\"\r\ncontent-length: 1\r\n\r\n";
+                    drop(tokio::io::AsyncWriteExt::write_all(&mut stream, answer.as_bytes()).await);
+                });
             }
         });
         let stored = |name: &str| Answer::Stored { name: name.into(), key: format!("k/{name}"), schema: "{}".into() };
+        let one = build_within(Duration::from_millis(450), &storage, vec![stored("a")], SystemTime::now()).await;
+        assert!(matches!(one, Outcome::Success(_)), "one answer within the bound: {one:?}");
         let started = Instant::now();
-        let bound = Duration::from_millis(300);
+        let bound = Duration::from_millis(450);
         let outcome = build_within(bound, &storage, vec![stored("a"), stored("b")], SystemTime::now()).await;
-        held.abort();
-        let Outcome::Failure(failed) = outcome else { panic!("a success from a store that never answered") };
+        slow.abort();
+        let Outcome::Failure(failed) = outcome else { panic!("the bound held for each output, not for all of them") };
         assert_eq!((failed.retry, failed.infra), (true, true));
-        assert_eq!(failed.reason, "storage did not say what the outputs hold within 300ms");
+        assert_eq!(failed.reason, "storage did not say what the outputs hold within 450ms");
         assert!(started.elapsed() < Duration::from_secs(2), "not given up at its bound: {:?}", started.elapsed());
     }
 

@@ -2,8 +2,9 @@
 //! The agent hands a task process presigned URLs for what its attempt declared, and builds the reference it reports
 //! from what the store itself answers, never from what the task says it wrote.
 //!
-//! The secret never leaves this module except as signatures: it is not logged, not printed by `Debug`, not spooled,
-//! and not passed to a task process (the runner host is started without the storage settings).
+//! The secret leaves this module only as signatures: it is not logged, not printed by `Debug`, not spooled, and not
+//! passed to a task process (the runner host is started without the storage settings). It stays in the agent's own
+//! environment, though, which a task of the agent's user can read on Linux (see 0013).
 
 use std::fmt;
 use std::time::{Duration, SystemTime};
@@ -308,13 +309,16 @@ impl Storage {
         if !String::from_utf8_lossy(&answer.body).contains("<Status>Enabled</Status>") {
             return Err("the bucket in OSTRO_S3_BUCKET does not have versioning enabled".into());
         }
-        match self.stat(probe, at).await {
-            Err(Unstored::Missing) => Ok(()),
-            Ok(_) => Err(format!("the key {probe} that no one wrote exists in the bucket in OSTRO_S3_BUCKET")),
-            Err(Unstored::Unavailable(why)) => Err(format!(
+        let answer = self.ask(Method::HEAD, &self.path(Some(probe)), "", at).await;
+        match answer.map(|answer| answer.status) {
+            Ok(404) => Ok(()),
+            Ok(200..=299) => Err(format!("the key {probe} that no one wrote exists in the bucket in OSTRO_S3_BUCKET")),
+            Ok(status) => Err(format!(
                 "the store must answer 404 for a missing key, so that the keys in OSTRO_S3_KEY can tell a missing \
-                 object from a forbidden one (allow them to list the bucket): for {probe}, {why}"
+                 object from a forbidden one (allow them to list the bucket): for {probe}, it answered {status}"
             )),
+            // An outage, not a permission: the versioning was just read.
+            Err(error) => Err(format!("cannot ask the store about the key {probe}: {error}")),
         }
     }
 
@@ -536,6 +540,14 @@ pub mod tests {
         assert!(error.contains("must answer 404 for a missing key") && error.contains("it answered 403"), "{error}");
         let missing = "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n";
         answering(versioned, missing).await.check(PROBE, SystemTime::now()).await.unwrap();
+        // A key no one wrote that is there: the bucket is not what the agent takes it for.
+        let found = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+        let error = answering(versioned, found).await.check(PROBE, SystemTime::now()).await.unwrap_err();
+        assert!(error.contains("that no one wrote exists"), "{error}");
+        // An outage after the versioning was read is no permission to grant.
+        let down = "HTTP/1.1 503 Slow Down\r\ncontent-length: 0\r\n\r\n";
+        let error = answering(versioned, down).await.check(PROBE, SystemTime::now()).await.unwrap_err();
+        assert!(error.contains("cannot ask the store") && !error.contains("list the bucket"), "{error}");
     }
 
     #[tokio::test]
