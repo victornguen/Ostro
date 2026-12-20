@@ -13,12 +13,17 @@
 //!
 //! Not shown here: agents of the older build (the test agents speak this build's protocol to the servers of both, so
 //! an older agent against a newer server is not tried); a synchronous Postgres standby (there is one Postgres); CI,
-//! which would have to fetch and build the older commit.
+//! which would have to fetch and build the older commit; `EnableFeature` sent to an older node (its protocol has no
+//! such call, and the kit's `ask` gives up on any refusal but a standby's); the bytes each build writes, which
+//! `crates/core/tests/golden.rs` compares.
+//!
+//! Who wrote a snapshot is not recorded anywhere: it is inferred from when it was written (see `SNAPSHOT_SECS`), which
+//! assumes that a roll takes less than one snapshot interval. A slower roll fails the test rather than passing it.
 #![allow(clippy::unwrap_used, clippy::panic, clippy::print_stdout)]
 
 mod cluster;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -27,8 +32,8 @@ use ostro_proto::v2::{self as proto, GetStateRequest, LeaderRequest};
 use tokio::time::{Instant, sleep};
 
 use crate::cluster::{
-    Cluster, LIMIT, Load, SERVER, TASKS, TestAgent, client, enable_feature, ends, flow, percentiles, put_flow,
-    set_limit, settle, skip,
+    Cluster, LIMIT, Load, ON_PURPOSE, SERVER, TASKS, TestAgent, client, enable_feature, ends, flow, percentiles,
+    put_flow, set_limit, settle, skip,
 };
 
 /// Every follower writes a snapshot this often. Short, so that each roll finds a fresh one, and longer than a roll
@@ -46,9 +51,16 @@ fn work(token: &proto::Token) -> Duration {
     Duration::from_millis(if token.task == 1 && token.run % 16 == 1 { 10_000 } else { 150 })
 }
 
-/// In every 4th run the first attempt of one task fails, with retry and a reason.
+/// The one task allowed a second attempt: in every 4th run its first fails, with retry and a reason. Any other failure
+/// fails its run, or is caught at the end as one the test did not plan.
+const FAILING: u16 = 2;
+
+fn planned(run: i64, task: u16) -> bool {
+    task == FAILING && run % 4 == 0
+}
+
 fn fails(token: &proto::Token) -> bool {
-    token.task == 2 && token.attempt == 1 && token.run % 4 == 0
+    token.attempt == 1 && u16::try_from(token.task).is_ok_and(|task| planned(token.run, task))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -87,8 +99,8 @@ impl Upgrade {
     }
 
     /// Waits until the node has folded the journal as far as it reached when this was asked, and returns the seq of
-    /// the snapshot it started from. Fails at once if the node stopped following.
-    async fn follows(&self, node: usize) -> i64 {
+    /// the snapshot it started from, if it started from one. Fails at once if the node stopped following.
+    async fn follows(&self, node: usize) -> Option<i64> {
         let target = self.cluster.last_seq().await;
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -98,7 +110,7 @@ impl Upgrade {
             }
             let reply = client(&self.cluster.addresses()[node]).get_state(GetStateRequest {}).await;
             if reply.is_ok_and(|reply| reply.into_inner().seq >= target) {
-                return field(&log, "loaded the snapshot", "seq").unwrap_or(0);
+                return field(&log, "loaded the snapshot", "seq");
             }
             assert!(Instant::now() < deadline, "node {node} does not follow, {}", self.see());
             sleep(Duration::from_millis(50)).await;
@@ -170,9 +182,10 @@ impl Upgrade {
             self.start(node, to);
             loaded.push((node, self.follows(node).await));
         }
-        assert!(loaded[0].1 >= waited, "{step}: node {} started from {loaded:?}, not from seq {waited}", loaded[0].0);
+        let (first_node, first_loaded) = loaded[0];
+        assert!(first_loaded >= Some(waited), "{step}: node {first_node} started from {loaded:?}, not from {waited}");
         // Besides the snapshot, the nodes of `to` fold a failure that the leader of the build before wrote.
-        let from = loaded.iter().map(|(_, seq)| *seq).max().unwrap();
+        let from = loaded.iter().filter_map(|(_, seq)| *seq).max().unwrap();
         let sql = "select count(*) from fact where kind = 'task_failed' and seq > $1";
         let deadline = Instant::now() + Duration::from_secs(30);
         while sqlx::query_scalar::<_, i64>(sql).bind(from).fetch_one(&self.cluster.db).await.unwrap() == 0 {
@@ -185,6 +198,10 @@ impl Upgrade {
         let next = self.stop(leader, false, &format!("{step}: leader {leader} stopped")).await;
         let ended = db_ms(&self.cluster).await;
         assert_eq!(self.builds[next], to, "{step}: node {next} leads");
+        // The leader started from the snapshot waited for or a later one, which the check below shows to be the
+        // outgoing build's.
+        let led_from = loaded.iter().find(|(node, _)| *node == next).and_then(|(_, seq)| *seq);
+        assert!(led_from >= Some(waited), "{step}: node {next} leads, but started from {loaded:?}, not from {waited}");
         let (seq, at) = latest_snapshot(&self.cluster).await;
         let written = at - first;
         assert!(
@@ -216,11 +233,23 @@ impl Upgrade {
         }
     }
 
-    /// A node that stopped following stays up as a gateway and has never led.
+    /// A node that stopped following stays up as a gateway, names the leader, refuses a change as a standby that
+    /// names it too, has stopped once and logged nothing since, and has never led.
     async fn gateway(&mut self, node: usize) {
         assert!(self.cluster.servers[node].wait(Duration::from_millis(1)).is_none(), "node {node} exited");
-        client(&self.cluster.addresses()[node]).leader(LeaderRequest {}).await.unwrap();
+        let addresses = self.cluster.addresses();
+        let (leader, _) = self.cluster.lease().await.unwrap();
+        let named = client(&addresses[node]).leader(LeaderRequest {}).await.unwrap().into_inner();
+        assert_eq!(named.address, addresses[leader], "node {node} names another leader");
+        let request =
+            proto::TriggerRequest { flow: "f".into(), key: "to_a_gateway".into(), params_json: String::new() };
+        let refused = client(&addresses[node]).trigger(request).await.unwrap_err();
+        let named = refused.metadata().get(ostro_proto::LEADER).map(|value| value.to_str().unwrap().to_owned());
+        assert!(ostro_proto::is_standby(&refused) && named.as_ref() == Some(&addresses[leader]), "{refused:?}");
         let log = self.log(node);
+        let stopped = log.lines().filter(|line| line.contains("will not lead")).count();
+        let last = log.lines().last().unwrap_or_default();
+        assert!(stopped == 1 && last.contains("will not lead"), "node {node} did more than stop once:\n{log}");
         assert!(!log.contains("took the lease"), "node {node} ({:?}) led:\n{log}", self.builds[node]);
     }
 }
@@ -259,14 +288,15 @@ async fn a_rolling_upgrade_under_load_a_roll_back_and_an_old_node_after_activati
         return;
     };
     // Times of the two builds are compared: both are built in one profile.
-    let profile = std::fs::read_to_string(Path::new(&old).with_file_name("profile")).unwrap_or_default();
+    let built = std::fs::read_to_string(Path::new(&old).with_file_name("built")).unwrap_or_default();
+    let (profile, commit) = built.trim().split_once(' ').unwrap_or_default();
     let ours = if cfg!(debug_assertions) { "debug" } else { "release" };
-    assert_eq!(profile.trim(), ours, "{old} is not a {ours} build of scripts/old_binary.sh, as this test is");
+    assert_eq!(profile, ours, "{old} is not a {ours} build of scripts/old_binary.sh, as this test is");
     let Ok(admin) = std::env::var("TEST_DATABASE_URL") else {
         skip("TEST_DATABASE_URL is not set");
         return;
     };
-    println!("old server: {old}\nnew server: {SERVER}");
+    println!("old server: {old}, commit {commit}\nnew server: {SERVER}");
 
     // 1. Three old nodes lead and follow; runs end.
     let snapshots = SNAPSHOT_SECS.to_string();
@@ -274,9 +304,7 @@ async fn a_rolling_upgrade_under_load_a_roll_back_and_an_old_node_after_activati
     let addresses = cluster.addresses();
     set_limit(&addresses, "shared", LIMIT).await;
     let mut ir: serde_json::Value = serde_json::from_str(&flow("f", &TASKS, Some("shared"))).unwrap();
-    for task in ir["tasks"].as_array_mut().unwrap() {
-        task["retry"]["max_attempts"] = 2.into();
-    }
+    ir["tasks"][usize::from(FAILING)]["retry"]["max_attempts"] = 2.into();
     put_flow(&addresses, ir.to_string()).await;
     let agents: Vec<TestAgent> = (0..2)
         .map(|n| TestAgent::start_failing(&format!("agent{n}"), 10, addresses.clone(), work, fails, cluster.db.clone()))
@@ -336,6 +364,12 @@ async fn a_rolling_upgrade_under_load_a_roll_back_and_an_old_node_after_activati
     let why = upgrade.parked(old).await;
     let refused = why.split("the snapshot at seq ").nth(1).and_then(|rest| rest.split(' ').next()?.parse::<i64>().ok());
     assert!(refused.is_some_and(|seq| seq >= enabled) && why.contains("cannot be read"), "{why}");
+    // What made it unreadable is the feature's: the snapshot holds it.
+    let sql = "select body from snapshot where seq = $1";
+    let body: Vec<u8> = sqlx::query_scalar(sql).bind(refused).fetch_one(&upgrade.cluster.db).await.unwrap();
+    let body = String::from_utf8(body).unwrap();
+    assert!(body.contains(r#""features":["failure-cause"]"#), "the snapshot at seq {refused:?} lacks the feature");
+    assert!(why.contains("unknown field `features`") || why.contains("unknown field `reason`"), "{why}");
     upgrade.gateway(old).await;
     println!("5: old node {old} restarted: {why}");
 
@@ -378,14 +412,17 @@ async fn a_rolling_upgrade_under_load_a_roll_back_and_an_old_node_after_activati
     let journal = settle(&upgrade.cluster, &runs, &agents, disrupted).await;
     upgrade.gateway(old).await;
     let build = |seq: i64| upgrade.terms.iter().rev().find(|(from, _)| *from < seq).unwrap().1;
-    let (mut before, mut after) = (HashMap::<Build, usize>::new(), 0);
+    let (mut before, mut after, mut failed) = (HashMap::<Build, usize>::new(), 0, HashSet::new());
     for (seq, fact) in &journal {
-        if let Fact::TaskFailed { cause, reason, .. } = fact {
+        if let Fact::TaskFailed { run, task, cause, reason, .. } = fact {
+            // A running task that did not survive a change of leader or build would be retried and pass `settle`.
+            let ours = *cause == Cause::User && planned(*run, *task) && failed.insert(*run);
+            assert!(ours, "seq {seq}: a failure the test did not plan: {fact:?}, {}", upgrade.see());
             if *seq < enabled {
                 assert_eq!(*reason, None, "seq {seq}: a reason before the feature was enabled");
                 *before.entry(build(*seq)).or_default() += 1;
-            } else if *cause == Cause::User {
-                assert!(reason.is_some(), "seq {seq}: a failure without a reason after the feature was enabled");
+            } else {
+                assert_eq!(reason.as_deref(), Some(ON_PURPOSE), "seq {seq}: after the feature was enabled");
                 after += 1;
             }
         }
@@ -393,6 +430,9 @@ async fn a_rolling_upgrade_under_load_a_roll_back_and_an_old_node_after_activati
     assert!(before.get(&Build::Old) > Some(&0) && before.get(&Build::New) > Some(&0), "failures before: {before:?}");
     assert!(after > 0, "no failure after the feature was enabled");
     let (last_epoch, _) = lease_row(&upgrade.cluster).await;
+    // Three rolls, the kills, and the return after both new nodes were down; more would be a step-down.
+    let planned_takeovers = i64::try_from(3 + KILLS + 1).unwrap();
+    assert!(last_epoch - first_epoch >= planned_takeovers, "{} takeovers", last_epoch - first_epoch);
     let executions: usize = agents.iter().map(|agent| agent.executions().len()).sum();
     println!(
         "{} runs, {} tasks, {executions} attempts ran, {} facts; failures without a reason before the feature, by \

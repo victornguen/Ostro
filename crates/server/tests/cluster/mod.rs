@@ -60,10 +60,16 @@ impl Drop for Process {
     }
 }
 
+/// Its database and directory are named after the test and this process, so runs of one test from two checkouts do
+/// not meet. A cluster dropped while its test passes drops its database; a failed run leaves the database and the
+/// directory for its journal and logs (`drop database NAME with (force)` and removing the directory clean them;
+/// `select datname from pg_database where datname like 'ostro_test_server_%'` lists what is left).
 pub struct Cluster {
     pub directory: PathBuf,
     pub url: String,
     pub db: PgPool,
+    admin_url: String,
+    database: String,
     ports: Vec<u16>,
     env: Vec<(String, String)>,
     pub servers: Vec<Process>,
@@ -81,13 +87,13 @@ impl Cluster {
 
     /// `start` on the Postgres that `admin_url` names, with servers of `binary`.
     pub async fn start_on(admin_url: &str, binary: &str, name: &str, env: &[(&str, &str)]) -> Self {
-        let database = format!("ostro_test_server_{name}");
+        let database = format!("ostro_test_server_{name}_{}", std::process::id());
         let admin = PgPool::connect(admin_url).await.unwrap();
         for sql in [format!("drop database if exists {database} with (force)"), format!("create database {database}")] {
             sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&admin).await.unwrap();
         }
         let url = format!("{}/{database}", admin_url.rsplit_once('/').unwrap().0);
-        let directory = std::env::temp_dir().join(format!("{database}_{}", std::process::id()));
+        let directory = std::env::temp_dir().join(&database);
         drop(std::fs::remove_dir_all(&directory));
         std::fs::create_dir_all(&directory).unwrap();
         let free_port = |_| std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
@@ -95,6 +101,8 @@ impl Cluster {
             directory,
             db: PgPool::connect(&url).await.unwrap(),
             url,
+            admin_url: admin_url.into(),
+            database,
             ports: (0..3).map(free_port).collect(),
             env: env.iter().map(|(name, value)| ((*name).into(), (*value).into())).collect(),
             servers: vec![],
@@ -167,6 +175,27 @@ impl Cluster {
         let sql = "select seq, kind, payload from fact order by seq";
         let rows: Vec<(i64, String, Vec<u8>)> = sqlx::query_as(sql).fetch_all(&self.db).await.unwrap();
         rows.into_iter().map(|(seq, kind, payload)| (seq, fact::decode(&kind, &payload).unwrap())).collect()
+    }
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        self.servers.clear();
+        let admin_url = self.admin_url.clone();
+        // `force` also ends the sessions the test itself still holds.
+        let sql = format!("drop database if exists {} with (force)", self.database);
+        // Drop cannot await; every suite runs on the multi-threaded runtime, where this may block.
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async move {
+                // Best effort: the Postgres-failover test has removed its Postgres by now.
+                if let Ok(admin) = PgPool::connect(&admin_url).await {
+                    drop(sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&admin).await);
+                }
+            });
+        });
     }
 }
 
@@ -652,7 +681,7 @@ impl Agent {
                 drop(log);
                 let (done, work) = (done.clone(), (self.work)(&token));
                 let outcome = if (self.fails)(&token) {
-                    failure("the test agent fails this attempt on purpose")
+                    failure(ON_PURPOSE)
                 } else {
                     proto::result::Outcome::Success(proto::Success { outputs: vec![] })
                 };
@@ -749,6 +778,9 @@ impl Agent {
         }
     }
 }
+
+/// The reason of a failure that `TestAgent::start_failing` was asked for.
+pub const ON_PURPOSE: &str = "the test agent fails this attempt on purpose";
 
 /// The task's own failure, with retry.
 fn failure(reason: &str) -> proto::result::Outcome {
@@ -906,8 +938,8 @@ pub struct Told {
 
 /// What a client or an agent was told is recorded but the journal lacks: the trigger answered with a run id (its
 /// `RunCreated`, with that key), an `Assign` (its `TaskAssigned`), a `Start` (the `TaskRunning` of that assignment) and
-/// a success answered `Settled` (its `TaskSucceeded`, for that very attempt: in these tests no attempt is ever
-/// replaced, though `Settled` also answers a stale one).
+/// a success answered `Settled` (its `TaskSucceeded`, for that very attempt: in these tests only an attempt that
+/// failed is ever replaced, though `Settled` also answers a stale one).
 pub fn lost(journal: &[(i64, Fact)], runs: &[Triggered], told: &[Told]) -> Vec<String> {
     let (mut created, mut assigned, mut started, mut succeeded) =
         (HashMap::new(), HashMap::new(), HashSet::new(), HashSet::new());
