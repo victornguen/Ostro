@@ -989,6 +989,53 @@ class InProcess(unittest.TestCase):
         self.assertEqual(len(closed), 1, "the table opened for `left` was not closed")
 
 
+class LeadingOwnGroup(unittest.TestCase):
+    """What a task process does first, with the system calls replaced: the host's own call that
+    makes it lead its group races with the task's, and the race is too rare to hit by repetition."""
+
+    def lead(self, setpgid, getpgid):
+        with (
+            unittest.mock.patch.object(os, "setpgid", setpgid),
+            unittest.mock.patch.object(os, "getpgid", getpgid),
+            unittest.mock.patch.object(time, "sleep") as sleep,
+        ):
+            runner._lead_own_group()
+        return sleep
+
+    def test_a_refusal_while_already_leading_the_group_goes_on(self):
+        setpgid = unittest.mock.Mock(side_effect=PermissionError)
+        sleep = self.lead(setpgid, lambda _pid: os.getpid())
+        self.assertEqual(setpgid.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_a_refusal_before_leading_is_tried_again_until_it_leads(self):
+        setpgid = unittest.mock.Mock(side_effect=PermissionError)
+        looks = iter([1, 1, os.getpid()])
+        sleep = self.lead(setpgid, lambda _pid: next(looks))
+        self.assertEqual(setpgid.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_a_refusal_that_lasts_fails_after_a_bounded_number_of_tries(self):
+        setpgid = unittest.mock.Mock(side_effect=PermissionError)
+        started = time.monotonic()
+        with (
+            unittest.mock.patch.object(os, "setpgid", setpgid),
+            unittest.mock.patch.object(os, "getpgid", lambda _pid: 1),
+            self.assertRaises(PermissionError),
+        ):
+            runner._lead_own_group()
+        self.assertEqual(setpgid.call_count, runner.GROUP_TRIES)
+        self.assertLess(time.monotonic() - started, 5.0)
+
+    def test_no_refusal_is_one_call_and_no_pause(self):
+        setpgid = unittest.mock.Mock()
+        getpgid = unittest.mock.Mock()
+        sleep = self.lead(setpgid, getpgid)
+        setpgid.assert_called_once_with(0, 0)
+        getpgid.assert_not_called()
+        sleep.assert_not_called()
+
+
 class Watched:
     """A response body that remembers how far into it it was asked to read."""
 

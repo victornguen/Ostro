@@ -57,6 +57,8 @@ from .types import (
 )
 
 SOCKET = "OSTRO_RUNNER_SOCKET"
+GROUP_TRIES = 100
+GROUP_PAUSE = 0.001  # seconds between tries
 # Larger values travel by reference, through object storage.
 LONGEST_VALUE = 4096
 # The core refuses a longer schema of a value by reference; it is the only text of one a task gives.
@@ -146,10 +148,26 @@ def _fork(agent: socket.socket, id: str, entrypoint: str) -> None:
     _say(agent, {"forked": {"id": id, "pid": pid}})
 
 
+def _lead_own_group() -> None:
+    # macOS at times refuses the call while the host's own call is making this process lead its
+    # group. A refusal that left it leading is fine; one that did not is retried, and a refusal
+    # that lasts still fails the task, so user code never runs outside its group.
+    for attempt in range(GROUP_TRIES):
+        try:
+            os.setpgid(0, 0)
+            return
+        except PermissionError:
+            if os.getpgid(0) == os.getpid():
+                return
+            if attempt == GROUP_TRIES - 1:
+                raise
+            time.sleep(GROUP_PAUSE)
+
+
 def _child(host_connection: socket.socket, id: str, entrypoint: str) -> NoReturn:
     code = 0
     try:
-        os.setpgid(0, 0)
+        _lead_own_group()
         signal.set_wakeup_fd(-1)
         signal.signal(signal.SIGCHLD, signal.SIG_DFL)
         host_connection.close()
