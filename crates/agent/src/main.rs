@@ -4,6 +4,7 @@ mod agent;
 mod procs;
 mod runner;
 mod spool;
+mod storage;
 
 use std::fs::OpenOptions;
 use std::path::PathBuf;
@@ -18,6 +19,7 @@ use tracing::{info, warn};
 
 use crate::agent::{Agent, MOST_CAPACITY, Settings};
 use crate::spool::{PROCESSES, Spool};
+use crate::storage::Storage;
 
 const TABLE_REQUIRED: &str = "the agent must be able to read every process in the process table, process 1 \
 included: on Linux /proc mounted without hidepid (a capability to read past hidepid is not supported)";
@@ -47,6 +49,11 @@ Settings, from the environment:
   OSTRO_KILL_AFTER_MS   10000                   a stopped task is killed this long after the soft signal, at most 10000
   OSTRO_DISK_WAIT_MS    10000                   on SIGTERM, how long the agent waits for its disk writes once its
                                                 tasks are gone; past it the disk is taken to hang
+  OSTRO_S3_ENDPOINT, OSTRO_S3_BUCKET, OSTRO_S3_REGION, OSTRO_S3_KEY, OSTRO_S3_SECRET
+                        all or none             object storage for values by reference: http://HOST[:PORT] (path
+                                                style, no TLS), a bucket with versioning enabled, its region and
+                                                keys. Without them, a task with a value by reference is refused as
+                                                the platform's failure. Tasks never see them.
 Requirement: the agent must be able to read every process in the process table, process 1 included. On Linux,
 /proc is mounted without hidepid (or with hidepid=0 or off); a capability to read past hidepid is not supported.
 Otherwise it does not start, as it could never confirm that a task's processes are gone.";
@@ -93,6 +100,7 @@ async fn main() -> anyhow::Result<()> {
         resend: millis("OSTRO_RESEND_MS", 5_000)?,
         grace: millis("OSTRO_KILL_AFTER_MS", 10_000)?,
         disk_wait: millis("OSTRO_DISK_WAIT_MS", 10_000)?,
+        storage: Storage::from(|name| std::env::var(name).ok()).map_err(anyhow::Error::msg)?.map(std::sync::Arc::new),
     };
     // The server would refuse every `Up` of such an agent.
     if settings.capacity > MOST_CAPACITY {
@@ -108,6 +116,9 @@ async fn main() -> anyhow::Result<()> {
     }
     // Its kills could never be confirmed: it would take work it cannot finish.
     procs::readable().await.context(TABLE_REQUIRED)?;
+    if let Some(storage) = &settings.storage {
+        storage.check_versioning().await.map_err(anyhow::Error::msg)?;
+    }
     std::fs::create_dir_all(&directory)?;
     let (spool, earlier) = Spool::open(&directory)?;
 

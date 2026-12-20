@@ -1017,9 +1017,15 @@ name = "ostro-agent"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "hmac",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "jiff",
  "ostro-proto",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tokio-stream",
  "tonic",

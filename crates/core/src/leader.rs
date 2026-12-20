@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use serde_json::Value as Json;
 
 use crate::fact::{Data, Fact, Feature, Token};
-use crate::ir::{Flow, Kind, MAX_TASKS};
+use crate::ir::{Flow, Kind, MAX_TASKS, OutputIr};
 use crate::model::{Ms, RunId};
 use crate::state::{FoldError, State, TaskState};
 
@@ -30,6 +30,8 @@ pub const LEASE_MARGIN_MS: Ms = 60_000;
 pub const INFRA_ATTEMPTS: u32 = 3;
 /// Bytes of JSON text an inline value may have. Anything larger goes to storage.
 pub const INLINE_MAX: usize = 4096;
+/// Bytes of JSON text the schema of a value in storage may have: the only text of a reference the task supplies.
+pub const SCHEMA_MAX: usize = 16_384;
 /// A schedule that catches up on years could otherwise create everything in one batch. The rest is due at once.
 const MAX_TIMERS: usize = 1000;
 /// The most facts one decision records: its output is committed as one journal batch, and the store takes 5,000
@@ -173,6 +175,8 @@ pub enum Effect {
 /// Everything an agent needs to prepare an attempt.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Work {
+    /// The flow's namespace: where its outputs go in storage.
+    pub namespace: String,
     pub flow: String,
     pub version: String,
     pub task: String,
@@ -186,6 +190,8 @@ pub struct Work {
     pub idempotency_key: String,
     pub lease_ms: Ms,
     pub timeout_ms: Option<Ms>,
+    /// What a success must answer: exactly these outputs, each inline or by reference as declared.
+    pub outputs: Vec<OutputIr>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

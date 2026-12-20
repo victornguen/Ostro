@@ -200,6 +200,12 @@ fn to_work(work: Work) -> proto::Work {
         idempotency_key: work.idempotency_key,
         lease_ms: work.lease_ms,
         timeout_ms: work.timeout_ms,
+        namespace: work.namespace,
+        outputs: work
+            .outputs
+            .into_iter()
+            .map(|output| proto::Declared { name: output.name, inline: output.inline })
+            .collect(),
     }
 }
 
@@ -324,6 +330,39 @@ mod tests {
         assert!(input("a", up(MOST_CAPACITY, MOST_ATTEMPTS)).is_ok());
         assert!(input("a", up(MOST_CAPACITY + 1, 0)).is_err());
         assert!(input("a", up(1, MOST_ATTEMPTS + 1)).is_err());
+    }
+
+    /// An agent learns where the attempt's outputs go and what it must answer.
+    #[test]
+    fn an_assignment_carries_the_namespace_and_the_declared_outputs() {
+        let declared =
+            |name: &str, inline| ostro_core::ir::OutputIr { name: name.into(), ty: serde_json::json!({}), inline };
+        let work = Work {
+            namespace: "n".into(),
+            flow: "f".into(),
+            version: "v".into(),
+            task: "t".into(),
+            kind: Kind::Python,
+            entrypoint: "m:f".into(),
+            inputs: vec![],
+            params: Json::Object(Default::default()),
+            partition: None,
+            attempt: 1,
+            idempotency_key: "k".into(),
+            lease_ms: 1000,
+            timeout_ms: None,
+            outputs: vec![declared("return", true), declared("table", false)],
+        };
+        let token = Token { run: 1, task: 0, attempt: 1, nonce: 1 };
+        let (_, message) = to_agent(1, Effect::Assign { agent: "a".into(), token, work: Box::new(work) });
+        let Some(to_agent::Message::Assign(proto::Assign { work: Some(work), .. })) = message.message else {
+            panic!("{message:?}")
+        };
+        let outputs = vec![
+            proto::Declared { name: "return".into(), inline: true },
+            proto::Declared { name: "table".into(), inline: false },
+        ];
+        assert_eq!((work.namespace.as_str(), work.outputs), ("n", outputs));
     }
 
     fn ir_with_cycle() -> String {

@@ -7,7 +7,14 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+# Storage requests are signed and sent by hand (AWS Signature Version 4 over plain HTTP): no storage SDK.
+hmac = "0.13.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["client", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+jiff.workspace = true
 ostro-proto.workspace = true
+sha2 = { version = "0.11.3", default-features = false }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 tokio = { workspace = true, features = ["io-util", "net", "process"] }

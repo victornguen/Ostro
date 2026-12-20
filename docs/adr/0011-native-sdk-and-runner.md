@@ -66,6 +66,9 @@ connection.
 | agent | task | `start {inputs, params, partition, attempt, idempotency_key}` | after `Start` and the record on disk |
 | task | agent | `result {outputs}`, or `failure {retry, reason}` | the function returned or raised |
 
+While its code runs, a task process may also ask for storage URLs for its values by reference, and it answers an
+output it wrote to storage with its name and schema only (0013).
+
 After it answers, the task process waits for its socket to close and then exits. The host exits when its connection
 closes. `ostro.context()` gives a running task its attempt number, its idempotency key (the same for every attempt of
 the task), its partition and its parameters.
@@ -88,8 +91,9 @@ longer be warm.
 
 - `container` tasks. The compiler and the core accept them; the agent accepts the assignment and, on `Start`, fails it
   without retry and says why in its log. The IR has no image field per task yet, so the image is only in `code_hash`.
-- Values by reference (`Ref[...]`): the data plane does not exist. The compiler accepts the types; the runner fails
-  without retry an attempt that has a reference input, a `Ref[...]` output or a table value.
+- Values by reference (`Ref[...]`) end to end. The agent hands out storage URLs and builds references (0013), but the
+  runner does not use them yet: it fails without retry an attempt that has a reference input, a `Ref[...]` output or
+  a table value. The compiler accepts the types.
 - Log shipping: task output goes to one file of the agent (0010).
 - The runner's failure `reason` reaches only the agent's log (0010).
 

@@ -86,6 +86,16 @@ struct Assignment {
     running: bool,
 }
 
+/// The outputs are exactly the declared ones, each of its declared kind.
+fn declared(task: &TaskIr, outputs: &[Data]) -> bool {
+    let mut want: Vec<(&str, bool)> = task.outputs.iter().map(|output| (output.name.as_str(), output.inline)).collect();
+    let mut got: Vec<(&str, bool)> =
+        outputs.iter().map(|output| (output.name.as_str(), matches!(output.value, Value::Inline(_)))).collect();
+    want.sort_unstable();
+    got.sort_unstable();
+    want == got
+}
+
 /// Holds limit slots: the attempt may be alive on a worker.
 fn holding(state: TaskState) -> bool {
     matches!(state, Assigned | Running | Cancelling)
@@ -201,6 +211,10 @@ impl Model {
                     _ => None,
                 };
                 assert!(own == Some(outputs), "invariant 7: success of {token:?} is not what it produced");
+                assert!(
+                    declared(self.spec(token), outputs),
+                    "a success of {token:?} with other outputs than declared was accepted"
+                );
                 let entry = self.task_mut(*run, *task);
                 entry.state = Succeeded;
                 entry.outputs = Some(outputs.clone());
@@ -214,14 +228,17 @@ impl Model {
                 self.step(fact, *run, *task, &[Running], if retry_at.is_some() { RetryWait } else { Failed });
                 let max_attempts = self.spec(token).retry.max_attempts;
                 let reported = self.reported.get(&token).cloned();
+                let fits =
+                    matches!(&reported, Some(Outcome::Success { outputs }) if declared(self.spec(token), outputs));
                 let entry = self.task_mut(*run, *task);
                 let retry = match cause {
                     Cause::User => {
                         entry.user += 1;
-                        // A success fails in user code only when its outputs are too large, and that may be retried.
+                        // A success fails in user code when its outputs are not the declared ones, which a retry would
+                        // answer alike, or when they are too large, which may be retried.
                         let asked = match reported {
                             Some(Outcome::Failure { retry, .. }) => retry,
-                            Some(Outcome::Success { .. }) => true,
+                            Some(Outcome::Success { .. }) => fits,
                             None => panic!("invariant 7: {token:?} failed in user code without reporting a result"),
                         };
                         asked && entry.user < max_attempts

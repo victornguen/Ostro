@@ -214,6 +214,12 @@ MUTANTS = [
         "Cause::User => t.infra_failures = t.infra_failures.saturating_add(1),",
     ),
     Mutant(
+        "a success whose outputs are not the declared ones is accepted",
+        ATTEMPTS,
+        "if let Some(reason) = undeclared(declared, outputs) {",
+        "if let Some(reason) = undeclared(declared, outputs).filter(|_| false) {",
+    ),
+    Mutant(
         "a failure its agent reports as not the task's is charged to the task's retries",
         ATTEMPTS,
         "if self.state.enabled(Feature::FailureCause) =>",

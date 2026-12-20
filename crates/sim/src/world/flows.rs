@@ -124,34 +124,48 @@ fn catch_up(rng: &mut Rng) -> CatchUp {
 /// What user code returns. Each successful attempt's outputs are its own, so the checks can tell whose result
 /// the journal accepted.
 pub fn outcome(rng: &mut Rng, token: Token, task: &TaskIr) -> Outcome {
-    match rng.range(0, 99) {
+    let roll = rng.range(0, 99);
+    match roll {
         0..=14 => {
             Outcome::Failure { retry: true, infra: false, reason: format!("ValueError: attempt {}", token.attempt) }
         }
         15..=19 => Outcome::Failure { retry: false, infra: false, reason: String::new() },
-        // Too large to keep inline: the core must not store it.
-        20..=22 => Outcome::Success {
-            outputs: vec![Data { name: "return".into(), value: Value::Inline(Json::String("x".repeat(INLINE_MAX))) }],
-        },
         _ => {
-            // Full precision, and a subnormal one, so a lossy float encoding would show.
-            let fraction = (token.nonce >> 11) as f64 / (1u64 << 53) as f64;
-            let outputs = task.outputs.iter().map(|output| {
-                let value = if output.inline {
-                    Value::Inline(json!({"attempt": token.attempt, "nonce": token.nonce.to_string(),
-                        "fraction": fraction, "subnormal": -fraction * 1e-310, "list": [1, 2.5, null]}))
-                } else {
-                    Value::Ref(Ref {
-                        uri: format!("s3://data/{}/{}/{}", token.run, token.task, token.attempt),
-                        version_id: format!("{:x}", token.nonce),
-                        checksum: format!("sha256:{:x}", token.nonce),
-                        size: token.nonce % 100_000,
-                        schema: json!({"fields": [{"name": "a", "type": "int64"}]}),
-                    })
-                };
-                Data { name: output.name.clone(), value }
-            });
-            Outcome::Success { outputs: outputs.collect() }
+            let mut outputs: Vec<Data> = task.outputs.iter().map(|output| own(token, output)).collect();
+            match (roll, outputs.first_mut()) {
+                // Too large to keep inline: the core must not store it.
+                (20..=22, Some(first)) if matches!(first.value, Value::Inline(_)) => {
+                    first.value = Value::Inline(Json::String("x".repeat(INLINE_MAX)));
+                }
+                // Not what the task declared: the core must refuse it.
+                (23..=25, Some(first)) if rng.chance(50) => {
+                    let flipped = OutputIr { inline: matches!(first.value, Value::Ref(_)), ..task.outputs[0].clone() };
+                    first.value = own(token, &flipped).value;
+                }
+                (23..=25, Some(_)) => drop(outputs.pop()),
+                (23..=25, None) => outputs.push(Data { name: "extra".into(), value: Value::Inline(json!(1)) }),
+                _ => {}
+            }
+            Outcome::Success { outputs }
         }
     }
+}
+
+/// The value this attempt writes for the output, of the output's declared kind.
+fn own(token: Token, output: &OutputIr) -> Data {
+    // Full precision, and a subnormal one, so a lossy float encoding would show.
+    let fraction = (token.nonce >> 11) as f64 / (1u64 << 53) as f64;
+    let value = if output.inline {
+        Value::Inline(json!({"attempt": token.attempt, "nonce": token.nonce.to_string(),
+            "fraction": fraction, "subnormal": -fraction * 1e-310, "list": [1, 2.5, null]}))
+    } else {
+        Value::Ref(Ref {
+            uri: format!("s3://data/{}/{}/{}", token.run, token.task, token.attempt),
+            version_id: format!("{:x}", token.nonce),
+            checksum: format!("sha256:{:x}", token.nonce),
+            size: token.nonce % 100_000,
+            schema: json!({"fields": [{"name": "a", "type": "int64"}]}),
+        })
+    };
+    Data { name: output.name.clone(), value }
 }

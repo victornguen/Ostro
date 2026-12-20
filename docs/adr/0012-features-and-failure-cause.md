@@ -6,9 +6,11 @@ Status: accepted, 2026-12-19. One point marked provisional below is not yet conf
 
 **New content is written in two steps.** A binary first learns to read it; an operator enables it, once every node
 runs such a binary, with `EnableFeature` (`ostro-server enable-feature NAME`). That records one `FeatureEnabled
-{ at, feature }` fact, and from then on the leader writes the new content. Until then a node writes exactly the
-bytes the binaries before the feature write, journal and snapshots alike: `crates/core/tests/golden.rs` compares them
-with files written before the feature existed, and its second pair (`feature-*`) pins the new form. A roll-back is
+{ at, feature }` fact, and from then on the leader writes the new content. Until then a node writes facts and
+snapshots of the same kinds and fields, in the same form, as the binaries before the feature: for a fixed script,
+`crates/core/tests/golden.rs` compares the bytes with files written before the feature existed, and its second pair
+(`feature-*`) pins the new form. Which facts a decision records may still change without a feature: a later binary
+may refuse what an earlier one accepted (0013), and every node reads and folds both journals alike. A roll-back is
 safe until the feature is enabled, and not after.
 
 - Provisional: `fact::Feature` is an enum of the features this binary knows. A name it does not know is refused where

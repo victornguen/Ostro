@@ -6,9 +6,9 @@ use std::ops::Bound;
 
 use serde_json::Value as Json;
 
-use super::{Effect, INFRA_ATTEMPTS, INLINE_MAX, Leader, MAX_FACTS, Outcome, Work};
+use super::{Effect, INFRA_ATTEMPTS, INLINE_MAX, Leader, MAX_FACTS, Outcome, SCHEMA_MAX, Work};
 use crate::fact::{Cause, Data, Fact, Feature, Token, Value};
-use crate::ir::{LONGEST_MS, Retry, Source};
+use crate::ir::{LONGEST_MS, OutputIr, Retry, Source};
 use crate::model::{Ms, RunId};
 use crate::state::{Place, Task, TaskState};
 
@@ -110,6 +110,7 @@ impl Leader {
             Data { name: input.name.clone(), value }
         });
         Some(Work {
+            namespace: flow.ir().namespace.clone(),
             flow: run.flow.clone(),
             version: run.version.clone(),
             task: spec.id.clone(),
@@ -122,6 +123,7 @@ impl Leader {
             idempotency_key: format!("{}/{}/{}/{}", run.flow, run.key, run.generation, spec.id),
             lease_ms: spec.lease_ms,
             timeout_ms: spec.timeout_ms,
+            outputs: spec.outputs.clone(),
         })
     }
 
@@ -172,13 +174,10 @@ impl Leader {
         let suspected = entry.suspected && matches!(entry.state, TaskState::RetryWait | TaskState::Ready);
         match (entry.state, outcome) {
             (TaskState::Cancelling, _) => self.emit(Fact::TaskCancelled { at: self.now, run, task }),
-            (TaskState::Running, Outcome::Success { outputs }) if too_large(&outputs) => {
-                let reason = format!("an inline output is larger than {INLINE_MAX} bytes of JSON");
-                self.user_failure(run, task, true, reason);
-            }
-            (TaskState::Running, Outcome::Success { outputs }) => {
-                self.emit(Fact::TaskSucceeded { at: self.now, token, outputs });
-            }
+            (TaskState::Running, Outcome::Success { outputs }) => match self.unfit(run, task, &outputs) {
+                Some((retry, reason)) => self.user_failure(run, task, retry, reason),
+                None => self.emit(Fact::TaskSucceeded { at: self.now, token, outputs }),
+            },
             // Before the feature, every failure is the task's own, recorded as the binaries before it record it.
             (TaskState::Running, Outcome::Failure { infra: true, reason, .. })
                 if self.state.enabled(Feature::FailureCause) =>
@@ -187,12 +186,32 @@ impl Leader {
             }
             (TaskState::Running, Outcome::Failure { retry, reason, .. }) => self.user_failure(run, task, retry, reason),
             // The retry is already scheduled, so a late failure changes nothing.
-            (_, Outcome::Success { outputs }) if suspected && !too_large(&outputs) => {
+            (_, Outcome::Success { outputs }) if suspected && self.unfit(run, task, &outputs).is_none() => {
                 self.emit(Fact::TaskSucceeded { at: self.now, token, outputs });
             }
             _ => return,
         }
         self.settled(run, task);
+    }
+
+    /// Why a success cannot be accepted, and whether the task may try again; `None` if it can. Its outputs must be
+    /// exactly the declared ones, each of its declared kind: a task that answers otherwise would answer the same
+    /// again. A value too large is refused as it was before outputs were checked, with a retry.
+    fn unfit(&self, run: RunId, task: u16, outputs: &[Data]) -> Option<(bool, String)> {
+        let declared = self.state.flow_of(run).and_then(|flow| flow.task(task)).map_or(&[][..], |spec| &spec.outputs);
+        if let Some(reason) = undeclared(declared, outputs) {
+            return Some((false, reason));
+        }
+        if too_large(outputs) {
+            return Some((true, format!("an inline output is larger than {INLINE_MAX} bytes of JSON")));
+        }
+        outputs.iter().find_map(|output| match &output.value {
+            Value::Ref(stored) if json_len(&stored.schema) > SCHEMA_MAX => Some((
+                true,
+                format!("the schema of output `{}` is larger than {SCHEMA_MAX} bytes of JSON", output.name),
+            )),
+            _ => None,
+        })
     }
 
     fn user_failure(&mut self, run: RunId, task: u16, retry: bool, reason: String) {
@@ -264,11 +283,39 @@ impl Leader {
     }
 }
 
+/// What makes the outputs other than the declared ones, if anything does.
+fn undeclared(declared: &[OutputIr], outputs: &[Data]) -> Option<String> {
+    let kind = |inline: bool| if inline { "inline" } else { "by reference" };
+    let mut seen = BTreeSet::new();
+    for output in outputs {
+        let (name, inline) = (&output.name, matches!(output.value, Value::Inline(_)));
+        match declared.iter().find(|declared| &declared.name == name) {
+            None => return Some(format!("output `{name}` is not declared")),
+            Some(declared) if declared.inline != inline => {
+                return Some(format!(
+                    "output `{name}` is declared {} but came {}",
+                    kind(declared.inline),
+                    kind(inline)
+                ));
+            }
+            Some(_) if !seen.insert(name) => return Some(format!("output `{name}` came twice")),
+            Some(_) => {}
+        }
+    }
+    let missing = declared.iter().find(|declared| !seen.contains(&declared.name));
+    missing.map(|missing| format!("declared output `{}` is missing", missing.name))
+}
+
 fn too_large(outputs: &[Data]) -> bool {
     outputs.iter().any(|output| match &output.value {
-        Value::Inline(json) => serde_json::to_vec(json).map_or(true, |text| text.len() > INLINE_MAX),
+        Value::Inline(json) => json_len(json) > INLINE_MAX,
         Value::Ref(_) => false,
     })
+}
+
+/// Bytes of the value's JSON text; a value that cannot be written counts as too long.
+fn json_len(json: &Json) -> usize {
+    serde_json::to_vec(json).map_or(usize::MAX, |text| text.len())
 }
 
 /// Before the retry that follows `failures` failed attempts.

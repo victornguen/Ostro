@@ -11,6 +11,7 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use ostro_proto::v2::control_client::ControlClient;
@@ -25,8 +26,9 @@ use tonic::transport::Endpoint;
 use tracing::{debug, error, info, warn};
 
 use crate::procs::{self, Proc};
-use crate::runner::{Conn, Event, FromRunner, ToRunner, Writer, line};
+use crate::runner::{Conn, Event, FromRunner, Output, ToRunner, Writer, line};
 use crate::spool::{self, Key, Record, Spool, Write, Written, key};
+use crate::storage::{Place, Storage, Unstored};
 
 /// The server refuses an `Up` with more capacity or attempts than these.
 pub const MOST_CAPACITY: u32 = 1_000;
@@ -73,6 +75,8 @@ pub struct Settings {
     /// How long a stopping agent waits for the writes it has asked of the disk. Only a hung disk takes this long:
     /// a result not written by then is lost, and the next agent reports its attempt failed.
     pub disk_wait: Duration,
+    /// Where outputs by reference go. Without it, an attempt that has one, or an input by reference, is refused.
+    pub storage: Option<Arc<Storage>>,
 }
 
 struct Refusal {
@@ -102,7 +106,8 @@ enum Stage {
         refusal: Option<Refusal>,
     },
     /// The lease runs to `ends`. `asked` is when the latest renewal was sent, `credited` when the newest one that
-    /// was acknowledged was. The start line goes to the task once the attempt is `recorded` on disk.
+    /// was acknowledged was. The start line goes to the task once the attempt is `recorded` on disk. `answered`: the
+    /// task answered with an output in storage, and the agent asks storage about it; the lease is still renewed.
     Running {
         process: Proc,
         writer: Writer,
@@ -111,6 +116,7 @@ enum Stage {
         credited: Instant,
         asked: Instant,
         recorded: bool,
+        answered: bool,
     },
     /// Its processes are being ended; `report` is written once none is left, and sent once it is written.
     Dying { report: Option<Outcome> },
@@ -126,7 +132,23 @@ struct Attempt {
     lease: Duration,
     timeout: Option<Duration>,
     start: Option<String>,
+    values: Values,
     stage: Stage,
+}
+
+/// What the attempt may ask URLs for, and what it must answer.
+#[derive(Default)]
+struct Values {
+    place: Place,
+    outputs: Vec<proto::Declared>,
+    /// Its inputs by reference, by name.
+    refs: Vec<(String, proto::Ref)>,
+}
+
+/// An output the task answered, as the agent reports it or once storage has said what is there.
+enum Answer {
+    Inline(proto::Data),
+    Stored { name: String, key: String, schema: String },
 }
 
 enum Role {
@@ -169,6 +191,8 @@ pub struct Agent {
     ending: JoinSet<Option<Key>>,
     /// The pid a runner host gave, looked up; an error is not "gone".
     identifying: JoinSet<(Key, std::io::Result<Option<Proc>>)>,
+    /// What storage said of an answer's outputs, as the outcome to report.
+    storing: JoinSet<(Key, Outcome)>,
     /// The spool's writer ended: nothing can be recorded any more.
     writer_gone: bool,
 }
@@ -208,6 +232,7 @@ impl Agent {
                 lease: Duration::ZERO,
                 timeout: None,
                 start: None,
+                values: Values::default(),
                 stage,
             };
             (key(&token), attempt)
@@ -236,6 +261,7 @@ impl Agent {
             conns: HashMap::new(),
             ending: JoinSet::new(),
             identifying: JoinSet::new(),
+            storing: JoinSet::new(),
             writer_gone: false,
         })
     }
@@ -342,6 +368,11 @@ impl Agent {
                 Some(found) = self.identifying.join_next() => {
                     if let Ok((key, process)) = found {
                         self.identified(key, process);
+                    }
+                }
+                Some(built) = self.storing.join_next() => {
+                    if let Ok((key, outcome)) = built {
+                        self.stored(key, outcome);
                     }
                 }
                 done = self.written.recv(), if !self.writer_gone => match done {
@@ -506,7 +537,14 @@ impl Agent {
         let work = assign.work.unwrap_or_default();
         let now = self.now();
         let refusal = |reason: String, retry, infra| Refusal { reason, retry, infra };
+        let values = values(&token, &work);
+        // It follows from the assignment alone, so no task can steer it, and another agent may have storage.
+        let unstorable =
+            self.settings.storage.is_none() && (values.outputs.iter().any(|o| !o.inline) || !values.refs.is_empty());
         let (id, start, refusal) = match (work.kind(), secret()) {
+            (proto::Kind::Python, Ok(id)) if unstorable => {
+                (id, None, Some(refusal("this agent has no object storage".into(), true, true)))
+            }
             (proto::Kind::Python, Ok(id)) => match start_line(&work) {
                 Ok(start) => (id, Some(start), None),
                 Err(reason) => (id, None, Some(refusal(reason, false, false))),
@@ -527,7 +565,7 @@ impl Agent {
         };
         let (lease, timeout) = (ms(work.lease_ms), work.timeout_ms.map(ms));
         let entrypoint = work.entrypoint;
-        self.attempts.insert(key, Attempt { token, id, entrypoint, lease, timeout, start, stage });
+        self.attempts.insert(key, Attempt { token, id, entrypoint, lease, timeout, start, values, stage });
         self.fork_waiting();
     }
 
@@ -583,6 +621,7 @@ impl Agent {
             credited: accepted,
             asked: accepted,
             recorded: false,
+            answered: false,
         };
         self.write(Write::Record(Record { key, process }));
     }
@@ -766,17 +805,16 @@ impl Agent {
             }
             (&Role::Task(key), FromRunner::Ready {}) => self.ready(key, Ok(())),
             (&Role::Task(key), FromRunner::Broken { reason }) => self.ready(key, Err(reason)),
+            (&Role::Task(key), request @ (FromRunner::WriteUrl { .. } | FromRunner::ReadUrl { .. })) => {
+                self.url(key, request);
+            }
             (&Role::Task(key), FromRunner::Result { outputs }) => {
-                if matches!(self.attempts.get(&key).map(|a| &a.stage), Some(Stage::Running { recorded: true, .. })) {
-                    let outputs = outputs.into_iter().map(|output| proto::Data {
-                        name: output.name,
-                        value: Some(proto::data::Value::InlineJson(output.value.get().to_owned())),
-                    });
-                    self.die(key, Some(Outcome::Success(proto::Success { outputs: outputs.collect() })));
+                if self.runs_unanswered(key) {
+                    self.answered(key, outputs);
                 }
             }
             (&Role::Task(key), FromRunner::Failure { retry, reason }) => {
-                if matches!(self.attempts.get(&key).map(|a| &a.stage), Some(Stage::Running { recorded: true, .. })) {
+                if self.runs_unanswered(key) {
                     info!(?key, retry, "the task failed");
                     debug!(?key, "the task failed: {reason}");
                     self.die(key, Some(failure(retry, false, reason)));
@@ -791,6 +829,79 @@ impl Agent {
                 }
                 self.conns.remove(&conn);
             }
+        }
+    }
+
+    /// Its code runs and has not answered yet.
+    fn runs_unanswered(&self, key: Key) -> bool {
+        let stage = self.attempts.get(&key).map(|attempt| &attempt.stage);
+        matches!(stage, Some(Stage::Running { recorded: true, answered: false, .. }))
+    }
+
+    /// Answers a task process's request for a URL on its own connection: only while its code runs, and only for
+    /// what its attempt declared. Anything else is refused there, never answered with a URL close to what was asked;
+    /// the task may go on and fail by itself.
+    fn url(&mut self, key: Key, request: FromRunner) {
+        let at = (self.wall)();
+        let Some(attempt) = self.attempts.get(&key) else { return };
+        let writer = match &attempt.stage {
+            Stage::Preparing { writer: Some(writer), .. }
+            | Stage::Prepared { writer: Some(writer), .. }
+            | Stage::Running { writer, .. } => writer,
+            _ => return,
+        };
+        let answer = match &self.settings.storage {
+            _ if !self.runs_unanswered(key) => Err("a URL is given only while the task runs".to_owned()),
+            None => Err("this agent has no object storage".to_owned()),
+            Some(storage) => url(storage, &attempt.values, request, at),
+        };
+        let answer = answer.unwrap_or_else(|reason| {
+            debug!(?key, "refused a URL: {reason}");
+            ToRunner::Refused { reason }
+        });
+        drop(writer.send(line(&answer)));
+    }
+
+    /// The task's answer. An inline value goes on as written; for an output in storage the agent asks storage what
+    /// is there, and builds the reference from that alone. An answer the attempt did not declare so fails it as the
+    /// task's own, without retry: it would answer the same again. An inline answer whose name was not declared is
+    /// passed on for the core to refuse, so that this agent works with a leader that does not send the declaration.
+    fn answered(&mut self, key: Key, outputs: Vec<Output>) {
+        let Some(attempt) = self.attempts.get_mut(&key) else { return };
+        let answers = match check(&attempt.values, outputs) {
+            Ok(answers) => answers,
+            Err(reason) => {
+                info!(?key, "the task answered other than declared");
+                debug!(?key, "the task answered other than declared: {reason}");
+                return self.die(key, Some(failure(false, false, reason)));
+            }
+        };
+        let storage = self.settings.storage.clone();
+        match storage.filter(|_| answers.iter().any(|answer| matches!(answer, Answer::Stored { .. }))) {
+            Some(storage) => {
+                if let Stage::Running { answered, .. } = &mut attempt.stage {
+                    *answered = true;
+                }
+                self.storing.spawn(async move { (key, build(&storage, answers).await) });
+            }
+            None => {
+                let outputs = answers.into_iter().filter_map(|answer| match answer {
+                    Answer::Inline(data) => Some(data),
+                    Answer::Stored { .. } => None,
+                });
+                self.die(key, Some(Outcome::Success(proto::Success { outputs: outputs.collect() })));
+            }
+        }
+    }
+
+    /// Storage has said what is there: the outcome is reported once the task's processes are gone.
+    fn stored(&mut self, key: Key, outcome: Outcome) {
+        let stage = self.attempts.get(&key).map(|attempt| &attempt.stage);
+        if matches!(stage, Some(Stage::Running { answered: true, .. })) {
+            if let Outcome::Failure(failure) = &outcome {
+                warn!(?key, infra = failure.infra, "its outputs cannot be reported: {}", failure.reason);
+            }
+            self.die(key, Some(outcome));
         }
     }
 
@@ -874,6 +985,8 @@ impl Agent {
     /// Its process ended by itself.
     fn process_gone(&mut self, key: Key, why: &str) {
         match self.attempts.get(&key).map(|attempt| &attempt.stage) {
+            // It answered: its answer stands.
+            Some(Stage::Running { answered: true, .. }) => {}
             Some(Stage::Preparing { .. } | Stage::Prepared { .. }) => {
                 self.refuse(key, format!("its process ended while it was prepared: {why}"));
             }
@@ -987,7 +1100,7 @@ impl Agent {
         match &attempt.stage {
             Stage::Preparing { since, .. } => Some(*since + accept),
             Stage::Prepared { accepted, asked, .. } => Some((*asked + again).min(*accepted + start)),
-            Stage::Running { started, ends, credited, asked, recorded, .. } => {
+            Stage::Running { started, ends, credited, asked, recorded, answered, .. } => {
                 let quarter = attempt.lease / 4;
                 // Not renewed before its record is written: it has not started, and ends as a prepared attempt
                 // would. Nothing was renewed yet, so `credited` is still when it was accepted.
@@ -998,7 +1111,8 @@ impl Agent {
                 } else {
                     *asked + quarter
                 };
-                let timeout = attempt.timeout.map(|timeout| *started + timeout);
+                // Its code is done once it answered: the time storage takes is not the task's.
+                let timeout = attempt.timeout.filter(|_| !answered).map(|timeout| *started + timeout);
                 Some(next.min(*ends).min(timeout.unwrap_or(*ends)))
             }
             Stage::Dying { .. } => None,
@@ -1041,7 +1155,9 @@ impl Agent {
                     warn!(?key, "its lease ran out: killing it");
                     self.die(key, None);
                 }
-                Stage::Running { started, .. } if attempt.timeout.is_some_and(|timeout| now >= *started + timeout) => {
+                Stage::Running { started, answered: false, .. }
+                    if attempt.timeout.is_some_and(|timeout| now >= *started + timeout) =>
+                {
                     warn!(?key, "it ran out of time: killing it");
                     let limit = attempt.timeout.map_or(0, |timeout| timeout.as_millis());
                     self.die(key, Some(failure(true, false, format!("it ran out of time: {limit} ms"))));
@@ -1103,6 +1219,112 @@ impl Agent {
             error!("the spool's writer failed");
         }
     }
+}
+
+/// What the attempt may ask URLs for and must answer, from its assignment.
+fn values(token: &proto::Token, work: &proto::Work) -> Values {
+    let place = Place {
+        namespace: work.namespace.clone(),
+        flow: work.flow.clone(),
+        run: token.run,
+        task: work.task.clone(),
+        attempt: token.attempt,
+        nonce: token.nonce,
+    };
+    let refs = work.inputs.iter().filter_map(|data| match &data.value {
+        Some(proto::data::Value::Ref(stored)) => Some((data.name.clone(), stored.clone())),
+        _ => None,
+    });
+    Values { place, outputs: work.outputs.clone(), refs: refs.collect() }
+}
+
+/// A write URL for an output declared by reference, or a read URL for exactly the version of an input by reference.
+fn url(storage: &Storage, values: &Values, request: FromRunner, at: SystemTime) -> Result<ToRunner, String> {
+    match request {
+        FromRunner::WriteUrl { output } => match values.outputs.iter().find(|declared| declared.name == output) {
+            None => Err(format!("output `{output}` is not declared")),
+            Some(declared) if declared.inline => Err(format!("output `{output}` is declared inline")),
+            Some(_) => {
+                let key = values.place.key(&output)?;
+                debug!(key, "handed out a write URL");
+                Ok(ToRunner::WriteUrl { url: storage.presign("PUT", &key, None, at), output })
+            }
+        },
+        FromRunner::ReadUrl { input } => {
+            let Some((_, stored)) = values.refs.iter().find(|(name, _)| *name == input) else {
+                return Err(format!("input `{input}` is not passed by reference"));
+            };
+            let key =
+                storage.key_in(&stored.uri).ok_or_else(|| format!("input `{input}` is not in this agent's bucket"))?;
+            if stored.version_id.is_empty() {
+                return Err(format!("input `{input}` names no version"));
+            }
+            debug!(key, "handed out a read URL");
+            Ok(ToRunner::ReadUrl { url: storage.presign("GET", key, Some(&stored.version_id), at), input })
+        }
+        other => Err(format!("`{}` is not a request for a URL", other.kind())),
+    }
+}
+
+/// The task's outputs as it answered them, each of the kind its attempt declared, each once.
+fn check(values: &Values, outputs: Vec<Output>) -> Result<Vec<Answer>, String> {
+    let mut seen = HashSet::new();
+    let mut answers = Vec::with_capacity(outputs.len());
+    for Output { name, value, schema } in outputs {
+        if !seen.insert(name.clone()) {
+            return Err(format!("output `{name}` is answered twice"));
+        }
+        let stored = values.outputs.iter().any(|declared| declared.name == name && !declared.inline);
+        answers.push(match (value, schema) {
+            (Some(_), None) if stored => {
+                return Err(format!("output `{name}` is declared by reference but was answered inline"));
+            }
+            (Some(value), None) => Answer::Inline(proto::Data {
+                name,
+                value: Some(proto::data::Value::InlineJson(value.get().to_owned())),
+            }),
+            (None, Some(schema)) if stored => {
+                let key = values.place.key(&name)?;
+                Answer::Stored { name, key, schema: schema.get().to_owned() }
+            }
+            (None, Some(_)) => return Err(format!("output `{name}` is not declared by reference but was answered so")),
+            _ => return Err(format!("output `{name}` is answered with neither a value nor a schema, or with both")),
+        });
+    }
+    Ok(answers)
+}
+
+/// The success to report, with a reference built from what storage says of each output in it. Nothing of the task's
+/// answer but the schema goes into a reference, and nothing of it is sent to storage.
+async fn build(storage: &Storage, answers: Vec<Answer>) -> Outcome {
+    let mut outputs = Vec::with_capacity(answers.len());
+    for answer in answers {
+        let (name, key, schema_json) = match answer {
+            Answer::Inline(data) => {
+                outputs.push(data);
+                continue;
+            }
+            Answer::Stored { name, key, schema } => (name, key, schema),
+        };
+        let found = match storage.stat(&key).await {
+            Ok(found) => found,
+            Err(Unstored::Missing) => return failure(false, false, format!("output `{name}` was not written")),
+            Err(Unstored::Unavailable(why)) => {
+                return failure(true, true, format!("storage cannot say what output `{name}` holds: {why}"));
+            }
+        };
+        // ponytail: the ETag of a single PUT is the checksum, as every store returns one; a SHA-256 bound into the
+        // write URL (`x-amz-checksum-sha256`) would be stronger and is the upgrade. No multipart upload.
+        let stored = proto::Ref {
+            uri: storage.uri(&key),
+            version_id: found.version_id,
+            checksum: format!("etag:{}", found.etag),
+            size: found.size,
+            schema_json,
+        };
+        outputs.push(proto::Data { name, value: Some(proto::data::Value::Ref(stored)) });
+    }
+    Outcome::Success(proto::Success { outputs })
 }
 
 /// 128 bits from the operating system, as hex.
@@ -1198,6 +1420,7 @@ mod tests {
             lease: Duration::ZERO,
             timeout: None,
             start: None,
+            values: Values::default(),
             stage,
         };
         (key(&token), attempt)
@@ -1215,6 +1438,7 @@ mod tests {
             resend: Duration::from_secs(5),
             grace: Duration::from_millis(100),
             disk_wait: Duration::from_secs(10),
+            storage: None,
         }
     }
 
@@ -1245,7 +1469,16 @@ mod tests {
         let (writer, lines) = mpsc::unbounded_channel();
         let now = agent.now();
         let ends = now + Duration::from_secs(60);
-        let stage = Stage::Running { process, writer, started: now, ends, credited: now, asked: now, recorded };
+        let stage = Stage::Running {
+            process,
+            writer,
+            started: now,
+            ends,
+            credited: now,
+            asked: now,
+            recorded,
+            answered: false,
+        };
         let (key, mut attempt) = attempt(1, stage);
         attempt.lease = Duration::from_secs(60);
         attempt.start = Some("start".into());
@@ -1376,6 +1609,224 @@ mod tests {
         assert!(accepted.is_none(), "an attempt with no identified process was accepted: {accepted:?}");
     }
 
+    /// Storage the tests only sign for: nothing listens there.
+    fn signing_only() -> Option<Arc<Storage>> {
+        Some(Arc::new(storage_at("http://127.0.0.1:9")))
+    }
+
+    fn storage_at(endpoint: &str) -> Storage {
+        let values = [endpoint, "ostro-bucket", "us-east-1", "agent-test-key", "agent-test-secret"];
+        let get =
+            |name: &str| crate::storage::VARIABLES.iter().position(|known| *known == name).map(|n| values[n].into());
+        Storage::from(get).unwrap().unwrap()
+    }
+
+    /// A running attempt of run `run` that declares `outputs` and has `inputs`, and the lines its task hears.
+    fn declaring(
+        agent: &mut Agent,
+        run: i64,
+        outputs: &[(&str, bool)],
+        inputs: Vec<proto::Data>,
+        recorded: bool,
+    ) -> (Key, mpsc::UnboundedReceiver<String>) {
+        let (writer, lines) = mpsc::unbounded_channel();
+        let now = agent.now();
+        let process = Proc { pid: 0, started: String::new(), leads_group: false };
+        let stage = Stage::Running {
+            process,
+            writer,
+            started: now,
+            ends: now + Duration::from_secs(60),
+            credited: now,
+            asked: now,
+            recorded,
+            answered: false,
+        };
+        let (key, mut attempt) = attempt(run, stage);
+        let outputs = outputs.iter().map(|(name, inline)| proto::Declared { name: (*name).into(), inline: *inline });
+        let work = proto::Work {
+            namespace: "n".into(),
+            flow: "f".into(),
+            task: "t".into(),
+            inputs,
+            outputs: outputs.collect(),
+            ..Default::default()
+        };
+        attempt.values = values(&attempt.token, &work);
+        agent.attempts.insert(key, attempt);
+        (key, lines)
+    }
+
+    fn by_ref(name: &str, uri: &str, version_id: &str) -> proto::Data {
+        let stored = proto::Ref { uri: uri.into(), version_id: version_id.into(), ..Default::default() };
+        proto::Data { name: name.into(), value: Some(proto::data::Value::Ref(stored)) }
+    }
+
+    fn ask(agent: &mut Agent, key: Key, lines: &mut mpsc::UnboundedReceiver<String>, request: FromRunner) -> Value {
+        agent.url(key, request);
+        serde_json::from_str(&lines.try_recv().unwrap()).unwrap()
+    }
+
+    fn write_url(output: &str) -> FromRunner {
+        FromRunner::WriteUrl { output: output.into() }
+    }
+
+    fn read_url(input: &str) -> FromRunner {
+        FromRunner::ReadUrl { input: input.into() }
+    }
+
+    /// A URL only for an output of the attempt declared by reference, or for exactly the version of one of its
+    /// inputs by reference, and only while its code runs. Every other request is refused on the connection.
+    #[tokio::test]
+    async fn a_url_is_given_only_for_what_the_attempt_declared() {
+        let (mut agent, directory) = agent("urls");
+        agent.settings.storage = signing_only();
+        let inline = proto::Data { name: "n".into(), value: Some(proto::data::Value::InlineJson("1".into())) };
+        let inputs = vec![
+            by_ref("rows", "s3://ostro-bucket/artifacts/n/f/7/u/1/return", "v7"),
+            inline,
+            by_ref("elsewhere", "s3://another-bucket/artifacts/n/f/7/u/1/return", "v7"),
+            by_ref("unpinned", "s3://ostro-bucket/artifacts/n/f/7/u/1/return", ""),
+        ];
+        let declared = [("table", false), ("return", true)];
+        let (key, mut lines) = declaring(&mut agent, 1, &declared, inputs, true);
+        let (other, mut other_lines) = declaring(&mut agent, 2, &[("theirs", false)], vec![], true);
+
+        let given = ask(&mut agent, key, &mut lines, write_url("table"));
+        let url = given["write_url"]["url"].as_str().unwrap();
+        assert!(url.starts_with("http://127.0.0.1:9/ostro-bucket/artifacts/n/f/1/t/1-1/table?"), "{url}");
+        assert!(!url.contains("agent-test-secret") && !url.contains("versionId"), "{url}");
+        let given = ask(&mut agent, key, &mut lines, read_url("rows"));
+        let url = given["read_url"]["url"].as_str().unwrap();
+        assert!(url.starts_with("http://127.0.0.1:9/ostro-bucket/artifacts/n/f/7/u/1/return?"), "{url}");
+        assert!(url.contains("&versionId=v7&X-Amz-Signature="), "not for exactly its version: {url}");
+        assert_eq!(ask(&mut agent, other, &mut other_lines, write_url("theirs"))["write_url"]["output"], "theirs");
+
+        for (request, reason) in [
+            (write_url("return"), "output `return` is declared inline"),
+            (write_url("theirs"), "output `theirs` is not declared"),
+            (write_url("rows"), "output `rows` is not declared"),
+            (read_url("n"), "input `n` is not passed by reference"),
+            (read_url("table"), "input `table` is not passed by reference"),
+            (read_url("elsewhere"), "input `elsewhere` is not in this agent's bucket"),
+            (read_url("unpinned"), "input `unpinned` names no version"),
+        ] {
+            assert_eq!(ask(&mut agent, key, &mut lines, request), json!({"refused": {"reason": reason}}));
+        }
+        assert_eq!(
+            ask(&mut agent, other, &mut other_lines, write_url("table")),
+            json!({"refused": {"reason": "output `table` is not declared"}}),
+            "another attempt's output"
+        );
+        let (before, mut before_lines) = declaring(&mut agent, 3, &declared, vec![], false);
+        let refused = ask(&mut agent, before, &mut before_lines, write_url("table"));
+        assert_eq!(refused, json!({"refused": {"reason": "a URL is given only while the task runs"}}));
+        agent.settings.storage = None;
+        let refused = ask(&mut agent, key, &mut lines, write_url("table"));
+        assert_eq!(refused, json!({"refused": {"reason": "this agent has no object storage"}}));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// While the agent asks storage about an answer, the task's code is done: neither its timeout nor the end of its
+    /// process fails it, and another answer is not taken. The lease still holds.
+    #[tokio::test]
+    async fn an_answer_being_checked_with_storage_is_not_ended_by_the_tasks_timeout_or_its_end() {
+        let (mut agent, directory) = agent("storing");
+        agent.settings.storage = signing_only();
+        let (key, _lines) = declaring(&mut agent, 1, &[("table", false)], vec![], true);
+        let started = agent.now();
+        if let Some(attempt) = agent.attempts.get_mut(&key) {
+            attempt.timeout = Some(Duration::from_secs(1));
+            attempt.lease = Duration::from_secs(60);
+        }
+        let answer: Output = serde_json::from_str(r#"{"name": "table", "schema": {}}"#).unwrap();
+        agent.answered(key, vec![answer]);
+        let storing = |agent: &Agent| matches!(agent.attempts[&key].stage, Stage::Running { answered: true, .. });
+        assert!(storing(&agent), "the answer was not taken to storage");
+        agent.tick(started + Duration::from_secs(2));
+        assert!(storing(&agent), "the task's timeout ended it while storage was asked");
+        agent.process_gone(key, "its connection closed");
+        assert!(storing(&agent), "the end of its process failed it after it answered");
+        agent.conns.insert(1, (Role::Task(key), None));
+        agent.line(1, FromRunner::Failure { retry: true, reason: "a second answer".into() });
+        assert!(storing(&agent), "a second answer was taken");
+        agent.tick(started + Duration::from_secs(61));
+        assert!(matches!(agent.attempts[&key].stage, Stage::Dying { report: None }), "the lease does not hold");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// What storage says of an output decides whose failure it is. The request holds nothing of the task's, so only
+    /// "nothing there" is the task's; every other answer is the platform's and spends none of the task's retries.
+    #[tokio::test]
+    async fn whose_failure_a_storage_answer_is() {
+        let cases = [
+            ("404 Not Found", "", (false, false), "output `table` was not written"),
+            ("403 Forbidden", "", (true, true), "storage cannot say what output `table` holds: it answered 403"),
+            ("400 Bad Request", "", (true, true), "storage cannot say what output `table` holds: it answered 400"),
+            (
+                "503 Slow Down",
+                "",
+                (true, true),
+                "storage cannot say what output `table` holds: it answered 503 (5 tries)",
+            ),
+            ("200 OK", "etag: \"e\"\r\n", (true, true), "storage cannot say what output `table` holds"),
+        ];
+        for (status, headers, expected, reason) in cases {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let storage = storage_at(&format!("http://{}", listener.local_addr().unwrap()));
+            let answer = format!("HTTP/1.1 {status}\r\n{headers}content-length: 0\r\n\r\n");
+            let server = tokio::spawn(async move {
+                loop {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut buffer = [0u8; 4096];
+                    drop(tokio::io::AsyncReadExt::read(&mut stream, &mut buffer).await);
+                    drop(tokio::io::AsyncWriteExt::write_all(&mut stream, answer.as_bytes()).await);
+                }
+            });
+            let answers = vec![Answer::Stored { name: "table".into(), key: "k".into(), schema: "{}".into() }];
+            let Outcome::Failure(failed) = build(&storage, answers).await else { panic!("{status}: not a failure") };
+            server.abort();
+            assert_eq!((failed.retry, failed.infra), expected, "{status}");
+            assert!(failed.reason.starts_with(reason), "{status}: {}", failed.reason);
+        }
+    }
+
+    /// An answer of the kind the attempt declared goes on; another fails the attempt as the task's, saying which.
+    /// An inline answer under a name that was not declared goes on for the core to judge: a leader of the version
+    /// before sends no declaration.
+    #[test]
+    fn an_answer_is_checked_against_what_the_attempt_declared() {
+        let work = proto::Work {
+            namespace: "n".into(),
+            flow: "f".into(),
+            task: "t".into(),
+            outputs: vec![proto::Declared { name: "table".into(), inline: false }],
+            ..Default::default()
+        };
+        let values = values(&proto::Token { run: 1, task: 0, attempt: 1, nonce: 1 }, &work);
+        let answer = |line: &str| match serde_json::from_str::<FromRunner>(line).unwrap() {
+            FromRunner::Result { outputs } => check(&values, outputs).map(|answers| answers.len()),
+            _ => unreachable!(),
+        };
+        assert_eq!(answer(r#"{"result": {"outputs": [{"name": "table", "schema": {"t": 1}}]}}"#), Ok(1));
+        assert_eq!(answer(r#"{"result": {"outputs": [{"name": "x", "value": 1}]}}"#), Ok(1));
+        for (line, reason) in [
+            (r#"[{"name": "table", "value": 1}]"#, "output `table` is declared by reference but was answered inline"),
+            (r#"[{"name": "x", "schema": {}}]"#, "output `x` is not declared by reference but was answered so"),
+            (
+                r#"[{"name": "table", "schema": {}}, {"name": "table", "schema": {}}]"#,
+                "output `table` is answered twice",
+            ),
+            (r#"[{"name": "table"}]"#, "output `table` is answered with neither a value nor a schema, or with both"),
+            (
+                r#"[{"name": "table", "value": 1, "schema": {}}]"#,
+                "output `table` is answered with neither a value nor a schema, or with both",
+            ),
+        ] {
+            assert_eq!(answer(&format!(r#"{{"result": {{"outputs": {line}}}}}"#)), Err(reason.to_owned()), "{line}");
+        }
+    }
+
     /// The server refuses an `Up` with more attempts than it bounds: the oldest results that fit next to the
     /// unfinished attempts are announced, and only they are sent until some are settled.
     #[tokio::test]
@@ -1417,7 +1868,16 @@ mod tests {
         let (writer, _lines) = mpsc::unbounded_channel();
         let now = agent.now();
         let ends = now + Duration::from_secs(60);
-        let stage = Stage::Running { process, writer, started: now, ends, credited: now, asked: now, recorded: true };
+        let stage = Stage::Running {
+            process,
+            writer,
+            started: now,
+            ends,
+            credited: now,
+            asked: now,
+            recorded: true,
+            answered: false,
+        };
         let (key, mut running) = attempt(1, stage);
         running.lease = Duration::from_secs(60);
         agent.attempts.insert(key, running);
@@ -1450,8 +1910,16 @@ mod tests {
             let (writer, _lines) = mpsc::unbounded_channel();
             let now = agent.now();
             let ends = now + Duration::from_secs(60);
-            let stage =
-                Stage::Running { process, writer, started: now, ends, credited: now, asked: now, recorded: true };
+            let stage = Stage::Running {
+                process,
+                writer,
+                started: now,
+                ends,
+                credited: now,
+                asked: now,
+                recorded: true,
+                answered: false,
+            };
             let (key, running) = attempt(1, stage);
             agent.attempts.insert(key, running);
             agent.conns.insert(1, (Role::Task(key), None));
@@ -1474,7 +1942,16 @@ mod tests {
         let (writer, _lines) = mpsc::unbounded_channel();
         let now = agent.now();
         let ends = now + Duration::from_secs(60);
-        let stage = Stage::Running { process, writer, started: now, ends, credited: now, asked: now, recorded: true };
+        let stage = Stage::Running {
+            process,
+            writer,
+            started: now,
+            ends,
+            credited: now,
+            asked: now,
+            recorded: true,
+            answered: false,
+        };
         let (key, running) = attempt(1, stage);
         agent.attempts.insert(key, running);
         agent.conns.insert(1, (Role::Task(key), None));

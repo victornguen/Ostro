@@ -6,9 +6,15 @@
 //!
 //! Task process: it says `{"hello": {"id"}}` first, then `{"ready": {}}` once its entrypoint is resolved, or
 //! `{"broken": {"reason"}}`. Its user code runs only on `{"start": {"inputs", "params", "partition", "attempt",
-//! "idempotency_key"}}`, and it answers `{"result": {"outputs": [{"name", "value"}]}}` or `{"failure": {"retry",
-//! "reason"}}`. It then waits: the agent ends it and everything it started, and closes the socket. It exits when its
-//! socket closes. An input is `{"name", "value"}` with the value inline, or `{"name", "ref": {...}}`.
+//! "idempotency_key"}}`, and it answers `{"result": {"outputs": [...]}}` or `{"failure": {"retry", "reason"}}`. It
+//! then waits: the agent ends it and everything it started, and closes the socket. It exits when its socket closes.
+//! An input is `{"name", "value"}` with the value inline, or `{"name", "ref": {...}}`. An output is `{"name",
+//! "value"}` inline, or `{"name", "schema"}` for one it wrote to storage: the agent asks storage for the rest.
+//!
+//! While its code runs, a task process may ask on its connection for `{"write_url": {"output"}}`, for one of its
+//! outputs declared by reference, or `{"read_url": {"input"}}`, for one of its inputs passed by reference. The agent
+//! answers `{"write_url": {"output", "url"}}`, `{"read_url": {"input", "url"}}` (for exactly the input's version), or
+//! `{"refused": {"reason"}}`. A URL works for 15 minutes.
 //!
 //! `id` is a secret the agent makes per attempt: whoever presents it gets the attempt's inputs and answers for it. It
 //! is good for one connection. The host must not keep it. Only the host the agent started may say `host` (checked
@@ -44,6 +50,9 @@ const RESTART_MAX: Duration = Duration::from_secs(10);
 pub enum ToRunner {
     Fork { id: String, entrypoint: String },
     Start { inputs: Vec<Value>, params: Value, partition: Option<String>, attempt: u32, idempotency_key: String },
+    WriteUrl { output: String, url: String },
+    ReadUrl { input: String, url: String },
+    Refused { reason: String },
 }
 
 #[derive(Debug, Deserialize)]
@@ -57,14 +66,26 @@ pub enum FromRunner {
     Broken { reason: String },
     Result { outputs: Vec<Output> },
     Failure { retry: bool, reason: String },
+    WriteUrl { output: String },
+    ReadUrl { input: String },
 }
 
+/// One of the two, which the agent checks against what the attempt declared.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Output {
     pub name: String,
-    /// Kept as written: it goes to the core as JSON text.
-    pub value: Box<RawValue>,
+    /// Kept as written: it goes to the core as JSON text. `null` is a value.
+    #[serde(default, deserialize_with = "present")]
+    pub value: Option<Box<RawValue>>,
+    /// Of an output written to storage, kept as written.
+    #[serde(default, deserialize_with = "present")]
+    pub schema: Option<Box<RawValue>>,
+}
+
+/// A field that is there, even as `null`: `Option` alone would read `null` as absent.
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Box<RawValue>>, D::Error> {
+    Box::<RawValue>::deserialize(deserializer).map(Some)
 }
 
 pub type Conn = u64;
@@ -90,6 +111,8 @@ impl FromRunner {
             Self::Broken { .. } => "broken",
             Self::Result { .. } => "result",
             Self::Failure { .. } => "failure",
+            Self::WriteUrl { .. } => "write_url",
+            Self::ReadUrl { .. } => "read_url",
         }
     }
 }
@@ -242,6 +265,10 @@ pub async fn supervise(
         let spawned = (|| {
             let mut command = Command::new(program);
             command.args(arguments).env(SOCKET_VARIABLE, &socket).stdin(Stdio::null());
+            // Its tasks get URLs, never the agent's storage settings.
+            for variable in crate::storage::VARIABLES {
+                command.env_remove(variable);
+            }
             command.stdout(output.try_clone()?).stderr(output.try_clone()?);
             // Its own group, so that Ctrl+C reaches only the agent, which then ends it.
             command.process_group(0).spawn()
@@ -328,5 +355,21 @@ mod tests {
         assert!(serde_json::from_str::<FromRunner>(own).is_ok());
         let claim = r#"{"failure": {"retry": true, "reason": "ValueError: x", "infra": true}}"#;
         assert!(serde_json::from_str::<FromRunner>(claim).is_err());
+    }
+
+    /// An output by reference says its name and schema, nothing of what storage says: no uri, version or size.
+    #[test]
+    fn an_output_is_a_value_or_a_schema_and_nothing_storage_says() {
+        let outputs = |line: &str| match serde_json::from_str::<FromRunner>(line) {
+            Ok(FromRunner::Result { outputs }) => Some(outputs),
+            _ => None,
+        };
+        let read = outputs(r#"{"result": {"outputs": [{"name": "a", "value": null}, {"name": "b", "schema": {}}]}}"#);
+        let read = read.unwrap();
+        assert_eq!(read[0].value.as_ref().map(|value| value.get()), Some("null"));
+        assert!(read[0].schema.is_none() && read[1].value.is_none());
+        assert_eq!(read[1].schema.as_ref().map(|schema| schema.get()), Some("{}"));
+        let claim = r#"{"result": {"outputs": [{"name": "b", "schema": {}, "version_id": "v"}]}}"#;
+        assert!(outputs(claim).is_none(), "a task said which version it wrote");
     }
 }

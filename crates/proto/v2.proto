@@ -169,6 +169,16 @@ message Work {
   string idempotency_key = 10;
   int64 lease_ms = 11;
   optional int64 timeout_ms = 12;
+  // The flow's namespace: where the attempt's outputs go in storage.
+  string namespace = 13;
+  // What a success must answer: exactly these outputs, each inline or by reference as declared. A leader of a version
+  // before this field sends none.
+  repeated Declared outputs = 14;
+}
+
+message Declared {
+  string name = 1;
+  bool inline = 2;
 }
 
 message PutFlowRequest {

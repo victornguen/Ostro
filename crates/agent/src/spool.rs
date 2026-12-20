@@ -350,6 +350,28 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
+    /// A result held across a restart keeps the references it reports.
+    #[test]
+    fn a_result_keeps_its_references_across_a_restart() {
+        let directory = directory("refs");
+        let (spool, _) = Spool::open(&directory).unwrap();
+        let stored = proto::Ref {
+            uri: "s3://b/artifacts/n/f/1/t/1/table".into(),
+            version_id: "9cb32197-0027-430e-b44e-75709119ce2e".into(),
+            checksum: "etag:5d41402abc4b2a76b9719d911017c592".into(),
+            size: 5,
+            schema_json: r#"{"kind":"table"}"#.into(),
+        };
+        let outputs = vec![proto::Data { name: "table".into(), value: Some(proto::data::Value::Ref(stored)) }];
+        let outcome = proto::result::Outcome::Success(proto::Success { outputs });
+        let result = proto::Result { token: Some(token((1, 0, 1, 9))), outcome: Some(outcome) };
+        spool.finish(&result).unwrap();
+        drop(spool);
+        let (_reopened, earlier) = reopen(&directory);
+        assert_eq!(earlier.results, [result]);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn a_bad_file_is_put_aside_and_the_rest_is_kept() {
         let directory = directory("bad");

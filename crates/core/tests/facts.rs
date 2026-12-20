@@ -9,7 +9,9 @@ use bench::*;
 use ostro_core::fact::Token;
 use ostro_core::fact::{Cause, CodecError, Fact, Feature, RunEnd, Value, decode, encode};
 use ostro_core::ir::{Flow, Ir, IrError};
-use ostro_core::leader::{ACCEPT_MS, Effect, INLINE_MAX, Input, LEASE_MARGIN_MS, Outcome, Phase, Refusal, Reply};
+use ostro_core::leader::{
+    ACCEPT_MS, Effect, INLINE_MAX, Input, LEASE_MARGIN_MS, Outcome, Phase, Refusal, Reply, SCHEMA_MAX,
+};
 use ostro_core::schedule::{Planned, Schedule};
 use ostro_core::state::{State, TaskState};
 use proptest::prelude::*;
@@ -290,6 +292,103 @@ fn inv12_an_inline_value_over_the_limit_is_refused() {
     assert_eq!(bench.facts(), ["task_failed", "run_finished"]);
     assert_eq!(bench.end(run), Some(RunEnd::Failed));
     assert!(bench.journal.iter().all(|fact| !matches!(fact, Fact::TaskSucceeded { .. })));
+}
+
+/// Task `a` declares `return` inline and `table` by reference, and may run three times.
+fn two_outputs() -> Flow {
+    let outputs =
+        json!([{"name": "return", "type": {}, "inline": true}, {"name": "table", "type": {}, "inline": false}]);
+    let retry = json!({"max_attempts": 3, "delay_ms": 1000, "backoff": 1.0, "max_delay_ms": 1000});
+    one(json!({"outputs": outputs, "retry": retry}))
+}
+
+fn inline(name: &str) -> ostro_core::fact::Data {
+    ostro_core::fact::Data { name: name.into(), value: Value::Inline(json!(1)) }
+}
+
+fn stored(name: &str, schema: serde_json::Value) -> ostro_core::fact::Data {
+    let stored = ostro_core::fact::Ref {
+        uri: "s3://b/artifacts/n/f/1/a/1/table".into(),
+        version_id: "v".into(),
+        checksum: "etag:0".into(),
+        size: 1,
+        schema,
+    };
+    ostro_core::fact::Data { name: name.into(), value: Value::Ref(stored) }
+}
+
+#[test]
+fn an_assignment_carries_the_namespace_and_the_declared_outputs() {
+    let mut bench = Bench::with(two_outputs());
+    bench.trigger("k");
+    let Effect::Assign { work, .. } = &bench.out.effects[0] else { panic!("{:?}", bench.out.effects) };
+    let declared: Vec<_> = work.outputs.iter().map(|output| (output.name.as_str(), output.inline)).collect();
+    assert_eq!((work.namespace.as_str(), declared), ("n", vec![("return", true), ("table", false)]));
+}
+
+/// A success whose outputs are not exactly the declared ones, each of its declared kind, is the task's failure
+/// without retry, whose reason names the output: the same code would answer the same again.
+#[test]
+fn a_success_with_other_outputs_than_declared_is_the_tasks_failure_without_retry() {
+    let mut bench = Bench::with(two_outputs());
+    enable(&mut bench);
+    let schema = || json!({"kind": "table"});
+    let cases = [
+        (vec![inline("return")], "declared output `table` is missing"),
+        (vec![inline("return"), stored("table", schema()), inline("extra")], "output `extra` is not declared"),
+        (vec![inline("return"), inline("table")], "output `table` is declared by reference but came inline"),
+        (
+            vec![stored("return", schema()), stored("table", schema())],
+            "output `return` is declared inline but came by reference",
+        ),
+        (vec![inline("return"), stored("table", schema()), inline("return")], "output `return` came twice"),
+        (vec![], "declared output `return` is missing"),
+    ];
+    for (n, (outputs, reason)) in cases.into_iter().enumerate() {
+        let run = bench.trigger(&format!("k{n}"));
+        bench.run("a", Outcome::Success { outputs });
+        assert_eq!(bench.end(run), Some(RunEnd::Failed), "case {n}");
+        let last = failures(&bench).pop();
+        assert_eq!(last, Some((Cause::User, None, Some(reason.to_owned()))), "case {n}");
+    }
+    let run = bench.trigger("matching");
+    bench.run("a", Outcome::Success { outputs: vec![stored("table", schema()), inline("return")] });
+    assert_eq!(bench.end(run), Some(RunEnd::Succeeded), "the declared outputs, in any order");
+}
+
+/// The schema is the only text of a reference that the task supplies: one over its bound is refused like an inline
+/// value over its own, with a retry.
+#[test]
+fn a_reference_whose_schema_is_over_its_bound_is_refused() {
+    let mut bench = Bench::with(two_outputs());
+    enable(&mut bench);
+    let run = bench.trigger("k");
+    // A JSON string: its two quotes make it one byte longer than allowed.
+    let schema = json!("x".repeat(SCHEMA_MAX - 1));
+    bench.run("a", Outcome::Success { outputs: vec![inline("return"), stored("table", schema)] });
+    let reason = format!("the schema of output `table` is larger than {SCHEMA_MAX} bytes of JSON");
+    let failed = failures(&bench);
+    assert_eq!(failed.len(), 1);
+    assert_eq!((failed[0].0, failed[0].1.is_some(), failed[0].2.as_deref()), (Cause::User, true, Some(&*reason)));
+    let schema = json!("x".repeat(SCHEMA_MAX - 2));
+    bench.wait_until(bench.now + SECOND);
+    bench.run("a", Outcome::Success { outputs: vec![inline("return"), stored("table", schema)] });
+    assert_eq!(bench.end(run), Some(RunEnd::Succeeded), "a schema of exactly the bound is accepted");
+}
+
+/// A late success of a suspected attempt is accepted only if it is one the core would accept in time.
+#[test]
+fn a_late_success_with_other_outputs_than_declared_changes_nothing() {
+    let mut bench = Bench::with(two_outputs());
+    let run = bench.trigger("k");
+    let (agent, token) = bench.start("a");
+    bench.send(Input::AgentCut { agent: "w".into() });
+    bench.wait_until(bench.now + LEASE + LEASE_MARGIN_MS);
+    assert_eq!(bench.state_of(run, 0), TaskState::Ready);
+    let before = bench.leader.state().clone();
+    bench.send(Input::Result { agent, token, outcome: Outcome::Success { outputs: vec![inline("return")] } });
+    assert!(bench.out.facts.is_empty(), "{:?}", bench.out.facts);
+    assert!(*bench.leader.state() == before);
 }
 
 #[test]

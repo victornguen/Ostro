@@ -216,6 +216,10 @@ impl Agent {
         ] {
             agent.env(name, value);
         }
+        // The test kit's own keys of the store: what reaches the runner host must come from the agent alone.
+        for variable in ["OSTRO_TEST_S3", "OSTRO_TEST_S3_KEY", "OSTRO_TEST_S3_SECRET"] {
+            agent.env_remove(variable);
+        }
         agent.envs(env.iter().copied()).stdin(Stdio::null()).stderr(log);
         Self { child: Some(agent.spawn().unwrap()), directory: directory.to_owned() }
     }
@@ -443,6 +447,8 @@ fn work(lease_ms: i64) -> proto::Work {
         idempotency_key: "f/k/1/t".into(),
         lease_ms,
         timeout_ms: None,
+        namespace: "n".into(),
+        outputs: vec![proto::Declared { name: "return".into(), inline: true }],
     }
 }
 
@@ -1458,4 +1464,208 @@ async fn connections_that_say_nothing_are_bounded_and_closed_in_time() {
     // The host, which spoke, is still the host.
     rig.link.say(EPOCH, assign(2, work(60_000))).await;
     assert!(rig.host.hear().await.get("fork").is_some());
+}
+
+// Values by reference.
+
+/// The local store of the test kit, or `None` after saying why. Fails when `CI` is set: a skipped suite would show
+/// as a pass there.
+fn store() -> Option<(String, String, String)> {
+    let found = ["OSTRO_TEST_S3", "OSTRO_TEST_S3_KEY", "OSTRO_TEST_S3_SECRET"].map(|name| std::env::var(name).ok());
+    if let [Some(endpoint), Some(key), Some(secret)] = found {
+        return Some((endpoint, key, secret));
+    }
+    eprintln!("SKIPPED: OSTRO_TEST_S3, OSTRO_TEST_S3_KEY and OSTRO_TEST_S3_SECRET are not set");
+    assert!(std::env::var_os("CI").is_none(), "SKIPPED: the store is not set (and CI is set, so the suite fails)");
+    None
+}
+
+/// `curl` with `args`: the status, then the headers (with `-D -`) and the body.
+fn curl(args: &[&str]) -> (u16, String) {
+    let output = Command::new("curl").args(["-s", "--path-as-is", "-w", "\n%{http_code}"]).args(args).output().unwrap();
+    assert!(output.status.success(), "curl failed: {}", String::from_utf8_lossy(&output.stderr));
+    let text = String::from_utf8(output.stdout).unwrap();
+    let (body, status) = text.rsplit_once('\n').unwrap();
+    (status.trim().parse().unwrap(), body.to_owned())
+}
+
+/// A versioned bucket of the test's own, made with curl's own signing, and the agent's settings for it.
+fn storage_env(store: &(String, String, String), name: &str) -> (String, Vec<(&'static str, String)>) {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() % 1_000_000_000;
+    let bucket = format!("ostro-{name}-{}-{nanos}", std::process::id());
+    let user = format!("{}:{}", store.1, store.2);
+    // Some curl versions do not send the payload hash and the store refuses the request: seen to work with curl 8.7.1
+    // and 7.88.1.
+    let signed =
+        ["--aws-sigv4", "aws:amz:us-east-1:s3", "--user", &user, "-H", "x-amz-content-sha256: UNSIGNED-PAYLOAD"];
+    assert_eq!(curl(&[&signed[..], &["-X", "PUT", &format!("{}/{bucket}", store.0)]].concat()).0, 200);
+    let enable = r#"<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>"#;
+    // `versioning=`: curl 7.88.1 signs a query key that has no `=` differently from the store.
+    let versioning = format!("{}/{bucket}?versioning=", store.0);
+    assert_eq!(curl(&[&signed[..], &["-X", "PUT", "--data-binary", enable, &versioning]].concat()).0, 200);
+    let env = vec![
+        ("OSTRO_S3_ENDPOINT", store.0.clone()),
+        ("OSTRO_S3_BUCKET", bucket.clone()),
+        ("OSTRO_S3_REGION", "us-east-1".to_owned()),
+        ("OSTRO_S3_KEY", store.1.clone()),
+        ("OSTRO_S3_SECRET", store.2.clone()),
+    ];
+    (bucket, env)
+}
+
+fn borrowed<'a>(env: &'a [(&'static str, String)]) -> Vec<(&'static str, &'a str)> {
+    env.iter().map(|(name, value)| (*name, value.as_str())).collect()
+}
+
+/// A body PUT through a handed-out URL, as a task would: the status and the ETag the store gave.
+fn put(url: &str, body: &str) -> (u16, String) {
+    let (status, headers) = curl(&["-D", "-", "-o", "/dev/null", "-X", "PUT", "--data-binary", body, url]);
+    let etag = headers.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("etag:").map(str::to_owned));
+    (status, etag.unwrap_or_default().trim().trim_matches('"').to_owned())
+}
+
+/// A name the IR allows that needs encoding both in the key and in the URL.
+const TABLE: &str = "t/é %";
+
+fn writes_table() -> proto::Work {
+    let mut work = work(60_000);
+    work.outputs = vec![proto::Declared { name: TABLE.into(), inline: false }];
+    work
+}
+
+fn stored_of(result: &proto::Result) -> proto::Ref {
+    let Some(Outcome::Success(success)) = &result.outcome else { panic!("not a success: {result:?}") };
+    let [proto::Data { value: Some(proto::data::Value::Ref(stored)), .. }] = &success.outputs[..] else {
+        panic!("not one output by reference: {success:?}")
+    };
+    stored.clone()
+}
+
+/// Every file under `directory`, as text.
+fn files(directory: &Path) -> Vec<(PathBuf, String)> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(directory).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files(&path));
+        } else if let Ok(bytes) = std::fs::read(&path) {
+            found.push((path, String::from_utf8_lossy(&bytes).into_owned()));
+        }
+    }
+    found
+}
+
+/// Whether the attempt's outputs or inputs need storage follows from its assignment alone, so a refusal for want of
+/// storage is the platform's, and no process is forked for it.
+#[tokio::test]
+async fn an_attempt_by_reference_on_an_agent_without_storage_fails_as_the_platforms_on_start() {
+    let mut rig = rig("nostorage", &[]).await;
+    let mut reads = work(60_000);
+    reads.inputs.push(proto::Data {
+        name: "rows".into(),
+        value: Some(proto::data::Value::Ref(proto::Ref { uri: "s3://b/k".into(), ..Default::default() })),
+    });
+    for (run, work) in [(1, writes_table()), (2, reads)] {
+        rig.link.say(EPOCH, assign(run, work)).await;
+        assert_eq!(rig.link.accepted().await, token(run));
+        rig.link.say(EPOCH, to_agent::Message::Start(token(run))).await;
+        let mut result = rig.link.result().await;
+        // The first result may have been sent again before its Settled arrived.
+        while result.token != Some(token(run)) {
+            result = rig.link.result().await;
+        }
+        assert_eq!(failure(&result), Some((true, true)), "the platform's");
+        assert_eq!(reason(&result), "this agent has no object storage");
+        rig.link.say(EPOCH, to_agent::Message::Settled(token(run))).await;
+    }
+    assert!(rig.host.hear_within(Duration::from_millis(100)).await.is_none(), "forked what cannot run here");
+}
+
+/// The agent reports a reference built from what the store says, pinned to the version written. Overwritten
+/// afterwards, the object still reads as accepted through a later attempt's read URL. The storage secret is in
+/// nothing the task heard, nothing the agent logged (at debug), and nothing it spooled.
+#[tokio::test]
+async fn inv13_an_accepted_reference_reads_the_version_that_was_accepted() {
+    let Some(store) = store() else { return };
+    let (bucket, env) = storage_env(&store, "inv13");
+    let mut rig = rig("inv13", &borrowed(&env)).await;
+    let mut heard = Vec::new();
+
+    let (mut task, _, _) = rig.prepare(1, writes_table(), "sleep 340", 1).await;
+    heard.push(rig.start(1, &mut task).await);
+    task.say(&json!({"write_url": {"output": TABLE}})).await;
+    heard.push(task.hear().await);
+    let url = heard[1]["write_url"]["url"].as_str().unwrap().to_owned();
+    let (status, etag) = put(&url, "first");
+    assert_eq!((status, etag.len()), (200, 32), "the store refused the write URL");
+    task.say(&json!({"result": {"outputs": [{"name": TABLE, "schema": {"kind": "table"}}]}})).await;
+    let result = rig.link.result().await;
+    let stored = stored_of(&result);
+    assert_eq!(stored.uri, format!("s3://{bucket}/artifacts/n/f/1/t/1-1001/t%2F%C3%A9%20%25"));
+    assert_eq!((stored.size, stored.checksum.as_str()), (5, format!("etag:{etag}").as_str()));
+    assert_eq!(stored.schema_json, r#"{"kind":"table"}"#);
+    assert!(!stored.version_id.is_empty());
+    rig.link.say(EPOCH, to_agent::Message::Settled(token(1))).await;
+
+    assert_eq!(put(&url, "second").0, 200, "the object could not be overwritten");
+    let mut reads = work(60_000);
+    reads.inputs = vec![proto::Data { name: "rows".into(), value: Some(proto::data::Value::Ref(stored.clone())) }];
+    let (mut reader, _, _) = rig.prepare(2, reads, "sleep 341", 1).await;
+    heard.push(rig.start(2, &mut reader).await);
+    // A task cannot name a version: such a request is not one the agent knows, and gets no URL.
+    reader.say(&json!({"read_url": {"input": "rows", "version_id": "another"}})).await;
+    assert!(reader.hear_within(Duration::from_millis(300)).await.is_none(), "a URL for a version it named");
+    reader.say(&json!({"read_url": {"input": "rows"}})).await;
+    heard.push(reader.hear().await);
+    let read = heard[3]["read_url"]["url"].as_str().unwrap();
+    assert_eq!(curl(&[read]), (200, "first".to_owned()), "the accepted reference reads other bytes");
+
+    let secret = &store.2;
+    for line in &heard {
+        assert!(!line.to_string().contains(secret.as_str()), "a task heard the secret: {line}");
+    }
+    for (path, text) in files(&rig.directory) {
+        assert!(!text.contains(secret.as_str()), "{} holds the secret", path.display());
+        assert!(!text.contains("X-Amz-Signature"), "{} holds a signed URL", path.display());
+    }
+}
+
+/// Nothing at the output's key: the task's failure, without retry.
+#[tokio::test]
+async fn an_output_by_reference_never_written_is_the_tasks_failure() {
+    let Some(store) = store() else { return };
+    let (_, env) = storage_env(&store, "unwritten");
+    let mut rig = rig("unwritten", &borrowed(&env)).await;
+    let (mut task, pids, _) = rig.prepare(1, writes_table(), "sleep 342", 1).await;
+    rig.start(1, &mut task).await;
+    task.say(&json!({"result": {"outputs": [{"name": TABLE, "schema": {}}]}})).await;
+    let result = rig.link.result().await;
+    assert!(living(&pids).is_empty(), "reported while its process lives");
+    assert_eq!(failure(&result), Some((false, false)));
+    assert_eq!(reason(&result), format!("output `{TABLE}` was not written"));
+}
+
+/// The runner host, and so every task process it forks, is started without the agent's storage settings.
+#[tokio::test]
+async fn the_runner_host_gets_none_of_the_storage_settings() {
+    let Some(store) = store() else { return };
+    let (_, env) = storage_env(&store, "hostenv");
+    let directory = directory("hostenv");
+    let leader = Leader::start().await;
+    let dumped = directory.join("env");
+    let command = format!("env > {}.part && mv {0}.part {0}; sleep 343", dumped.display());
+    let agent = Agent::start(&directory, &[&leader.address], &borrowed(&env), &["sh", "-c", &command]);
+    let deadline = Instant::now() + WAIT;
+    let seen = loop {
+        if let Ok(seen) = std::fs::read_to_string(&dumped) {
+            break seen;
+        }
+        assert!(Instant::now() < deadline, "the runner host did not start: {}", agent.directory.display());
+        sleep(Duration::from_millis(20)).await;
+    };
+    drop(agent);
+    drop(std::fs::remove_dir_all(directory));
+    assert!(seen.contains("OSTRO_RUNNER_SOCKET="), "not the host's environment: {seen}");
+    let leaked: Vec<&str> = seen.lines().filter(|l| l.contains("OSTRO_S3_") || l.contains(store.2.as_str())).collect();
+    assert!(leaked.is_empty(), "the host got storage settings: {:?}", leaked.iter().map(|l| l.split('=').next()));
 }

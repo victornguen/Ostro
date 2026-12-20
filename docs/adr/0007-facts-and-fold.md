@@ -54,7 +54,8 @@ and holds exactly the bytes `fact::encode` returns, so the schema does not chang
 | `MAX_TASKS` | 4,000 | `ir.rs` | creating or cancelling a run records a fact per task; that must fit a batch |
 | `MAX_FACTS` | 4,500 | `leader.rs` | one decision's facts are one journal batch; the store takes 5,000 rows |
 | `MOST_ROWS`, `MOST_BYTES` | 5,000, 16 MiB | `store/journal.rs` | a longer batch could cost the lease |
-| `INLINE_MAX` | 4,096 bytes of JSON | `leader.rs` | a larger value must go to storage, which is not built |
+| `INLINE_MAX` | 4,096 bytes of JSON | `leader.rs` | a larger value goes to storage (0013) |
+| `SCHEMA_MAX` | 16,384 bytes of JSON | `leader.rs` | a reference's schema is the only part a task supplies (0013) |
 | IR, params, one result | 4 MiB, 64 KiB, 1 MiB | `server/wire.rs` | the journal refuses whole batches |
 
 A decision never records more than `MAX_FACTS` facts. When a batch is full, dispatch, timers, queued runs and the loss
@@ -91,6 +92,8 @@ revised here. Test names start with `inv<N>_`; crates in brackets.
 10. Running tasks survive a short outage (0009): the `inv10_` tests in the agent and in the simulator.
 11. Journaled time never decreases: `inv11_journaled_time_never_decreases` (core).
 12. An inline value over the limit is refused: `inv12_an_inline_value_over_the_limit_is_refused` (core).
+13. An accepted reference keeps reading the version that was accepted:
+    `inv13_an_accepted_reference_reads_the_version_that_was_accepted` (agent, needs the object store; 0013).
 
 Also `inv5_inv6_inv7_inv9_runs_survive_leader_kills` (three servers, test agents, leader kills; needs
 `TEST_DATABASE_URL`). The simulator (`crates/sim`, test `inv2_to_inv11_hold_under_faults`) keeps its own account of the
