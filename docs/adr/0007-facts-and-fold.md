@@ -2,7 +2,7 @@
 
 Status: accepted, 2026-12-19. The point marked provisional below is not yet confirmed by the owner.
 
-This record and 0008 to 0011 describe the design on the `decide-fold` branch. They replace 0002 to 0006.
+This record and 0008 to 0014 describe this design. They replace 0002 to 0006.
 
 ## Decision
 
@@ -77,6 +77,12 @@ revised here. Test names start with `inv<N>_`; crates in brackets.
 
 1. The control plane runs no user code: `inv1_the_server_runs_no_user_code` (server).
 2. Nothing is sent before its facts are committed: `inv2_nothing_is_sent_before_its_facts_are_committed` (server).
+   Narrower than the design's wording, which has the facts committed to a synchronous quorum; the owner decides whether
+   the design or the code changes. Implemented: commit before effect; the test holds the lease row so that no batch can
+   commit and sees that nothing leaves. Not implemented: the quorum. The leader's session sets `synchronous_commit = on`
+   (`crates/store/src/journal.rs`), which waits for a synchronous standby only if the database has one, and nothing at
+   start checks that it does. Only the gated campaign on a synchronous pair exercises the quorum (`FAILOVERS`,
+   `scripts/pg_pair.sh`, `docs/evidence/gate-failover.md`; below). CI does not run it.
 3. A batch is fenced by epoch and previous seq: `inv3_a_batch_is_fenced_by_epoch_and_previous_seq` (store),
    `inv3_a_deposed_leader_writes_nothing_more` (server).
 4. A fold of the journal equals the leader's state: `inv4_folding_the_journal_gives_the_leaders_state` (core),
@@ -87,24 +93,39 @@ revised here. Test names start with `inv<N>_`; crates in brackets.
    more `inv6_` tests in `crates/agent/tests/agent.rs` (lease counted from sending, kill of everything a task started, a
    restarted agent ends what it ran before it reports).
 7. One result is accepted per task: `inv7_one_result_is_accepted_per_task` (core).
-8. A key creates one run: `inv8_a_key_creates_one_run` (core), `inv8_a_run_key_is_stored_once` (store).
+8. A key creates one run: `inv8_a_key_creates_one_run` (core), `inv8_a_run_key_is_stored_once` (store). Narrower than
+   the design's wording, which adds that at most one generation of a flow and partition is active. Generations are not
+   built in this phase: every run is generation 1 (`crates/core/src/leader/runs.rs`), so that half has no test.
 9. Limit holders never exceed capacity: `inv9_limit_holders_never_exceed_capacity` (core).
-10. Running tasks survive a short outage (0009): the `inv10_` tests in the agent and in the simulator.
-11. Journaled time never decreases: `inv11_journaled_time_never_decreases` (core).
+10. Running tasks survive an outage of the control plane of up to three quarters of their lease less a margin: the
+    `inv10_` tests in the agent and in the simulator. Narrower than the design's wording, which has an outage shorter
+    than the lease; the owner decides whether the design or the code changes. The bound and what tests it are in 0009.
+11. Journaled time never decreases: `inv11_journaled_time_never_decreases` (core). That the core reads time only
+    through the clock it is given has no test. It is a lint: `crates/core/clippy.toml` bans `Instant::now`,
+    `Instant::elapsed`, `SystemTime::now` and `SystemTime::elapsed` (and environment reads, thread spawns, files,
+    sockets and processes), and `jiff` is built without `std`, so it has no `now()` (workspace `Cargo.toml`). CI
+    runs clippy with `-D warnings`. `chrono` and `time` are not in the core's dependency tree. A clock read through a
+    path the list lacks passes.
 12. An inline value over the limit is refused: `inv12_an_inline_value_over_the_limit_is_refused` (core).
 13. An accepted reference keeps reading the version that was accepted:
     `inv13_an_accepted_reference_reads_the_version_that_was_accepted` (agent, needs the object store; 0013). It holds
     against tasks that use only their URLs: on Linux a task can read the storage secret and delete a version (0013).
 
 Also `inv5_inv6_inv7_inv9_runs_survive_leader_kills` (three servers, test agents, leader kills; needs
-`TEST_DATABASE_URL`). The simulator (`crates/sim`, test `inv2_to_inv11_hold_under_faults`) keeps its own account of the
-journal, written apart from the core's fold, and checks invariants 2 to 11 after every step against what its simulated
-processes really did. It faults leaders (crash, freeze, unknown commit, standby lag, clock skew), the network (loss,
-repetition, delay, reordering) and agents (crash, freeze, cut off). One seed gives one journal, and a failing seed
-reproduces with `cargo run --release -p ostro-sim -- 1 SEED`. `scripts/sim_mutants.py` breaks one rule at a time and
-requires the checks to notice.
+`TEST_DATABASE_URL`), and `postgres_failovers_under_load_gated_by_failovers`, the same checks across failovers of
+Postgres itself, which does nothing unless `FAILOVERS` is set and needs a Postgres pair. The simulator (`crates/sim`,
+test `inv2_to_inv11_hold_under_faults`) keeps its own account of the journal, written apart from the core's fold, and
+checks invariants 2 to 11 after every step against what its simulated processes really did. It faults leaders (crash,
+freeze, unknown commit, standby lag, clock skew), the network (loss, repetition, delay, reordering) and agents (crash,
+freeze, cut off). One seed gives one journal, and a failing seed reproduces with
+`cargo run --release -p ostro-sim -- 1 SEED`. `scripts/sim_mutants.py` breaks one rule at a time and requires the
+checks to notice.
 
-## Not measured
+## Measured and not measured
 
-Nothing of this design is measured in `docs/evidence`. Those records are of the earlier design. Throughput, takeover
-time and the cost of JSON are open.
+Measured, in `docs/evidence`, which says on what, how, and what it does not show: takeover time under leader kills and
+Postgres failovers with load (`gate-failover.md`), and the start rate with real agents and a synchronous standby
+(`gate-start-rate.md`). `step-*.md` there are measurements of the earlier design.
+
+Not measured: the cost of the JSON encoding of facts and snapshots (size, encode and decode time), and the time of a
+planned hand-off (0008).

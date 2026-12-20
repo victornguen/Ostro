@@ -33,11 +33,14 @@ Airflow compatibility, if it comes, is a later layer on top of this core, not pa
   (invariant 1).
 - **Values.** A task has at most one output, named `return`. Values are JSON typed by descriptors: scalars, `list`,
   `optional`, `enum`, `record` (`Schema` or a dataclass) and `table`. A reader accepts a writer that has every field it
-  names (extra writer fields are fine; enum values may shrink; `int` may feed `float`). A value up to 4,096 bytes of
-  JSON travels inline in the journal. Mappings are described only as JSON, so their value types are not compared across
-  an edge.
-- The compiler refuses `bytes` in a task's signature, `async def` and generator tasks, and a task that is not defined at
-  the top level of an importable module.
+  names (extra writer fields are fine; enum values may shrink; `int` may feed `float`). An enum value belongs to the
+  type by value and by JSON kind, as the runner's reader decides it: `true` is not 1 and 1 is not 1.0. An enum value
+  that JSON cannot return as it was (a set, an object, `nan`, `inf`, a tuple) is a compile problem. A value up to 4,096
+  bytes of JSON travels inline in the journal. Mappings are described only as JSON, so their value types are not
+  compared across an edge.
+- The compiler refuses `bytes` where a value is passed inline (a parameter or an output of type `bytes`, or one that
+  holds `bytes` anywhere inside, except in a `dict`), `async def` and generator tasks, and a task that is not defined
+  at the top level of an importable module. `bytes` in `Ref[...]` is not refused by the compiler.
 - `container(image=…, command=[…])` compiles to a task of kind `container`.
 
 ## Provisional: order-only dependencies are `after(...)`, and `a >> b` is not offered
@@ -94,12 +97,20 @@ longer be warm.
 - `container` tasks. The compiler and the core accept them; the agent accepts the assignment and, on `Start`, fails it
   without retry and says why in its log. The IR has no image field per task yet, so the image is only in `code_hash`.
 - Log shipping: task output goes to one file of the agent (0010).
-- The runner's failure `reason` reaches only the agent's log (0010).
+- The runner's failure `reason` goes to the control plane with the result, and the core keeps a reason only once
+  `failure-cause` is enabled (0012). Until then the journal and `GetRun` have none: with the feature off,
+  `sdk_tasks_past_their_timeout_end_on_the_soft_signal_or_the_kill` (`crates/server/tests/python.rs`) finds a
+  `TaskFailed` without a reason for a task that ran out of time. The agent writes the runner's reason only at debug
+  level, which `RUST_LOG=debug` shows; its default is info. Once the feature is enabled, `TaskFailed` carries the
+  reason, cut to 1,000 bytes, and `GetRun` shows it while the run is in the server's state; after the run ends only the
+  journal has it (`an_enabled_failure_cause_reaches_the_journal_and_get_run` in `crates/server/tests/leader.rs`; the
+  runner's own reason for a reader whose input lacks a column is read back from the journal in
+  `inv13_a_table_passes_by_reference_and_the_reader_gets_the_accepted_version`, in `python.rs`).
 
 ## Not measured
 
-Fork time of this runner, empty tasks, on Linux, on `98eea1f`: `docs/evidence/gate-start-rate.md`. At p50, reading the
+Fork time of this runner, empty tasks, on Linux, on `30671db`: `docs/evidence/gate-start-rate.md`. At p50, reading the
 fork line took 0.15 ms and forking and saying so 0.5 ms in the run at 300 tasks a second, 0.35 and 0.65 ms in the run at
 1,000 asked with one agent of 200. One runner host forks one task at a time; at 809 forks a second it used 88% of a CPU
-and was what limited one agent. The runner changes after `98eea1f` were not measured. Warm starts with tasks that import
+and was what limited one agent. The runner changes after `30671db` were not measured. Warm starts with tasks that import
 more than the SDK were not measured.

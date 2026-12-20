@@ -28,6 +28,10 @@ jobs:
       OSTRO_TEST_S3: http://127.0.0.1:9100
       OSTRO_TEST_S3_KEY: ostrotest
       OSTRO_TEST_S3_SECRET: ostrotest123
+      # The older server of the rolling-upgrade test: a commit of this repository from before the `FeatureEnabled` fact
+      # existed, so that a node built from it stops at that fact. Built by `scripts/old_binary.sh` from the history,
+      # which the checkout below fetches whole.
+      OLD_SERVER_COMMIT: "b11d361c1a322afba7fb000f751935644c741cdd"
     services:
       postgres: &postgres
         image: postgres:17-alpine
@@ -46,6 +50,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0 # `git archive` of OLD_SERVER_COMMIT
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master @ 2026-10-20
         with:
           toolchain: 1.100.0 # keep equal to rust-toolchain.toml
@@ -71,7 +76,14 @@ jobs:
         run: |
           ! cargo tree -p ostro-core -e normal --prefix none --locked | grep -E '^(tokio|sqlx|tonic|hyper|reqwest|mio|socket2)'
       - run: cargo test --workspace --exclude ostro-server --locked
+      # The upgrade test needs the older server in the profile of the test, which is the debug one. The test fails, and
+      # does not skip, when CI is set and the path is not.
+      - name: build the older server for the upgrade test
+        run: |
+          old=$(scripts/old_binary.sh "$OLD_SERVER_COMMIT" "$RUNNER_TEMP/old-server" debug)
+          echo "UPGRADE_OLD_SERVER=$old" >> "$GITHUB_ENV"
       # Each test starts three servers and some measure a takeover: one at a time, so they do not compete for the CPU.
+      # This includes the upgrade test, which runs the older server beside this build's.
       - run: cargo test -p ostro-server --locked -- --test-threads=1
       - run: cargo run --release --locked -p ostro-sim -- 20000
 

@@ -71,13 +71,33 @@ spent only by a failure of the task's own code.
 
 ## Provisional: what an outage of the control plane may last
 
-Running tasks survive an outage of the whole control plane of up to **three quarters of their lease less the renewal
-retry** (3 s by default), election time included. At the SDK's default lease of 5 minutes that is under 225 s, not the
-10 minutes that `AGENTS.md` still states for the earlier design.
+Narrower than the design's wording, which has running tasks survive an outage shorter than their lease; the owner
+decides whether the design or the code changes. `AGENTS.md` still states 10 minutes, for the earlier design.
 
-- Why three quarters and not the whole lease: the outage may start just after the leader received a renewal and before
-  the agent heard the answer. The agent then counts from the previous renewal, a quarter lease older. Witnesses:
-  `inv10_a_running_task_survives_an_outage_…` (agent) and the simulator's outage seeds.
+What the code does. The agent renews every quarter of the lease and counts the lease from when it sent the last renewal
+that was answered (`due` in `crates/agent/src/agent.rs`). The outage may start just after the leader received a renewal
+and before the agent heard the answer; the agent then counts from the renewal before, a quarter lease older. So the
+outage, the election, the reconnection and one answered renewal must fit in three quarters of the lease. A renewal
+left unanswered is sent again every `OSTRO_AGAIN_MS` (3 s by default, or a quarter lease if that is shorter). At the
+SDK's default lease of 5 minutes (`LEASE` in `python/ostro/compiler.py`) three quarters are 225 s, or 222 s less one
+retry of 3 s. The core has no rule for the bound: on a renewal it moves its own deadline for suspecting the attempt and
+answers `Renewed` (`renew` in `crates/core/src/leader/attempts.rs`), and after a takeover it gives every running
+attempt a full lease and margin (above). The agent counts its lease from the sending of a renewal
+(`inv6_the_lease_is_extended_only_by_a_current_renewal_and_counted_from_its_sending`, in
+`crates/agent/tests/agent.rs`).
+
+What is tested:
+
+- The simulator's bound, `survivable` in `crates/sim/src/world.rs`, is three quarters of the lease less 10 s for the
+  election, the reconnection and one renewal: 215 s at the default lease. Its outage runs (one seed in ten of its mixed
+  runs, and `inv10_running_tasks_survive_an_outage_shorter_than_three_quarters_of_their_lease`) fail if an outage up to
+  that bound cuts a running attempt short. No run asserts survival of a longer outage.
+- The agent's test (`inv10_a_running_task_survives_an_outage_shorter_than_three_quarters_of_its_lease_less_a_retry`)
+  cuts the connection for 3 s of an 8 s lease, whose bound is 5.9 s with the test's retry of 100 ms.
+
+Nothing tests an outage longer than 215 s at the default lease. The simulator's bound is below the agent's 222 s
+because it allows 10 s where the agent's retry is 3 s.
+
 - If reversed: renewing more often (every eighth of the lease would give seven eighths) raises the bound and costs
   messages, not journal rows. A task that must survive longer declares a longer lease.
 

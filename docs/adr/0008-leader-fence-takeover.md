@@ -43,7 +43,8 @@ Status: accepted, 2026-12-19. The point marked provisional below is not yet conf
   it follows later changes of the database clock only at the next takeover. The core keeps journaled time from going
   back (0007).
 - **Planned hand-off.** On SIGTERM the leader stops taking input, commits what it decided, releases the lease and exits,
-  so a standby, which asks every 100 ms, can lead at once. The time is not measured here.
+  so a standby, which asks every 100 ms, can lead at once. A test fails if the next leader takes the lease, or commits
+  a trigger, a second after the signal (`a_planned_hand_off_takes_under_a_second`); no time of it is recorded.
 
 | Setting | Value | Where |
 | --- | --- | --- |
@@ -76,7 +77,10 @@ node's whole state and its seq, for tests and operators.
 Every standby writes a snapshot of its folded state every 300 s (`OSTRO_SNAPSHOT_SECS`) into the `snapshot` table as
 `bytea`; the latest three stay. A fresh node starts from the latest snapshot plus the tail. A node that runs alone
 writes none. Fact partitions are made 7 days ahead and dropped whole after 30 days, and only behind the oldest kept
-snapshot.
+snapshot. Partitions are cut on UTC days and the upkeep names them by the session's date, so it relies on the driver
+opening every session in UTC, which sqlx does whatever the database's zone
+(`a_database_time_zone_does_not_move_the_partitions`). Run by hand from a session in another zone, the upkeep would
+make the wrong days.
 
 - If reversed: the table keeps a pointer to an object, and a data plane (not built) holds the body. Electing one
   snapshot writer is also left for later.
@@ -89,7 +93,13 @@ snapshot.
   release effects, which carry its old epoch, before it learns that the lease ended. Its first write is still fenced.
 - Separate gateway replicas, the outbox, the history database.
 
-## Not measured
+## Measured and not measured
 
-Takeover time, hand-off time and commit rates of this design are not measured. The earlier design's numbers
-(`docs/evidence/step-3-failover.md`) are for a 10 s lease and one statement per batch of a different schema.
+Measured, in `docs/evidence`, which says on what, how, and what it does not show: the time from a leader kill, and from
+a failover of Postgres, to the next lease or the first commit on the new primary, with load (`gate-failover.md`), and
+the start rate with real agents, whose commits wait for a synchronous standby (`gate-start-rate.md`). The earlier
+design's numbers (`step-3-failover.md`) are for a 10 s lease and one statement per batch of a different schema.
+
+Not measured: the time of a planned hand-off (the test above bounds it and prints it, and no figure is recorded); the
+journal's commit rate and batch sizes on their own; the size of a snapshot, and the time a fresh node takes to load
+one and fold the journal after it.

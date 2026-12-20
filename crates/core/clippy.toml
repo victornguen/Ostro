@@ -2,5 +2,12 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
-disallowed-methods = ["std::time::SystemTime::now", "std::time::Instant::now", "std::env::var", "std::thread::spawn"]
+disallowed-methods = [
+    "std::time::SystemTime::now",
+    "std::time::SystemTime::elapsed",
+    "std::time::Instant::now",
+    "std::time::Instant::elapsed",
+    "std::env::var",
+    "std::thread::spawn",
+]
 disallowed-types = ["std::fs::File", "std::net::TcpStream", "std::net::UdpSocket", "std::process::Command"]

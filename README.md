@@ -1,6 +1,61 @@
 # Ostro
 
-An orchestrator that runs existing Airflow 3 DAGs: a Rust control plane, Postgres as the journal, and the real Airflow
-Task SDK in the workers. Early prototype, not usable yet.
+A workflow orchestrator built in-house. Early prototype, not usable yet.
 
-`AGENTS.md` has the layout, the rules and the commands. Decisions are in `docs/adr`, measurements in `docs/evidence`.
+A Rust control plane in which one leader decides what happens and records it as facts in a Postgres journal, and
+standbys fold the same journal. Agents run Python tasks, written with the project's own SDK, as processes forked by a
+runner host. An output declared by reference (`Ref[...]`) goes through S3-compatible storage, and only its reference
+travels through the journal. Airflow is not a dependency of the run path.
+
+| Path | Holds |
+| --- | --- |
+| `crates/core` | `decide` and `fold`: what a leader records and how every node applies it; no I/O, no clock |
+| `crates/proto` | the gRPC protocol (`v2.proto`) between servers, agents and clients |
+| `crates/store` | the Postgres journal: fenced batches, snapshots, takeover |
+| `crates/server` | gateway and core in one binary: leader, standbys, takeover |
+| `crates/agent` | the three-step start, leases, the runner host, the result spool, storage URLs |
+| `crates/sim` | the deterministic simulator |
+| `python/ostro` | the SDK, the compiler (`python -m ostro compile`) and the runner |
+
+`python/analyzer`, `python/compiler`, `python/oracle`, the decision records 0002 to 0006 and `docs/evidence/step-*.md`
+belong to the earlier design, which ran Airflow's Task SDK in the workers, and are kept for now. (`python/oracle`
+recorded the answers that the core's cron test compares with.)
+
+## Checks
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --exclude ostro-server --locked
+cargo test -p ostro-server --locked -- --test-threads=1     # one at a time: each test starts three servers
+cargo run --release --locked -p ostro-sim -- 20000          # simulated runs with faults
+cargo deny check
+(cd python && uv sync --locked && uv run python -m unittest discover -s tests)
+uv run --project python ruff format --check . && uv run --project python ruff check .
+(cd python && uv run mypy)
+uv run --project python python scripts/check_licenses.py
+```
+
+What they need beyond the toolchain (Rust 1.100, `protoc`, `uv`, `cargo-deny`):
+
+| Variable | For |
+| --- | --- |
+| `TEST_DATABASE_URL` | a Postgres in which the tests may create databases: the store and server suites |
+| `OSTRO_TEST_PYTHON` | the interpreter of `python/.venv` after `uv sync` (`$PWD/python/.venv/bin/python`): flows run with the real agent and runner |
+| `OSTRO_TEST_S3`, `OSTRO_TEST_S3_KEY`, `OSTRO_TEST_S3_SECRET` | an S3-compatible store that keeps versions, and `curl`: values passed by reference |
+
+A Rust suite whose service is missing says `SKIPPED` and why, and fails when `CI` is set. A skipped suite is not a pass.
+The Python tests of the analyzer skip, whatever `CI` says, without `TEST_DATABASE_URL` and `psql` (its baseline SQL) or
+without Airflow installed.
+
+Some tests are measurements and do nothing unless asked; their headers say how. `FAILOVERS=N` runs the Postgres
+failover campaign on a Docker pair from `scripts/pg_pair.sh`, `KILLS=N` sets the number of leader kills (3 by default),
+`UPGRADE_OLD_SERVER` names the older server that `scripts/old_binary.sh` builds for the rolling-upgrade test (CI sets
+it), and `REAL_RATE`, `LOAD_RATE` and `WARM_RUNS` size the start-rate, load and warm-start measurements.
+`python3 scripts/sim_mutants.py` breaks the system on purpose, one rule at a time, in a copy of the repository, and
+checks that the simulator notices.
+
+## Where things are written down
+
+Decisions are in `docs/adr`: 0007 to 0014 describe the current design. Measurements are in `docs/evidence`; the raw
+output of the two gate documents is in `docs/evidence/raw`. The project's rules are in `AGENTS.md`.

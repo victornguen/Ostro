@@ -1,8 +1,8 @@
 # Gate: leader kills and Postgres failovers under load
 
-**Result: passed.** Measured on 2026-12-19 and 2026-12-20 (23:21 to 00:00 UTC) on commit `b9a700f`. No other build,
+**Result: passed.** Measured on 2026-12-19 and 2026-12-20 (23:21 to 00:00 UTC) on commit `a1751f7`. No other build,
 test or measurement was started on the machine meanwhile; the load samples below show what it was doing. An earlier
-run of the same campaign on `defd46e` also passed and is not the evidence.
+run of the same campaign on `f2ea082` also passed and is not the evidence.
 
 | | Postgres failovers, synchronous standby | Leader kills on the same synchronous pair | Negative: asynchronous standby |
 | --- | --- | --- | --- |
@@ -20,7 +20,7 @@ run of the same campaign on `defd46e` also passed and is not the evidence.
 
 Raw output: [failovers](raw/gate-failover-sync.txt), [leader kills](raw/gate-leader-kills.txt),
 [asynchronous standby](raw/gate-failover-async.txt), [a commit waiting for a missing standby](raw/gate-commit-wait.txt),
-and an earlier attempt at the leader kills, on `defd46e` with the test kit's changes not yet committed, that the old
+and an earlier attempt at the leader kills, on `f2ea082` with the test kit's changes not yet committed, that the old
 stuck rule failed ([raw](raw/gate-leader-kills-backlog.txt)), where the rate in the stuck rule's bound comes from. In the raw files the
 build directory and the temporary directory are shortened to `target/` and `$TMPDIR/`, and cargo's build lines are left
 out; what follows a `#` line was added by the run's script, as that line says, except in the asynchronous file, which
@@ -71,6 +71,9 @@ file.
 
 `FAILOVERS=20 cargo test --release -p ostro-server --locked --test failover
 inv5_inv6_inv7_inv9_runs_survive_postgres_failovers -- --nocapture`
+
+That is the name the test had when this was run, and the raw files show it; it is now
+`postgres_failovers_under_load_gated_by_failovers`.
 
 Each failover, in this order:
 
@@ -157,7 +160,7 @@ leaves nothing behind), tried it again on the new primary and went on in the sam
 kill. The raw output ends with every step-down, takeover and refused batch from the servers' logs.
 
 **Leader kills on the synchronous pair: passed,** with the same checks, the acknowledged facts at the end, and the pair
-still synchronous afterwards. In an earlier attempt on `defd46e` the old rule, a fixed 120 s from the start of the wait,
+still synchronous afterwards. In an earlier attempt on `f2ea082` the old rule, a fixed 120 s from the start of the wait,
 failed this test with "runs are stuck" while runs were still ending: while leaders are killed, the test triggers runs
 faster than its 8 slots finish them, and working off the backlog took longer than 120 s
 ([raw](raw/gate-leader-kills-backlog.txt)). The rule now bounds the wait by the work left (see Method), with the rate
@@ -221,3 +224,15 @@ standby is down.
   the primary dies before its acknowledgement reaches the leader was never produced. The leader kills cover the
   reading side of that case: a killed leader's last commit may or may not have landed.
 - The negative was stopped at its first loss; how often an asynchronous standby loses facts is not measured.
+- The agents are played by the test kit, in the test's own process (`TestAgent` in
+  `crates/server/tests/cluster/mod.rs`). They never die or restart: servers are killed, agents are not. They reconnect
+  to whichever server leads, and they do not run the real agent's kill path.
+- Every task runs exactly one attempt: the checker asserts as many executions as tasks, so a run in which any task got a
+  second attempt fails the test (the kit's `flow` also sets `max_attempts` to 1, which limits only the task's own
+  retries). So no legitimate second attempt is ever running while the leader or the database changes. The checks "no
+  attempt ran twice" and "no two attempts of one task overlapped" can fail, and would if a leader started a running task
+  again after a takeover; they never meet the case where a second attempt is allowed: after a suspected attempt, after
+  `AgentGone`, or after an agent restart.
+- Invariant 6 holds only if an agent has ended a task's processes within 30 s of its lease running out (0009). That
+  was not measured on Linux. The kit's agents end an attempt at once when its lease runs out, and the real agent's kill
+  path was timed only on empty tasks (`gate-start-rate.md`).

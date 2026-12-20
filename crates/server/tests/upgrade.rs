@@ -11,11 +11,13 @@
 //! UPGRADE_OLD_SERVER=DIR/ostro-server cargo test --release -p ostro-server --test upgrade -- --nocapture
 //! ```
 //!
+//! Without `UPGRADE_OLD_SERVER` it says SKIPPED, and fails when `CI` is set. CI builds the older server in the debug
+//! profile (`OLD_SERVER_COMMIT` in `.github/workflows/ci.yml`) and the server's suite runs this test against it.
+//!
 //! Not shown here: agents of the older build (the test agents speak this build's protocol to the servers of both, so
-//! an older agent against a newer server is not tried); a synchronous Postgres standby (there is one Postgres); CI,
-//! which would have to fetch and build the older commit; `EnableFeature` sent to an older node (its protocol has no
-//! such call, and the kit's `ask` gives up on any refusal but a standby's); the bytes each build writes, which
-//! `crates/core/tests/golden.rs` compares.
+//! an older agent against a newer server is not tried); a synchronous Postgres standby (there is one Postgres);
+//! `EnableFeature` sent to an older node (its protocol has no such call, and the kit's `ask` gives up on any refusal
+//! but a standby's); the bytes each build writes, which `crates/core/tests/golden.rs` compares.
 //!
 //! Who wrote a snapshot is not recorded anywhere: it is inferred from when it was written (see `SNAPSHOT_SECS`), which
 //! assumes that a roll takes less than one snapshot interval. A slower roll fails the test rather than passing it.
@@ -146,7 +148,8 @@ impl Upgrade {
             }
             let reply = client(&self.cluster.addresses()[node]).get_state(GetStateRequest {}).await;
             if reply.is_ok_and(|reply| reply.into_inner().seq >= target) {
-                return field(&log, "loaded the snapshot", "seq");
+                // Read again: the node may have logged the line after the log above was read and before it answered.
+                return field(&self.log(node), "loaded the snapshot", "seq");
             }
             assert!(Instant::now() < deadline, "node {node} does not follow, {}", self.see());
             sleep(Duration::from_millis(50)).await;
@@ -321,7 +324,7 @@ fn took_lease(log: &str, epoch: i64) -> Option<i64> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rolling_upgrade_under_load_a_roll_back_and_an_old_node_after_activation() {
     let Ok(old) = std::env::var("UPGRADE_OLD_SERVER") else {
-        eprintln!("SKIPPED: UPGRADE_OLD_SERVER is not set (see the header of crates/server/tests/upgrade.rs)");
+        skip("UPGRADE_OLD_SERVER is not set (see the header of crates/server/tests/upgrade.rs)");
         return;
     };
     // Times of the two builds are compared: both are built in one profile.

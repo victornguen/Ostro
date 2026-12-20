@@ -277,14 +277,19 @@ fn now_and_then_long(token: &proto::Token) -> Duration {
     Duration::from_millis(if token.task == 1 && token.run % 32 == 1 { 10_000 } else { 150 })
 }
 
+/// A gated measurement: it does nothing, and passes, unless `FAILOVERS` is set, and it needs a Postgres pair
+/// (`scripts/pg_pair.sh`). Invariants 5, 6, 7 and 9, which its checker applies, are tested where CI runs them: by
+/// the `inv5_`, `inv6_`, `inv7_` and `inv9_` tests of the core, `inv5_` and `inv6_` of the agent, and
+/// `inv5_inv6_inv7_inv9_runs_survive_leader_kills` above.
+///
 /// Postgres itself fails over under load: the primary is killed (`docker kill`), the standby promoted, the database
 /// address moved to it, and the old primary rebuilt as the new standby before the next kill. Every other time the
 /// standby is cut off from the primary 200 ms before the kill. With a synchronous standby nothing that a client or an
 /// agent was told is recorded may be missing on the new primary.
 #[tokio::test(flavor = "multi_thread")]
-async fn inv5_inv6_inv7_inv9_runs_survive_postgres_failovers() {
+async fn postgres_failovers_under_load_gated_by_failovers() {
     let Ok(failovers) = std::env::var("FAILOVERS") else {
-        eprintln!("SKIPPED: FAILOVERS is not set");
+        eprintln!("SKIPPED: FAILOVERS is not set (a campaign on a Postgres pair, see the header of this file)");
         return;
     };
     let failovers: u32 = failovers.parse().unwrap();
