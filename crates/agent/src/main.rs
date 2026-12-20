@@ -23,6 +23,9 @@ use crate::storage::Storage;
 
 const TABLE_REQUIRED: &str = "the agent must be able to read every process in the process table, process 1 \
 included: on Linux /proc mounted without hidepid (a capability to read past hidepid is not supported)";
+const KILL_REQUIRED: &str = "the agent must be able to run a kill program that takes `kill -s NAME -- PID -PGID` \
+(a signal name after -s, the end of the options, negative process group ids), as procps-ng's does: without \
+it no task could be ended";
 
 const USAGE: &str = "usage: ostro-agent [RUNNER HOST COMMAND...]
 The agent starts the runner host command, and again whenever it ends; it finds the agent's socket in
@@ -57,9 +60,11 @@ Settings, from the environment:
                                                 refused as the platform's failure. They are not given to tasks, but
                                                 a task runs as the agent's user and on Linux can read them from the
                                                 agent's environment.
-Requirement: the agent must be able to read every process in the process table, process 1 included. On Linux,
+Requirements: the agent must be able to read every process in the process table, process 1 included. On Linux,
 /proc is mounted without hidepid (or with hidepid=0 or off); a capability to read past hidepid is not supported.
-Otherwise it does not start, as it could never confirm that a task's processes are gone.";
+A kill program must take `kill -s NAME -- PID -PGID`. On Linux the soft limit of open files must cover the
+capacity: 10 per task plus 72. Otherwise it does not start, as it could never end a task or confirm that its
+processes are gone.";
 
 /// A kill completes within 30 s of the lease's end: the processes get this long after the soft signal, then are
 /// killed, which takes moments. The core suspects an attempt only 60 s after its lease, and its safety rests on that
@@ -117,8 +122,14 @@ async fn main() -> anyhow::Result<()> {
     if settings.grace > LONGEST_KILL_AFTER {
         bail!("OSTRO_KILL_AFTER_MS must not exceed {}", LONGEST_KILL_AFTER.as_millis());
     }
-    // Its kills could never be confirmed: it would take work it cannot finish.
+    // Its kills could never be sent or confirmed: it would take work it cannot finish.
     procs::readable().await.context(TABLE_REQUIRED)?;
+    procs::can_signal().await.context(KILL_REQUIRED)?;
+    // Short of descriptors, it cannot read the table or take a task's connection. Not checked on macOS (development
+    // only): it has no /proc/self/limits, and reading the limit there needs a system call that std does not offer
+    // and the rule against `unsafe` keeps out.
+    #[cfg(target_os = "linux")]
+    enough_open_files(&std::fs::read_to_string("/proc/self/limits")?, settings.capacity)?;
     if let Some(storage) = &settings.storage {
         let probe = format!("artifacts/probe-{}", agent::secret()?);
         storage.check(&probe, std::time::SystemTime::now()).await.map_err(anyhow::Error::msg)?;
@@ -180,6 +191,46 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Descriptors one attempt may hold at once, counted from the code:
+/// - the connection of its task process (1), and one more that has not said who it is yet (the agent allows the
+///   capacity plus `SILENT_SPARE` of those: the spare is counted once, below);
+/// - one of these at a time, the largest counted: a run of `kill` while it starts (8: `/dev/null` for its input, two
+///   pipes for its output, std's pipe for an error of `exec`, tokio's pidfd on Linux), a read of the process table
+///   (2: `/proc` and one stat file), a request to the store (1).
+const FILES_PER_ATTEMPT: u64 = 10;
+/// The agent's own, with room: its standard streams (3), its lock and output files (2, and 2 copies while it starts
+/// the runner host), the runner socket (1), the runtime (epoll, its waker, the signal pipe: 4), the leader (2 while
+/// it reconnects), the spool's writer (16 files synced at once and a directory: 17), the store's probe and
+/// `/dev/urandom` (2): 35, doubled and rounded up.
+const FILES_FIXED: u64 = 64;
+
+fn open_files_needed(capacity: u32) -> u64 {
+    FILES_PER_ATTEMPT * u64::from(capacity) + agent::SILENT_SPARE as u64 + FILES_FIXED
+}
+
+/// Fails if the soft limit of open files in `limits`, as `/proc/self/limits` gives it, is below what `capacity`
+/// needs.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "checked on Linux only"))]
+fn enough_open_files(limits: &str, capacity: u32) -> anyhow::Result<()> {
+    let line = limits.lines().find_map(|line| line.strip_prefix("Max open files"));
+    let soft =
+        line.and_then(|line| line.split_whitespace().next()).context("no open-file limit in /proc/self/limits")?;
+    if soft == "unlimited" {
+        return Ok(());
+    }
+    let soft: u64 = soft.parse().with_context(|| format!("an open-file limit that is not a number: {soft}"))?;
+    let needed = open_files_needed(capacity);
+    if soft < needed {
+        bail!(
+            "the soft limit of open files is {soft}, below the {needed} that OSTRO_CAPACITY {capacity} needs ({} per \
+             task plus {}): raise it (ulimit -n) or lower the capacity",
+            FILES_PER_ATTEMPT,
+            open_files_needed(0)
+        );
+    }
+    Ok(())
+}
+
 fn text(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.into())
 }
@@ -202,5 +253,32 @@ mod tests {
     #[test]
     fn a_preparation_that_hangs_is_refused_before_the_core_gives_it_up() {
         const { assert!(super::ACCEPT_MS + 1_000 <= CORE_ACCEPT_MS) };
+    }
+
+    /// Recorded in the Linux test image (Debian 12), the lines around the one read kept.
+    const LIMITS: &str = "Limit                     Soft Limit           Hard Limit           Units     \n\
+        Max processes             unlimited            unlimited            processes \n\
+        Max open files            1048576              1048576              files     \n\
+        Max locked memory         unlimited            unlimited            bytes     \n";
+
+    /// The soft limit, not the hard one, against 10 descriptors per task plus 72; the default capacity fits the
+    /// common soft limit of 1,024, and what the help says matches the bound.
+    #[test]
+    fn the_soft_open_file_limit_must_cover_the_capacity() {
+        let limits =
+            |soft: &str| LIMITS.replace("Max open files            1048576 ", &format!("Max open files {soft} "));
+        assert!(super::enough_open_files(LIMITS, super::MOST_CAPACITY).is_ok());
+        assert_eq!(super::open_files_needed(16), 232);
+        assert!(super::enough_open_files(&limits("1024"), 16).is_ok());
+        assert!(super::enough_open_files(&limits("1072"), 100).is_ok());
+        let refused = super::enough_open_files(&limits("1071"), 100).unwrap_err().to_string();
+        assert!(
+            refused.contains("1071") && refused.contains("1072") && refused.contains("OSTRO_CAPACITY"),
+            "{refused}"
+        );
+        assert!(super::enough_open_files(&limits("unlimited"), super::MOST_CAPACITY).is_ok());
+        assert!(super::enough_open_files(&limits("lots"), 16).is_err(), "took a limit that is not a number");
+        assert!(super::enough_open_files("Max processes 1 1 processes\n", 16).is_err(), "took no limit at all");
+        assert!(super::USAGE.contains("10 per task plus 72"), "the help does not say the bound");
     }
 }

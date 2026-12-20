@@ -54,7 +54,10 @@ const CLOCK_CHECK: Duration = Duration::from_secs(1);
 /// delays and the slewing of the wall clock stay far below it.
 const JITTER: Duration = Duration::from_millis(250);
 /// Runner connections that have not said who they are, beyond one per task the agent may hold.
-const SILENT_SPARE: usize = 8;
+pub const SILENT_SPARE: usize = 8;
+/// How often a spool that refused its latest write is tried again, while the agent takes no work: it would otherwise
+/// write nothing, and never learn that the disk has room again.
+const PROBE: Duration = Duration::from_secs(5);
 
 pub struct Settings {
     /// Unique to this machine and kept across restarts of the agent on it: the core accepts a result only from the
@@ -201,6 +204,11 @@ pub struct Agent {
     storing: JoinSet<(Key, Outcome)>,
     /// The spool's writer ended: nothing can be recorded any more.
     writer_gone: bool,
+    /// The spool refused its latest write: until one succeeds the agent takes no assignment, and at this instant it
+    /// tries a write of its own.
+    probe: Option<Instant>,
+    /// The capacity the latest `Up` on this stream told.
+    told: u32,
 }
 
 fn finished(stage: &Stage) -> bool {
@@ -246,6 +254,7 @@ impl Agent {
         let attempts: HashMap<Key, Attempt> = finished.collect();
         let finishes = u64::try_from(attempts.len()).unwrap_or(u64::MAX);
         let disk = spool::writer(spool)?;
+        let told = settings.capacity;
         Ok(Self {
             settings,
             disk: disk.writes,
@@ -269,6 +278,8 @@ impl Agent {
             identifying: JoinSet::new(),
             storing: JoinSet::new(),
             writer_gone: false,
+            probe: None,
+            told,
         })
     }
 
@@ -307,7 +318,7 @@ impl Agent {
         self.writer_ended();
         match write {
             Write::Record(record) => self.wrote(Written::Recorded(record.key, Err("the spool's writer ended".into()))),
-            Write::Finish(result) => self.wrote(Written::Finished(result)),
+            Write::Finish(result) => self.wrote(Written::Finished(result, false)),
             Write::Unrecord(_) | Write::Forget(_) | Write::Epoch(_) => {}
         }
     }
@@ -316,6 +327,41 @@ impl Agent {
         if !self.writer_gone {
             self.writer_gone = true;
             error!("the spool's writer ended: this agent takes no more assignments, as it cannot record a start");
+        }
+    }
+
+    /// How the spool's latest write went. While the last one failed (a full disk, a directory that cannot be synced),
+    /// a start could not be recorded either: the agent takes no assignment and tries a write every `PROBE`.
+    fn disk(&mut self, written: bool) {
+        match (written, self.probe) {
+            (true, Some(_)) => {
+                info!("the spool takes writes again: this agent takes assignments again");
+                self.probe = None;
+            }
+            (false, None) => {
+                error!("the spool refused a write: this agent takes no assignment until one succeeds");
+                self.probe = Some(self.now() + PROBE);
+            }
+            _ => {}
+        }
+    }
+
+    /// Its capacity, or none while it cannot run work: its spool's writer ended or refuses writes, or no runner host
+    /// is connected to start a task. Such an agent drops or fails what it gets, so it stays the least loaded, which
+    /// is the agent the core gives work to first.
+    fn room(&self) -> u32 {
+        if self.writer_gone || self.probe.is_some() || self.host.is_none() { 0 } else { self.settings.capacity }
+    }
+
+    /// Sends an `Up` when its room differs from what the latest one on this stream told: the core takes the capacity
+    /// of a later `Up` in place of the earlier one. Nothing while the room stays as told.
+    fn tell_room(&mut self) {
+        let room = self.room();
+        let Some(outbound) = self.outbound.as_ref().filter(|_| room != self.told) else { return };
+        // A full queue drops it: the next turn tries again.
+        if outbound.try_send(FromAgent { message: Some(from_agent::Message::Up(self.up())) }).is_ok() {
+            info!(capacity = room, "told the leader its room");
+            self.told = room;
         }
     }
 
@@ -388,6 +434,7 @@ impl Agent {
                 () = wait(wake) => {}
             }
             self.tick(self.now());
+            self.tell_room();
         }
         // What the runner said before the stop is heard: a result already read is not lost.
         while let Ok(event) = events.try_recv() {
@@ -396,8 +443,9 @@ impl Agent {
         self.shutdown().await;
     }
 
-    fn connect(&self, address: String) -> JoinHandle<Result<Attached, Option<String>>> {
+    fn connect(&mut self, address: String) -> JoinHandle<Result<Attached, Option<String>>> {
         let up = self.up();
+        self.told = up.capacity;
         tokio::spawn(async move {
             let (outbound, messages) = mpsc::channel(QUEUED);
             drop(outbound.try_send(FromAgent { message: Some(from_agent::Message::Up(up)) }));
@@ -456,7 +504,7 @@ impl Agent {
             .map(|(_, attempt)| proto::Attempt { token: Some(attempt.token), phase: phase(&attempt.stage).into() })
             .collect();
         let settings = &self.settings;
-        proto::Up { agent: settings.name.clone(), pool: settings.pool.clone(), capacity: settings.capacity, attempts }
+        proto::Up { agent: settings.name.clone(), pool: settings.pool.clone(), capacity: self.room(), attempts }
     }
 
     /// The results that are announced and sent: the oldest that fit in an `Up` next to every attempt that is not
@@ -526,10 +574,6 @@ impl Agent {
     fn assign(&mut self, assign: proto::Assign) {
         let Some(token) = assign.token else { return };
         let key = key(&token);
-        if self.writer_gone {
-            warn!(?key, "ignored an assignment: the spool's writer ended");
-            return;
-        }
         if let Some(attempt) = self.attempts.get(&key) {
             // Its `Accepted` may have been lost.
             if matches!(attempt.stage, Stage::Prepared { .. }) {
@@ -538,6 +582,12 @@ impl Agent {
             return;
         }
         if self.gone.contains(&key) {
+            return;
+        }
+        // Its start could not be recorded, so it would fail as the platform's. Left unaccepted, it is given up by the
+        // core at no cost, and given to an agent with room: this one has told it has none.
+        if self.writer_gone || self.probe.is_some() {
+            warn!(?key, "ignored an assignment: the spool cannot record a start");
             return;
         }
         let work = assign.work.unwrap_or_default();
@@ -635,6 +685,7 @@ impl Agent {
     fn wrote(&mut self, done: Written) {
         match done {
             Written::Recorded(key, recorded) => {
+                self.disk(recorded.is_ok());
                 // Its lease, start window or timeout ran out while the write took: `tick` ends it, unstarted.
                 let now = self.now();
                 if recorded.is_ok()
@@ -661,7 +712,9 @@ impl Agent {
                     }
                 }
             }
-            Written::Finished(result) => {
+            Written::Epoch(written) => self.disk(written),
+            Written::Finished(result, written) => {
+                self.disk(written);
                 let Some(key) = result.token.as_ref().map(key) else { return };
                 let now = self.now();
                 let Some(attempt) = self.attempts.get_mut(&key) else { return };
@@ -1181,10 +1234,15 @@ impl Agent {
     }
 
     fn next_due(&self) -> Option<Instant> {
-        self.attempts.values().filter_map(|attempt| self.due(attempt)).min()
+        self.attempts.values().filter_map(|attempt| self.due(attempt)).chain(self.probe).min()
     }
 
     fn tick(&mut self, now: Instant) {
+        // Rewriting the epoch it has is enough to learn whether the spool takes writes again.
+        if let Some(probe) = self.probe.as_mut().filter(|probe| **probe <= now && !self.writer_gone) {
+            *probe = now + PROBE;
+            self.write(Write::Epoch(self.epoch));
+        }
         let due: Vec<Key> = self
             .attempts
             .iter()
@@ -1666,6 +1724,106 @@ mod tests {
         assert!(lines.try_recv().is_err(), "a task started unrecorded");
         assert!(reported, "the failure was not reported");
         assert_eq!(taken, 1, "an assignment was taken");
+    }
+
+    /// A Python attempt with nothing by reference: one this agent takes when it has room.
+    fn python(run: i64) -> proto::Assign {
+        let work = proto::Work { kind: proto::Kind::Python.into(), entrypoint: "m:f".into(), ..Default::default() };
+        proto::Assign { token: Some(proto::Token { run, task: 0, attempt: 1, nonce: 9 }), work: Some(work) }
+    }
+
+    /// The capacities of the `Up`s said so far.
+    fn told(said: &mut mpsc::Receiver<FromAgent>) -> Vec<u32> {
+        let mut told = Vec::new();
+        while let Ok(FromAgent { message: Some(message) }) = said.try_recv() {
+            if let from_agent::Message::Up(up) = message {
+                told.push(up.capacity);
+            }
+        }
+        told
+    }
+
+    /// The disk refuses the record of a start: the agent tells the leader it has no room, once, and ignores an
+    /// assignment that still comes (the core gives it up at no cost). Its own write a few seconds later succeeds: it
+    /// tells its capacity again and takes the next assignment.
+    #[tokio::test]
+    async fn an_agent_whose_spool_refused_a_write_has_no_room_until_a_write_succeeds() {
+        let (mut agent, directory) = agent("noroom");
+        let (outbound, mut said) = mpsc::channel(64);
+        agent.outbound = Some(outbound);
+        let (host, mut forks) = mpsc::channel(PENDING_LINES);
+        agent.host = Some((1, host));
+        agent.tell_room();
+        assert_eq!(told(&mut said), [] as [u32; 0], "told a room that did not change");
+        let (key, mut child, _lines) = running(&mut agent, false, "381").await;
+        agent.wrote(Written::Recorded(key, Err("made up: no space left on device".into())));
+        agent.tell_room();
+        agent.tell_room();
+        let after_failure = told(&mut said);
+        agent.assign(python(2));
+        let taken_meanwhile = agent.attempts.len();
+        let forked_meanwhile = forks.try_recv().is_ok();
+        let silent = said.try_recv().is_err();
+        let probe = agent.probe.unwrap();
+        agent.tick(probe);
+        let written = timeout(Duration::from_secs(10), agent.written.recv()).await.unwrap().unwrap();
+        agent.wrote(written);
+        agent.tell_room();
+        agent.tell_room();
+        let after_success = told(&mut said);
+        agent.assign(python(3));
+        let forked = forks.try_recv().is_ok();
+        drop(child.kill().await);
+        std::fs::remove_dir_all(directory).unwrap();
+        assert_eq!(after_failure, [0], "no room not told once");
+        assert_eq!(taken_meanwhile, 1, "an assignment was taken while the spool refused writes");
+        assert!(!forked_meanwhile && silent, "an assignment was prepared or answered while the spool refused writes");
+        assert_eq!(after_success, [1], "the capacity not told once again after a write succeeded");
+        assert!(forked, "no assignment taken after a write succeeded");
+    }
+
+    /// A writer that ended does not come back: no room, told once.
+    #[tokio::test]
+    async fn an_agent_whose_spool_writer_ended_has_no_room() {
+        let (mut agent, directory) = agent("noroomwriter");
+        let (outbound, mut said) = mpsc::channel(64);
+        agent.outbound = Some(outbound);
+        agent.host = Some((1, mpsc::channel(8).0));
+        agent.disk = mpsc::unbounded_channel().0;
+        agent.write(Write::Epoch(1));
+        agent.tell_room();
+        agent.tell_room();
+        let after_end = told(&mut said);
+        agent.tick(agent.now() + PROBE * 2);
+        agent.tell_room();
+        let later = told(&mut said);
+        std::fs::remove_dir_all(directory).unwrap();
+        assert_eq!(after_end, [0], "no room not told once");
+        assert_eq!(later, [] as [u32; 0], "told again");
+    }
+
+    /// No runner host connected, so no task can start: no room until one connects, and none again once it is gone.
+    #[tokio::test]
+    async fn an_agent_without_a_runner_host_has_no_room() {
+        let (mut agent, directory) = agent("noroomhost");
+        let (outbound, mut said) = mpsc::channel(64);
+        agent.outbound = Some(outbound);
+        let up = agent.up();
+        agent.told = up.capacity;
+        agent.tell_room();
+        let before = told(&mut said);
+        agent.runner(Event::Opened(1, mpsc::channel(8).0, None));
+        agent.line(1, FromRunner::Host {});
+        agent.tell_room();
+        agent.tell_room();
+        let connected = told(&mut said);
+        agent.runner(Event::Closed(1));
+        agent.tell_room();
+        let gone = told(&mut said);
+        std::fs::remove_dir_all(directory).unwrap();
+        assert_eq!((up.capacity, before), (0, vec![]), "room told before a runner host connected");
+        assert_eq!(connected, [1], "the capacity not told once a runner host connected");
+        assert_eq!(gone, [0], "room told after the runner host was gone");
     }
 
     /// The host said it forked, but the agent has not identified its child by the preparing deadline: one lookup

@@ -172,16 +172,52 @@ fn members(rows: &[Row], known: &[Proc], groups: &mut HashMap<u32, String>) -> V
     }
 }
 
+/// The one form in which the agent runs `kill`: a signal name, the end of the options, then pids and negative group
+/// ids. The check at start runs this form too.
+fn kill(name: &str, targets: &[String]) -> Command {
+    let mut kill = Command::new("kill");
+    kill.args(["-s", name, "--"]).args(targets);
+    kill
+}
+
+/// When the agent last said that it cannot run `kill`: once a minute for all ends together, not every round of each.
+static KILL_UNRUNNABLE_SAID: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
 /// Sends the signal to each; some may be gone by now, which is fine.
 async fn signal(name: &str, targets: impl IntoIterator<Item = String>) {
     let targets: Vec<String> = targets.into_iter().collect();
     if targets.is_empty() {
         return;
     }
-    let sent = Command::new("kill").args(["-s", name, "--"]).args(&targets).output().await;
-    if let Err(error) = sent {
-        tracing::warn!("cannot run kill: {error}");
+    // Its exit status is not looked at: `kill` fails when one target is gone by now, which is normal here. That it
+    // runs and takes this form is checked at start (`can_signal`).
+    let Err(error) = kill(name, &targets).output().await else { return };
+    let mut said = KILL_UNRUNNABLE_SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if said.is_none_or(|said| said.elapsed() >= UNCONFIRMED_LOG) {
+        tracing::error!("cannot run kill, so no task can be ended: {error}");
+        *said = Some(Instant::now());
     }
+}
+
+/// Fails unless `kill` runs in the form the agent uses and succeeds with signal 0, which sends nothing, against the
+/// agent itself and its own group: without it no task could ever be ended, and every end would wait for ever.
+pub async fn can_signal() -> io::Result<()> {
+    let me = std::process::id();
+    let table = table().await?;
+    let group = table.rows.iter().find(|row| row.pid == me).map(|row| row.pgid);
+    let group = group.ok_or_else(|| io::Error::other("the agent does not find itself in the process table"))?;
+    let targets = [me.to_string(), format!("-{group}")];
+    let output = kill("0", &targets).output().await?;
+    if !output.status.success() {
+        let said = String::from_utf8_lossy(&output.stderr);
+        return Err(io::Error::other(format!(
+            "kill -s 0 -- {}: {}: {}",
+            targets.join(" "),
+            output.status,
+            said.trim()
+        )));
+    }
+    Ok(())
 }
 
 fn pids(procs: &[Proc]) -> impl Iterator<Item = String> + '_ {
@@ -189,7 +225,7 @@ fn pids(procs: &[Proc]) -> impl Iterator<Item = String> + '_ {
 }
 
 /// Asks the processes to stop, kills what is left after `grace`, and returns once none of them, and nothing they
-/// started, lives.
+/// started, lives. It fails only before it has sent anything, so trying it again does not restart the grace.
 pub async fn end(roots: &[Proc], grace: Duration) -> io::Result<()> {
     end_reading(roots, grace, table).await
 }
@@ -213,7 +249,10 @@ async fn end_reading<F: Future<Output = io::Result<Table>>>(
         .map(|proc| (proc.pid, proc.started.clone()))
         .collect();
     let mut said = None;
+    // Only this read may fail the end: nothing was sent yet, so the caller may start the end again. Every later read
+    // is tried again in place (`reread`): an end that sent the soft signal goes on from where it was.
     let table = read().await?;
+    let mut failed = None;
     let mut seen_all = complete(&table, &mut said);
     let mut known = still(&table, roots, &mut groups);
     signal("TERM", pids(&seen(&table, &known))).await;
@@ -226,7 +265,7 @@ async fn end_reading<F: Future<Output = io::Result<Table>>>(
             break;
         }
         sleep(POLL).await;
-        let table = read().await?;
+        let table = reread(&read, &mut failed).await;
         seen_all = complete(&table, &mut said);
         known = still(&table, &known, &mut groups);
     }
@@ -234,7 +273,7 @@ async fn end_reading<F: Future<Output = io::Result<Table>>>(
     let mut stopped: Vec<Proc> = Vec::new();
     loop {
         let all: Vec<Proc> = known.iter().chain(&stopped).cloned().collect();
-        let table = read().await?;
+        let table = reread(&read, &mut failed).await;
         let found = still(&table, &all, &mut groups);
         let unseen: Vec<Proc> = found.into_iter().filter(|proc| !stopped.contains(proc)).collect();
         if unseen.is_empty() {
@@ -244,7 +283,7 @@ async fn end_reading<F: Future<Output = io::Result<Table>>>(
         stopped.extend(unseen);
     }
     loop {
-        let table = read().await?;
+        let table = reread(&read, &mut failed).await;
         let seen_all = complete(&table, &mut said);
         stopped = still(&table, &stopped, &mut groups);
         if stopped.is_empty() && seen_all {
@@ -253,6 +292,23 @@ async fn end_reading<F: Future<Output = io::Result<Table>>>(
         let readable = seen(&table, &stopped);
         signal("KILL", kill_targets(&table.rows, &groups, &readable)).await;
         sleep(if readable.is_empty() { UNCONFIRMED_POLL } else { POLL }).await;
+    }
+}
+
+/// A read of the table, tried again every `UNCONFIRMED_POLL` until it succeeds (descriptors run short, say). Said when
+/// it starts failing, then every `UNCONFIRMED_LOG` while it lasts; `failed` is when it last said so.
+async fn reread<F: Future<Output = io::Result<Table>>>(read: &impl Fn() -> F, failed: &mut Option<Instant>) -> Table {
+    loop {
+        match read().await {
+            Ok(table) => return table,
+            Err(error) => {
+                if failed.is_none_or(|failed| failed.elapsed() >= UNCONFIRMED_LOG) {
+                    tracing::error!("cannot read the process table while ending processes (trying again): {error}");
+                    *failed = Some(Instant::now());
+                }
+                sleep(UNCONFIRMED_POLL).await;
+            }
+        }
     }
 }
 
@@ -672,6 +728,88 @@ mod tests {
         assert!(!left, "the task's process was not ended");
         // The soft phase (100 ms at 20 ms), the search for what to stop, then one read a second.
         assert!(reads <= 15, "read the table {reads} times in 3 s");
+    }
+
+    /// A read that fails once the soft signal was sent (descriptors running short, say) is tried again in place: the
+    /// soft signal is not sent again and the grace is not waited again. Driven as the agent drives an end: again from
+    /// the start while it fails.
+    #[tokio::test]
+    async fn a_read_that_fails_after_the_soft_signal_restarts_neither_the_signal_nor_the_grace() {
+        let directory = std::env::temp_dir().join(format!("ostro-agent-term-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let terms = directory.join("terms");
+        drop(std::fs::remove_file(&terms));
+        let script = format!("trap 'echo >> {}' TERM; while :; do sleep 0.05; done", terms.display());
+        let (_child, pids) = tree(&script, 2).await;
+        let root = identify(pids[0], None).await.unwrap().unwrap();
+        let grace = Duration::from_secs(3);
+        let started = Instant::now();
+        // Halfway through the grace, so that a grace started again would end well after the first.
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        let read = || async {
+            if started.elapsed() >= grace * 9 / 10 && !failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Err(io::Error::other("made up: too many open files"));
+            }
+            table().await
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(20), async {
+            while end_reading(std::slice::from_ref(&root), grace, read).await.is_err() {}
+        });
+        ended.await.unwrap();
+        let took = started.elapsed();
+        let left: Vec<u32> = pids.iter().copied().filter(|pid| alive(*pid)).collect();
+        signal("KILL", left.iter().map(u32::to_string)).await;
+        let terms = std::fs::read_to_string(&terms).unwrap_or_default().lines().count();
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert!(left.is_empty(), "still alive: {left:?}");
+        assert_eq!(terms, 1, "the soft signal was sent {terms} times");
+        // One grace and the kill; a grace started again at the failure, late in the first, would end near two graces.
+        // The bound is half a grace from both, for a machine busy with the other tests.
+        assert!(took < grace + grace / 2, "the grace was waited again: {took:?}");
+    }
+
+    /// Known gap: a task that does the usual daemon double fork (a child calls `setsid`, forks again, and exits)
+    /// leaves a process in a session and group of its own whose parent the agent never saw. It is not found, so it
+    /// outlives the end of its task. Closing this needs a cgroup per attempt; this test fails the day it is closed.
+    #[tokio::test]
+    async fn known_gap_a_daemon_of_a_task_outlives_the_end_of_the_task() {
+        let directory = std::env::temp_dir().join(format!("ostro-agent-daemon-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let (pid_file, reaped) = (directory.join("daemon"), directory.join("reaped"));
+        drop(std::fs::remove_file(&pid_file));
+        drop(std::fs::remove_file(&reaped));
+        // The root marks when it has reaped the middle process, then lives on (perl's own sleep, no child) until it
+        // is ended.
+        let script = format!(
+            "exec perl -MPOSIX -e 'if (!fork) {{ POSIX::setsid(); if (!fork) {{ open(F, \">{}\"); print F $$; \
+             close F; open(STDIN, \"</dev/null\"); open(STDOUT, \">/dev/null\"); open(STDERR, \">/dev/null\"); \
+             exec qw(sleep 371) }} exit 0 }} wait; open(M, \">{}\"); close M; sleep 372'",
+            pid_file.display(),
+            reaped.display()
+        );
+        let (_child, pids) = tree(&script, 1).await;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let daemon = loop {
+            let pid = std::fs::read_to_string(&pid_file).unwrap_or_default().trim().parse::<u32>();
+            if let Ok(pid) = pid
+                && reaped.exists()
+            {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "the daemon did not start");
+            sleep(POLL).await;
+        };
+        if !alive(daemon) || descendants(pids[0]).await.contains(&daemon) {
+            // Left alive, they would keep the test's output open.
+            signal("KILL", [daemon.to_string(), pids[0].to_string()]).await;
+            panic!("the test needs a daemon apart from the task");
+        }
+        let root = identify(pids[0], None).await.unwrap().unwrap();
+        ended_within(&[root], Duration::from_secs(1)).await;
+        let survived = alive(daemon);
+        signal("KILL", [daemon.to_string()]).await;
+        std::fs::remove_dir_all(&directory).unwrap();
+        assert!(survived, "the daemon was ended with its task: the gap is closed, so update the ADR and this test");
     }
 
     /// While the end cannot be confirmed, it says so once, then once a minute: not on every read, nor whenever the

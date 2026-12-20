@@ -31,12 +31,24 @@ until the core answers `Settled`, also after a `Kill`, and it survives a restart
 renamed, and the directory synced (since 0014 the writes queued together share their directory syncs). Writes run on
 a thread of their own, in order, so a hung disk holds up no kill and no renewal; an attempt whose start record cannot
 be written is not renewed and ends within the start window. The spool also keeps a record of every attempt whose user
-code was started, and the newest epoch seen, so that messages of a deposed leader are dropped after a restart too.
+code was started, and the newest epoch seen, so that messages of a deposed leader are dropped after a restart too. An
+epoch file that is there but does not parse stops the start, naming the file; none at all is epoch 0.
 
 A restarted agent first ends everything its records name, and the runner host. A record that has a result next to it
 stands as that result; a record without one is reported as a failure that may be retried, because user code ran and the
 core, which never takes silence for death, would otherwise wait a lease. Then it waits up to 60 s for every process that
 held the task output file, and refuses to start if one remains.
+
+### Room
+
+The agent tells its capacity in `Up`, and the core gives a new attempt to the least loaded agent with room. An agent
+that cannot run work tells a capacity of 0 instead, by a new `Up` on the same stream whenever that changes (the core
+takes the capacity of a later `Up` in place of the earlier one): while no runner host is connected, while its spool's
+writer has ended, and from a refused spool write until a write succeeds. Meanwhile it rewrites its epoch every 5 s to
+learn when the disk takes writes again. An assignment that still comes while its spool cannot record a start is
+ignored, so that the core gives it up at no cost; one that comes while no host is connected waits for a host until
+the preparing deadline, as before. Without this it would fail or drop what it gets, stay the least loaded, and draw
+the pool's work.
 
 ### How it knows a process
 
@@ -49,6 +61,8 @@ held the task output file, and refuses to start if one remains.
   otherwise. Everything found is stopped before it is killed, so nothing starts another process unseen.
 - Never signalled: the agent itself and its own group, the group of pid 1, and ids 0 and 1, whatever a record says.
 - An attempt counts as gone, and a failure is reported, only when no process of the task is left.
+- A read of the process table that fails once the soft signal was sent is tried again every second: the end goes on
+  from where it was, without sending the soft signal again or waiting the grace again.
 
 ### What a deployment must provide
 
@@ -57,6 +71,16 @@ without `hidepid` (the `gid=` exemption and capabilities are not supported) and 
 this once, at start, before it opens its spool: remounting `/proc` under a running agent is not supported. Nothing may
 deny the agent reading `/proc/<pid>/stat` later either (a security module, for example): the gaps below that begin with
 a process that cannot be read all need that.
+
+- A `kill` program that takes `kill -s NAME -- PID -PGID` (procps-ng's does), through which the agent sends every
+  signal; at start it sends signal 0 that way to itself and its own group, and refuses to start if that fails.
+- On Linux, a soft limit of open files of at least 10 per unit of `OSTRO_CAPACITY` plus 72 (derived in `main.rs`),
+  checked at start; not checked on macOS, which is for development only.
+- An init as the container's first process (`docker run --init`): as the first process the agent would not reap
+  orphaned tasks' children, because that needs a system call that the rule against `unsafe` and the dependency list
+  do not offer. Whichever process is first, the kernel ends every process of the container when it dies.
+- A clock synchronised before the agent starts: a forward step of the wall clock is taken like a suspension (see
+  "Time") and ends every running task whose lease has less left than the step.
 
 ### Time
 
@@ -68,9 +92,15 @@ would no longer be counted.
 
 ## Known gaps
 
-- A child that leaves into a session of its own and outlives a task that exits by itself is not found. A task process
-  therefore waits for its socket to close after it answers, so the agent ends it first. Production would use a cgroup or
-  a pod per attempt: not built.
+- A process in a session of its own is found only while the process that started it lives. A task that does the
+  usual daemon double fork (a child calls `setsid`, forks again and exits) therefore leaves a process whose parent the
+  agent never saw, in a group no tracked process led: it is not found, and it outlives its task, whether the task
+  answers, ends by itself or is killed, untracked and past any lease, beside the next attempt
+  (`known_gap_a_daemon_of_a_task_outlives_the_end_of_the_task`). If it keeps the task's inherited output, it also
+  holds the lock on the output file: every later start of the agent waits 60 s for it and refuses to start, so
+  spooled results are not delivered and the worker takes no work until someone ends it. A task process waits for
+  its socket to close after it answers, so the agent ends it first; that keeps only a child whose own parent still
+  lives. Closing this needs a cgroup per attempt (or a pod): not built.
 - A process that cannot be read is neither signalled nor taken for gone: its number may be another process's by
   now. Its attempt stays unconfirmed, the agent says so once a minute, and the core starts the next attempt after the
   lease and its margin all the same, so the old process may then run beside the new one. See "What a deployment must
@@ -82,13 +112,16 @@ would no longer be counted.
 - A kill takes the grace plus four or five reads of the process table and three runs of `kill`, each a process of its
   own outside Linux's reads. Measured only on a development machine, by delaying the read: the end of a task that
   ignores the soft signal moves by about four reads (each read delayed by 1 s: 4.2 s later, one run per value). Not
-  measured on Linux under load.
+  measured on Linux under load: `measure_ending_many_attempts_at_once` (run with `KILL_ATTEMPTS` set) times the end
+  of many attempts at once, and has only been tried on a shared development machine.
 - No privilege separation: tasks run as the agent's user. A task can therefore end its agent, and the restarted agent
   reports a platform failure for it (0012), or stop it (`SIGSTOP`), and the core then suspects its attempts and
   spends the platform's budget whether or not the feature is enabled: bounded by the platform's budget, closed only
   by another user or a container per task, not built.
 - For the same reason a task can read the agent's environment on Linux, the storage secret in it (0013), so the
   scope of a storage URL holds only against a task that does not do that; closed only by another user, not built.
+- For the same reason a task can read the tokens of every running attempt (the names of the files in `running/`)
+  and write a result for any of them into `results/`, which the next start of the agent reports as that result.
 - Task output goes to one file in the agent's directory, with no size bound and no shipping.
 - A failure says whose it is and why (0012), but the core counts that only once the `failure-cause` feature is enabled:
   before, the failure of an attempt that was lost to a restart is charged to the task's own retries, and its reason is

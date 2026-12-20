@@ -93,7 +93,7 @@ impl Spool {
             }
         }
         let host = read_json(&directory.join(HOST));
-        let epoch = read_json(&directory.join(EPOCH)).unwrap_or(0);
+        let epoch = read_epoch(&directory.join(EPOCH))?;
         let spool = Self { running, results, directory: directory.to_owned(), _lock: lock };
         Ok((spool, Earlier { results: held.into_values().collect(), running: records, host, epoch }))
     }
@@ -232,8 +232,10 @@ pub enum Write {
 /// What the agent waits for.
 pub enum Written {
     Recorded(Key, Result<(), String>),
-    /// On disk, or refused by it: either way it may be sent now.
-    Finished(proto::Result),
+    /// On disk (`true`), or refused by it: either way it may be sent now.
+    Finished(proto::Result, bool),
+    /// Whether the epoch is on disk.
+    Epoch(bool),
 }
 
 pub struct Disk {
@@ -260,16 +262,16 @@ pub fn writer(spool: Spool) -> io::Result<Disk> {
                 let answer = match write {
                     Write::Record(record) => Written::Recorded(record.key, outcome.map_err(|error| error.to_string())),
                     Write::Finish(result) => {
-                        if let Err(error) = outcome {
+                        if let Err(error) = &outcome {
                             error!(key = ?result.token, "cannot keep a result on disk, only in memory: {error}");
                         }
-                        Written::Finished(result)
+                        Written::Finished(result, outcome.is_ok())
                     }
                     Write::Epoch(_) => {
-                        if let Err(error) = outcome {
+                        if let Err(error) = &outcome {
                             error!("cannot keep the epoch on disk: {error}");
                         }
-                        continue;
+                        Written::Epoch(outcome.is_ok())
                     }
                     Write::Unrecord(_) | Write::Forget(_) => continue,
                 };
@@ -283,6 +285,20 @@ pub fn writer(spool: Spool) -> io::Result<Disk> {
 /// The runner host's process, for the next agent to end. Its own function: the host is started apart from the spool.
 pub fn record_host(directory: &Path, host: &Proc) -> io::Result<()> {
     write(&directory.join(HOST), &serde_json::to_vec(host)?)
+}
+
+/// 0 when there is none yet. One that cannot be read is an error, not 0: messages of a deposed leader would be taken
+/// again.
+fn read_epoch(path: &Path) -> io::Result<i64> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(io::Error::new(error.kind(), format!("cannot read {}: {error}", path.display()))),
+    };
+    serde_json::from_slice(&bytes).map_err(|error| {
+        let path = path.display();
+        io::Error::other(format!("{path} does not hold an epoch ({error}): the agent does not start on a guess"))
+    })
 }
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
@@ -642,6 +658,29 @@ mod tests {
         assert!(done.iter().all(Result::is_ok), "{done:?}");
         drop(spool);
         assert_eq!(reopen(&directory).1.results, [second]);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// No epoch file is epoch 0; one that does not parse stops the start, naming the file, instead of reading as 0.
+    #[test]
+    fn an_epoch_file_that_does_not_parse_is_an_error_and_a_missing_one_is_epoch_0() {
+        let directory = directory("badepoch");
+        let (spool, earlier) = Spool::open(&directory).unwrap();
+        assert_eq!(earlier.epoch, 0);
+        drop(spool);
+        fs::write(directory.join(EPOCH), "7x").unwrap();
+        // The lock of the spool just dropped may outlive it for a moment (see `reopen`).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let error = loop {
+            match Spool::open(&directory) {
+                Ok(_) => panic!("started on an epoch file that does not parse"),
+                Err(error) if error.to_string().contains("another agent") && std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => break error.to_string(),
+            }
+        };
+        assert!(error.contains(&directory.join(EPOCH).display().to_string()), "{error}");
         fs::remove_dir_all(directory).unwrap();
     }
 

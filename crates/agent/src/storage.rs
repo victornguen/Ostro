@@ -183,8 +183,16 @@ impl Storage {
         if !bucket_ok {
             return Err("OSTRO_S3_BUCKET must be a bucket name: 3 to 63 lowercase letters, digits, `-` or `.`".into());
         }
-        let has_port = host.rsplit_once(':').is_some_and(|(_, port)| !port.contains(']'));
-        let address = if has_port { host.to_owned() } else { format!("{host}:80") };
+        let port = host.rsplit_once(':').map(|(_, port)| port).filter(|port| !port.contains(']'));
+        // The signature covers the `Host` header as written here, and the client of the tasks writes the port as a
+        // number and leaves out the default one: any other spelling of the port fails every URL it is given.
+        if port.is_some_and(|port| port.parse::<u16>().ok().filter(|n| *n != 80 && n.to_string() == port).is_none()) {
+            return Err("OSTRO_S3_ENDPOINT must leave out the default port 80 (http://HOST) and write any other as a \
+                        plain number: tasks' requests write the port that way, so a signature over another spelling \
+                        never matches"
+                .into());
+        }
+        let address = if port.is_some() { host.to_owned() } else { format!("{host}:80") };
         Ok(Some(Self { host: host.to_owned(), address, bucket, region, key: Hidden(key), secret: Hidden(secret) }))
     }
 
@@ -444,6 +452,20 @@ pub mod tests {
         let store = storage("http://127.0.0.1:9100/");
         assert_eq!((store.host.as_str(), store.address.as_str()), ("127.0.0.1:9100", "127.0.0.1:9100"));
         assert_eq!(storage("http://store").address, "store:80");
+        assert_eq!(storage("http://[::1]:9000").host, "[::1]:9000");
+        assert_eq!(storage("http://[::1]").address, "[::1]:80");
+    }
+
+    /// Python's `http.client`, which tasks use, sends `Host: store` for `http://store:80`, `:080` and `:`, and
+    /// `Host: store:9000` for `:09000` (checked on Python 3.12): the agent would sign another `Host`.
+    #[test]
+    fn an_endpoint_whose_port_tasks_would_write_otherwise_is_refused() {
+        for endpoint in
+            ["http://store:80", "http://store:080", "http://store:", "http://store:09000", "http://[::1]:80"]
+        {
+            let error = Storage::from(settings(endpoint, "k", "s")).unwrap_err();
+            assert!(error.starts_with("OSTRO_S3_ENDPOINT must leave out the default port 80"), "{endpoint}: {error}");
+        }
     }
 
     #[test]

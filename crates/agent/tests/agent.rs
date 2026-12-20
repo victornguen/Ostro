@@ -90,6 +90,11 @@ impl Link {
     async fn renew(&mut self) -> proto::Renew {
         self.expect("a renewal", |m| if let from_agent::Message::Renew(r) = m { Some(r) } else { None }).await
     }
+
+    /// The capacity of the next `Up` on this stream.
+    async fn room(&mut self) -> u32 {
+        self.expect("Up", |m| if let from_agent::Message::Up(up) = m { Some(up.capacity) } else { None }).await
+    }
 }
 
 fn results(messages: &[from_agent::Message]) -> usize {
@@ -476,8 +481,11 @@ async fn rig_with(name: &str, env: &[(&str, &str)], command: &[&str]) -> Rig {
     let directory = directory(name);
     let mut leader = Leader::start().await;
     let agent = Agent::start(&directory, &[&leader.address], env, command);
-    let link = leader.link().await;
+    let mut link = leader.link().await;
     let host = host(&agent).await;
+    // Without a runner host it has no room: its first `Up` goes before the host connects, the next once it has.
+    assert_eq!(link.up.capacity, 0, "room before a runner host connected");
+    assert_ne!(link.room().await, 0, "no room once the runner host connected");
     Rig { directory, leader, agent, host, link, pids: Pids::default() }
 }
 
@@ -799,6 +807,85 @@ async fn a_task_that_ends_without_a_result_after_its_runner_host_was_lost_is_sti
     assert_eq!(reason(&result), "the task ended without a result: its connection closed, and the runner host was lost");
 }
 
+/// A measurement, not a check: how long the agent takes to end many attempts at once, each a process tree whose
+/// processes ignore the soft signal, so that every one needs the kill. Runs only with `KILL_ATTEMPTS` set; also
+/// `KILL_CHILDREN` (children per attempt, default 2), `KILL_BYSTANDERS` (unrelated sleeping processes that grow the
+/// process table, default 0) and `KILL_AFTER_MS` (the grace, default the suite's).
+///
+/// The attempts are started as usual, then ended by a `Kill` each, all sent at once: the agent ends each through the
+/// same `die` and `end` as when its lease runs out (leases count from each `Accepted`, so here they would not all end
+/// at one instant). An attempt's time runs from the first `Kill` to its result, which the agent sends once all of
+/// its processes are confirmed gone and the result is written to its spool. Table reads and runs of `kill` are not
+/// counted: they happen inside the agent's binary.
+#[tokio::test]
+async fn measure_ending_many_attempts_at_once() {
+    let setting = |name: &str, default: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+    let attempts = setting("KILL_ATTEMPTS", 0);
+    if attempts == 0 {
+        eprintln!("SKIPPED: KILL_ATTEMPTS is not set");
+        return;
+    }
+    let (children, bystanders) = (setting("KILL_CHILDREN", 2), setting("KILL_BYSTANDERS", 0));
+    let grace = Duration::from_millis(setting("KILL_AFTER_MS", KILL_AFTER.as_millis() as u64));
+    let (capacity, grace_ms) = (attempts.to_string(), grace.as_millis().to_string());
+    let env = [("OSTRO_CAPACITY", capacity.as_str()), ("OSTRO_KILL_AFTER_MS", grace_ms.as_str())];
+    let mut rig = rig("killmany", &env).await;
+    let mut bystanding: Vec<Child> =
+        (0..bystanders).map(|_| Command::new("sleep").arg("900").stdin(Stdio::null()).spawn().unwrap()).collect();
+    let script = format!("trap '' TERM; {}wait", "sleep 900 & ".repeat(children as usize));
+    let runs: Vec<i64> = (1..=attempts as i64).collect();
+    let mut tasks = Vec::new();
+    for &run in &runs {
+        let (mut task, _, _) = rig.prepare(run, work(600_000), &script, 1 + children as usize).await;
+        rig.start(run, &mut task).await;
+        // Kept: a connection that closes ends its attempt.
+        tasks.push(task);
+    }
+    let processes = rig.pids.0.clone();
+    let on_the_machine = Command::new("ps").args(["-A", "-o", "pid="]).output().unwrap().stdout;
+    let on_the_machine = String::from_utf8(on_the_machine).unwrap().lines().count();
+
+    let started = Instant::now();
+    for &run in &runs {
+        rig.link.say(EPOCH, to_agent::Message::Kill(token(run))).await;
+    }
+    // Results are sent again until settled: the first of each counts.
+    let mut took: HashMap<i64, Duration> = HashMap::new();
+    let deadline = started + Duration::from_secs(600);
+    while took.len() < runs.len() {
+        let message = tokio::time::timeout_at(deadline, rig.link.from.message()).await;
+        let message = message.expect("not every attempt ended within 600 s").unwrap().expect("the stream ended");
+        if let Some(from_agent::Message::Result(result)) = message.message {
+            took.entry(result.token.unwrap().run).or_insert_with(|| started.elapsed());
+        }
+    }
+    let all = started.elapsed();
+    let mut took: Vec<Duration> = took.into_values().collect();
+    took.sort();
+    let at = |share: f64| took[((share * took.len() as f64).ceil() as usize).clamp(1, took.len()) - 1].as_millis();
+    for child in &mut bystanding {
+        drop(child.kill());
+        drop(child.wait());
+    }
+    println!(
+        "{attempts} attempts of {} processes ({} in all), {bystanders} bystanders, {on_the_machine} processes on the \
+         machine, grace {} ms",
+        1 + children,
+        processes.len(),
+        grace.as_millis()
+    );
+    println!(
+        "from the Kills to each result, ms: min {}, p50 {}, p95 {}, max {}; all ended in {} ms",
+        at(0.0),
+        at(0.5),
+        at(0.95),
+        at(1.0),
+        all.as_millis()
+    );
+    println!("table reads and runs of kill: not counted");
+    assert!(all_dead(&processes, WAIT).await, "outlived their end: {:?}", living(&processes));
+}
+
 // Leases.
 
 /// The lease runs from when the acknowledged renewal was sent, and only a current epoch's acknowledgement counts.
@@ -1083,6 +1170,76 @@ async fn a_configuration_the_server_would_refuse_is_refused_at_start() {
         assert!(log.contains(variable), "{log}");
         drop(std::fs::remove_dir_all(directory));
     }
+}
+
+/// Without a `kill` it could take work but never end it. The `PATH` keeps `ps`, which reads the process table outside
+/// Linux, so that the refusal is for `kill` alone.
+#[tokio::test]
+async fn an_agent_that_cannot_run_kill_refuses_to_start() {
+    let directory = directory("nokill");
+    let bin = directory.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink("/bin/ps", bin.join("ps")).unwrap();
+    let mut agent = Agent::start(&directory, &["http://127.0.0.1:1"], &[("PATH", bin.to_str().unwrap())], &[]);
+    let mut child = agent.child.take().unwrap();
+    let deadline = Instant::now() + WAIT;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            drop(child.kill());
+            panic!("started without kill");
+        }
+        sleep(Duration::from_millis(20)).await;
+    };
+    let log = std::fs::read_to_string(directory.join("agent.log")).unwrap();
+    drop(std::fs::remove_dir_all(directory));
+    assert!(!status.success());
+    assert!(log.contains("must be able to run a kill program"), "{log}");
+    assert!(!log.contains("must be able to read every process"), "refused for the process table: {log}");
+}
+
+/// Gives the directories their mode back, also when an assertion fails, so that they can be removed.
+struct Writable(Vec<PathBuf>);
+
+impl Drop for Writable {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        for directory in &self.0 {
+            drop(std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)));
+        }
+    }
+}
+
+/// A disk that refuses writes: the start's record fails, the agent tells the leader it has no room and ignores an
+/// assignment meanwhile; once the disk takes writes again, the write it tries by itself succeeds and it tells its
+/// capacity again.
+#[tokio::test]
+async fn an_agent_whose_disk_refuses_writes_has_no_room_until_a_write_succeeds() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut rig = rig("fulldisk", &[]).await;
+    let (mut task, _, _) = rig.prepare(1, work(60_000), "sleep 331", 1).await;
+    let spool = rig.directory.join("a");
+    let writable = Writable(["running", "results", ""].iter().map(|inner| spool.join(inner)).collect());
+    for directory in &writable.0 {
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o500)).unwrap();
+    }
+    if std::fs::write(spool.join("probe"), "").is_ok() {
+        eprintln!("SKIPPED: a directory without write permission can still be written here (root?)");
+        return;
+    }
+    rig.link.say(EPOCH, to_agent::Message::Start(token(1))).await;
+    assert_eq!(rig.link.room().await, 0, "no room not told");
+    let result = rig.link.result().await;
+    assert_eq!(failure(&result), Some((true, true)), "{result:?}");
+    assert!(task.hear_within(Duration::from_millis(100)).await.is_none_or(|line| line.is_none()), "started");
+    rig.link.say(EPOCH, assign(2, work(60_000))).await;
+    assert!(rig.host.hear_within(Duration::from_millis(500)).await.is_none(), "an assignment was taken");
+    drop(writable);
+    assert_eq!(rig.link.room().await, 16, "the capacity not told again");
+    rig.link.say(EPOCH, assign(3, work(60_000))).await;
+    assert!(rig.host.hear().await.get("fork").is_some(), "no assignment taken once the disk took writes");
 }
 
 // Who may say what on the runner socket.
