@@ -52,8 +52,11 @@ Settings, from the environment:
   OSTRO_S3_ENDPOINT, OSTRO_S3_BUCKET, OSTRO_S3_REGION, OSTRO_S3_KEY, OSTRO_S3_SECRET
                         all or none             object storage for values by reference: http://HOST[:PORT] (path
                                                 style, no TLS), a bucket with versioning enabled, its region and
-                                                keys. Without them, a task with a value by reference is refused as
-                                                the platform's failure. Tasks never see them.
+                                                keys, which must be allowed to list the bucket (a missing key must
+                                                answer 404). Without them, a task with a value by reference is
+                                                refused as the platform's failure. They are not given to tasks, but
+                                                a task runs as the agent's user and on Linux can read them from the
+                                                agent's environment.
 Requirement: the agent must be able to read every process in the process table, process 1 included. On Linux,
 /proc is mounted without hidepid (or with hidepid=0 or off); a capability to read past hidepid is not supported.
 Otherwise it does not start, as it could never confirm that a task's processes are gone.";
@@ -117,7 +120,8 @@ async fn main() -> anyhow::Result<()> {
     // Its kills could never be confirmed: it would take work it cannot finish.
     procs::readable().await.context(TABLE_REQUIRED)?;
     if let Some(storage) = &settings.storage {
-        storage.check_versioning().await.map_err(anyhow::Error::msg)?;
+        let probe = format!("artifacts/probe-{}", agent::secret()?);
+        storage.check(&probe, std::time::SystemTime::now()).await.map_err(anyhow::Error::msg)?;
     }
     std::fs::create_dir_all(&directory)?;
     let (spool, earlier) = Spool::open(&directory)?;

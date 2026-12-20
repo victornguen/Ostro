@@ -14,7 +14,7 @@
 //! While its code runs, a task process may ask on its connection for `{"write_url": {"output"}}`, for one of its
 //! outputs declared by reference, or `{"read_url": {"input"}}`, for one of its inputs passed by reference. The agent
 //! answers `{"write_url": {"output", "url"}}`, `{"read_url": {"input", "url"}}` (for exactly the input's version), or
-//! `{"refused": {"reason"}}`. A URL works for 15 minutes.
+//! `{"refused": {"reason"}}`, also to such a request with other fields. A URL works for 15 minutes.
 //!
 //! `id` is a secret the agent makes per attempt: whoever presents it gets the attempt's inputs and answers for it. It
 //! is good for one connection. The host must not keep it. Only the host the agent started may say `host` (checked
@@ -59,15 +59,33 @@ pub enum ToRunner {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum FromRunner {
     Host {},
-    Forked { id: String, pid: u32 },
-    Exited { pid: u32, status: i64 },
-    Hello { id: String },
+    Forked {
+        id: String,
+        pid: u32,
+    },
+    Exited {
+        pid: u32,
+        status: i64,
+    },
+    Hello {
+        id: String,
+    },
     Ready {},
-    Broken { reason: String },
-    Result { outputs: Vec<Output> },
-    Failure { retry: bool, reason: String },
-    WriteUrl { output: String },
-    ReadUrl { input: String },
+    Broken {
+        reason: String,
+    },
+    Result {
+        outputs: Vec<Output>,
+    },
+    Failure {
+        retry: bool,
+        reason: String,
+    },
+    /// Its fields as sent: one that names more than the output, a version say, is refused, not skipped, so that the
+    /// task does not wait for an answer that never comes.
+    WriteUrl(serde_json::Map<String, Value>),
+    /// As `WriteUrl`, for an input.
+    ReadUrl(serde_json::Map<String, Value>),
 }
 
 /// One of the two, which the agent checks against what the attempt declared.
@@ -90,7 +108,11 @@ fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<B
 
 pub type Conn = u64;
 /// Lines to one connection. Dropping it closes the connection.
-pub type Writer = mpsc::UnboundedSender<String>;
+pub type Writer = mpsc::Sender<String>;
+/// The most lines that may wait for one connection to read them: more than the attempts a runner host is asked to fork
+/// at once, and far more than a task that reads its answers ever leaves unread. A task that asks without reading
+/// cannot grow the agent's memory past it.
+pub const PENDING_LINES: usize = 4_096;
 
 pub enum Event {
     /// With the peer's pid, where the platform tells it.
@@ -111,8 +133,8 @@ impl FromRunner {
             Self::Broken { .. } => "broken",
             Self::Result { .. } => "result",
             Self::Failure { .. } => "failure",
-            Self::WriteUrl { .. } => "write_url",
-            Self::ReadUrl { .. } => "read_url",
+            Self::WriteUrl(_) => "write_url",
+            Self::ReadUrl(_) => "read_url",
         }
     }
 }
@@ -153,7 +175,7 @@ pub async fn serve(listener: UnixListener, events: mpsc::Sender<Event>, first_li
         let conn = next;
         let pid = stream.peer_cred().ok().and_then(|credentials| credentials.pid()).and_then(|pid| pid.try_into().ok());
         let (read, mut write) = stream.into_split();
-        let (writer, mut lines) = mpsc::unbounded_channel::<String>();
+        let (writer, mut lines) = mpsc::channel::<String>(PENDING_LINES);
         if events.send(Event::Opened(conn, writer, pid)).await.is_err() {
             return;
         }

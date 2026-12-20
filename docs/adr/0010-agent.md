@@ -87,6 +87,8 @@ would no longer be counted.
   reports a platform failure for it (0012), or stop it (`SIGSTOP`), and the core then suspects its attempts and
   spends the platform's budget whether or not the feature is enabled: bounded by the platform's budget, closed only
   by another user or a container per task, not built.
+- For the same reason a task can read the agent's environment on Linux, the storage secret in it (0013), so the
+  scope of a storage URL holds only against a task that does not do that; closed only by another user, not built.
 - Task output goes to one file in the agent's directory, with no size bound and no shipping.
 - A failure says whose it is and why (0012), but the core counts that only once the `failure-cause` feature is enabled:
   before, the failure of an attempt that was lost to a restart is charged to the task's own retries, and its reason is

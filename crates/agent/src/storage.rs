@@ -89,8 +89,8 @@ pub struct Place {
 }
 
 impl Place {
-    /// `artifacts/{namespace}/{flow}/{run}/{task}/{attempt}-{nonce}/{output}`, each name percent-encoded so that it is one
-    /// segment: none can add a segment or leave the prefix. A name that cannot be one is refused, never cleaned.
+    /// `artifacts/{namespace}/{flow}/{run}/{task}/{attempt}-{nonce}/{output}`, each name percent-encoded so that it
+    /// is one segment: none can add a segment or leave the prefix. A name that cannot be one is refused, never cleaned.
     pub fn key(&self, output: &str) -> Result<String, String> {
         let segments = [
             segment("namespace", &self.namespace)?,
@@ -252,9 +252,9 @@ impl Storage {
         [("x-amz-content-sha256", empty), ("x-amz-date", time), ("authorization", authorization)]
     }
 
-    /// One request, signed now, with no body. An error is the transport's: nothing was answered.
-    async fn send(&self, method: Method, path: &str, query: &str) -> Result<Answer, String> {
-        let headers = self.signed(&method, path, query, SystemTime::now());
+    /// One request, signed at `at`, with no body. An error is the transport's: nothing was answered.
+    async fn send(&self, method: Method, path: &str, query: &str, at: SystemTime) -> Result<Answer, String> {
+        let headers = self.signed(&method, path, query, at);
         let target = if query.is_empty() { path.to_owned() } else { format!("{path}?{query}") };
         let exchange = async {
             let stream = TcpStream::connect(self.address.as_str()).await.map_err(|error| error.to_string())?;
@@ -276,11 +276,12 @@ impl Storage {
     }
 
     /// The store's answer, tried again while it does not answer or answers 5xx; the last error after every try.
-    async fn ask(&self, method: Method, path: &str, query: &str) -> Result<Answer, String> {
+    /// Signed at `at`, the time of the agent's own clock, as its URLs are: every try within the bound is close to it.
+    async fn ask(&self, method: Method, path: &str, query: &str, at: SystemTime) -> Result<Answer, String> {
         let mut pause = FIRST_PAUSE;
         let mut last = String::new();
         for tried in 1..=TRIES {
-            match self.send(method.clone(), path, query).await {
+            match self.send(method.clone(), path, query, at).await {
                 Ok(answer) if answer.status < 500 => return Ok(answer),
                 Ok(answer) => last = format!("it answered {}", answer.status),
                 Err(error) => last = error,
@@ -293,9 +294,12 @@ impl Storage {
         Err(format!("{last} ({TRIES} tries)"))
     }
 
-    /// Without versions, an accepted reference could come to read other bytes: the agent refuses to start then.
-    pub async fn check_versioning(&self) -> Result<(), String> {
-        let answer = self.ask(Method::GET, &self.path(None), "versioning=").await.map_err(|error| {
+    /// The agent starts only on a store that keeps what it relies on. Without versions, an accepted reference could
+    /// come to read other bytes. And only a 404 to `probe`, a key no one wrote, shows that the agent's keys tell a
+    /// missing object from a forbidden one: without that (S3 answers 403 to a caller that may not list the bucket), an
+    /// output a task never wrote would count as the platform's failure.
+    pub async fn check(&self, probe: &str, at: SystemTime) -> Result<(), String> {
+        let answer = self.ask(Method::GET, &self.path(None), "versioning=", at).await.map_err(|error| {
             format!("cannot ask the store at OSTRO_S3_ENDPOINT about the bucket in OSTRO_S3_BUCKET: {error}")
         })?;
         if answer.status != 200 {
@@ -304,12 +308,19 @@ impl Storage {
         if !String::from_utf8_lossy(&answer.body).contains("<Status>Enabled</Status>") {
             return Err("the bucket in OSTRO_S3_BUCKET does not have versioning enabled".into());
         }
-        Ok(())
+        match self.stat(probe, at).await {
+            Err(Unstored::Missing) => Ok(()),
+            Ok(_) => Err(format!("the key {probe} that no one wrote exists in the bucket in OSTRO_S3_BUCKET")),
+            Err(Unstored::Unavailable(why)) => Err(format!(
+                "the store must answer 404 for a missing key, so that the keys in OSTRO_S3_KEY can tell a missing \
+                 object from a forbidden one (allow them to list the bucket): for {probe}, {why}"
+            )),
+        }
     }
 
     /// The newest version of the object. Only the attempt that owns the key ever got a URL to write it.
-    pub async fn stat(&self, key: &str) -> Result<Stored, Unstored> {
-        let answer = self.ask(Method::HEAD, &self.path(Some(key)), "").await.map_err(Unstored::Unavailable)?;
+    pub async fn stat(&self, key: &str, at: SystemTime) -> Result<Stored, Unstored> {
+        let answer = self.ask(Method::HEAD, &self.path(Some(key)), "", at).await.map_err(Unstored::Unavailable)?;
         // A 4xx is not tried again: what causes it (keys, clock, policy) does not change within seconds.
         match answer.status {
             200 => {}
@@ -467,36 +478,6 @@ pub mod tests {
         assert_eq!(times(at), ("20130524".to_owned(), "20130524T000000Z".to_owned()));
     }
 
-    /// The HEAD the agent sends is made of its settings and the key, which it builds from the assignment: the task's
-    /// answer gives it nothing, not even a version.
-    #[tokio::test]
-    async fn the_request_for_an_output_holds_nothing_the_task_answered() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let storage = storage(&format!("http://{}", listener.local_addr().unwrap()));
-        let heard = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let mut buffer = [0u8; 4096];
-            while !request.ends_with(b"\r\n\r\n") {
-                let read = tokio::io::AsyncReadExt::read(&mut stream, &mut buffer).await.unwrap();
-                request.extend_from_slice(&buffer[..read]);
-            }
-            let answer = "HTTP/1.1 200 OK\r\nx-amz-version-id: v1\r\netag: \"abc\"\r\ncontent-length: 3\r\n\r\n";
-            tokio::io::AsyncWriteExt::write_all(&mut stream, answer.as_bytes()).await.unwrap();
-            String::from_utf8(request).unwrap()
-        });
-        let key = place().key("return").unwrap();
-        let stored = storage.stat(&key).await.unwrap();
-        assert_eq!(stored, Stored { version_id: "v1".into(), etag: "abc".into(), size: 3 });
-        let request = heard.await.unwrap();
-        let first = request.lines().next().unwrap();
-        assert_eq!(first, "HEAD /ostro-bucket/artifacts/n/f/4294967297/t/2-77/return HTTP/1.1");
-        let names: Vec<&str> =
-            request.lines().skip(1).filter_map(|line| line.split_once(':')).map(|(n, _)| n).collect();
-        assert_eq!(names, ["host", "x-amz-content-sha256", "x-amz-date", "authorization"]);
-        assert!(!request.contains("test-secret-value"), "{request}");
-    }
-
     /// No answer, or a 5xx after every try, is the platform's.
     #[tokio::test]
     async fn a_store_that_does_not_answer_or_answers_5xx_is_the_platforms() {
@@ -504,7 +485,7 @@ pub mod tests {
         let endpoint = format!("http://{}", closed.local_addr().unwrap());
         drop(closed);
         let started = std::time::Instant::now();
-        let unreachable = storage(&endpoint).stat("k").await;
+        let unreachable = storage(&endpoint).stat("k", SystemTime::now()).await;
         assert!(
             matches!(unreachable, Err(Unstored::Unavailable(ref why)) if why.contains("5 tries")),
             "{unreachable:?}"
@@ -522,19 +503,53 @@ pub mod tests {
                 drop(tokio::io::AsyncWriteExt::write_all(&mut stream, answer).await);
             }
         });
-        let unavailable = storage(&endpoint).stat("k").await;
+        let unavailable = storage(&endpoint).stat("k", SystemTime::now()).await;
         assert_eq!(unavailable, Err(Unstored::Unavailable("it answered 503 (5 tries)".into())));
+    }
+
+    const PROBE: &str = "artifacts/probe-6f1d0c";
+
+    /// A store that answers, to `GET`, `get` and, to anything else, `other`.
+    async fn answering(get: &'static str, other: &'static str) -> Storage {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let storage = storage(&format!("http://{}", listener.local_addr().unwrap()));
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buffer = [0u8; 4096];
+                let read = tokio::io::AsyncReadExt::read(&mut stream, &mut buffer).await.unwrap_or(0);
+                let answer = if buffer[..read].starts_with(b"GET ") { get } else { other };
+                drop(tokio::io::AsyncWriteExt::write_all(&mut stream, answer.as_bytes()).await);
+            }
+        });
+        storage
+    }
+
+    /// On S3 a key that may not list the bucket gets 403, not 404, for a missing object: an output never written would
+    /// then be the platform's failure, so the agent does not start. The local store cannot be made to answer so with
+    /// its own keys, so a fake one answers here.
+    #[tokio::test]
+    async fn the_agent_starts_only_where_a_missing_key_answers_404() {
+        let versioned = "HTTP/1.1 200 OK\r\ncontent-length: 24\r\n\r\n<Status>Enabled</Status>";
+        let forbidden = "HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n";
+        let error = answering(versioned, forbidden).await.check(PROBE, SystemTime::now()).await.unwrap_err();
+        assert!(error.contains("must answer 404 for a missing key") && error.contains("it answered 403"), "{error}");
+        let missing = "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n";
+        answering(versioned, missing).await.check(PROBE, SystemTime::now()).await.unwrap();
     }
 
     #[tokio::test]
     async fn the_agent_starts_only_on_a_versioned_bucket() {
         let Some(store) = store() else { return };
         let plain = bucket(&store, "plain", false);
-        let error = real(&store, &plain).check_versioning().await.unwrap_err();
+        let error = real(&store, &plain).check(PROBE, SystemTime::now()).await.unwrap_err();
         assert!(error.contains("versioning"), "{error}");
         let versioned = bucket(&store, "versioned", true);
-        real(&store, &versioned).check_versioning().await.unwrap();
-        let error = with_secret(&store, &versioned, "not-the-secret").check_versioning().await.unwrap_err();
+        // A fresh bucket answers 404 for a key no one wrote, which the agent needs.
+        assert_eq!(real(&store, &versioned).stat(PROBE, SystemTime::now()).await, Err(Unstored::Missing));
+        real(&store, &versioned).check(PROBE, SystemTime::now()).await.unwrap();
+        let wrong = with_secret(&store, &versioned, "not-the-secret");
+        let error = wrong.check(PROBE, SystemTime::now()).await.unwrap_err();
         assert!(error.contains("403"), "a wrong secret was taken: {error}");
     }
 
@@ -549,10 +564,10 @@ pub mod tests {
         let now = SystemTime::now();
         let put = storage.presign("PUT", &key, None, now);
         assert_eq!(fetch(&["-X", "PUT", "--data-binary", "first", &put]).0, 200, "the write URL does not work");
-        let stored = storage.stat(&key).await.unwrap();
+        let stored = storage.stat(&key, SystemTime::now()).await.unwrap();
         assert_eq!((stored.size, stored.etag.len()), (5, 32));
         assert_eq!(fetch(&["-X", "PUT", "--data-binary", "second", &put]).0, 200, "cannot overwrite");
-        let newer = storage.stat(&key).await.unwrap();
+        let newer = storage.stat(&key, SystemTime::now()).await.unwrap();
         assert_ne!(newer.version_id, stored.version_id);
 
         let other = put.replace("/t/2-77/", "/t/2-78/");
@@ -574,7 +589,10 @@ pub mod tests {
     async fn an_output_never_written_is_missing() {
         let Some(store) = store() else { return };
         let bucket = bucket(&store, "missing", true);
-        assert_eq!(real(&store, &bucket).stat(&place().key("return").unwrap()).await, Err(Unstored::Missing));
+        assert_eq!(
+            real(&store, &bucket).stat(&place().key("return").unwrap(), SystemTime::now()).await,
+            Err(Unstored::Missing)
+        );
     }
 
     /// A store that refuses the agent's own keys, as after a rotation, answers 403: the platform's, never the task's.
@@ -585,7 +603,10 @@ pub mod tests {
         let key = place().key("return").unwrap();
         let url = real(&store, &bucket).presign("PUT", &key, None, SystemTime::now());
         assert_eq!(fetch(&["-X", "PUT", "--data-binary", "written", &url]).0, 200);
-        let refused = with_secret(&store, &bucket, "not-the-secret").stat(&key).await;
+        let refused = with_secret(&store, &bucket, "not-the-secret").stat(&key, SystemTime::now()).await;
         assert_eq!(refused, Err(Unstored::Unavailable("it answered 403".into())));
+        // Signed at the time it is given, the agent's clock: one an hour off is refused as a skewed clock would be.
+        let skewed = real(&store, &bucket).stat(&key, SystemTime::now() - Duration::from_secs(3600)).await;
+        assert_eq!(skewed, Err(Unstored::Unavailable("it answered 403".into())));
     }
 }

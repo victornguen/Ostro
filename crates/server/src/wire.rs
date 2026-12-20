@@ -49,7 +49,9 @@ pub fn flow(ir_json: &str) -> Result<Flow, Status> {
     check_name("flow id", &ir.id)?;
     check_name("version", &ir.version)?;
     check_name("pool", &ir.pool)?;
-    Flow::new(ir).map_err(|error| invalid(error.to_string()))
+    let flow = Flow::new(ir).map_err(|error| invalid(error.to_string()))?;
+    flow.check_outputs().map_err(|error| invalid(error.to_string()))?;
+    Ok(flow)
 }
 
 /// A JSON object; empty text is the empty object.
@@ -313,6 +315,13 @@ mod tests {
         let cycle = flow(&ir_with_cycle()).unwrap_err();
         assert!(cycle.message().contains("cycle"), "{cycle}");
         assert!(flow("{}").is_err());
+        // What an agent could not store is refused when the version is put.
+        let mut ir: serde_json::Value = serde_json::from_str(&ir_with_cycle()).unwrap();
+        ir["tasks"][1]["after"] = serde_json::json!([]);
+        assert!(flow(&ir.to_string()).is_ok());
+        ir["tasks"][0]["outputs"] = serde_json::json!([{"name": "..", "type": {}, "inline": false}]);
+        let unstorable = flow(&ir.to_string()).unwrap_err();
+        assert!(unstorable.message().contains("no storage key segment"), "{unstorable}");
     }
 
     #[test]

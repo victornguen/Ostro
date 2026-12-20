@@ -157,6 +157,12 @@ pub enum IrError {
     Backoff,
     #[error("more than {MAX_TASKS} tasks")]
     TooLarge,
+    #[error("task `{task}` declares output `{output}` twice")]
+    DuplicateOutput { task: String, output: String },
+    #[error(
+        "task `{task}` has an output by reference, so its {what} cannot be {name:?}: that is no storage key segment"
+    )]
+    Unstorable { task: String, what: &'static str, name: String },
     #[error("{0}")]
     Schedule(String),
 }
@@ -259,6 +265,33 @@ impl Flow {
         check_cycles(&ir, &downstream, &upstream)?;
         let index = index.into_iter().map(|(id, position)| (id.to_owned(), position)).collect();
         Ok(Self(Arc::new(Resolved { ir, upstream, downstream, roots, index })))
+    }
+
+    /// What a version must meet to be put, beyond what `new` checks: the agent reads each output name once, and
+    /// stores an output by reference under a key with one segment per name. Not checked when a version is read back
+    /// from the journal, so that one put before these checks still folds.
+    pub fn check_outputs(&self) -> Result<(), IrError> {
+        let ir = &self.0.ir;
+        for task in &ir.tasks {
+            let mut names = BTreeSet::new();
+            for output in &task.outputs {
+                if !names.insert(&output.name) {
+                    return Err(IrError::DuplicateOutput { task: task.id.clone(), output: output.name.clone() });
+                }
+            }
+            if task.outputs.iter().all(|output| output.inline) {
+                continue;
+            }
+            let outputs = task.outputs.iter().map(|output| ("output", &output.name));
+            for (what, name) in
+                [("namespace", &ir.namespace), ("flow id", &ir.id), ("id", &task.id)].into_iter().chain(outputs)
+            {
+                if name.is_empty() || name == "." || name == ".." {
+                    return Err(IrError::Unstorable { task: task.id.clone(), what, name: name.clone() });
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn ir(&self) -> &Ir {

@@ -870,6 +870,46 @@ fn invalid_flows_are_refused() {
     assert_eq!(Flow::new(old), Err(IrError::Format(1)));
 }
 
+/// A version whose outputs the agent could not tell apart, or not store, is refused when it is put; one read back is
+/// not checked again.
+#[test]
+fn outputs_that_cannot_be_told_apart_or_stored_are_refused() {
+    let ir = |namespace: &str, task_id: &str, outputs: serde_json::Value| -> Ir {
+        let base = serde_json::to_value(flow(vec![task("a", json!({}))], json!({})).ir()).unwrap();
+        let task = merge(task(task_id, json!({})), &json!({"outputs": outputs}));
+        serde_json::from_value(merge(base, &json!({"namespace": namespace, "tasks": [task]}))).unwrap()
+    };
+    let check = |ir: Ir| Flow::new(ir).unwrap().check_outputs();
+    let both = json!([{"name": "x", "type": {}, "inline": true}, {"name": "x", "type": {}, "inline": false}]);
+    assert_eq!(check(ir("n", "a", both)), Err(IrError::DuplicateOutput { task: "a".into(), output: "x".into() }));
+    let twice = json!([{"name": "x", "type": {}, "inline": true}, {"name": "x", "type": {}, "inline": true}]);
+    assert!(check(ir("n", "a", twice.clone())).is_err(), "twice inline");
+    assert!(Flow::new(ir("n", "a", twice)).is_ok(), "a version put before the check must still be read back");
+    let stored = |name: &str| json!([{"name": name, "type": {}, "inline": false}]);
+    let unstorable = |what, name: &str| Err(IrError::Unstorable { task: name.into(), what, name: name.into() });
+    assert_eq!(check(ir("n", "..", stored("t"))), unstorable("id", ".."));
+    assert_eq!(
+        check(ir("n", "a", stored("."))),
+        Err(IrError::Unstorable { task: "a".into(), what: "output", name: ".".into() })
+    );
+    assert_eq!(
+        check(ir("n", "a", stored(""))),
+        Err(IrError::Unstorable { task: "a".into(), what: "output", name: "".into() })
+    );
+    let namespace = Err(IrError::Unstorable { task: "a".into(), what: "namespace", name: "".into() });
+    assert_eq!(check(ir("", "a", stored("t"))), namespace);
+    // Inline outputs never make a key; names the IR allowed before stay allowed for them.
+    assert_eq!(check(ir("", "a", json!([{"name": "", "type": {}, "inline": true}]))), Ok(()));
+    assert_eq!(
+        check(ir(
+            "n",
+            "a",
+            json!([{"name": "x", "type": {}, "inline": true}, {"name": "a/b é", "type": {}, "inline": false}])
+        )),
+        Ok(())
+    );
+}
+
 #[test]
 fn unknown_flows_and_runs_are_refused() {
     let mut bench = Bench::new();

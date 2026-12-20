@@ -1612,9 +1612,10 @@ async fn inv13_an_accepted_reference_reads_the_version_that_was_accepted() {
     reads.inputs = vec![proto::Data { name: "rows".into(), value: Some(proto::data::Value::Ref(stored.clone())) }];
     let (mut reader, _, _) = rig.prepare(2, reads, "sleep 341", 1).await;
     heard.push(rig.start(2, &mut reader).await);
-    // A task cannot name a version: such a request is not one the agent knows, and gets no URL.
+    // A task cannot name a version: such a request is refused, with no URL.
     reader.say(&json!({"read_url": {"input": "rows", "version_id": "another"}})).await;
-    assert!(reader.hear_within(Duration::from_millis(300)).await.is_none(), "a URL for a version it named");
+    let refused = json!({"refused": {"reason": "a `read_url` request holds `input` and nothing else"}});
+    assert_eq!(reader.hear().await, refused, "a URL for a version it named");
     reader.say(&json!({"read_url": {"input": "rows"}})).await;
     heard.push(reader.hear().await);
     let read = heard[3]["read_url"]["url"].as_str().unwrap();
@@ -1668,4 +1669,98 @@ async fn the_runner_host_gets_none_of_the_storage_settings() {
     assert!(seen.contains("OSTRO_RUNNER_SOCKET="), "not the host's environment: {seen}");
     let leaked: Vec<&str> = seen.lines().filter(|l| l.contains("OSTRO_S3_") || l.contains(store.2.as_str())).collect();
     assert!(leaked.is_empty(), "the host got storage settings: {:?}", leaked.iter().map(|l| l.split('=').next()));
+}
+
+/// A stand-in for the store, for what the local one cannot be made to do: it answers the agent's start-up checks, and
+/// HEADs of `slow` keys after `delay`, as stored. Notifies `asked` when such a HEAD arrives.
+async fn slow_store(slow: &'static str, delay: Duration, asked: std::sync::Arc<tokio::sync::Notify>) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let asked = asked.clone();
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 4096];
+                let read = tokio::io::AsyncReadExt::read(&mut stream, &mut buffer).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                let answer = if request.starts_with("GET ") {
+                    "HTTP/1.1 200 OK\r\ncontent-length: 24\r\n\r\n<Status>Enabled</Status>"
+                } else if request.contains(slow) {
+                    asked.notify_one();
+                    sleep(delay).await;
+                    "HTTP/1.1 200 OK\r\nx-amz-version-id: v1\r\netag: \"abc\"\r\ncontent-length: 5\r\n\r\n"
+                } else {
+                    "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n"
+                };
+                drop(tokio::io::AsyncWriteExt::write_all(&mut stream, answer.as_bytes()).await);
+            });
+        }
+    });
+    endpoint
+}
+
+/// A stop while the agent asks storage about an answer keeps the success: it waits for the store, within its bound,
+/// instead of leaving the task to run again.
+#[tokio::test(flavor = "multi_thread")]
+async fn sigterm_keeps_a_success_whose_outputs_storage_was_asked_about() {
+    let asked = std::sync::Arc::new(tokio::sync::Notify::new());
+    let endpoint = slow_store("/artifacts/n/f/1/t/1-1001/", Duration::from_millis(1500), asked.clone()).await;
+    let env = [
+        ("OSTRO_S3_ENDPOINT", endpoint.as_str()),
+        ("OSTRO_S3_BUCKET", "ostro-fake"),
+        ("OSTRO_S3_REGION", "us-east-1"),
+        ("OSTRO_S3_KEY", "fake-key"),
+        ("OSTRO_S3_SECRET", "fake-secret"),
+    ];
+    let mut rig = rig("stopstoring", &env).await;
+    let (mut task, pids, _) = rig.prepare(1, writes_table(), "sleep 346", 1).await;
+    rig.start(1, &mut task).await;
+    task.say(&json!({"result": {"outputs": [{"name": TABLE, "schema": {}}]}})).await;
+    tokio::time::timeout(WAIT, asked.notified()).await.expect("the agent did not ask the store");
+    let status = rig.agent.terminate();
+    assert!(status.success(), "{status}");
+    assert_eq!(living(&pids), Vec::<u32>::new(), "outlived the agent");
+    rig.restart();
+    rig.link = rig.leader.link().await;
+    assert_eq!(phases(&rig.link.up), [(1, proto::Phase::Finished)]);
+    let stored = stored_of(&rig.link.result().await);
+    assert_eq!((stored.version_id.as_str(), stored.size), ("v1", 5));
+}
+
+/// Known gap, not a wanted property. A task runs as the agent's user, and on Linux a process of that user reads the
+/// agent's environment, the storage secret in it, although the runner host and its tasks are started without it.
+/// So a URL's scope holds only against a task that does not do that. Turn this test around (the read must fail)
+/// once tasks run as another user.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn known_gap_a_task_of_the_agents_user_can_read_the_storage_secret_on_linux() {
+    let Some(store) = store() else { return };
+    let (_, env) = storage_env(&store, "gap");
+    let directory = directory("gap");
+    let leader = Leader::start().await;
+    // The runner host stands in for a task: the same user, started by the agent, without the agent's variables.
+    let (parent, environ) = (directory.join("parent"), directory.join("environ"));
+    let command = format!(
+        "echo $PPID > {0}.part; mv {0}.part {0}; cat /proc/$PPID/environ > {1}.part; mv {1}.part {1}; sleep 347",
+        parent.display(),
+        environ.display()
+    );
+    let agent = Agent::start(&directory, &[&leader.address], &borrowed(&env), &["sh", "-c", &command]);
+    let deadline = Instant::now() + WAIT;
+    let read = loop {
+        if let Ok(read) = std::fs::read(&environ) {
+            break read;
+        }
+        assert!(Instant::now() < deadline, "the runner host did not start: {}", agent.directory.display());
+        sleep(Duration::from_millis(20)).await;
+    };
+    let agent_pid = agent.child.as_ref().unwrap().id();
+    let parent: u32 = std::fs::read_to_string(&parent).unwrap().trim().parse().unwrap();
+    drop(agent);
+    drop(std::fs::remove_dir_all(directory));
+    assert_eq!(parent, agent_pid, "the runner host's parent is not the agent");
+    let secret = format!("OSTRO_S3_SECRET={}", store.2);
+    let found = read.split(|byte| *byte == 0).any(|variable| variable == secret.as_bytes());
+    assert!(found, "the agent's environment was not readable: the gap may be closed, so turn this test around");
 }

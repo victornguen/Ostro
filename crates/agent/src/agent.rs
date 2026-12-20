@@ -26,13 +26,18 @@ use tonic::transport::Endpoint;
 use tracing::{debug, error, info, warn};
 
 use crate::procs::{self, Proc};
-use crate::runner::{Conn, Event, FromRunner, Output, ToRunner, Writer, line};
+use crate::runner::{Conn, Event, FromRunner, Output, PENDING_LINES, ToRunner, Writer, line};
 use crate::spool::{self, Key, Record, Spool, Write, Written, key};
 use crate::storage::{Place, Storage, Unstored};
 
 /// The server refuses an `Up` with more capacity or attempts than these.
 pub const MOST_CAPACITY: u32 = 1_000;
 const MOST_ATTEMPTS: usize = 2 * MOST_CAPACITY as usize;
+// Every fork line of the attempts the agent holds fits what the runner host may leave unread.
+const _: () = assert!(PENDING_LINES > MOST_ATTEMPTS);
+/// One bound on what storage takes to say what all of an answer's outputs hold, checked one after another: a stop
+/// waits for it, and the attempt and its slots are held no longer than this past the task's answer.
+const BUILD_MAX: Duration = Duration::from_secs(30);
 /// Tokens of attempts the agent no longer holds, so that a late `Assign` or `Start` for one is dropped.
 const REMEMBERED: usize = 100_000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -575,7 +580,7 @@ impl Agent {
         for attempt in self.attempts.values_mut() {
             if let Stage::Preparing { forked: forked @ false, .. } = &mut attempt.stage {
                 let fork = ToRunner::Fork { id: attempt.id.clone(), entrypoint: attempt.entrypoint.clone() };
-                *forked = host.send(line(&fork)).is_ok();
+                *forked = host.try_send(line(&fork)).is_ok();
             }
         }
     }
@@ -643,7 +648,7 @@ impl Agent {
                         *slot = true;
                         // A closed connection shows up as the process's end.
                         if let Some(start) = attempt.start.take() {
-                            drop(writer.send(start));
+                            drop(writer.try_send(start));
                         }
                     }
                     Err(error) => {
@@ -805,7 +810,7 @@ impl Agent {
             }
             (&Role::Task(key), FromRunner::Ready {}) => self.ready(key, Ok(())),
             (&Role::Task(key), FromRunner::Broken { reason }) => self.ready(key, Err(reason)),
-            (&Role::Task(key), request @ (FromRunner::WriteUrl { .. } | FromRunner::ReadUrl { .. })) => {
+            (&Role::Task(key), request @ (FromRunner::WriteUrl(_) | FromRunner::ReadUrl(_))) => {
                 self.url(key, request);
             }
             (&Role::Task(key), FromRunner::Result { outputs }) => {
@@ -859,7 +864,12 @@ impl Agent {
             debug!(?key, "refused a URL: {reason}");
             ToRunner::Refused { reason }
         });
-        drop(writer.send(line(&answer)));
+        // A closed connection shows up as the process's end.
+        if let Err(mpsc::error::TrySendError::Full(_)) = writer.try_send(line(&answer)) {
+            info!(?key, "the task asks for URLs without reading the answers");
+            let reason = format!("the task left more than {PENDING_LINES} answers unread");
+            self.die(key, Some(failure(false, false, reason)));
+        }
     }
 
     /// The task's answer. An inline value goes on as written; for an output in storage the agent asks storage what
@@ -876,22 +886,26 @@ impl Agent {
                 return self.die(key, Some(failure(false, false, reason)));
             }
         };
-        let storage = self.settings.storage.clone();
-        match storage.filter(|_| answers.iter().any(|answer| matches!(answer, Answer::Stored { .. }))) {
-            Some(storage) => {
-                if let Stage::Running { answered, .. } = &mut attempt.stage {
-                    *answered = true;
-                }
-                self.storing.spawn(async move { (key, build(&storage, answers).await) });
-            }
-            None => {
-                let outputs = answers.into_iter().filter_map(|answer| match answer {
-                    Answer::Inline(data) => Some(data),
-                    Answer::Stored { .. } => None,
-                });
-                self.die(key, Some(Outcome::Success(proto::Success { outputs: outputs.collect() })));
-            }
+        let inline: Option<Vec<proto::Data>> = answers
+            .iter()
+            .map(|answer| match answer {
+                Answer::Inline(data) => Some(data.clone()),
+                Answer::Stored { .. } => None,
+            })
+            .collect();
+        if let Some(outputs) = inline {
+            return self.die(key, Some(Outcome::Success(proto::Success { outputs })));
         }
+        // Not reached while an attempt with outputs by reference is refused on an agent without storage; were it
+        // reached, the outputs are not dropped: the attempt is the platform's failure.
+        let Some(storage) = self.settings.storage.clone() else {
+            return self.die(key, Some(failure(true, true, "this agent has no object storage")));
+        };
+        if let Stage::Running { answered, .. } = &mut attempt.stage {
+            *answered = true;
+        }
+        let at = (self.wall)();
+        self.storing.spawn(async move { (key, build_within(BUILD_MAX, &storage, answers, at).await) });
     }
 
     /// Storage has said what is there: the outcome is reported once the task's processes are gone.
@@ -1177,6 +1191,12 @@ impl Agent {
     /// Ends every process it started and waits until they are gone. It reports nothing more: records and results
     /// stay on disk for the next start.
     async fn shutdown(mut self) {
+        // An answered success waits for storage's answer, at most `BUILD_MAX`: without it, the task would run again.
+        while let Some(built) = self.storing.join_next().await {
+            if let Ok((key, outcome)) = built {
+                self.stored(key, outcome);
+            }
+        }
         info!("stopping: ending every task");
         let keys: Vec<Key> = self.attempts.keys().copied().collect();
         for key in keys {
@@ -1238,19 +1258,31 @@ fn values(token: &proto::Token, work: &proto::Work) -> Values {
     Values { place, outputs: work.outputs.clone(), refs: refs.collect() }
 }
 
+/// The one field a URL request may hold.
+fn named(fields: serde_json::Map<String, Value>, field: &str, kind: &str) -> Result<String, String> {
+    match fields.get(field).and_then(Value::as_str) {
+        Some(name) if fields.len() == 1 => Ok(name.to_owned()),
+        _ => Err(format!("a `{kind}` request holds `{field}` and nothing else")),
+    }
+}
+
 /// A write URL for an output declared by reference, or a read URL for exactly the version of an input by reference.
 fn url(storage: &Storage, values: &Values, request: FromRunner, at: SystemTime) -> Result<ToRunner, String> {
     match request {
-        FromRunner::WriteUrl { output } => match values.outputs.iter().find(|declared| declared.name == output) {
-            None => Err(format!("output `{output}` is not declared")),
-            Some(declared) if declared.inline => Err(format!("output `{output}` is declared inline")),
-            Some(_) => {
-                let key = values.place.key(&output)?;
-                debug!(key, "handed out a write URL");
-                Ok(ToRunner::WriteUrl { url: storage.presign("PUT", &key, None, at), output })
+        FromRunner::WriteUrl(fields) => {
+            let output = named(fields, "output", "write_url")?;
+            match values.outputs.iter().find(|declared| declared.name == output) {
+                None => Err(format!("output `{output}` is not declared")),
+                Some(declared) if declared.inline => Err(format!("output `{output}` is declared inline")),
+                Some(_) => {
+                    let key = values.place.key(&output)?;
+                    debug!(key, "handed out a write URL");
+                    Ok(ToRunner::WriteUrl { url: storage.presign("PUT", &key, None, at), output })
+                }
             }
-        },
-        FromRunner::ReadUrl { input } => {
+        }
+        FromRunner::ReadUrl(fields) => {
+            let input = named(fields, "input", "read_url")?;
             let Some((_, stored)) = values.refs.iter().find(|(name, _)| *name == input) else {
                 return Err(format!("input `{input}` is not passed by reference"));
             };
@@ -1294,9 +1326,15 @@ fn check(values: &Values, outputs: Vec<Output>) -> Result<Vec<Answer>, String> {
     Ok(answers)
 }
 
+/// `build`, past `bound` the platform's failure.
+async fn build_within(bound: Duration, storage: &Storage, answers: Vec<Answer>, at: SystemTime) -> Outcome {
+    let late = || failure(true, true, format!("storage did not say what the outputs hold within {bound:?}"));
+    timeout(bound, build(storage, answers, at)).await.unwrap_or_else(|_| late())
+}
+
 /// The success to report, with a reference built from what storage says of each output in it. Nothing of the task's
 /// answer but the schema goes into a reference, and nothing of it is sent to storage.
-async fn build(storage: &Storage, answers: Vec<Answer>) -> Outcome {
+async fn build(storage: &Storage, answers: Vec<Answer>, at: SystemTime) -> Outcome {
     let mut outputs = Vec::with_capacity(answers.len());
     for answer in answers {
         let (name, key, schema_json) = match answer {
@@ -1306,7 +1344,7 @@ async fn build(storage: &Storage, answers: Vec<Answer>) -> Outcome {
             }
             Answer::Stored { name, key, schema } => (name, key, schema),
         };
-        let found = match storage.stat(&key).await {
+        let found = match storage.stat(&key, at).await {
             Ok(found) => found,
             Err(Unstored::Missing) => return failure(false, false, format!("output `{name}` was not written")),
             Err(Unstored::Unavailable(why)) => {
@@ -1328,7 +1366,7 @@ async fn build(storage: &Storage, answers: Vec<Answer>) -> Outcome {
 }
 
 /// 128 bits from the operating system, as hex.
-fn secret() -> std::io::Result<String> {
+pub fn secret() -> std::io::Result<String> {
     let mut bytes = [0u8; 16];
     std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut bytes)?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
@@ -1463,10 +1501,10 @@ mod tests {
         agent: &mut Agent,
         recorded: bool,
         seconds: &str,
-    ) -> (Key, tokio::process::Child, mpsc::UnboundedReceiver<String>) {
+    ) -> (Key, tokio::process::Child, mpsc::Receiver<String>) {
         let child = tokio::process::Command::new("sleep").arg(seconds).spawn().unwrap();
         let process = procs::identify(child.id().unwrap(), None).await.unwrap().unwrap();
-        let (writer, lines) = mpsc::unbounded_channel();
+        let (writer, lines) = mpsc::channel(PENDING_LINES);
         let now = agent.now();
         let ends = now + Duration::from_secs(60);
         let stage = Stage::Running {
@@ -1628,8 +1666,8 @@ mod tests {
         outputs: &[(&str, bool)],
         inputs: Vec<proto::Data>,
         recorded: bool,
-    ) -> (Key, mpsc::UnboundedReceiver<String>) {
-        let (writer, lines) = mpsc::unbounded_channel();
+    ) -> (Key, mpsc::Receiver<String>) {
+        let (writer, lines) = mpsc::channel(PENDING_LINES);
         let now = agent.now();
         let process = Proc { pid: 0, started: String::new(), leads_group: false };
         let stage = Stage::Running {
@@ -1662,17 +1700,17 @@ mod tests {
         proto::Data { name: name.into(), value: Some(proto::data::Value::Ref(stored)) }
     }
 
-    fn ask(agent: &mut Agent, key: Key, lines: &mut mpsc::UnboundedReceiver<String>, request: FromRunner) -> Value {
+    fn ask(agent: &mut Agent, key: Key, lines: &mut mpsc::Receiver<String>, request: FromRunner) -> Value {
         agent.url(key, request);
         serde_json::from_str(&lines.try_recv().unwrap()).unwrap()
     }
 
     fn write_url(output: &str) -> FromRunner {
-        FromRunner::WriteUrl { output: output.into() }
+        serde_json::from_value(json!({"write_url": {"output": output}})).unwrap()
     }
 
     fn read_url(input: &str) -> FromRunner {
-        FromRunner::ReadUrl { input: input.into() }
+        serde_json::from_value(json!({"read_url": {"input": input}})).unwrap()
     }
 
     /// A URL only for an output of the attempt declared by reference, or for exactly the version of one of its
@@ -1733,7 +1771,7 @@ mod tests {
     async fn an_answer_being_checked_with_storage_is_not_ended_by_the_tasks_timeout_or_its_end() {
         let (mut agent, directory) = agent("storing");
         agent.settings.storage = signing_only();
-        let (key, _lines) = declaring(&mut agent, 1, &[("table", false)], vec![], true);
+        let (key, mut lines) = declaring(&mut agent, 1, &[("table", false)], vec![], true);
         let started = agent.now();
         if let Some(attempt) = agent.attempts.get_mut(&key) {
             attempt.timeout = Some(Duration::from_secs(1));
@@ -1743,6 +1781,8 @@ mod tests {
         agent.answered(key, vec![answer]);
         let storing = |agent: &Agent| matches!(agent.attempts[&key].stage, Stage::Running { answered: true, .. });
         assert!(storing(&agent), "the answer was not taken to storage");
+        let late = json!({"refused": {"reason": "a URL is given only while the task runs"}});
+        assert_eq!(ask(&mut agent, key, &mut lines, write_url("table")), late, "a URL after the answer");
         agent.tick(started + Duration::from_secs(2));
         assert!(storing(&agent), "the task's timeout ended it while storage was asked");
         agent.process_gone(key, "its connection closed");
@@ -1753,6 +1793,134 @@ mod tests {
         agent.tick(started + Duration::from_secs(61));
         assert!(matches!(agent.attempts[&key].stage, Stage::Dying { report: None }), "the lease does not hold");
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A request with more than the name it must hold, a version say, is answered, refused: a task waiting for an
+    /// answer gets one.
+    #[tokio::test]
+    async fn a_url_request_with_other_fields_is_refused_not_ignored() {
+        let (mut agent, directory) = agent("urlfields");
+        agent.settings.storage = signing_only();
+        let inputs = vec![by_ref("rows", "s3://ostro-bucket/artifacts/n/f/7/u/1-1/return", "v7")];
+        let (key, mut lines) = declaring(&mut agent, 1, &[("table", false)], inputs, true);
+        for (request, kind, field) in [
+            (json!({"read_url": {"input": "rows", "version_id": "v6"}}), "read_url", "input"),
+            (json!({"write_url": {"output": "table", "version_id": "v6"}}), "write_url", "output"),
+            (json!({"write_url": {}}), "write_url", "output"),
+            (json!({"read_url": {"input": 7}}), "read_url", "input"),
+        ] {
+            let parsed: FromRunner = serde_json::from_str(&request.to_string()).unwrap();
+            let reason = format!("a `{kind}` request holds `{field}` and nothing else");
+            assert_eq!(ask(&mut agent, key, &mut lines, parsed), json!({"refused": {"reason": reason}}), "{request}");
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A task that asks without reading the answers fills its connection's queue, not the agent's memory: past the
+    /// queue's bound it fails as its own doing.
+    #[tokio::test]
+    async fn a_task_that_asks_without_reading_fails_at_the_bound() {
+        let (mut agent, directory) = agent("unread");
+        agent.settings.storage = signing_only();
+        let (key, _unread) = declaring(&mut agent, 1, &[("table", false)], vec![], true);
+        for _ in 0..PENDING_LINES {
+            agent.url(key, write_url("table"));
+        }
+        assert!(matches!(agent.attempts[&key].stage, Stage::Running { .. }), "failed before its bound");
+        agent.url(key, write_url("table"));
+        let Stage::Dying { report: Some(Outcome::Failure(failed)) } = &agent.attempts[&key].stage else {
+            panic!("a task that reads nothing kept asking")
+        };
+        let reason = format!("the task left more than {PENDING_LINES} answers unread");
+        assert_eq!((failed.retry, failed.infra, failed.reason.as_str()), (false, false, reason.as_str()));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// An output in storage never goes missing from a success: with no storage to ask, the attempt is the platform's
+    /// failure.
+    #[tokio::test]
+    async fn an_answer_in_storage_on_an_agent_without_it_is_the_platforms_failure() {
+        let (mut agent, directory) = agent("nostore");
+        let (key, _lines) = declaring(&mut agent, 1, &[("table", false), ("return", true)], vec![], true);
+        let answer = |line: &str| serde_json::from_str::<Output>(line).unwrap();
+        agent.answered(
+            key,
+            vec![answer(r#"{"name": "return", "value": 1}"#), answer(r#"{"name": "table", "schema": {}}"#)],
+        );
+        let Stage::Dying { report: Some(Outcome::Failure(failed)) } = &agent.attempts[&key].stage else {
+            panic!("reported a success without its output in storage")
+        };
+        assert_eq!((failed.retry, failed.infra), (true, true));
+        assert_eq!(failed.reason, "this agent has no object storage");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// The HEAD the agent sends for an answer, through the same check and build as a real one, is made of its
+    /// settings and the key it built from the assignment: nothing of the task's answer is in it.
+    #[tokio::test]
+    async fn the_request_for_an_output_holds_nothing_the_task_answered() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let storage = storage_at(&format!("http://{}", listener.local_addr().unwrap()));
+        let heard = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 4096];
+            while !request.ends_with(b"\r\n\r\n") {
+                let read = tokio::io::AsyncReadExt::read(&mut stream, &mut buffer).await.unwrap();
+                request.extend_from_slice(&buffer[..read]);
+            }
+            let answer = "HTTP/1.1 200 OK\r\nx-amz-version-id: v1\r\netag: \"abc\"\r\ncontent-length: 3\r\n\r\n";
+            tokio::io::AsyncWriteExt::write_all(&mut stream, answer.as_bytes()).await.unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        let work = proto::Work {
+            namespace: "n".into(),
+            flow: "f".into(),
+            task: "t".into(),
+            outputs: vec![proto::Declared { name: "table".into(), inline: false }],
+            ..Default::default()
+        };
+        let values = values(&proto::Token { run: 4, task: 0, attempt: 2, nonce: 77 }, &work);
+        let answer = serde_json::from_str(r#"{"name": "table", "schema": {"marker": "zq-from-the-task"}}"#).unwrap();
+        let answers = check(&values, vec![answer]).unwrap();
+        let Outcome::Success(success) = build(&storage, answers, SystemTime::now()).await else { panic!("not built") };
+        let request = heard.await.unwrap();
+        assert_eq!(request.lines().next().unwrap(), "HEAD /ostro-bucket/artifacts/n/f/4/t/2-77/table HTTP/1.1");
+        let names: Vec<&str> =
+            request.lines().skip(1).filter_map(|line| line.split_once(':')).map(|(name, _)| name).collect();
+        assert_eq!(names, ["host", "x-amz-content-sha256", "x-amz-date", "authorization"]);
+        assert!(!request.contains("zq-") && !request.contains("agent-test-secret"), "{request}");
+        let stored = proto::Ref {
+            uri: "s3://ostro-bucket/artifacts/n/f/4/t/2-77/table".into(),
+            version_id: "v1".into(),
+            checksum: "etag:abc".into(),
+            size: 3,
+            schema_json: r#"{"marker": "zq-from-the-task"}"#.into(),
+        };
+        let value = Some(proto::data::Value::Ref(stored));
+        assert_eq!(success.outputs, [proto::Data { name: "table".into(), value }]);
+    }
+
+    /// The store's answers for all of an answer's outputs have one bound: past it, the platform's failure.
+    #[tokio::test]
+    async fn storage_that_does_not_answer_is_given_up_at_one_bound_for_all_outputs() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let storage = storage_at(&format!("http://{}", listener.local_addr().unwrap()));
+        let held = tokio::spawn(async move {
+            let mut open = Vec::new();
+            loop {
+                open.push(listener.accept().await.unwrap());
+            }
+        });
+        let stored = |name: &str| Answer::Stored { name: name.into(), key: format!("k/{name}"), schema: "{}".into() };
+        let started = Instant::now();
+        let bound = Duration::from_millis(300);
+        let outcome = build_within(bound, &storage, vec![stored("a"), stored("b")], SystemTime::now()).await;
+        held.abort();
+        let Outcome::Failure(failed) = outcome else { panic!("a success from a store that never answered") };
+        assert_eq!((failed.retry, failed.infra), (true, true));
+        assert_eq!(failed.reason, "storage did not say what the outputs hold within 300ms");
+        assert!(started.elapsed() < Duration::from_secs(2), "not given up at its bound: {:?}", started.elapsed());
     }
 
     /// What storage says of an output decides whose failure it is. The request holds nothing of the task's, so only
@@ -1784,7 +1952,9 @@ mod tests {
                 }
             });
             let answers = vec![Answer::Stored { name: "table".into(), key: "k".into(), schema: "{}".into() }];
-            let Outcome::Failure(failed) = build(&storage, answers).await else { panic!("{status}: not a failure") };
+            let Outcome::Failure(failed) = build(&storage, answers, SystemTime::now()).await else {
+                panic!("{status}: not a failure")
+            };
             server.abort();
             assert_eq!((failed.retry, failed.infra), expected, "{status}");
             assert!(failed.reason.starts_with(reason), "{status}: {}", failed.reason);
@@ -1865,7 +2035,7 @@ mod tests {
         agent.checked.set(((agent.wall)(), Instant::now()));
         let mut child = tokio::process::Command::new("sleep").arg("310").spawn().unwrap();
         let process = procs::identify(child.id().unwrap(), None).await.unwrap().unwrap();
-        let (writer, _lines) = mpsc::unbounded_channel();
+        let (writer, _lines) = mpsc::channel(PENDING_LINES);
         let now = agent.now();
         let ends = now + Duration::from_secs(60);
         let stage = Stage::Running {
@@ -1907,7 +2077,7 @@ mod tests {
             let (mut agent, directory) = agent(&format!("drain{round}"));
             let mut child = tokio::process::Command::new("sleep").arg("311").spawn().unwrap();
             let process = procs::identify(child.id().unwrap(), None).await.unwrap().unwrap();
-            let (writer, _lines) = mpsc::unbounded_channel();
+            let (writer, _lines) = mpsc::channel(PENDING_LINES);
             let now = agent.now();
             let ends = now + Duration::from_secs(60);
             let stage = Stage::Running {
@@ -1939,7 +2109,7 @@ mod tests {
         let (mut agent, directory) = agent("slowdisk");
         let mut child = tokio::process::Command::new("sleep").arg("312").spawn().unwrap();
         let process = procs::identify(child.id().unwrap(), None).await.unwrap().unwrap();
-        let (writer, _lines) = mpsc::unbounded_channel();
+        let (writer, _lines) = mpsc::channel(PENDING_LINES);
         let now = agent.now();
         let ends = now + Duration::from_secs(60);
         let stage = Stage::Running {

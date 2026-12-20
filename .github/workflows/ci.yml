@@ -58,9 +58,12 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: uv sync --locked
         working-directory: python
-      # The store has no health check of its own here: wait until it answers, or fail the job.
+      # The store has no health check of its own here: wait until it refuses an anonymous request, as a ready store
+      # does, or fail the job. Any answer before that may come from a store still starting.
       - name: wait for the object store
-        run: timeout 60 sh -c 'until curl -s -o /dev/null http://127.0.0.1:9100; do sleep 1; done'
+        run: >-
+          timeout 60 sh -c 'until [ "$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:9100/)" = 403 ];
+          do sleep 1; done'
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # The simulator and the shadow run need a core without I/O. clippy.toml in crates/core bans the std calls.
