@@ -1,6 +1,7 @@
 //! Gateway and core in one binary, and a small command line for both.
 
 mod clock;
+mod console;
 mod gateway;
 mod hub;
 mod leader;
@@ -10,6 +11,7 @@ mod views;
 mod wire;
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,6 +34,11 @@ const USAGE: &str = "usage:
   ostro-server serve                    needs OSTRO_DATABASE_URL; OSTRO_LISTEN (127.0.0.1:7400), OSTRO_SHARD (0),
                                         OSTRO_ADDRESS (http:// and the listen address), OSTRO_SNAPSHOT_SECS (300)
                                         other addresses need OSTRO_NO_AUTH=yes: nobody is asked who they are
+                                        and for the browser console, on a port of its own (unset: none):
+                                        OSTRO_CONSOLE_LISTEN, an address under the same rule: whoever reaches it
+                                        may read, trigger and cancel; OSTRO_CONSOLE_DIR, the built app;
+                                        OSTRO_CONSOLE_HOSTS (localhost:PORT,127.0.0.1:PORT,[::1]:PORT), what a
+                                        browser may have in its address bar, HOST:PORT separated by commas
   ostro-server check-flow IR_JSON_FILE ...   needs no server
   ostro-server put-flow IR_JSON_FILE
   ostro-server deactivate FLOW
@@ -67,10 +74,8 @@ fn check_flow(file: &str) -> anyhow::Result<()> {
 
 async fn serve() -> anyhow::Result<()> {
     let url = std::env::var("OSTRO_DATABASE_URL").context("OSTRO_DATABASE_URL is not set")?;
-    let listen: SocketAddr = setting("OSTRO_LISTEN", "127.0.0.1:7400").parse().context("OSTRO_LISTEN")?;
-    if !listen.ip().is_loopback() && setting("OSTRO_NO_AUTH", "") != "yes" {
-        bail!("there is no authentication yet, so {listen} needs OSTRO_NO_AUTH=yes");
-    }
+    let listen = address(&setting("OSTRO_LISTEN", "127.0.0.1:7400")).context("OSTRO_LISTEN")?;
+    let console = console_settings()?;
     let shard: i16 = setting("OSTRO_SHARD", "0").parse().context("OSTRO_SHARD")?;
     // Every standby writes snapshots, so a node that runs alone writes none. Electing one writer is left for later.
     let snapshots: u64 = setting("OSTRO_SNAPSHOT_SECS", "300").parse().context("OSTRO_SNAPSHOT_SECS")?;
@@ -82,11 +87,12 @@ async fn serve() -> anyhow::Result<()> {
     // snapshots, upkeep and the gateway.
     let plain = Store::connect(&url, shard, 10).await?;
     plain.create().await?; // an existing schema is brought up to date by the next leader
+    let address = setting("OSTRO_ADDRESS", &format!("http://{listen}"));
     let node = node::Node {
         url,
         shard,
         holder,
-        address: setting("OSTRO_ADDRESS", &format!("http://{listen}")),
+        address: address.clone(),
         plain: plain.clone(),
         snapshots: Duration::from_secs(snapshots.max(1)),
     };
@@ -98,19 +104,28 @@ async fn serve() -> anyhow::Result<()> {
         async move { node::run(node, &hub, read_inbox, stopping).await }
     });
 
-    let service = ControlServer::new(gateway::Gateway { store: plain, hub: hub.clone() })
-        .max_decoding_message_size(MAX_MESSAGE_BYTES);
-    let (end, ended) = tokio::sync::oneshot::channel::<()>();
+    let gateway = gateway::Gateway { store: plain, hub: hub.clone() };
+    let service = ControlServer::new(gateway.clone()).max_decoding_message_size(MAX_MESSAGE_BYTES);
+    let (end, ended) = watch::channel(false);
+    let end_of = |mut ended: watch::Receiver<bool>| async move { node::stopped(&mut ended).await };
     // Keepalives find out about agents that vanished without closing their connection.
-    let server = Server::builder()
+    let mut builder = Server::builder()
         .http2_keepalive_interval(Some(Duration::from_secs(10)))
-        .http2_keepalive_timeout(Some(Duration::from_secs(10)))
-        .add_service(service)
-        .serve_with_shutdown(listen, async { drop(ended.await) });
+        .http2_keepalive_timeout(Some(Duration::from_secs(10)));
+    let control = builder.add_service(service).serve_with_shutdown(listen, end_of(ended.clone()));
+    let console = async {
+        // Without a console this waits for nothing, and the other server goes on alone.
+        let Some((listen, dir, hosts)) = console else { return Ok(()) };
+        tracing::info!(%listen, ?hosts, "the console is open to whoever reaches it");
+        let router = console::router(console::Pages::new(gateway, address), dir, hosts);
+        // tonic's server closes a connection over HTTP/1.1 that has been idle for 30 s, so none stays open for good.
+        builder.clone().accept_http1(true).add_routes(router.into()).serve_with_shutdown(listen, end_of(ended)).await
+    };
+    let server = async { tokio::try_join!(control, console) };
     tokio::pin!(server);
     let mut terminate = signal(SignalKind::terminate())?;
     tokio::select! {
-        result = &mut server => return Ok(result?),
+        result = &mut server => return Ok(result.map(drop)?),
         result = tokio::signal::ctrl_c() => result?,
         _ = terminate.recv() => {}
         // A node that no longer follows or leads would serve as a gateway for ever: let the supervisor restart it.
@@ -123,11 +138,37 @@ async fn serve() -> anyhow::Result<()> {
     }
     // Ends the agents' streams, which never end by themselves.
     hub.set_leader(None);
-    let _ = end.send(()); // the server may have ended by itself
+    end.send_replace(true);
     if tokio::time::timeout(GRACE, server).await.is_err() {
         tracing::warn!("requests were still open after {GRACE:?}");
     }
     Ok(())
+}
+
+/// An address to listen on.
+fn address(listen: &str) -> anyhow::Result<SocketAddr> {
+    let listen: SocketAddr = listen.parse()?;
+    if !listen.ip().is_loopback() && setting("OSTRO_NO_AUTH", "") != "yes" {
+        bail!("there is no authentication yet, so {listen} needs OSTRO_NO_AUTH=yes");
+    }
+    Ok(listen)
+}
+
+/// Where the console listens, the app's directory, and the hosts a browser may name. `None`: no console.
+fn console_settings() -> anyhow::Result<Option<(SocketAddr, PathBuf, Vec<String>)>> {
+    let Some(listen) = std::env::var_os("OSTRO_CONSOLE_LISTEN") else { return Ok(None) };
+    let listen = address(&listen.to_string_lossy()).context("OSTRO_CONSOLE_LISTEN")?;
+    let dir = PathBuf::from(std::env::var_os("OSTRO_CONSOLE_DIR").context("OSTRO_CONSOLE_DIR is not set")?);
+    if console::read(&dir, "/index.html").is_none() {
+        bail!("OSTRO_CONSOLE_DIR: there is no index.html to read in {}", dir.display());
+    }
+    let port = listen.port();
+    let hosts = setting("OSTRO_CONSOLE_HOSTS", &format!("localhost:{port},127.0.0.1:{port},[::1]:{port}"));
+    let hosts: Vec<_> = hosts.split(',').map(|host| host.trim().to_owned()).filter(|host| !host.is_empty()).collect();
+    if hosts.is_empty() {
+        bail!("OSTRO_CONSOLE_HOSTS names no host");
+    }
+    Ok(Some((listen, dir, hosts)))
 }
 
 fn setting(name: &str, default: &str) -> String {

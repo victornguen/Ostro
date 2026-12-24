@@ -1,0 +1,908 @@
+//! The console's listener: the browser app's files and the `Console` service, on a port of its own.
+//!
+//! It asks nobody who they are. What keeps a web page elsewhere in the operator's browser from using it are the rules
+//! here: the `Host` a request names must be one the console was given, so that a name somebody points at this address
+//! reaches nothing; a call must come from the page's own origin; and no answer allows another origin to read it.
+
+use std::error::Error as _;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::{Request as HttpRequest, State};
+use axum::http::header::{
+    ALLOW, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, ORIGIN, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
+};
+use axum::http::{HeaderValue, Method, StatusCode, Uri};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response as HttpResponse};
+use axum::routing::get;
+use ostro_proto::MAX_MESSAGE_BYTES;
+use ostro_proto::console::{self, console_server::Console, console_server::ConsoleServer};
+use ostro_proto::v2::control_client::ControlClient;
+use ostro_proto::v2::control_server::Control as _;
+use ostro_proto::v2::{self as proto, Agents};
+use ostro_store::LeaderInfo;
+use tokio::sync::{OnceCell, Semaphore};
+use tokio::time::{Instant, timeout, timeout_at};
+use tonic::service::Routes;
+use tonic::transport::Channel;
+use tonic::{Request, Response, Status};
+use tonic_web::GrpcWebLayer;
+use tower_http::compression::CompressionLayer;
+use tower_http::compression::predicate::{NotForContentType, Predicate as _, SizeAbove};
+use tracing::warn;
+
+use crate::clock;
+use crate::gateway::{Gateway, unexpected};
+use crate::hub::{Answer, Read, Reply};
+
+/// Pages this listener asks of the node at once. The node answers them in its main loop.
+const TURNS: usize = 2;
+/// How long a request may wait for its turn. With what follows it stays below the 10 s the app waits for an answer.
+const TURN: Duration = Duration::from_secs(5);
+/// How long the lease row may take to read.
+const LEASE_READ: Duration = Duration::from_secs(3);
+/// How long the leader may take to tell its agents, and how long what it said, or that it said nothing, is kept.
+const AGENTS: Duration = Duration::from_secs(1);
+/// How long the leader may take over a change passed on to it.
+const CHANGE: Duration = Duration::from_secs(5);
+
+const POLICY: HeaderValue = HeaderValue::from_static(
+    "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
+     frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+);
+
+/// `pages` is `Pages`, but for the tests of the rules.
+///
+/// `hosts` are compared with the whole `Host`, without regard to case. Nothing else is evened out: a name with a
+/// trailing dot is another name.
+pub fn router(pages: impl Console, dir: PathBuf, hosts: Vec<String>) -> Router {
+    let calls = ConsoleServer::new(pages).max_decoding_message_size(MAX_MESSAGE_BYTES);
+    let hosts: Arc<[String]> = hosts.iter().map(|host| host.to_ascii_lowercase()).collect();
+    // As HTTP's own encoding, which a browser unpacks by itself: its gRPC-web client refuses packed messages. The
+    // fonts are packed already.
+    let packed = SizeAbove::default().and(NotForContentType::const_new("font/"));
+    // Each layer is outside of those before it.
+    Routes::new(calls)
+        .into_axum_router()
+        .route_layer(GrpcWebLayer::new())
+        .route_layer(middleware::from_fn(only_calls))
+        .fallback(get(move |uri: Uri| file(dir.clone(), uri)))
+        .layer(CompressionLayer::new().compress_when(packed))
+        .layer(middleware::from_fn_with_state(hosts, guard))
+}
+
+/// The rules every request is held to, and the headers of every answer.
+async fn guard(State(hosts): State<Arc<[String]>>, request: HttpRequest, next: Next) -> HttpResponse {
+    let mut response = match refusal(&hosts, &request) {
+        Some(refusal) => refusal,
+        None => next.run(request).await,
+    };
+    let headers = response.headers_mut();
+    headers.insert(CONTENT_SECURITY_POLICY, POLICY);
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    response
+}
+
+fn refusal(hosts: &[String], request: &HttpRequest) -> Option<HttpResponse> {
+    let Some(host) = host(request).filter(|host| hosts.contains(host)) else {
+        return Some(StatusCode::FORBIDDEN.into_response());
+    };
+    match *request.method() {
+        Method::GET | Method::HEAD => None,
+        Method::POST => (!same_origin(request, &host)).then(|| StatusCode::FORBIDDEN.into_response()),
+        _ => Some((StatusCode::METHOD_NOT_ALLOWED, [(ALLOW, "GET, HEAD, POST")]).into_response()),
+    }
+}
+
+/// The host a request names, in lower case: in its header, in its address as HTTP/2 does, or in both alike.
+fn host(request: &HttpRequest) -> Option<String> {
+    let headers = request.headers().get_all(HOST).iter().map(HeaderValue::as_bytes);
+    let mut named = headers.chain(request.uri().authority().map(|authority| authority.as_str().as_bytes()));
+    let host = named.next()?;
+    let alike = named.all(|other| other.eq_ignore_ascii_case(host));
+    std::str::from_utf8(host).ok().filter(|_| alike).map(str::to_ascii_lowercase)
+}
+
+/// Browsers send the origin with every `POST`, and a page cannot change it.
+fn same_origin(request: &HttpRequest, host: &str) -> bool {
+    let mut origins = request.headers().get_all(ORIGIN).iter();
+    let (Some(origin), None) = (origins.next().and_then(|origin| origin.to_str().ok()), origins.next()) else {
+        return false;
+    };
+    let rest = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://"));
+    rest.is_some_and(|rest| rest.eq_ignore_ascii_case(host))
+}
+
+/// Only what the app sends reaches the service: gRPC-web in binary framing. Over HTTP/2 the layer that translates it
+/// would pass anything else on as it is, a `GET` too, which the check of the origin leaves alone.
+async fn only_calls(request: HttpRequest, next: Next) -> HttpResponse {
+    if request.method() != Method::POST {
+        return (StatusCode::METHOD_NOT_ALLOWED, [(ALLOW, "POST")]).into_response();
+    }
+    match request.headers().get(CONTENT_TYPE).map(HeaderValue::as_bytes) {
+        Some(b"application/grpc-web+proto" | b"application/grpc-web") => next.run(request).await,
+        _ => StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response(),
+    }
+}
+
+/// A file of the app, or its page: the app itself knows what to show at a path that names no file.
+async fn file(dir: PathBuf, uri: Uri) -> HttpResponse {
+    let read = move || {
+        let path = uri.path();
+        // By what is sent, not by what was asked: the page must not be kept under the name of an asset that is gone.
+        let lasting = path.starts_with("/assets/");
+        let found = read(&dir, path).map(|(kind, body)| (kind, body, lasting));
+        found.or_else(|| read(&dir, "/index.html").map(|(kind, body)| (kind, body, false)))
+    };
+    // Reading a file blocks its thread.
+    let Ok(Some((kind, body, lasting))) = tokio::task::spawn_blocking(read).await else {
+        warn!("the console's page cannot be read");
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let cache = if lasting { "public, max-age=31536000, immutable" } else { "no-cache" };
+    ([(CONTENT_TYPE, kind), (CACHE_CONTROL, cache)], body).into_response()
+}
+
+/// The type and the contents of the file that a request's path names. Blocks.
+///
+/// `None` for all that is not a file inside the directory, wherever links lead. The path is taken as it was sent:
+/// what is encoded in it stays encoded, and no file of the app has such a name.
+pub fn read(dir: &Path, path: &str) -> Option<(&'static str, Vec<u8>)> {
+    let path = Path::new(path.strip_prefix('/')?);
+    // Not left to the check below, which would let pass a path that goes up and comes back in.
+    if !path.components().all(|part| matches!(part, Component::Normal(_))) {
+        return None;
+    }
+    let file = dir.join(path).canonicalize().ok()?;
+    if !file.starts_with(dir.canonicalize().ok()?) {
+        return None;
+    }
+    let kind = match path.extension().and_then(|extension| extension.to_str()) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("txt") => "text/plain; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        _ => "application/octet-stream",
+    };
+    Some((kind, std::fs::read(file).ok()?))
+}
+
+type Answered<T> = Result<Response<T>, Status>;
+
+/// What a node answers a browser.
+#[derive(Clone)]
+pub struct Pages {
+    gateway: Gateway,
+    /// Where clients reach this node.
+    address: String,
+    turns: Arc<Semaphore>,
+    told: Arc<Told>,
+}
+
+impl Pages {
+    pub fn new(gateway: Gateway, address: String) -> Self {
+        Self { gateway, address, turns: Arc::new(Semaphore::new(TURNS)), told: Arc::default() }
+    }
+
+    /// The node's answer, and who led when it was asked.
+    async fn page(
+        &self,
+        read: impl FnOnce(Option<Arc<Agents>>, Reply) -> Read + Send + 'static,
+    ) -> Result<(Answer, Option<LeaderInfo>), Status> {
+        let Ok(Ok(turn)) = timeout(TURN, self.turns.clone().acquire_owned()).await else {
+            return Err(Status::unavailable("this node is busy with other pages"));
+        };
+        let pages = self.clone();
+        // A task of its own, so that the turn lasts until the node has answered: when a browser gives up, this future
+        // is dropped, but its question stays in the node's queue.
+        let asked = tokio::spawn(async move {
+            let _turn = turn;
+            let leader = match timeout(LEASE_READ, pages.gateway.store.leader()).await {
+                Ok(Ok(leader)) => leader,
+                failed => {
+                    warn!("cannot read the lease: {failed:?}");
+                    return Err(Status::unavailable("the lease cannot be read"));
+                }
+            };
+            let agents = pages.agents(leader.as_ref()).await;
+            Ok((pages.gateway.read(|reply| read(agents, reply)).await?, leader))
+        });
+        asked.await.map_err(|_| Status::internal("the page could not be built"))?
+    }
+
+    /// The agents of the leader that holds the lease, as it tells them. `None` on the leader itself, which knows.
+    async fn agents(&self, leader: Option<&LeaderInfo>) -> Option<Arc<Agents>> {
+        let leader = leader.filter(|_| self.gateway.hub.leader().is_none())?;
+        let ask = async {
+            let request =
+                async |mut control: ControlClient<Channel>| control.get_agents(proto::GetAgentsRequest {}).await;
+            ask(&leader.address, AGENTS, request).await.ok()
+        };
+        self.told.agents(leader.epoch, ask).await
+    }
+
+    /// Completes a page's head with what the node leaves to the listener.
+    fn complete(&self, head: &mut Option<console::Head>, leader: Option<LeaderInfo>) {
+        if let Some(head) = head {
+            head.now_ms = clock::wall();
+            head.node.clone_from(&self.address);
+            head.epoch = leader.as_ref().map(|leader| leader.epoch);
+            head.leader = leader.map(|leader| leader.address).unwrap_or_default();
+        }
+    }
+}
+
+/// What the leader last said of its agents.
+#[derive(Default)]
+struct Told(Mutex<Option<(i64, Arc<Said>)>>);
+
+/// When the leader had answered, and what. `None`: it did not. Empty while it is being asked.
+type Said = OnceCell<(Instant, Option<Arc<Agents>>)>;
+
+impl Told {
+    /// Those of the leader of `epoch`: what was said within the last second, or else what `ask` brings, for which
+    /// everybody waits who comes meanwhile. An answer of another epoch is none: its agents are not this leader's.
+    async fn agents(&self, epoch: i64, ask: impl Future<Output = Option<Agents>>) -> Option<Arc<Agents>> {
+        let said = {
+            let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let fresh = last
+                .as_ref()
+                .filter(|(of, said)| *of == epoch && said.get().is_none_or(|(at, _)| at.elapsed() < AGENTS));
+            match fresh {
+                Some((_, said)) => said.clone(),
+                None => last.insert((epoch, Arc::default())).1.clone(),
+            }
+        };
+        let answer = async {
+            let agents = ask.await.filter(|agents| agents.epoch == epoch);
+            (Instant::now(), agents.map(Arc::new))
+        };
+        said.get_or_init(|| answer).await.1.clone()
+    }
+}
+
+/// Asks the `Control` of the leader at `address` once. An error is for the browser: the leader's refusal as it was, or
+/// what became of the question.
+async fn ask<T>(
+    address: &str,
+    within: Duration,
+    request: impl AsyncFnOnce(ControlClient<Channel>) -> Answered<T>,
+) -> Result<T, Status> {
+    let deadline = Instant::now() + within;
+    let Ok(Ok(control)) = timeout_at(deadline, ControlClient::connect(address.to_owned())).await else {
+        return Err(Status::unavailable(format!("the leader at {address} did not answer")));
+    };
+    match timeout_at(deadline, request(control.max_decoding_message_size(MAX_MESSAGE_BYTES))).await {
+        Ok(Ok(answer)) => Ok(answer.into_inner()),
+        Ok(Err(refused)) if ostro_proto::is_standby(&refused) => {
+            Err(Status::unavailable(format!("the node at {address} does not lead any more, and nothing was changed")))
+        }
+        // A refusal came over the wire. What went wrong on the way has a cause.
+        Ok(Err(refused)) if refused.source().is_none() => Err(bare(&refused)),
+        _ => Err(Status::unavailable(format!(
+            "the leader at {address} did not answer; the change may or may not have been made"
+        ))),
+    }
+}
+
+/// Without the metadata, which is for the clients of `Control`.
+fn bare(status: &Status) -> Status {
+    Status::new(status.code(), status.message())
+}
+
+/// The leader's address in a standby's refusal, if it knew one, or the refusal for the browser.
+fn elsewhere(refused: &Status) -> Result<String, Status> {
+    if !ostro_proto::is_standby(refused) {
+        return Err(bare(refused));
+    }
+    let leader = refused.metadata().get(ostro_proto::LEADER).and_then(|leader| leader.to_str().ok());
+    leader.map(str::to_owned).ok_or_else(|| Status::unavailable("no leader is known now, and nothing was changed"))
+}
+
+#[tonic::async_trait]
+impl Console for Pages {
+    async fn get_overview(&self, _: Request<console::GetOverviewRequest>) -> Answered<console::Overview> {
+        match self.page(|agents, reply| Read::Overview { agents, reply }).await? {
+            (Answer::Overview(overview), leader) => {
+                let mut overview = Arc::unwrap_or_clone(overview); // the node hands one out several times
+                self.complete(&mut overview.head, leader);
+                Ok(Response::new(overview))
+            }
+            (other, _) => Err(unexpected(other)),
+        }
+    }
+
+    async fn get_flow(&self, request: Request<console::GetFlowRequest>) -> Answered<console::FlowPage> {
+        let flow = request.into_inner().flow;
+        match self.page(|agents, reply| Read::Flow { flow, agents, reply }).await? {
+            (Answer::Flow(Some(mut page)), leader) => {
+                self.complete(&mut page.head, leader);
+                Ok(Response::new(page))
+            }
+            (Answer::Flow(None), _) => Err(Status::not_found("no flow of this name was ever published")),
+            (other, _) => Err(unexpected(other)),
+        }
+    }
+
+    async fn get_run(&self, request: Request<console::GetRunRequest>) -> Answered<console::RunPage> {
+        let run = request.into_inner().run;
+        match self.page(move |agents, reply| Read::RunPage { run, agents, reply }).await? {
+            (Answer::RunPage(Some(mut page)), leader) => {
+                self.complete(&mut page.head, leader);
+                Ok(Response::new(page))
+            }
+            (Answer::RunPage(None), _) => Err(Status::not_found(
+                "this node knows no such run: it never existed, or it ended before this node started following",
+            )),
+            (other, _) => Err(unexpected(other)),
+        }
+    }
+
+    async fn trigger(&self, request: Request<console::TriggerRequest>) -> Answered<console::TriggerReply> {
+        let console::TriggerRequest { flow, key, params_json } = request.into_inner();
+        let request = proto::TriggerRequest { flow, key, params_json };
+        let proto::TriggerReply { run, existed } = match self.gateway.trigger(Request::new(request.clone())).await {
+            Ok(reply) => reply.into_inner(),
+            Err(refused) => {
+                ask(&elsewhere(&refused)?, CHANGE, async |mut control| control.trigger(request).await).await?
+            }
+        };
+        Ok(Response::new(console::TriggerReply { run, existed }))
+    }
+
+    async fn cancel(&self, request: Request<console::CancelRequest>) -> Answered<console::CancelReply> {
+        let request = proto::CancelRequest { run: request.into_inner().run };
+        if let Err(refused) = self.gateway.cancel(Request::new(request)).await {
+            ask(&elsewhere(&refused)?, CHANGE, async |mut control| control.cancel(request).await).await?;
+        }
+        Ok(Response::new(console::CancelReply {}))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use std::io::Read as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::body::{Body, Bytes, to_bytes};
+    use axum::http::request::Builder;
+    use axum::http::{Method, Version, response};
+    use ostro_proto::prost::Message;
+    use tower::ServiceExt as _;
+
+    use super::*;
+
+    const HOST: &str = "console.test:7481";
+    const OVERVIEW: &str = "/ostro.console.v1.Console/GetOverview";
+    const WEB: &str = "application/grpc-web+proto";
+
+    /// A stand-in for the pages, which counts the calls that reach it.
+    #[derive(Clone, Default)]
+    struct Pages(Arc<AtomicUsize>);
+
+    impl Pages {
+        fn overview() -> console::Overview {
+            let flow = |number| console::FlowRow { id: format!("flow{number}"), ..Default::default() };
+            console::Overview { flows: (0..200).map(flow).collect(), ..Default::default() }
+        }
+
+        fn calls(&self) -> usize {
+            self.0.load(Ordering::SeqCst)
+        }
+
+        fn called(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tonic::async_trait]
+    impl Console for Pages {
+        async fn get_overview(&self, _: Request<console::GetOverviewRequest>) -> Answered<console::Overview> {
+            self.called();
+            Ok(Response::new(Self::overview()))
+        }
+
+        async fn get_flow(&self, _: Request<console::GetFlowRequest>) -> Answered<console::FlowPage> {
+            self.called();
+            Err(Status::not_found("no such flow: 100%, naïve"))
+        }
+
+        async fn get_run(&self, _: Request<console::GetRunRequest>) -> Answered<console::RunPage> {
+            self.called();
+            Ok(Response::new(Default::default()))
+        }
+
+        async fn trigger(&self, _: Request<console::TriggerRequest>) -> Answered<console::TriggerReply> {
+            self.called();
+            Ok(Response::new(Default::default()))
+        }
+
+        async fn cancel(&self, _: Request<console::CancelRequest>) -> Answered<console::CancelReply> {
+            self.called();
+            Ok(Response::new(Default::default()))
+        }
+    }
+
+    /// The built app, and beside its directory a file that nobody may read. Removed when dropped.
+    struct App(PathBuf);
+
+    impl App {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("ostro_console_{name}_{}", std::process::id()));
+            drop(std::fs::remove_dir_all(&root));
+            std::fs::create_dir_all(root.join("dist/assets")).unwrap();
+            std::fs::write(root.join("dist/index.html"), "<!doctype html>the page").unwrap();
+            std::fs::write(root.join("dist/assets/app-1.js"), "export {};".repeat(100)).unwrap();
+            std::fs::write(root.join("dist/plain.txt"), "plain").unwrap();
+            std::fs::write(root.join("secret.txt"), "secret").unwrap();
+            std::os::unix::fs::symlink(root.join("secret.txt"), root.join("dist/assets/out.txt")).unwrap();
+            std::os::unix::fs::symlink(&root, root.join("dist/out")).unwrap();
+            std::os::unix::fs::symlink("plain.txt", root.join("dist/within.txt")).unwrap();
+            Self(root)
+        }
+
+        fn router(&self, pages: &Pages) -> Router {
+            router(pages.clone(), self.0.join("dist"), vec![HOST.into(), "[::1]:7481".into()])
+        }
+
+        async fn ask(&self, pages: &Pages, request: axum::http::Request<Body>) -> (response::Parts, Bytes) {
+            let (parts, body) = self.router(pages).oneshot(request).await.unwrap().into_parts();
+            (parts, to_bytes(body, usize::MAX).await.unwrap())
+        }
+
+        async fn get(&self, path: &str) -> (response::Parts, Bytes) {
+            self.ask(&Pages::default(), request(Method::GET, path).body(Body::empty()).unwrap()).await
+        }
+    }
+
+    impl Drop for App {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.0));
+        }
+    }
+
+    fn request(method: Method, path: &str) -> Builder {
+        axum::http::Request::builder().method(method).uri(path).header("host", HOST)
+    }
+
+    /// A call as the page makes it.
+    fn call(path: &str) -> Builder {
+        let origin = format!("http://{HOST}");
+        request(Method::POST, path).header("origin", origin).header("content-type", WEB).header("x-grpc-web", "1")
+    }
+
+    /// One message in gRPC-web's binary framing: a byte of flags, the length, the message.
+    fn frame(message: &[u8]) -> Body {
+        let length = u32::try_from(message.len()).unwrap().to_be_bytes();
+        Body::from([&[0], &length[..], message].concat())
+    }
+
+    /// The frames of an answer: their flags and contents. The one with the high bit has the trailers.
+    fn frames(mut body: &[u8]) -> Vec<(u8, &[u8])> {
+        let mut frames = Vec::new();
+        while let Some((head, rest)) = body.split_first_chunk::<5>() {
+            let length = u32::from_be_bytes(*head.last_chunk().unwrap()) as usize;
+            let (content, rest) = rest.split_at(length);
+            frames.push((head[0], content));
+            body = rest;
+        }
+        assert!(body.is_empty(), "half a frame: {body:?}");
+        frames
+    }
+
+    /// Of the rules, not of the service: no gRPC status is in it.
+    fn refused(parts: &response::Parts) -> StatusCode {
+        assert!(!parts.headers.contains_key("grpc-status"), "{parts:?}");
+        parts.status
+    }
+
+    #[tokio::test]
+    async fn only_the_hosts_it_was_given_are_answered() {
+        let (app, pages) = (App::new("hosts"), Pages::default());
+        let ask = async |uri: &str, hosts: &[&str]| {
+            let start = axum::http::Request::builder().uri(uri);
+            let request = hosts.iter().fold(start, |request, host| request.header("host", *host));
+            app.ask(&pages, request.body(Body::empty()).unwrap()).await.0.status
+        };
+        for host in [HOST, "CONSOLE.Test:7481", "[::1]:7481"] {
+            assert_eq!(ask("/", &[host]).await, StatusCode::OK, "{host}");
+        }
+        for host in [
+            "evil.test:7481",
+            "console.test",
+            "console.test:7482",
+            "console.test.:7481",
+            "console.test:7481.evil.test",
+            "me@console.test:7481",
+            "",
+        ] {
+            assert_eq!(ask("/", &[host]).await, StatusCode::FORBIDDEN, "{host}");
+        }
+        assert_eq!(ask("/", &[]).await, StatusCode::FORBIDDEN, "no host");
+        assert_eq!(ask("/", &[HOST, "evil.test"]).await, StatusCode::FORBIDDEN, "two hosts");
+        assert_eq!(ask("/", &["evil.test", HOST]).await, StatusCode::FORBIDDEN, "two hosts");
+        // Over HTTP/2, and in a request line that names a whole address, the host is in the address.
+        assert_eq!(ask("http://console.test:7481/", &[]).await, StatusCode::OK);
+        assert_eq!(ask("http://console.test:7481/", &[HOST]).await, StatusCode::OK);
+        assert_eq!(ask("http://evil.test:7481/", &[HOST]).await, StatusCode::FORBIDDEN);
+        assert_eq!(ask("http://console.test:7481/", &["evil.test"]).await, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn a_call_needs_the_origin_of_the_page_itself() {
+        let (app, pages) = (App::new("origins"), Pages::default());
+        let ask = async |origins: &[&str]| {
+            let start = request(Method::POST, OVERVIEW).header("content-type", WEB);
+            let request = origins.iter().fold(start, |request, origin| request.header("origin", *origin));
+            app.ask(&pages, request.body(frame(&[])).unwrap()).await.0
+        };
+        let right = format!("http://{HOST}");
+        for origins in [
+            &[][..],
+            &["null"],
+            &[""],
+            &[HOST],
+            &["http://evil.test:7481"],
+            &["http://console.test"],
+            &["http://console.test:7482"],
+            // Another of its hosts, but not the one this request names.
+            &["http://[::1]:7481"],
+            &["file://console.test:7481"],
+            &["http://console.test:7481/"],
+            &["http://console.test:7481.evil.test"],
+            &[&right, "http://evil.test"],
+        ] {
+            assert_eq!(refused(&ask(origins).await), StatusCode::FORBIDDEN, "{origins:?}");
+        }
+        assert_eq!(pages.calls(), 0);
+        assert_eq!(ask(&[&right]).await.status, StatusCode::OK);
+        assert_eq!(ask(&["https://console.test:7481"]).await.status, StatusCode::OK);
+        assert_eq!(pages.calls(), 2);
+    }
+
+    /// Over HTTP/2 the translation of gRPC-web passes on whatever it does not know, so that alone keeps nothing out.
+    #[tokio::test]
+    async fn what_is_not_a_grpc_web_call_never_reaches_the_service() {
+        let (app, pages) = (App::new("kinds"), Pages::default());
+        for version in [Version::HTTP_11, Version::HTTP_2] {
+            for kind in [
+                None,
+                Some("text/plain"),
+                Some("application/json"),
+                Some("application/x-www-form-urlencoded"),
+                Some("application/grpc"),
+                Some("application/grpc+proto"),
+                Some("application/grpc-web+json"),
+                Some("application/grpc-web-text"),
+            ] {
+                let mut request = call(OVERVIEW).version(version).body(frame(&[])).unwrap();
+                request.headers_mut().remove("content-type");
+                if let Some(kind) = kind {
+                    request.headers_mut().insert("content-type", kind.parse().unwrap());
+                }
+                let (parts, _) = app.ask(&pages, request).await;
+                assert_eq!(refused(&parts), StatusCode::UNSUPPORTED_MEDIA_TYPE, "{version:?} {kind:?}");
+            }
+            for method in [Method::GET, Method::HEAD] {
+                let mut request = call(OVERVIEW).version(version).body(frame(&[])).unwrap();
+                *request.method_mut() = method.clone();
+                let (parts, body) = app.ask(&pages, request).await;
+                assert_eq!(refused(&parts), StatusCode::METHOD_NOT_ALLOWED, "{version:?} {method}");
+                assert!(body.is_empty());
+            }
+        }
+        assert_eq!(pages.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn other_methods_are_refused_and_a_preflight_gets_no_permission() {
+        let (app, pages) = (App::new("methods"), Pages::default());
+        for path in ["/", OVERVIEW] {
+            for method in ["OPTIONS", "PUT", "DELETE", "PATCH", "TRACE", "QUERY"] {
+                let request = request(method.parse().unwrap(), path)
+                    .header("origin", "http://evil.test")
+                    .header("access-control-request-method", "POST")
+                    .header("access-control-request-headers", "content-type,x-grpc-web");
+                let (parts, _) = app.ask(&pages, request.body(Body::empty()).unwrap()).await;
+                assert_eq!(parts.status, StatusCode::METHOD_NOT_ALLOWED, "{method} {path}");
+                assert!(!parts.headers.keys().any(|name| name.as_str().starts_with("access-control")), "{parts:?}");
+            }
+        }
+        let post = call("/").body(frame(&[])).unwrap();
+        assert_eq!(app.ask(&pages, post).await.0.status, StatusCode::METHOD_NOT_ALLOWED, "a file takes no POST");
+        assert_eq!(pages.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn every_answer_has_the_headers_and_none_opens_it_to_another_origin() {
+        let (app, pages) = (App::new("headers"), Pages::default());
+        let empty = |builder: Builder| builder.body(Body::empty()).unwrap();
+        let flow = "/ostro.console.v1.Console/GetFlow";
+        for (request, status) in [
+            (empty(request(Method::GET, "/")), 200),
+            (empty(request(Method::GET, "/assets/app-1.js")), 200),
+            (empty(request(Method::GET, OVERVIEW)), 405),
+            (empty(request(Method::DELETE, "/")), 405),
+            (empty(axum::http::Request::builder().uri("/")), 403),
+            (empty(request(Method::POST, OVERVIEW)), 403),
+            (empty(request(Method::POST, OVERVIEW).header("origin", format!("http://{HOST}"))), 415),
+            (call(OVERVIEW).body(frame(&[])).unwrap(), 200),
+            (call(flow).body(frame(&[])).unwrap(), 200),
+        ] {
+            let what = format!("{} {}", request.method(), request.uri());
+            let (parts, _) = app.ask(&pages, request).await;
+            assert_eq!(parts.status, status, "{what}");
+            let all = |name| parts.headers.get_all(name).iter().map(|v| v.to_str().unwrap()).collect::<Vec<_>>();
+            assert_eq!(
+                all("content-security-policy"),
+                ["default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
+                  frame-ancestors 'none'; base-uri 'none'; form-action 'none'"],
+                "{what}"
+            );
+            assert_eq!(all("x-content-type-options"), ["nosniff"], "{what}");
+            assert_eq!(all("referrer-policy"), ["no-referrer"], "{what}");
+            assert!(!parts.headers.keys().any(|name| name.as_str().starts_with("access-control")), "{what}: {parts:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_page_is_asked_for_anew_and_its_assets_are_kept() {
+        let app = App::new("files");
+        let header = |parts: &response::Parts, name| parts.headers[name].to_str().unwrap().to_owned();
+        // The last three: a name nobody has, also where assets are, must not be kept as if it were one.
+        for path in ["/", "/index.html", "/runs/5", "/assets", "/assets/gone-2.js", "/ostro.v2.Control/PutFlow"] {
+            let (parts, body) = app.get(path).await;
+            assert_eq!((parts.status, &body[..]), (StatusCode::OK, &b"<!doctype html>the page"[..]), "{path}");
+            assert_eq!(header(&parts, "cache-control"), "no-cache", "{path}");
+            assert_eq!(header(&parts, "content-type"), "text/html; charset=utf-8", "{path}");
+        }
+        let (parts, body) = app.get("/assets/app-1.js").await;
+        assert_eq!(&body[..], "export {};".repeat(100).as_bytes());
+        assert_eq!(header(&parts, "cache-control"), "public, max-age=31536000, immutable");
+        assert_eq!(header(&parts, "content-type"), "text/javascript; charset=utf-8");
+        let (parts, body) = app.get("/within.txt").await;
+        assert_eq!((&body[..], header(&parts, "cache-control").as_str()), (&b"plain"[..], "no-cache"));
+        let head = request(Method::HEAD, "/runs/5").body(Body::empty()).unwrap();
+        let (parts, body) = app.ask(&Pages::default(), head).await;
+        assert_eq!((parts.status, body.len()), (StatusCode::OK, 0));
+    }
+
+    #[tokio::test]
+    async fn no_path_leaves_the_directory() {
+        let app = App::new("paths");
+        let secret = app.0.join("secret.txt").to_str().unwrap().to_owned();
+        for path in [
+            "/../secret.txt",
+            "/assets/../../secret.txt",
+            "/%2e%2e/secret.txt",
+            "/..%2fsecret.txt",
+            "/assets/%2e%2e/%2E%2E/secret.txt",
+            "/..%5csecret.txt",
+            // This stays inside, but the page would be kept as if it were an asset.
+            "/assets/../index.html",
+            &format!("/{secret}"),
+            &secret,
+            // Links inside the directory that lead out of it.
+            "/assets/out.txt",
+            "/out/secret.txt",
+            "/out/dist/plain.txt/../../secret.txt",
+        ] {
+            let (parts, body) = app.get(path).await;
+            assert_eq!((parts.status, &body[..]), (StatusCode::OK, &b"<!doctype html>the page"[..]), "{path}");
+            assert_eq!(parts.headers["cache-control"], "no-cache", "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_is_answered_plain_or_packed_as_the_browser_asked() {
+        let (app, pages) = (App::new("calls"), Pages::default());
+        let ask = async |accepts: Option<&str>| {
+            let request = accepts.map_or(call(OVERVIEW), |accepts| call(OVERVIEW).header("accept-encoding", accepts));
+            let (parts, body) = app.ask(&pages, request.body(frame(&[])).unwrap()).await;
+            assert_eq!(parts.status, StatusCode::OK, "{accepts:?}");
+            assert_eq!(parts.headers["content-type"], WEB, "{accepts:?}");
+            assert!(!parts.headers.contains_key("grpc-encoding"), "the browser's client cannot read it: {parts:?}");
+            (parts, body)
+        };
+        let check = |body: &[u8]| {
+            let frames = frames(body);
+            let [(0, message), (0x80, trailers)] = frames[..] else { panic!("{frames:?}") };
+            assert_eq!(console::Overview::decode(message).unwrap(), Pages::overview());
+            assert_eq!(std::str::from_utf8(trailers).unwrap(), "grpc-status:0\r\n");
+        };
+        for accepts in [None, Some("identity"), Some("gzip;q=0"), Some("br")] {
+            let (parts, body) = ask(accepts).await;
+            assert!(!parts.headers.contains_key("content-encoding"), "{accepts:?}: {parts:?}");
+            check(&body);
+        }
+        let (parts, body) = ask(Some("gzip, deflate, br, zstd")).await;
+        assert_eq!(parts.headers["content-encoding"], "gzip");
+        let mut plain = Vec::new();
+        flate2::read::GzDecoder::new(&body[..]).read_to_end(&mut plain).unwrap();
+        assert!(body.len() < plain.len(), "{} of {}", body.len(), plain.len());
+        check(&plain);
+        let request = request(Method::GET, "/assets/app-1.js").header("accept-encoding", "gzip");
+        let (parts, _) = app.ask(&pages, request.body(Body::empty()).unwrap()).await;
+        assert_eq!(parts.headers["content-encoding"], "gzip");
+    }
+
+    /// The browser's client reads the refusal of an answer without a message from its headers.
+    #[tokio::test]
+    async fn a_refusal_reaches_the_browser_with_its_code_and_message() {
+        let (app, pages) = (App::new("refusals"), Pages::default());
+        let request = call("/ostro.console.v1.Console/GetFlow").body(frame(&[])).unwrap();
+        let (parts, body) = app.ask(&pages, request).await;
+        assert_eq!((parts.status, body.len()), (StatusCode::OK, 0));
+        assert_eq!(parts.headers["grpc-status"], "5");
+        assert_eq!(parts.headers["grpc-message"], "no%20such%20flow:%20100%25,%20na%C3%AFve");
+    }
+
+    #[tokio::test]
+    async fn no_other_service_is_there() {
+        let (app, pages) = (App::new("services"), Pages::default());
+        for path in ["/ostro.v2.Control/PutFlow", "/ostro.v2.Control/Trigger", "/grpc.health.v1.Health/Check"] {
+            let (parts, body) = app.ask(&pages, call(path).body(frame(&[])).unwrap()).await;
+            assert_eq!((refused(&parts), body.len()), (StatusCode::METHOD_NOT_ALLOWED, 0), "{path}");
+        }
+        let (parts, _) = app.ask(&pages, call("/ostro.console.v1.Console/PutFlow").body(frame(&[])).unwrap()).await;
+        assert_eq!(parts.headers["grpc-status"], "12", "unimplemented");
+        assert_eq!(pages.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_message_over_the_limit_is_refused() {
+        let (app, pages) = (App::new("sizes"), Pages::default());
+        let (parts, _) = app.ask(&pages, call(OVERVIEW).body(frame(&vec![0; MAX_MESSAGE_BYTES + 1])).unwrap()).await;
+        assert_eq!(parts.headers["grpc-status"], "11", "out of range: {parts:?}");
+        assert_eq!(pages.calls(), 0);
+    }
+
+    fn told(epoch: i64) -> Agents {
+        Agents { epoch, ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn the_leader_is_asked_for_its_agents_once_a_second_whoever_asks() {
+        let (kept, asked) = (Told::default(), AtomicUsize::new(0));
+        let ask = |epoch, answer: Option<Agents>| {
+            kept.agents(epoch, async {
+                asked.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                answer
+            })
+        };
+        // Those who come while it is being asked wait for the same answer, and those just after get it too.
+        let known = || Some(told(7));
+        let (a, b, c) = tokio::join!(ask(7, known()), ask(7, known()), ask(7, known()));
+        assert!([a, b, c, ask(7, known()).await].iter().all(|agents| agents.as_deref() == Some(&told(7))));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        // The next leader is another one to ask, and what a leader of another term says of its agents is not kept.
+        assert_eq!(ask(8, known()).await, None);
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        assert_eq!(ask(8, Some(told(8))).await, None, "within the second, no answer is kept too");
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        tokio::time::sleep(AGENTS).await;
+        assert_eq!(ask(8, Some(told(8))).await.as_deref(), Some(&told(8)));
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+    }
+
+    /// A server at an address of its own, which answers every call with this status.
+    async fn answers(status: Status) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let router = Router::new().fallback(move || {
+            let status = status.clone();
+            async move { status.into_http::<Body>() }
+        });
+        let incoming = tonic::transport::server::TcpIncoming::from(listener);
+        tokio::spawn(tonic::transport::Server::builder().add_routes(router.into()).serve_with_incoming(incoming));
+        address
+    }
+
+    async fn cancel(address: &str) -> Status {
+        let request = proto::CancelRequest { run: 1 };
+        ask(address, Duration::from_millis(500), async |mut control| control.cancel(request).await).await.unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn the_browser_is_told_what_became_of_a_change_that_was_passed_on() {
+        // A refusal, word for word; also one that says the leader itself is not available.
+        for refusal in [Status::not_found("no such: naïve"), Status::unavailable("the leader stepped down; perhaps")] {
+            let mut sent = refusal.clone();
+            sent.metadata_mut().insert("x-inner", "1".parse().unwrap());
+            let heard = cancel(&answers(sent).await).await;
+            assert_eq!((heard.code(), heard.message()), (refusal.code(), refusal.message()));
+            assert!(heard.metadata().is_empty(), "{heard:?}");
+        }
+        let address = answers(ostro_proto::standby_of("http://other.test")).await;
+        let heard = cancel(&address).await;
+        let message = format!("the node at {address} does not lead any more, and nothing was changed");
+        assert_eq!((heard.code(), heard.message()), (tonic::Code::Unavailable, message.as_str()));
+        assert!(heard.metadata().is_empty(), "{heard:?}");
+
+        // Nobody listens; somebody accepts and never answers; somebody accepts and hangs up.
+        let listener = async || tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (gone, silent, hangs_up) = (listener().await, listener().await, listener().await);
+        let at = |listener: &tokio::net::TcpListener| format!("http://{}", listener.local_addr().unwrap());
+        let (nobody, silence, end) = (at(&gone), at(&silent), at(&hangs_up));
+        drop(gone);
+        tokio::spawn(async move {
+            while let Ok((connection, _)) = hangs_up.accept().await {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                drop(connection);
+            }
+        });
+        for address in [nobody, silence, end] {
+            let start = Instant::now();
+            let heard = cancel(&address).await;
+            assert_eq!(heard.code(), tonic::Code::Unavailable, "{heard:?}");
+            assert!(heard.message().starts_with(&format!("the leader at {address} did not answer")), "{heard:?}");
+            assert!(start.elapsed() < Duration::from_secs(2));
+        }
+    }
+
+    /// The node's part is played by the test: it takes the questions and answers when it likes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_page_keeps_its_turn_until_the_node_has_answered() {
+        let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
+            assert!(std::env::var_os("CI").is_none(), "SKIPPED: TEST_DATABASE_URL is not set (and CI is set)");
+            eprintln!("SKIPPED: TEST_DATABASE_URL is not set");
+            return;
+        };
+        let admin = sqlx::PgPool::connect(&admin_url).await.unwrap();
+        let database = format!("ostro_test_server_turns_{}", std::process::id());
+        let sql = |sql: String| sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&admin);
+        sql(format!("drop database if exists {database} with (force)")).await.unwrap();
+        sql(format!("create database {database}")).await.unwrap();
+        let url = format!("{}/{database}", admin_url.rsplit_once('/').unwrap().0);
+        let store = ostro_store::Store::connect(&url, 0, 5).await.unwrap();
+        store.create().await.unwrap();
+
+        let (reads, mut asked) = tokio::sync::mpsc::channel(100);
+        let hub = Arc::new(crate::hub::Hub::new(reads));
+        let pages = super::Pages::new(Gateway { store, hub }, "http://node.test".into());
+        let overview = || {
+            let pages = pages.clone();
+            tokio::spawn(async move { pages.get_overview(Request::new(console::GetOverviewRequest {})).await })
+        };
+        // Two browsers ask and give up. The node still has both questions, so nobody else gets a turn.
+        let browsers = [overview(), overview()];
+        let questions = [asked.recv().await.unwrap(), asked.recv().await.unwrap()];
+        browsers.iter().for_each(tokio::task::JoinHandle::abort);
+        let start = Instant::now();
+        let third = timeout(2 * TURN, overview()).await.expect("a third question reached the node");
+        let refused = third.unwrap().unwrap_err();
+        assert_eq!(
+            (refused.code(), refused.message()),
+            (tonic::Code::Unavailable, "this node is busy with other pages")
+        );
+        assert!(start.elapsed() >= TURN, "{:?}", start.elapsed());
+        assert!(asked.is_empty());
+
+        let answer = |question| {
+            let Read::Overview { agents: None, reply } = question else { panic!("another question") };
+            let head = Some(console::Head { seq: 5, as_of_ms: 1, ..Default::default() });
+            drop(reply.send(Ok(Answer::Overview(Arc::new(console::Overview { head, ..Default::default() })))));
+        };
+        let next = overview();
+        questions.into_iter().for_each(answer);
+        answer(asked.recv().await.unwrap());
+        let head = next.await.unwrap().unwrap().into_inner().head.unwrap();
+        assert!(head.now_ms > 1_700_000_000_000, "{head:?}");
+        let node = "http://node.test".to_owned();
+        // Nobody holds the lease of an empty journal.
+        let expected = console::Head { seq: 5, as_of_ms: 1, node, now_ms: head.now_ms, ..Default::default() };
+        assert_eq!(head, expected);
+        drop(pages);
+        sql(format!("drop database if exists {database} with (force)")).await.unwrap();
+    }
+}

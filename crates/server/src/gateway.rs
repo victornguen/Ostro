@@ -23,6 +23,7 @@ const UNREAD: usize = 10_000;
 /// How long a new stream may stay silent before its `Up`: each one holds a task and a connection.
 const FIRST: Duration = Duration::from_secs(5);
 
+#[derive(Clone)]
 pub struct Gateway {
     /// Not the leader's connection: reads here never hold up a commit.
     pub store: Store,
@@ -60,7 +61,7 @@ impl Gateway {
         Ok(Response::new(proto::Done {}))
     }
 
-    async fn read(&self, read: impl FnOnce(Reply) -> Read) -> Result<Answer, Status> {
+    pub async fn read(&self, read: impl FnOnce(Reply) -> Read) -> Result<Answer, Status> {
         let (reply, answer) = oneshot::channel();
         let gone = || Status::unavailable("this node does not follow the journal now");
         self.hub.reads.send(read(reply)).await.map_err(|_| gone())?;
@@ -92,7 +93,7 @@ impl Drop for Cut {
     }
 }
 
-fn unexpected(answer: Answer) -> Status {
+pub fn unexpected(answer: Answer) -> Status {
     error!(?answer, "an answer of the wrong kind");
     Status::internal("an answer of the wrong kind")
 }

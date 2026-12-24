@@ -13,7 +13,6 @@ use tonic::Status;
 
 /// What the node answers. Sent only once everything the answer depends on is committed.
 #[derive(Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the console's listener, which reads the pages, is not built yet"))]
 pub enum Answer {
     Done,
     Run {
@@ -49,7 +48,6 @@ pub struct Command {
 /// many reads. The rest of `Flow` and `RunPage` is built for every read, and grows with the flow's unfinished runs and
 /// the run's tasks. So whoever passes these on for the outside must bound how many are in flight at once, and hand one
 /// page to several readers.
-#[cfg_attr(not(test), expect(dead_code, reason = "the console's listener, which asks for pages, is not built yet"))]
 pub enum Read {
     Run { run: RunId, reply: Reply },
     State { reply: Reply },

@@ -75,6 +75,8 @@ pub struct Cluster {
     admin_url: String,
     database: String,
     ports: Vec<u16>,
+    /// Where each server's console listens, if `OSTRO_CONSOLE_DIR` is among the settings.
+    consoles: Vec<u16>,
     env: Vec<(String, String)>,
     pub servers: Vec<Process>,
 }
@@ -108,6 +110,7 @@ impl Cluster {
             admin_url: admin_url.into(),
             database,
             ports: (0..3).map(free_port).collect(),
+            consoles: (0..3).map(free_port).collect(),
             env: env.iter().map(|(name, value)| ((*name).into(), (*value).into())).collect(),
             servers: vec![],
         };
@@ -127,6 +130,9 @@ impl Cluster {
         let mut command = Command::new(binary);
         command.arg("serve").env("OSTRO_DATABASE_URL", &self.url).envs(self.env.iter().cloned());
         command.env("OSTRO_LISTEN", format!("127.0.0.1:{}", self.ports[number]));
+        if self.env.iter().any(|(name, _)| name == "OSTRO_CONSOLE_DIR") {
+            command.env("OSTRO_CONSOLE_LISTEN", format!("127.0.0.1:{}", self.consoles[number]));
+        }
         let log = self.directory.join(format!("server{number}.log"));
         let log = std::fs::OpenOptions::new().create(true).append(true).open(log).unwrap();
         Process(command.stderr(Stdio::from(log)).spawn().unwrap())
@@ -134,6 +140,11 @@ impl Cluster {
 
     pub fn addresses(&self) -> Vec<String> {
         self.ports.iter().map(|port| format!("http://127.0.0.1:{port}")).collect()
+    }
+
+    /// Where a browser finds each server's console.
+    pub fn consoles(&self) -> Vec<String> {
+        self.consoles.iter().map(|port| format!("http://127.0.0.1:{port}")).collect()
     }
 
     pub fn log(&self, number: usize) -> String {
