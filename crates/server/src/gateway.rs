@@ -199,6 +199,14 @@ impl Control for Gateway {
         self.done(Input::EnableFeature { name }).await
     }
 
+    async fn get_agents(&self, _: Request<proto::GetAgentsRequest>) -> Answered<proto::Agents> {
+        self.inbox().await?; // a standby knows none
+        match self.read(|reply| Read::Agents { reply }).await? {
+            Answer::Agents(agents) => Ok(Response::new(agents)),
+            other => Err(unexpected(other)),
+        }
+    }
+
     async fn get_run(&self, request: Request<proto::GetRunRequest>) -> Answered<proto::GetRunReply> {
         let run = request.into_inner().run;
         match self.read(|reply| Read::Run { run, reply }).await? {

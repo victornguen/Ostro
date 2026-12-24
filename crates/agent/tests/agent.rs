@@ -157,6 +157,9 @@ impl Control for Fake {
     async fn enable_feature(&self, _: Request<proto::EnableFeatureRequest>) -> Answer<proto::Done> {
         Err(Status::unimplemented("not in tests"))
     }
+    async fn get_agents(&self, _: Request<proto::GetAgentsRequest>) -> Answer<proto::Agents> {
+        Err(Status::unimplemented("not in tests"))
+    }
     async fn get_run(&self, _: Request<proto::GetRunRequest>) -> Answer<proto::GetRunReply> {
         Err(Status::unimplemented("not in tests"))
     }

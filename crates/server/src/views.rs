@@ -1,0 +1,1614 @@
+//! The console's pages, built from a node's state, from what it remembers beyond it, and from what the leader said of
+//! its agents. Pure: the same source gives the same page on every node. The contract is `console.proto`.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use ostro_core::fact::{FEATURES, RunEnd};
+use ostro_core::ir::{self, Flow, TaskIr};
+use ostro_core::leader::Leader;
+use ostro_core::model::{Ms, RunId};
+use ostro_core::schedule::Schedule;
+use ostro_core::state::{Block, FlowEntry, Run, RunState, State, Task, TaskState};
+use ostro_proto::console::{self, Rank, Remark, SpanKind, remark::Why, schedule};
+use ostro_proto::v2 as proto;
+
+use crate::standby::{Attempt, Recent};
+use crate::wire::state_name;
+
+pub const MOST_RUNS: usize = 500;
+pub const MOST_FLOWS: usize = 2_000;
+pub const MOST_HOLDERS: usize = 50;
+/// Per run, the latest kept.
+pub const MOST_SPANS: usize = 200;
+/// Per run in a list of runs, the latest kept.
+pub const MOST_OVERVIEW_SPANS: usize = 24;
+
+/// What a view is built from. `agents` is the leader's answer, `None` when it could not be asked: remarks, ranks and
+/// the caps are settled with it, never after.
+pub struct Source<'a> {
+    pub state: &'a State,
+    pub recent: &'a Recent,
+    pub seq: i64,
+    pub agents: Option<&'a proto::Agents>,
+}
+
+/// The agents as this leader knows them.
+pub fn agents(leader: &Leader) -> proto::Agents {
+    let agents: Vec<_> = leader
+        .agents()
+        .map(|agent| proto::AgentInfo {
+            name: agent.name.to_owned(),
+            pool: agent.pool.to_owned(),
+            capacity: agent.capacity,
+            connected: agent.connected,
+            since_ms: agent.since,
+        })
+        .collect();
+    let connected: BTreeSet<&str> = agents.iter().filter(|a| a.connected).map(|a| a.name.as_str()).collect();
+    // From the tasks that hold: the leader's list may still name others.
+    let held = leader.state().held_by().iter().filter(|(agent, _)| !connected.contains(agent.as_str()));
+    let deadlines = held.flat_map(|(_, tasks)| tasks).filter_map(|&(run, task)| {
+        let at_ms = *leader.deadlines().get(&(run, task))?;
+        Some(proto::Deadline { run, task: task.into(), at_ms })
+    });
+    let deadlines = deadlines.collect();
+    proto::Agents { epoch: leader.epoch(), agents, deadlines }
+}
+
+/// The node adds when it built the page, and whoever sends it what the node knows of itself and of the lease.
+fn head(source: &Source<'_>) -> console::Head {
+    let enabled = FEATURES.into_iter().filter(|&feature| source.state.enabled(feature));
+    console::Head {
+        seq: source.seq,
+        time_ms: source.state.time(),
+        following_since_ms: source.recent.since,
+        agents_known: source.agents.is_some(),
+        features: enabled.map(|feature| feature.name().to_owned()).collect(),
+        ..Default::default()
+    }
+}
+
+pub fn overview(source: &Source<'_>) -> console::Overview {
+    let (view, state) = (View::new(source), source.state);
+    let (runs, runs_left_out) = view.ranked(state.runs().iter().map(|(&run, row)| (run, row)));
+    console::Overview {
+        head: Some(head(source)),
+        flows: state.flows().iter().take(MOST_FLOWS).map(|(id, entry)| flow_row(id, entry)).collect(),
+        flows_left_out: count(state.flows().len().saturating_sub(MOST_FLOWS)),
+        limits: view.limits(),
+        pools: view.pools(),
+        runs,
+        runs_left_out,
+        ended: view.ended(|_| true),
+    }
+}
+
+/// `None` for a flow that was never published.
+pub fn flow_page(source: &Source<'_>, flow: &str) -> Option<console::FlowPage> {
+    let entry = source.state.flows().get(flow)?;
+    let view = View::new(source);
+    let unfinished = entry.running.iter().chain(&entry.queued);
+    // How many were left out follows from the flow's row, which counts them all.
+    let (runs, _) = view.ranked(unfinished.filter_map(|&run| Some((run, source.state.run(run)?))));
+    let mut page = console::FlowPage {
+        head: Some(head(source)),
+        flow: Some(flow_row(flow, entry)),
+        versions: entry.versions.keys().cloned().collect(),
+        runs: Some(console::FlowRuns { runs, ended: view.ended(|row| row.flow == flow) }),
+        ..Default::default()
+    };
+    if let Some(current) = entry.current() {
+        let ir = current.ir();
+        page.tasks = ir.tasks.iter().map(task_spec).collect();
+        page.edges = edges(current);
+        let param = |(name, default): (&String, Option<&serde_json::Value>)| console::Param {
+            name: name.clone(),
+            type_json: ir.params[name]["type"].to_string(),
+            default_json: default.map(ToString::to_string),
+        };
+        page.params = ir.declared().map(param).collect();
+        page.params_json = ir.params.to_string();
+        page.max_active_tasks = ir.max_active_tasks;
+    }
+    Some(page)
+}
+
+/// `None` for a run this node knows nothing of.
+pub fn run_page(source: &Source<'_>, run: RunId) -> Option<console::RunPage> {
+    let kept = || source.recent.kept().find(|(id, _)| *id == run).map(|(_, row)| row);
+    let Some(row) = source.state.run(run).or_else(kept) else {
+        let (end, at) = source.recent.end(run)?;
+        let row = console::RunRow {
+            run,
+            state: run_end(end).into(),
+            ended_ms: Some(at),
+            since_ms: Some(at),
+            rank: Rank::Ended as u32,
+            ..Default::default()
+        };
+        return Some(console::RunPage { head: Some(head(source)), run: Some(row), ..Default::default() });
+    };
+    let view = View::new(source);
+    let flow = view.flow(row);
+    let spans = view.spans(run, row, MOST_SPANS);
+    let tasks = flow.map_or(&[][..], Flow::tasks).iter().zip(0u16..).filter_map(|(spec, position)| {
+        let task = row.tasks.get(usize::from(position));
+        if task.is_none() && row.state != RunState::Queued {
+            return None; // cancelled before it started: it never had tasks
+        }
+        let mut own: Vec<_> = spans.iter().filter(|span| span.position == Some(position)).collect();
+        own.sort_by_key(|span| span.order);
+        Some(console::TaskRow {
+            id: spec.id.clone(),
+            state: task.map_or(console::TaskState::Pending, |task| task_state(task.state)).into(),
+            attempt: task.map_or(0, |task| task.attempts),
+            most: spec.retry.max_attempts,
+            agent: task.map(|task| view.agent(run, position, task)).unwrap_or_default().to_owned(),
+            since_ms: task.and_then(|task| since(row, task)),
+            remark: view.remark(run, row, position),
+            user_failures: task.map_or(0, |task| task.user_failures),
+            platform_failures: task.map_or(0, |task| task.infra_failures),
+            spans: own.into_iter().map(Drawn::span).collect(),
+        })
+    });
+    Some(console::RunPage {
+        head: Some(head(source)),
+        tasks: tasks.collect(),
+        version: row.version.clone(),
+        trigger: state_name(row.trigger),
+        params_json: row.params.to_string(),
+        partition: row.partition.clone(),
+        tasks_kept: true,
+        edges: flow.map(edges).unwrap_or_default(),
+        run: Some(view.run_row(run, row, &view.lead(run, row), &spans)),
+    })
+}
+
+fn count(items: usize) -> u32 {
+    u32::try_from(items).unwrap_or(u32::MAX)
+}
+
+fn flow_row(id: &str, entry: &FlowEntry) -> console::FlowRow {
+    let ir = entry.current().map(Flow::ir);
+    let schedule = ir.and_then(|ir| ir.schedule.as_ref());
+    let kind = schedule.map(|schedule| match schedule {
+        Schedule::Cron { expression, tz, .. } => {
+            schedule::Kind::Cron(console::Cron { expression: expression.clone(), tz: tz.clone() })
+        }
+        Schedule::Every { ms, .. } => schedule::Kind::EveryMs(*ms),
+        Schedule::Dates { runs } => {
+            schedule::Kind::Dates(count(runs.iter().filter(|run| run.at > entry.cursor).count()))
+        }
+    });
+    console::FlowRow {
+        id: id.to_owned(),
+        active: entry.active,
+        version: entry.current.clone().unwrap_or_default(),
+        pool: ir.map(|ir| ir.pool.clone()).unwrap_or_default(),
+        schedule: kind.map(|kind| console::Schedule { kind: Some(kind) }),
+        next_due_ms: schedule.filter(|_| entry.active).and_then(|schedule| schedule.after(entry.cursor)),
+        queued: count(entry.queued.len()),
+        running: count(entry.running.len()),
+        max_active_runs: ir.map_or(0, |ir| ir.max_active_runs),
+    }
+}
+
+fn task_spec(task: &TaskIr) -> console::TaskSpec {
+    let limits = task.limits.iter();
+    console::TaskSpec {
+        id: task.id.clone(),
+        kind: state_name(task.kind),
+        entrypoint: task.entrypoint.clone(),
+        attempts: task.retry.max_attempts,
+        limits: limits.map(|limit| console::LimitUse { name: limit.name.clone(), weight: limit.weight }).collect(),
+        timeout_ms: task.timeout_ms,
+        rule: state_name(task.rule),
+    }
+}
+
+fn edges(flow: &Flow) -> Vec<console::Edge> {
+    let mut edges = Vec::new();
+    for (task, position) in flow.tasks().iter().zip(0u16..) {
+        let source = |input: &ir::Input| match &input.from {
+            ir::Source::Output { task, .. } => flow.position(task),
+            _ => None,
+        };
+        let read: BTreeSet<u16> = task.inputs.iter().filter_map(source).collect();
+        for &up in flow.upstream(position) {
+            let Some(from) = flow.task(up) else { continue };
+            edges.push(console::Edge { from: from.id.clone(), to: task.id.clone(), order_only: !read.contains(&up) });
+        }
+    }
+    edges
+}
+
+fn task_state(state: TaskState) -> console::TaskState {
+    match state {
+        TaskState::Pending => console::TaskState::Pending,
+        TaskState::Ready => console::TaskState::Ready,
+        TaskState::Assigned => console::TaskState::Assigned,
+        TaskState::Running => console::TaskState::Running,
+        TaskState::RetryWait => console::TaskState::RetryWait,
+        TaskState::Succeeded => console::TaskState::Succeeded,
+        TaskState::Failed => console::TaskState::Failed,
+        TaskState::NotTaken => console::TaskState::NotTaken,
+        TaskState::UpstreamFailed => console::TaskState::UpstreamFailed,
+        TaskState::Cancelling => console::TaskState::Cancelling,
+        TaskState::Cancelled => console::TaskState::Cancelled,
+    }
+}
+
+fn run_end(end: RunEnd) -> console::RunState {
+    match end {
+        RunEnd::Succeeded => console::RunState::Succeeded,
+        RunEnd::Failed => console::RunState::Failed,
+        RunEnd::Cancelled => console::RunState::Cancelled,
+    }
+}
+
+/// Since when a task has been as it is, if that was recorded.
+fn since(row: &Run, task: &Task) -> Option<Ms> {
+    match task.state {
+        TaskState::Pending => row.started_at,
+        TaskState::Ready => task.ready_at,
+        TaskState::Assigned => task.assigned_at,
+        TaskState::Running => task.started_at,
+        TaskState::Cancelling => row.cancel_at,
+        _ => task.ended_at,
+    }
+}
+
+/// What a run's own row is about.
+struct Lead {
+    rank: Rank,
+    since: Option<Ms>,
+    task: Option<u16>,
+}
+
+/// A span before its names are copied: a run may have many more than are kept.
+#[derive(Clone, Copy)]
+struct Drawn<'a> {
+    /// `None`: the run itself.
+    position: Option<u16>,
+    task: &'a str,
+    /// Among the spans of its task: by attempt, and what follows an attempt after it.
+    order: u64,
+    attempt: u32,
+    kind: SpanKind,
+    from: Option<Ms>,
+    to: Option<Ms>,
+    due: Option<Ms>,
+    agent: &'a str,
+}
+
+impl Drawn<'_> {
+    /// Orders spans by time. One that goes on is later than any that ended.
+    fn age(&self) -> (bool, Option<Ms>, Option<u16>, u64) {
+        let ended = matches!(self.kind, SpanKind::Succeeded | SpanKind::Failed | SpanKind::Cancelled);
+        (self.to.is_none() && !ended, self.to.or(self.from), self.position, self.order)
+    }
+
+    fn span(&self) -> console::Span {
+        console::Span {
+            task: self.task.to_owned(),
+            attempt: self.attempt,
+            kind: self.kind.into(),
+            from_ms: self.from,
+            to_ms: self.to,
+            due_ms: self.due,
+            agent: self.agent.to_owned(),
+        }
+    }
+}
+
+/// What several parts of a page need, computed once for it.
+struct View<'a> {
+    source: &'a Source<'a>,
+    agents: HashMap<&'a str, &'a proto::AgentInfo>,
+    /// Connected agents by pool, and those of them with room.
+    rooms: HashMap<&'a str, (u32, u32)>,
+    deadlines: HashMap<(RunId, u32), Ms>,
+    blocks: BTreeMap<(RunId, u16), Block>,
+}
+
+impl<'a> View<'a> {
+    fn new(source: &'a Source<'a>) -> Self {
+        let (mut agents, mut rooms, mut deadlines) = (HashMap::new(), HashMap::new(), HashMap::new());
+        if let Some(known) = source.agents {
+            agents.extend(known.agents.iter().map(|agent| (agent.name.as_str(), agent)));
+            deadlines.extend(known.deadlines.iter().map(|due| ((due.run, due.task), due.at_ms)));
+            for agent in known.agents.iter().filter(|agent| agent.connected) {
+                let (connected, with_room) = rooms.entry(agent.pool.as_str()).or_insert((0, 0));
+                *connected += 1;
+                *with_room += u32::from(held(source.state, &agent.name) < agent.capacity);
+            }
+        }
+        let room = |pool: &str| source.agents.map(|_| rooms.get(pool).is_some_and(|&(_, with_room)| with_room > 0));
+        let blocks = source.state.blocks(room);
+        Self { source, agents, rooms, deadlines, blocks }
+    }
+
+    /// The version a run is pinned to: versions outlive their runs.
+    fn flow(&self, row: &Run) -> Option<&'a Flow> {
+        self.source.state.flows().get(&row.flow)?.versions.get(&row.version)
+    }
+
+    /// The task's agent, if the leader has it as not connected.
+    fn silent(&self, task: &Task) -> Option<&'a proto::AgentInfo> {
+        self.agents.get(task.agent.as_deref()?).copied().filter(|agent| !agent.connected)
+    }
+
+    fn deadline(&self, run: RunId, position: u16) -> Option<Ms> {
+        self.deadlines.get(&(run, position.into())).copied()
+    }
+
+    fn latest(&self, run: RunId, position: u16) -> Option<&'a Attempt> {
+        self.source.recent.attempts(run)?.latest.get(&position)
+    }
+
+    /// Where the latest attempt runs or ran: the state forgets it at the end.
+    fn attempt_agent(&self, run: RunId, position: u16, task: &'a Task) -> &'a str {
+        let seen = || self.latest(run, position).map(|attempt| attempt.agent.as_str());
+        task.agent.as_deref().or_else(seen).unwrap_or_default()
+    }
+
+    /// The agent of a task's row: none while the task waits for its next attempt.
+    fn agent(&self, run: RunId, position: u16, task: &'a Task) -> &'a str {
+        let waits = matches!(task.state, TaskState::Pending | TaskState::Ready | TaskState::RetryWait);
+        if waits { "" } else { self.attempt_agent(run, position, task) }
+    }
+
+    /// Unfinished runs, those that need a person sooner first, and how many were left out.
+    fn ranked(&self, runs: impl Iterator<Item = (RunId, &'a Run)>) -> (Vec<console::RunRow>, u32) {
+        let mut runs: Vec<_> = runs.map(|(run, row)| (self.lead(run, row), run, row)).collect();
+        runs.sort_unstable_by_key(|(lead, run, _)| (lead.rank, lead.since.is_none(), lead.since, *run));
+        let left_out = count(runs.len().saturating_sub(MOST_RUNS));
+        runs.truncate(MOST_RUNS);
+        (runs.iter().map(|(lead, run, row)| self.listed(*run, row, lead)).collect(), left_out)
+    }
+
+    fn ended(&self, wanted: impl Fn(&Run) -> bool) -> Vec<console::RunRow> {
+        let kept = self.source.recent.kept().filter(|(_, row)| wanted(row));
+        kept.map(|(run, row)| self.listed(run, row, &self.lead(run, row))).collect()
+    }
+
+    fn listed(&self, run: RunId, row: &'a Run, lead: &Lead) -> console::RunRow {
+        self.run_row(run, row, lead, &self.spans(run, row, MOST_OVERVIEW_SPANS))
+    }
+
+    /// The task that explains why the run is where it is, if one does.
+    fn lead(&self, run: RunId, row: &Run) -> Lead {
+        let tasks = (0u16..).zip(&row.tasks);
+        // A time that was not recorded says nothing, so it goes after those that were.
+        let order = |lead: &Lead| (lead.rank, lead.since.is_none(), lead.since, lead.task);
+        if let Some((end, at)) = self.source.recent.end(run) {
+            let failed = tasks.filter(|(_, task)| end == RunEnd::Failed && task.state == TaskState::Failed);
+            let failed = failed.map(|(position, task)| (task.ended_at, Some(position)));
+            let failed = failed.map(|(since, task)| Lead { rank: Rank::Ended, since, task });
+            return failed.min_by_key(order).unwrap_or(Lead { rank: Rank::Ended, since: Some(at), task: None });
+        }
+        let open = tasks.filter_map(|(position, task)| {
+            let rank = match task.state {
+                TaskState::Ready => match self.blocks.get(&(run, position)) {
+                    Some(Block::LimitMissing { .. } | Block::LimitTooSmall { .. }) => Rank::NeverFits,
+                    _ => Rank::Ready,
+                },
+                TaskState::Assigned => Rank::Ready,
+                TaskState::RetryWait => Rank::RetryWait,
+                TaskState::Cancelling => Rank::Cancelling,
+                TaskState::Running if self.silent(task).is_some() => Rank::AgentSilent,
+                TaskState::Running => Rank::Running,
+                _ => return None,
+            };
+            Some(Lead { rank, since: since(row, task), task: Some(position) })
+        });
+        open.min_by_key(order).unwrap_or_else(|| {
+            let (rank, since) = match row.state {
+                RunState::Queued => (Rank::Queued, Some(row.created_at)),
+                RunState::Running => (Rank::Running, row.started_at),
+                RunState::Cancelling => (Rank::Cancelling, row.cancel_at),
+            };
+            Lead { rank, since, task: None }
+        })
+    }
+
+    fn run_row(&self, run: RunId, row: &'a Run, lead: &Lead, spans: &[Drawn<'_>]) -> console::RunRow {
+        let flow = self.flow(row);
+        let end = self.source.recent.end(run);
+        let state = match (end, row.state) {
+            (Some((end, _)), _) => run_end(end),
+            (None, RunState::Queued) => console::RunState::Queued,
+            (None, RunState::Running) => console::RunState::Running,
+            (None, RunState::Cancelling) => console::RunState::Cancelling,
+        };
+        let task = lead.task.and_then(|position| Some((position, row.tasks.get(usize::from(position))?)));
+        let remark = match lead.task {
+            Some(position) => self.remark(run, row, position),
+            None if lead.rank == Rank::Queued => self.flow_full(row),
+            None => None,
+        };
+        let spec = lead.task.and_then(|position| flow?.task(position));
+        console::RunRow {
+            run,
+            flow: row.flow.clone(),
+            key: row.key.clone(),
+            state: state.into(),
+            created_ms: row.created_at,
+            started_ms: row.started_at,
+            ended_ms: end.map(|(_, at)| at),
+            // Not those of the row: it has none before the run starts.
+            tasks: flow.map_or(0, |flow| count(flow.tasks().len())),
+            tasks_done: count(row.tasks.len()).saturating_sub(row.open),
+            task: spec.map(|spec| spec.id.clone()).unwrap_or_default(),
+            agent: task.map(|(position, task)| self.agent(run, position, task)).unwrap_or_default().to_owned(),
+            since_ms: lead.since,
+            remark,
+            rank: lead.rank as u32,
+            spans: spans.iter().map(Drawn::span).collect(),
+        }
+    }
+
+    fn flow_full(&self, row: &Run) -> Option<Remark> {
+        let entry = self.source.state.flows().get(&row.flow)?;
+        let (running, most) = (count(entry.running.len()), entry.current()?.ir().max_active_runs);
+        (running >= most).then_some(Remark { why: Some(Why::FlowFull(console::FlowFull { running, most })) })
+    }
+
+    /// Why a task is where it is. A queued run has no tasks yet: each of them waits like a pending one.
+    fn remark(&self, run: RunId, row: &'a Run, position: u16) -> Option<Remark> {
+        let flow = self.flow(row)?;
+        let spec = flow.task(position)?;
+        let task = row.tasks.get(usize::from(position));
+        let upstream = |wanted: fn(TaskState) -> bool| -> Vec<String> {
+            let state = |up: u16| row.tasks.get(usize::from(up)).map_or(TaskState::Pending, |task| task.state);
+            let wanted = flow.upstream(position).iter().filter(|&&up| wanted(state(up)));
+            wanted.filter_map(|&up| flow.task(up)).map(|spec| spec.id.clone()).collect()
+        };
+        let Some(task) = task.filter(|task| task.state != TaskState::Pending) else {
+            let tasks = upstream(|state| !state.is_final());
+            let why = (!tasks.is_empty()).then_some(Why::Upstream(console::Upstream { tasks }))?;
+            return Some(Remark { why: Some(why) });
+        };
+        let agent = || task.agent.clone().unwrap_or_default();
+        // The state keeps the latest reason that was given, which may be of an attempt before the latest one.
+        let reason = || {
+            let none = self.latest(run, position).is_some_and(|attempt| attempt.no_reason);
+            task.reason.clone().filter(|_| !none).unwrap_or_default()
+        };
+        let why = match task.state {
+            TaskState::Ready => match self.blocks.get(&(run, position)) {
+                Some(block) => blocked(block.clone()),
+                None => {
+                    let pool = flow.ir().pool.clone();
+                    let (connected, with_room) = self.rooms.get(pool.as_str()).copied().unwrap_or_default();
+                    let known = self.source.agents.is_some();
+                    Why::PoolWait(console::PoolWait { pool, known, connected, with_room })
+                }
+            },
+            TaskState::Assigned => Why::Sent(console::Sent { agent: agent() }),
+            TaskState::Running => {
+                let silent = self.silent(task)?;
+                Why::AgentSilent(console::AgentSilent {
+                    agent: silent.name.clone(),
+                    since_ms: Some(silent.since_ms),
+                    presumed_gone_ms: self.deadline(run, position),
+                })
+            }
+            TaskState::RetryWait => Why::RetryWait(console::RetryWait {
+                attempt: task.attempts,
+                most: spec.retry.max_attempts,
+                reason: reason(),
+                retry_ms: task.retry_at?,
+                user_failures: task.user_failures,
+                platform_failures: task.infra_failures,
+            }),
+            TaskState::Cancelling => Why::Stopping(console::Stopping { agent: agent(), task: spec.id.clone() }),
+            TaskState::Failed => Why::Failed(console::Failed { reason: reason(), attempts: task.attempts }),
+            TaskState::UpstreamFailed => {
+                let tasks = upstream(|state| {
+                    matches!(state, TaskState::Failed | TaskState::UpstreamFailed | TaskState::Cancelled)
+                });
+                Why::UpstreamFailed(console::UpstreamFailed { tasks })
+            }
+            TaskState::NotTaken => Why::NotTaken(console::NotTaken {}),
+            TaskState::Pending | TaskState::Succeeded | TaskState::Cancelled => return None,
+        };
+        Some(Remark { why: Some(why) })
+    }
+
+    /// The latest `most` spans of a run, in the order of time.
+    fn spans(&self, run: RunId, row: &'a Run, most: usize) -> Vec<Drawn<'a>> {
+        let blank = Drawn {
+            position: None,
+            task: "",
+            order: 0,
+            attempt: 0,
+            kind: SpanKind::Waiting,
+            from: None,
+            to: None,
+            due: None,
+            agent: "",
+        };
+        if row.state == RunState::Queued {
+            return vec![Drawn { from: Some(row.created_at), ..blank }];
+        }
+        let Some(flow) = self.flow(row) else { return Vec::new() };
+        let seen = self.source.recent.attempts(run);
+        // An attempt that failed and is not, or will not be, the latest one.
+        let failed = |position: u16, attempt: &'a Attempt| Drawn {
+            position: Some(position),
+            task: flow.task(position).map_or("", |spec| &spec.id),
+            order: 2 * u64::from(attempt.number),
+            attempt: attempt.number,
+            kind: SpanKind::Failed,
+            from: attempt.started,
+            to: attempt.ended,
+            agent: &attempt.agent,
+            ..blank
+        };
+        let earlier = seen.map_or(&[][..], |seen| &seen.earlier);
+        let mut spans: Vec<_> = earlier.iter().map(|(position, attempt)| failed(*position, attempt)).collect();
+        for ((position, task), spec) in (0u16..).zip(&row.tasks).zip(flow.tasks()) {
+            let order = 2 * u64::from(task.attempts);
+            let waiting = Drawn { position: Some(position), task: &spec.id, order: order + 1, ..blank };
+            let agent = self.attempt_agent(run, position, task);
+            let attempt = Drawn { order, attempt: task.attempts, agent, ..waiting };
+            let over = Drawn { from: task.started_at, to: task.ended_at, ..attempt };
+            let latest = seen.and_then(|seen| seen.latest.get(&position));
+            let lost = latest.filter(|attempt| attempt.failed).map(|attempt| failed(position, attempt));
+            match task.state {
+                TaskState::Pending | TaskState::NotTaken | TaskState::UpstreamFailed => {}
+                TaskState::Ready => {
+                    spans.extend(lost);
+                    spans.push(Drawn { from: task.ready_at, ..waiting });
+                }
+                TaskState::Assigned => spans.push(Drawn { from: task.assigned_at, ..attempt }),
+                TaskState::Running => match self.silent(task) {
+                    None => spans.push(Drawn { kind: SpanKind::Running, from: task.started_at, ..attempt }),
+                    Some(agent) => {
+                        // What the leader said may be older than the attempt.
+                        let cut = task.started_at.map_or(agent.since_ms, |started| started.max(agent.since_ms));
+                        if task.started_at != Some(cut) {
+                            let (from, to) = (task.started_at, Some(cut));
+                            spans.push(Drawn { kind: SpanKind::Running, from, to, ..attempt });
+                        }
+                        let (kind, due) = (SpanKind::AgentSilent, self.deadline(run, position));
+                        spans.push(Drawn { kind, from: Some(cut), due, order: order + 1, ..attempt });
+                    }
+                },
+                TaskState::Cancelling => {
+                    spans.push(Drawn { kind: SpanKind::Cancelling, from: row.cancel_at, ..attempt });
+                }
+                TaskState::RetryWait => {
+                    spans.push(Drawn { kind: SpanKind::Failed, ..over });
+                    spans.push(Drawn { from: task.ended_at, due: task.retry_at, ..waiting });
+                }
+                TaskState::Succeeded => spans.push(Drawn { kind: SpanKind::Succeeded, ..over }),
+                TaskState::Failed => spans.push(Drawn { kind: SpanKind::Failed, ..over }),
+                // The state's `ended_at` is when it was cancelled, also if its latest attempt had failed before.
+                TaskState::Cancelled if lost.is_some() => spans.extend(lost),
+                TaskState::Cancelled => {
+                    if task.started_at.is_some() || latest.is_some_and(|attempt| attempt.ran) {
+                        spans.push(Drawn { kind: SpanKind::Cancelled, ..over });
+                    }
+                }
+            }
+        }
+        spans.sort_unstable_by_key(Drawn::age);
+        spans.drain(..spans.len().saturating_sub(most));
+        spans
+    }
+
+    fn limits(&self) -> Vec<console::LimitRow> {
+        let state = self.source.state;
+        let row = |name: &str| console::LimitRow { name: name.to_owned(), ..Default::default() };
+        let mut rows: BTreeMap<&str, console::LimitRow> = BTreeMap::new();
+        for (name, limit) in state.limits() {
+            rows.insert(
+                name,
+                console::LimitRow { exists: true, capacity: limit.capacity, held: limit.held, ..row(name) },
+            );
+        }
+        for (&(run, position), block) in &self.blocks {
+            let limit = match block {
+                Block::RunFull { .. } => continue,
+                Block::LimitMissing { limit }
+                | Block::LimitTooSmall { limit, .. }
+                | Block::LimitFull { limit, .. }
+                | Block::LimitKept { limit } => limit,
+            };
+            let row = rows.entry(limit).or_insert_with(|| row(limit));
+            row.waiting += 1;
+            let ready_at = state.task(run, position).and_then(|task| task.ready_at);
+            row.waiting_since_ms = row.waiting_since_ms.into_iter().chain(ready_at).min();
+        }
+        let mut holders: HashMap<&str, Vec<(RunId, u16, u32)>> = HashMap::new();
+        for &(run, position) in state.held_by().values().flatten() {
+            let spec = state.flow_of(run).and_then(|flow| flow.task(position));
+            for limit in spec.map_or(&[][..], |spec| &spec.limits) {
+                holders.entry(&limit.name).or_default().push((run, position, limit.weight));
+            }
+        }
+        for (name, mut held) in holders {
+            let Some(row) = rows.get_mut(name) else { continue };
+            row.holders_left_out = count(held.len().saturating_sub(MOST_HOLDERS));
+            held.sort_unstable();
+            held.truncate(MOST_HOLDERS);
+            let holder = |(id, position, weight)| {
+                let (run, spec) = (state.run(id)?, state.flow_of(id)?.task(position)?);
+                let (flow, key, task) = (run.flow.clone(), run.key.clone(), spec.id.clone());
+                Some(console::Holder { run: id, flow, key, task, weight })
+            };
+            row.holders = held.into_iter().filter_map(holder).collect();
+        }
+        rows.into_values().collect()
+    }
+
+    /// Every pool that a current version names, that has a queue, or that an agent is in: a flow may have moved to
+    /// another pool while its runs still hold agents of the last one.
+    fn pools(&self) -> Vec<console::PoolRow> {
+        let state = self.source.state;
+        let mut pools: BTreeMap<&str, Vec<console::AgentRow>> = BTreeMap::new();
+        let current = state.flows().values().filter_map(|entry| Some(entry.current()?.ir().pool.as_str()));
+        for pool in current.chain(state.ready().keys().map(String::as_str)) {
+            pools.entry(pool).or_default();
+        }
+        let gone = |name: &str| {
+            let held = state.held_by().get(name).into_iter().flatten();
+            held.filter_map(|&(run, task)| self.deadline(run, task)).min()
+        };
+        for (&name, agent) in &self.agents {
+            pools.entry(&agent.pool).or_default().push(console::AgentRow {
+                name: name.to_owned(),
+                known: true,
+                connected: agent.connected,
+                since_ms: Some(agent.since_ms),
+                capacity: agent.capacity,
+                held: held(state, name),
+                presumed_gone_ms: if agent.connected { None } else { gone(name) },
+            });
+        }
+        for (name, tasks) in state.held_by().iter().filter(|(name, _)| !self.agents.contains_key(name.as_str())) {
+            // An agent is in one pool: that of any task it holds.
+            let Some(flow) = tasks.first().and_then(|&(run, _)| state.flow_of(run)) else { continue };
+            pools.entry(&flow.ir().pool).or_default().push(console::AgentRow {
+                name: name.clone(),
+                held: count(tasks.len()),
+                presumed_gone_ms: gone(name),
+                ..Default::default()
+            });
+        }
+        let row = |(name, mut agents): (&str, Vec<console::AgentRow>)| {
+            agents.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+            let queue = state.ready().get(name);
+            console::PoolRow {
+                name: name.to_owned(),
+                ready: queue.map_or(0, |queue| count(queue.len())),
+                ready_since_ms: queue.and_then(|queue| queue.first()).map(|&(at, ..)| at),
+                agents,
+            }
+        };
+        pools.into_iter().map(row).collect()
+    }
+}
+
+/// Tasks the agent holds a slot for.
+fn held(state: &State, agent: &str) -> u32 {
+    state.held_by().get(agent).map_or(0, |tasks| count(tasks.len()))
+}
+
+fn blocked(block: Block) -> Why {
+    match block {
+        Block::RunFull { active, most } => Why::RunFull(console::RunFull { active, most }),
+        Block::LimitMissing { limit } => Why::LimitMissing(console::LimitMissing { limit }),
+        Block::LimitTooSmall { limit, capacity, weight } => {
+            Why::LimitTooSmall(console::LimitTooSmall { limit, capacity, weight })
+        }
+        Block::LimitFull { limit, held, capacity, weight } => {
+            Why::LimitFull(console::LimitFull { limit, held, capacity, weight })
+        }
+        Block::LimitKept { limit } => Why::LimitKept(console::LimitKept { limit }),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+pub mod tests {
+    use std::time::Instant;
+
+    use ostro_core::fact::{Cause, Fact, Feature, SkipReason, Token, Trigger};
+    use ostro_core::ir::Ir;
+    use ostro_core::leader::Input;
+    use ostro_proto::prost::Message as _;
+    use serde_json::{Value as Json, json};
+
+    use super::*;
+    use crate::standby;
+
+    /// A node that follows a journal the test writes. Each fact is of the time `at`.
+    struct Node {
+        state: State,
+        recent: Recent,
+        seq: i64,
+        at: Ms,
+        agents: Option<proto::Agents>,
+    }
+
+    pub fn task(id: &str, extra: Json) -> Json {
+        let mut task = json!({"id": id, "kind": "python", "entrypoint": format!("m:{id}"), "code_hash": "h",
+            "inputs": [], "after": [], "outputs": [{"name": "return", "type": {}, "inline": true}],
+            "retry": {"max_attempts": 3, "delay_ms": 0, "backoff": 1.0, "max_delay_ms": 0}, "timeout_ms": null,
+            "lease_ms": 1000, "limits": [], "resources": {}, "mode": "warm"});
+        task.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        task
+    }
+
+    pub fn flow(id: &str, tasks: &[Json], extra: Json) -> Flow {
+        let mut ir = json!({"format": ostro_core::ir::FORMAT, "id": id, "namespace": "n", "version": "1", "image": "i",
+            "pool": "p", "params": {}, "schedule": null, "catch_up": "none", "max_active_runs": 10_000,
+            "max_active_tasks": 16, "tasks": tasks});
+        ir.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        Flow::new(serde_json::from_value::<Ir>(ir).unwrap()).unwrap()
+    }
+
+    /// Flow `f` of one task `a`.
+    fn one(extra: Json) -> Flow {
+        flow("f", &[task("a", extra)], json!({}))
+    }
+
+    fn agent(name: &str, capacity: u32, silent_since: Option<Ms>) -> proto::AgentInfo {
+        let connected = silent_since.is_none();
+        proto::AgentInfo {
+            name: name.into(),
+            pool: "p".into(),
+            capacity,
+            connected,
+            since_ms: silent_since.unwrap_or(1),
+        }
+    }
+
+    impl Node {
+        /// Without `attempt-times`, and without an answer of the leader.
+        fn plain(flow: Flow) -> Self {
+            let state = State::default();
+            let mut node = Self { recent: Recent::new(&state), state, seq: 0, at: 1, agents: None };
+            node.publish(flow);
+            node
+        }
+
+        /// With the feature, and an agent `w` with room for a hundred.
+        fn new(flow: Flow) -> Self {
+            let mut node = Self::plain(flow);
+            node.fold(Fact::FeatureEnabled { at: 1, feature: Feature::AttemptTimes });
+            node.knows(vec![agent("w", 100, None)], &[]);
+            node
+        }
+
+        fn knows(&mut self, agents: Vec<proto::AgentInfo>, deadlines: &[(RunId, u32, Ms)]) {
+            let deadlines = deadlines.iter().map(|&(run, task, at_ms)| proto::Deadline { run, task, at_ms }).collect();
+            self.agents = Some(proto::Agents { epoch: 1, agents, deadlines });
+        }
+
+        fn fold(&mut self, fact: Fact) {
+            standby::fold(&mut self.state, &mut self.recent, &fact).unwrap();
+            self.seq += 1;
+        }
+
+        fn publish(&mut self, flow: Flow) {
+            let (at, id, version) = (self.at, flow.id().to_owned(), flow.version().to_owned());
+            self.fold(Fact::FlowRegistered { at, flow });
+            self.fold(Fact::FlowActivated { at, flow: id, version });
+        }
+
+        fn limit(&mut self, name: &str, capacity: u32) {
+            self.fold(Fact::LimitSet { at: self.at, name: name.into(), capacity });
+        }
+
+        fn queue(&mut self, run: RunId, flow: &str) {
+            self.fold(Fact::RunCreated {
+                at: self.at,
+                run,
+                flow: flow.into(),
+                version: "1".into(),
+                key: format!("k{run}"),
+                partition: None,
+                generation: 1,
+                params: json!({}),
+                trigger: Trigger::Manual,
+            });
+        }
+
+        fn start(&mut self, run: RunId) {
+            self.queue(run, "f");
+            self.fold(Fact::RunStarted { at: self.at, run });
+        }
+
+        fn ready(&mut self, run: RunId, task: u16) {
+            self.fold(Fact::TaskReady { at: self.at, run, task });
+        }
+
+        fn token(&self, run: RunId, task: u16, attempt: u32) -> Token {
+            Token { run, task, attempt, nonce: 1 }
+        }
+
+        fn assign(&mut self, run: RunId, task: u16, agent: &str) {
+            let token = self.token(run, task, self.state.task(run, task).unwrap().attempts + 1);
+            self.fold(Fact::TaskAssigned { at: self.at, token, agent: agent.into() });
+        }
+
+        /// From ready to running at once.
+        fn run(&mut self, run: RunId, task: u16, agent: &str) {
+            self.ready(run, task);
+            self.assign(run, task, agent);
+            self.fold(Fact::TaskRunning { at: self.at, run, task });
+        }
+
+        fn fail(&mut self, run: RunId, task: u16, retry_at: Option<Ms>, reason: Option<&str>) {
+            let (at, cause, reason) = (self.at, Cause::User, reason.map(Into::into));
+            self.fold(Fact::TaskFailed { at, run, task, cause, retry_at, reason });
+        }
+
+        fn succeed(&mut self, run: RunId, task: u16) {
+            let token = self.state.task(run, task).unwrap().token.unwrap();
+            self.fold(Fact::TaskSucceeded { at: self.at, token, outputs: vec![] });
+        }
+
+        fn finish(&mut self, run: RunId, end: RunEnd) {
+            self.fold(Fact::RunFinished { at: self.at, run, end });
+        }
+
+        fn source(&self) -> Source<'_> {
+            Source { state: &self.state, recent: &self.recent, seq: self.seq, agents: self.agents.as_ref() }
+        }
+
+        fn overview(&self) -> console::Overview {
+            overview(&self.source())
+        }
+
+        fn page(&self, run: RunId) -> console::RunPage {
+            run_page(&self.source(), run).unwrap()
+        }
+
+        fn why(&self, run: RunId, task: usize) -> Option<Why> {
+            self.page(run).tasks[task].remark.clone().map(|remark| remark.why.unwrap())
+        }
+    }
+
+    type Bar = (SpanKind, u32, Option<Ms>, Option<Ms>, Option<Ms>, String);
+
+    fn bars(spans: &[console::Span]) -> Vec<Bar> {
+        let bar = |span: &console::Span| {
+            (span.kind(), span.attempt, span.from_ms, span.to_ms, span.due_ms, span.agent.clone())
+        };
+        spans.iter().map(bar).collect()
+    }
+
+    // Why a run or a task is where it is.
+
+    #[test]
+    fn a_queued_run_says_that_its_flow_is_at_its_most() {
+        let mut node = Node::new(flow("f", &[task("a", json!({}))], json!({"max_active_runs": 1})));
+        node.start(1);
+        node.at = 5;
+        node.queue(2, "f");
+        let row = node.overview().runs.into_iter().find(|row| row.run == 2).unwrap();
+        assert_eq!(row.remark.unwrap().why, Some(Why::FlowFull(console::FlowFull { running: 1, most: 1 })));
+        assert_eq!((row.rank, row.since_ms, row.tasks), (Rank::Queued as u32, Some(5), 1));
+        assert_eq!(row.task, "");
+        assert_eq!(bars(&row.spans), [(SpanKind::Waiting, 0, Some(5), None, None, String::new())]);
+        assert_eq!(node.page(2).tasks[0].state(), console::TaskState::Pending);
+    }
+
+    #[test]
+    fn a_pending_task_names_the_tasks_it_waits_for() {
+        let tasks = [task("a", json!({})), task("b", json!({})), task("c", json!({"after": ["a", "b"]}))];
+        let mut node = Node::new(flow("f", &tasks, json!({})));
+        node.start(1);
+        node.run(1, 0, "w");
+        node.run(1, 1, "w");
+        node.succeed(1, 0);
+        assert_eq!(node.why(1, 2), Some(Why::Upstream(console::Upstream { tasks: vec!["b".into()] })));
+        assert_eq!(node.page(1).tasks[2].since_ms, Some(1), "since its run started");
+    }
+
+    #[test]
+    fn a_ready_task_of_a_full_run_says_so() {
+        let tasks = [task("a", json!({})), task("b", json!({}))];
+        let mut node = Node::new(flow("f", &tasks, json!({"max_active_tasks": 1})));
+        node.start(1);
+        node.run(1, 0, "w");
+        node.ready(1, 1);
+        assert_eq!(node.why(1, 1), Some(Why::RunFull(console::RunFull { active: 1, most: 1 })));
+    }
+
+    #[test]
+    fn a_limit_nobody_created_is_named_and_listed() {
+        let mut node = Node::new(one(json!({"limits": [{"name": "x", "weight": 1}]})));
+        node.start(1);
+        node.at = 7;
+        node.ready(1, 0);
+        assert_eq!(node.why(1, 0), Some(Why::LimitMissing(console::LimitMissing { limit: "x".into() })));
+        let listed =
+            console::LimitRow { name: "x".into(), waiting: 1, waiting_since_ms: Some(7), ..Default::default() };
+        let overview = node.overview();
+        assert_eq!(overview.limits, [listed]);
+        assert_eq!(overview.runs[0].rank, Rank::NeverFits as u32);
+    }
+
+    /// Two runs of one task that takes 2 of the limit `x`.
+    fn sharing(capacity: u32) -> Node {
+        let mut node = Node::new(one(json!({"limits": [{"name": "x", "weight": 2}]})));
+        node.limit("x", capacity);
+        node.start(1);
+        node.start(2);
+        node
+    }
+
+    #[test]
+    fn a_full_limit_says_who_holds_it_and_who_waits() {
+        let mut node = sharing(3);
+        node.run(1, 0, "w");
+        node.at = 9;
+        node.ready(2, 0);
+        let full = console::LimitFull { limit: "x".into(), held: 2, capacity: 3, weight: 2 };
+        assert_eq!(node.why(2, 0), Some(Why::LimitFull(full)));
+        let holder = console::Holder { run: 1, flow: "f".into(), key: "k1".into(), task: "a".into(), weight: 2 };
+        let row = console::LimitRow {
+            name: "x".into(),
+            exists: true,
+            capacity: 3,
+            held: 2,
+            waiting: 1,
+            waiting_since_ms: Some(9),
+            holders: vec![holder],
+            holders_left_out: 0,
+        };
+        assert_eq!(node.overview().limits, [row]);
+    }
+
+    #[test]
+    fn a_limit_kept_for_a_task_ahead_says_so_only_while_a_pass_would_come() {
+        let limits = |weight| json!({"limits": [{"name": "x", "weight": weight}]});
+        let tasks = [task("a", limits(1)), task("heavy", limits(2)), task("light", limits(1))];
+        let mut node = Node::new(flow("f", &tasks, json!({})));
+        node.limit("x", 2);
+        node.start(1);
+        node.run(1, 0, "w");
+        node.ready(1, 1);
+        node.ready(1, 2);
+        assert_eq!(node.why(1, 2), Some(Why::LimitKept(console::LimitKept { limit: "x".into() })));
+        node.agents = None;
+        assert!(matches!(node.why(1, 2), Some(Why::PoolWait(_))), "nobody can say that a pass would come to it");
+    }
+
+    #[test]
+    fn a_task_that_never_fits_its_limit_says_so() {
+        let mut node = sharing(1);
+        node.ready(1, 0);
+        let small = console::LimitTooSmall { limit: "x".into(), capacity: 1, weight: 2 };
+        assert_eq!(node.why(1, 0), Some(Why::LimitTooSmall(small)));
+        assert_eq!(node.overview().runs[0].rank, Rank::NeverFits as u32);
+    }
+
+    #[test]
+    fn a_task_nothing_holds_back_waits_for_an_agent_of_its_pool() {
+        let mut node = Node::new(one(json!({})));
+        node.start(1);
+        node.start(2);
+        node.run(1, 0, "full");
+        node.ready(2, 0);
+        let other = proto::AgentInfo { pool: "other".into(), ..agent("elsewhere", 5, None) };
+        node.knows(vec![agent("full", 1, None), agent("silent", 5, Some(1)), other], &[]);
+        let wait = |known, connected| console::PoolWait { pool: "p".into(), known, connected, with_room: 0 };
+        assert_eq!(node.why(2, 0), Some(Why::PoolWait(wait(true, 1))));
+        node.agents = None;
+        assert_eq!(node.why(2, 0), Some(Why::PoolWait(wait(false, 0))));
+    }
+
+    #[test]
+    fn an_assigned_task_names_the_agent_it_was_sent_to() {
+        let mut node = Node::new(one(json!({})));
+        node.start(1);
+        node.ready(1, 0);
+        node.at = 4;
+        node.assign(1, 0, "w");
+        assert_eq!(node.why(1, 0), Some(Why::Sent(console::Sent { agent: "w".into() })));
+        let row = &node.overview().runs[0];
+        assert_eq!((row.rank, row.agent.as_str(), row.since_ms), (Rank::Ready as u32, "w", Some(4)));
+        assert_eq!(bars(&row.spans), [(SpanKind::Waiting, 1, Some(4), None, None, "w".into())]);
+    }
+
+    #[test]
+    fn a_task_that_waits_to_retry_says_why_it_failed_and_when_it_goes_on() {
+        let mut node = Node::new(one(json!({})));
+        node.start(1);
+        node.at = 10;
+        node.run(1, 0, "w");
+        node.at = 20;
+        node.fail(1, 0, Some(90), Some("ValueError: x"));
+        let wait = console::RetryWait {
+            attempt: 1,
+            most: 3,
+            reason: "ValueError: x".into(),
+            retry_ms: 90,
+            user_failures: 1,
+            platform_failures: 0,
+        };
+        assert_eq!(node.why(1, 0), Some(Why::RetryWait(wait)));
+        let row = &node.overview().runs[0];
+        assert_eq!((row.rank, row.agent.as_str(), row.since_ms), (Rank::RetryWait as u32, "", Some(20)));
+        let failed = (SpanKind::Failed, 1, Some(10), Some(20), None, "w".into());
+        // With a due time and no agent: a retry.
+        assert_eq!(bars(&row.spans), [failed, (SpanKind::Waiting, 0, Some(20), None, Some(90), String::new())]);
+    }
+
+    #[test]
+    fn a_reason_is_never_shown_for_an_attempt_that_gave_none() {
+        let mut node = Node::new(one(json!({})));
+        node.start(1);
+        node.run(1, 0, "w");
+        node.fail(1, 0, Some(1), Some("ValueError: x"));
+        node.run(1, 0, "w");
+        node.fold(Fact::AttemptSuspected { at: 1, run: 1, task: 0, retry_at: Some(1) });
+        let reason = |node: &Node| match node.why(1, 0) {
+            Some(Why::RetryWait(wait)) => (wait.attempt, wait.reason, wait.platform_failures),
+            Some(Why::Failed(failed)) => (failed.attempts, failed.reason, 0),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(reason(&node), (2, String::new(), 1), "the state still has the first attempt's reason");
+        node.run(1, 0, "w");
+        node.fail(1, 0, None, None);
+        assert_eq!(reason(&node), (3, String::new(), 0));
+    }
+
+    #[test]
+    fn a_task_on_an_agent_that_is_not_connected_says_since_when_and_until_when() {
+        let mut node = Node::new(one(json!({})));
+        node.start(1);
+        node.at = 10;
+        node.run(1, 0, "w");
+        node.knows(vec![agent("w", 5, Some(30))], &[(1, 0, 70)]);
+        let silent = console::AgentSilent { agent: "w".into(), since_ms: Some(30), presumed_gone_ms: Some(70) };
+        assert_eq!(node.why(1, 0), Some(Why::AgentSilent(silent)));
+        let overview = node.overview();
+        let expected = [
+            (SpanKind::Running, 1, Some(10), Some(30), None, "w".into()),
+            (SpanKind::AgentSilent, 1, Some(30), None, Some(70), "w".into()),
+        ];
+        assert_eq!(bars(&overview.runs[0].spans), expected);
+        assert_eq!(overview.runs[0].rank, Rank::AgentSilent as u32);
+        let row = &overview.pools[0].agents[0];
+        assert_eq!((row.known, row.connected, row.held, row.presumed_gone_ms), (true, false, 1, Some(70)));
+        // An answer of the leader from before the attempt: it never ran for less than no time.
+        node.knows(vec![agent("w", 5, Some(3))], &[]);
+        let spans = bars(&node.page(1).tasks[0].spans);
+        assert_eq!(spans, [(SpanKind::AgentSilent, 1, Some(10), None, None, "w".into())]);
+    }
+
+    fn cancelling(node: &mut Node, run: RunId, tasks: &[u16]) {
+        node.fold(Fact::RunCancelling { at: node.at, run });
+        for &task in tasks {
+            node.fold(Fact::TaskCancelling { at: node.at, run, task });
+        }
+    }
+
+    #[test]
+    fn a_cancelled_run_waits_for_an_agent_to_stop_its_task() {
+        let mut node = Node::new(one(json!({})));
+        node.start(1);
+        node.run(1, 0, "w");
+        node.at = 30;
+        cancelling(&mut node, 1, &[0]);
+        let row = &node.overview().runs[0];
+        let stopping = console::Stopping { agent: "w".into(), task: "a".into() };
+        assert_eq!(row.remark.clone().unwrap().why, Some(Why::Stopping(stopping)));
+        assert_eq!(
+            (row.rank, row.state(), row.since_ms),
+            (Rank::Cancelling as u32, console::RunState::Cancelling, Some(30))
+        );
+        assert_eq!(bars(&row.spans), [(SpanKind::Cancelling, 1, Some(30), None, None, "w".into())]);
+    }
+
+    /// `a`, then `b` after it, then `c` after `b`; `a` fails.
+    fn failed_chain() -> Node {
+        let after = |up: &str| json!({"after": [up]});
+        let tasks = [task("a", json!({})), task("b", after("a")), task("c", after("b"))];
+        let mut node = Node::new(flow("f", &tasks, json!({})));
+        node.start(1);
+        node.at = 10;
+        node.run(1, 0, "w");
+        node.at = 20;
+        node.fail(1, 0, None, Some("ValueError: x"));
+        for task in [1, 2] {
+            node.fold(Fact::TaskSkipped { at: 20, run: 1, task, reason: SkipReason::UpstreamFailed });
+        }
+        node
+    }
+
+    #[test]
+    fn a_failed_task_says_why() {
+        let failed = console::Failed { reason: "ValueError: x".into(), attempts: 1 };
+        assert_eq!(failed_chain().why(1, 0), Some(Why::Failed(failed)));
+    }
+
+    #[test]
+    fn a_task_whose_upstream_failed_names_it() {
+        let node = failed_chain();
+        for (task, up) in [(1, "a"), (2, "b")] {
+            assert_eq!(
+                node.why(1, task),
+                Some(Why::UpstreamFailed(console::UpstreamFailed { tasks: vec![up.into()] }))
+            );
+        }
+    }
+
+    #[test]
+    fn a_branch_that_was_not_taken_says_so() {
+        let tasks = [task("a", json!({})), task("b", json!({"after": ["a"], "rule": "any_failed"}))];
+        let mut node = Node::new(flow("f", &tasks, json!({})));
+        node.start(1);
+        node.run(1, 0, "w");
+        node.succeed(1, 0);
+        node.fold(Fact::TaskSkipped { at: 1, run: 1, task: 1, reason: SkipReason::NotTaken });
+        assert_eq!(node.why(1, 1), Some(Why::NotTaken(console::NotTaken {})));
+        assert_eq!(node.why(1, 0), None, "a success needs no explanation");
+    }
+
+    // The order of runs, and what is drawn of them.
+
+    #[test]
+    fn runs_that_need_a_person_sooner_come_first() {
+        let limited = json!({"limits": [{"name": "nobody-made-it", "weight": 1}]});
+        let mut node = Node::new(flow("f", &[task("a", json!({})), task("b", limited)], json!({"max_active_runs": 7})));
+        node.start(1);
+        node.run(1, 0, "w"); // running
+        node.start(2);
+        node.run(2, 0, "w");
+        cancelling(&mut node, 2, &[0]); // cancelling
+        node.start(3);
+        node.ready(3, 0); // ready
+        node.start(4);
+        node.run(4, 0, "w");
+        node.fail(4, 0, Some(50), None); // waits to retry
+        node.start(5);
+        node.run(5, 0, "w");
+        node.ready(5, 1); // runs, but another task of it never fits
+        node.start(6);
+        node.run(6, 0, "gone"); // on an agent that is not connected
+        node.start(7);
+        node.at = 2;
+        node.run(7, 0, "w"); // running, for less long
+        node.queue(8, "f"); // queued
+        node.knows(vec![agent("w", 100, None), agent("gone", 1, Some(2))], &[]);
+        let overview = node.overview();
+        let order: Vec<_> = overview.runs.iter().map(|row| (row.run, row.rank)).collect();
+        assert_eq!(order, [(6, 0), (5, 1), (4, 2), (3, 3), (8, 4), (2, 5), (1, 6), (7, 6)]);
+        assert_eq!(overview.runs[1].task, "b", "the row is about the task that ranks first");
+    }
+
+    #[test]
+    fn a_retry_draws_two_attempts() {
+        let mut node = Node::new(one(json!({})));
+        node.start(1);
+        node.at = 10;
+        node.run(1, 0, "w");
+        node.at = 20;
+        node.fail(1, 0, Some(30), None);
+        let failed = || (SpanKind::Failed, 1, Some(10), Some(20), None, "w".into());
+        node.at = 30;
+        node.ready(1, 0);
+        let waits = (SpanKind::Waiting, 0, Some(30), None, None, String::new());
+        assert_eq!(bars(&node.page(1).tasks[0].spans), [failed(), waits], "the failure stays while the task is ready");
+        node.at = 31;
+        node.assign(1, 0, "v");
+        // This one is abandoned: it never ran, so nothing is drawn of it.
+        node.fold(Fact::AssignmentAbandoned { at: 31, run: 1, task: 0 });
+        node.assign(1, 0, "v");
+        node.fold(Fact::TaskRunning { at: 31, run: 1, task: 0 });
+        node.at = 40;
+        node.succeed(1, 0);
+        let expected = [failed(), (SpanKind::Succeeded, 3, Some(31), Some(40), None, "v".into())];
+        let page = node.page(1);
+        assert_eq!(bars(&page.tasks[0].spans), expected);
+        assert_eq!(bars(&page.run.unwrap().spans), expected);
+    }
+
+    #[test]
+    fn a_suspected_attempt_that_succeeds_after_all_is_drawn_once() {
+        let mut node = Node::new(one(json!({})));
+        node.start(1);
+        node.run(1, 0, "w");
+        node.at = 10;
+        node.fold(Fact::AttemptSuspected { at: 10, run: 1, task: 0, retry_at: Some(10) });
+        node.ready(1, 0);
+        node.at = 12;
+        node.succeed(1, 0);
+        let expected = [(SpanKind::Succeeded, 1, Some(1), Some(12), None, "w".into())];
+        assert_eq!(bars(&node.page(1).tasks[0].spans), expected);
+    }
+
+    #[test]
+    fn a_cancelled_task_is_drawn_only_for_the_time_it_ran() {
+        let tasks = ["ran", "failed", "sent", "idle"].map(|id| task(id, json!({})));
+        let mut node = Node::new(flow("f", &tasks, json!({})));
+        node.start(1);
+        node.at = 10;
+        node.run(1, 0, "w");
+        node.run(1, 1, "w");
+        node.ready(1, 2);
+        node.assign(1, 2, "w");
+        node.at = 20;
+        node.fail(1, 1, Some(99), None);
+        node.at = 30;
+        cancelling(&mut node, 1, &[0, 2]);
+        for task in 0..4 {
+            node.fold(Fact::TaskCancelled { at: 30, run: 1, task });
+        }
+        let page = node.page(1);
+        let spans: Vec<_> = page.tasks.iter().map(|task| bars(&task.spans)).collect();
+        assert_eq!(spans[0], [(SpanKind::Cancelled, 1, Some(10), Some(30), None, "w".into())]);
+        assert_eq!(spans[1], [(SpanKind::Failed, 1, Some(10), Some(20), None, "w".into())], "it had ended by itself");
+        assert!(spans[2].is_empty() && spans[3].is_empty(), "{spans:?}");
+    }
+
+    // What a node remembers.
+
+    #[test]
+    fn a_run_that_ended_is_still_answered_with_its_tasks() {
+        let mut node = failed_chain();
+        node.at = 25;
+        node.finish(1, RunEnd::Failed);
+        assert!(node.state.run(1).is_none());
+        let page = node.page(1);
+        assert!(page.tasks_kept);
+        let states: Vec<_> = page.tasks.iter().map(console::TaskRow::state).collect();
+        assert_eq!(
+            states,
+            [console::TaskState::Failed, console::TaskState::UpstreamFailed, console::TaskState::UpstreamFailed]
+        );
+        assert_eq!((page.tasks[0].agent.as_str(), page.edges.len()), ("w", 2));
+        assert_eq!((page.version.as_str(), page.trigger.as_str(), page.params_json.as_str()), ("1", "manual", "{}"));
+        let row = page.run.unwrap();
+        assert_eq!((row.state(), row.ended_ms, row.rank), (console::RunState::Failed, Some(25), Rank::Ended as u32));
+        assert_eq!((row.task.as_str(), row.since_ms, row.tasks_done), ("a", Some(20), 3));
+        assert!(matches!(row.remark.unwrap().why, Some(Why::Failed(_))));
+        let overview = node.overview();
+        assert!(overview.runs.is_empty());
+        assert_eq!(overview.ended.iter().map(|row| row.run).collect::<Vec<_>>(), [1]);
+        assert_eq!(flow_page(&node.source(), "f").unwrap().runs.unwrap().ended.len(), 1);
+        assert!(run_page(&node.source(), 9).is_none(), "a run that never was");
+    }
+
+    #[test]
+    fn the_201st_ended_run_pushes_out_the_first() {
+        let mut node = Node::new(one(json!({})));
+        for run in 1..=201 {
+            node.at = run;
+            node.start(run);
+            node.run(run, 0, "w");
+            node.succeed(run, 0);
+            assert!(node.recent.attempts(run).is_some());
+            node.finish(run, RunEnd::Succeeded);
+            if run == 200 {
+                assert!(node.page(1).tasks_kept);
+            }
+        }
+        let gone = node.page(1);
+        assert!(!gone.tasks_kept && gone.tasks.is_empty() && gone.edges.is_empty());
+        let row = gone.run.unwrap();
+        assert_eq!((row.run, row.state(), row.ended_ms), (1, console::RunState::Succeeded, Some(1)));
+        assert!(node.recent.attempts(1).is_none(), "its attempts go with it");
+        let ended = node.overview().ended;
+        assert_eq!((ended.len(), ended[0].run, ended[199].run), (200, 201, 2), "the latest first");
+    }
+
+    #[test]
+    fn a_node_that_starts_from_a_snapshot_goes_on_from_the_attempts_in_it() {
+        let mut node = Node::new(flow("f", &[task("a", json!({})), task("b", json!({}))], json!({})));
+        node.start(1);
+        node.at = 10;
+        node.run(1, 0, "w");
+        node.run(1, 1, "w");
+        node.at = 20;
+        node.fail(1, 1, Some(20), None);
+        node.ready(1, 1);
+        node.recent = Recent::new(&node.state);
+        assert_eq!(node.overview().head.unwrap().following_since_ms, 20);
+        node.at = 30;
+        node.fail(1, 0, Some(30), None);
+        node.run(1, 0, "v");
+        let page = node.page(1);
+        let failed = |to, agent: &str| (SpanKind::Failed, 1, Some(10), Some(to), None, agent.to_owned());
+        let expected = [failed(30, "w"), (SpanKind::Running, 2, Some(30), None, None, "v".into())];
+        assert_eq!(bars(&page.tasks[0].spans), expected);
+        // The state no longer says where it failed.
+        assert_eq!(bars(&page.tasks[1].spans)[0], failed(20, ""));
+    }
+
+    #[test]
+    fn times_are_absent_without_the_feature() {
+        let tasks = ["a", "b", "c"].map(|id| task(id, json!({})));
+        let mut node = Node::plain(flow("f", &tasks, json!({})));
+        node.start(1);
+        node.at = 10;
+        node.run(1, 0, "w");
+        node.run(1, 1, "w");
+        node.succeed(1, 1);
+        node.run(1, 2, "w");
+        node.fail(1, 2, Some(50), None);
+        let page = node.page(1);
+        assert!(page.head.as_ref().unwrap().features.is_empty());
+        assert_eq!(page.tasks.iter().map(|task| task.since_ms).collect::<Vec<_>>(), [None; 3]);
+        assert_eq!(bars(&page.tasks[0].spans), [(SpanKind::Running, 1, None, None, None, "w".into())]);
+        assert_eq!(bars(&page.tasks[1].spans), [(SpanKind::Succeeded, 1, None, None, None, "w".into())]);
+        let failed = (SpanKind::Failed, 1, None, None, None, "w".into());
+        assert_eq!(bars(&page.tasks[2].spans), [failed, (SpanKind::Waiting, 0, None, None, Some(50), String::new())]);
+        let node = Node::new(one(json!({})));
+        assert_eq!(node.overview().head.unwrap().features, ["attempt-times"]);
+    }
+
+    // What the leader says of its agents.
+
+    #[test]
+    fn without_the_leader_only_what_agents_hold_is_known() {
+        let mut node = Node::new(one(json!({})));
+        node.start(1);
+        node.run(1, 0, "w");
+        node.agents = None;
+        let overview = node.overview();
+        assert!(!overview.head.unwrap().agents_known);
+        let unknown = console::AgentRow { name: "w".into(), held: 1, ..Default::default() };
+        assert_eq!(overview.pools[0].agents, [unknown]);
+        assert_eq!((overview.runs[0].rank, overview.runs[0].remark.as_ref()), (Rank::Running as u32, None));
+    }
+
+    #[test]
+    fn the_run_of_a_silent_agent_is_first_among_600() {
+        let mut node = Node::new(one(json!({})));
+        for run in 1..=600 {
+            node.at = run;
+            node.start(run);
+            node.run(run, 0, if run == 600 { "silent" } else { "w" });
+        }
+        let last = |node: &Node| node.overview().runs.iter().position(|row| row.run == 600);
+        assert_eq!(last(&node), None, "it runs for the shortest time");
+        node.knows(vec![agent("w", 1000, None), agent("silent", 1, Some(600))], &[(600, 0, 700)]);
+        assert_eq!(last(&node), Some(0));
+        assert_eq!(node.overview().runs_left_out, 100);
+    }
+
+    #[test]
+    fn an_agent_the_leader_does_not_know_is_listed_with_what_it_holds() {
+        let mut node = Node::new(one(json!({})));
+        node.start(1);
+        node.run(1, 0, "lost");
+        node.knows(vec![agent("w", 5, None)], &[(1, 0, 80)]);
+        let overview = node.overview();
+        let lost = &overview.pools[0].agents[0];
+        assert_eq!((lost.name.as_str(), lost.known, lost.connected, lost.since_ms), ("lost", false, false, None));
+        assert_eq!((lost.held, lost.presumed_gone_ms), (1, Some(80)));
+        assert_eq!(overview.runs[0].rank, Rank::Running as u32, "the leader does not have it as not connected");
+    }
+
+    #[test]
+    fn a_leader_gives_deadlines_only_of_attempts_whose_agent_is_not_connected() {
+        let tasks = ["a", "b"].map(|id| task(id, json!({})));
+        let mut leader = Leader::take_over(State::default(), 7, 1, 0);
+        let up = |agent: &str| Input::AgentUp { agent: agent.into(), pool: "p".into(), capacity: 1, attempts: vec![] };
+        leader.decide(Input::PutFlow(flow("f", &tasks, json!({}))), 1);
+        leader.decide(up("v"), 1);
+        leader.decide(up("w"), 1);
+        let trigger = Input::Trigger { flow: "f".into(), key: "k".into(), params: json!({}), existing: None };
+        leader.decide(trigger, 2);
+        let on = |leader: &Leader, agent: &str| *leader.state().held_by()[agent].first().unwrap();
+        let (run, silent) = on(&leader, "w");
+        leader.decide(Input::AgentCut { agent: "w".into() }, 5);
+        let told = agents(&leader);
+        assert_eq!(told.epoch, 7);
+        let of: Vec<_> = told.agents.iter().map(|a| (a.name.as_str(), a.connected, a.since_ms)).collect();
+        assert_eq!(of, [("v", true, 1), ("w", false, 5)]);
+        let at_ms = leader.deadlines()[&(run, silent)];
+        assert_eq!(told.deadlines, [proto::Deadline { run, task: silent.into(), at_ms }]);
+        // Cancelled and stopped: the leader's own list names the task until the time comes.
+        leader.decide(Input::Cancel { run }, 6);
+        let token = leader.state().task(run, silent).unwrap().token.unwrap();
+        let outcome = ostro_core::leader::Outcome::Success { outputs: vec![] };
+        leader.decide(Input::Result { agent: "w".into(), token, outcome }, 7);
+        assert!(leader.deadlines().contains_key(&(run, silent)));
+        assert!(agents(&leader).deadlines.is_empty());
+    }
+
+    // Lists and flows.
+
+    #[test]
+    fn lists_are_capped_and_say_what_was_left_out() {
+        let tasks: Vec<_> =
+            (0..60).map(|n| task(&format!("t{n}"), json!({"limits": [{"name": "x", "weight": 1}]}))).collect();
+        let mut node = Node::new(flow("f", &tasks, json!({"max_active_tasks": 60})));
+        node.limit("x", 100);
+        node.start(1);
+        for position in 0..60 {
+            node.at += 1;
+            node.run(1, position, "w");
+        }
+        for run in 2..=MOST_RUNS as RunId + 3 {
+            node.queue(run, "f");
+        }
+        for number in 0..MOST_FLOWS {
+            node.publish(flow(&format!("g{number}"), &[], json!({})));
+        }
+        let overview = node.overview();
+        assert_eq!((overview.runs.len(), overview.runs_left_out), (MOST_RUNS, 3));
+        assert_eq!((overview.flows.len(), overview.flows_left_out), (MOST_FLOWS, 1));
+        let limit = &overview.limits[0];
+        assert_eq!((limit.holders.len(), limit.holders_left_out, limit.held), (MOST_HOLDERS, 10, 60));
+        let page = flow_page(&node.source(), "f").unwrap();
+        let (row, runs) = (page.flow.unwrap(), page.runs.unwrap().runs);
+        assert_eq!((runs.len(), row.running, row.queued), (MOST_RUNS, 1, MOST_RUNS as u32 + 2));
+        // Of a run's bars, the latest.
+        node.at += 1;
+        node.fold(Fact::RunCancelling { at: node.at, run: 2 });
+        node.finish(2, RunEnd::Cancelled);
+        let spans = node.page(1).run.unwrap().spans;
+        assert_eq!(spans.len(), 60);
+        let (view, row) = (node.source(), node.state.run(1).unwrap());
+        let latest: Vec<_> = View::new(&view).spans(1, row, MOST_OVERVIEW_SPANS).iter().map(Drawn::span).collect();
+        assert_eq!(latest, spans[60 - MOST_OVERVIEW_SPANS..]);
+    }
+
+    #[test]
+    fn a_task_that_fails_for_ever_keeps_its_latest_attempts() {
+        let mut node = Node::new(one(json!({"retry": {"max_attempts": 1000, "delay_ms": 0, "backoff": 1.0,
+                                                      "max_delay_ms": 0}})));
+        node.start(1);
+        for _ in 0..300 {
+            node.at += 1;
+            node.run(1, 0, "w");
+            node.fail(1, 0, Some(node.at), None);
+        }
+        assert_eq!(node.recent.attempts(1).unwrap().earlier.len(), MOST_SPANS);
+        let spans = &node.page(1).tasks[0].spans;
+        // The wait for the next one is a span too.
+        let attempts: Vec<_> = spans.iter().map(|span| span.attempt).collect();
+        assert_eq!(attempts, (102..=300).chain([0]).collect::<Vec<_>>());
+        assert_eq!(node.overview().runs[0].spans.len(), MOST_OVERVIEW_SPANS);
+    }
+
+    #[test]
+    fn a_flow_says_when_it_is_due_next() {
+        let every = json!({"schedule": {"kind": "every", "ms": 60_000, "anchor": 0, "interval": false}});
+        let mut node = Node::new(flow("f", &[], every));
+        let row = |node: &Node| node.overview().flows[0].clone();
+        assert_eq!(row(&node).next_due_ms, Some(60_000));
+        assert_eq!(row(&node).schedule.unwrap().kind, Some(schedule::Kind::EveryMs(60_000)));
+        node.fold(Fact::Fired { at: 60_000, flow: "f".into(), due: 60_000 });
+        assert_eq!(row(&node).next_due_ms, Some(120_000));
+        node.fold(Fact::FlowDeactivated { at: 60_000, flow: "f".into() });
+        assert_eq!((row(&node).next_due_ms, row(&node).active), (None, false));
+        node.at = 60_000;
+        let day = |n: i64| json!({"at": n * 86_400_000, "logical": n, "interval_start": 0, "interval_end": 0});
+        node.publish(flow("dates", &[], json!({"schedule": {"kind": "dates", "runs": [day(0), day(1), day(2)]}})));
+        node.publish(flow(
+            "cron",
+            &[],
+            json!({"schedule": {"kind": "cron", "expression": "5 0 * * *", "tz": "UTC",
+                                                            "interval": false}}),
+        ));
+        let flows = node.overview().flows;
+        let cron = console::Cron { expression: "5 0 * * *".into(), tz: "UTC".into() };
+        assert_eq!(
+            (flows[0].schedule.clone().unwrap().kind, flows[0].next_due_ms),
+            (Some(schedule::Kind::Cron(cron)), Some(300_000))
+        );
+        assert_eq!(
+            (flows[1].schedule.clone().unwrap().kind, flows[1].next_due_ms),
+            (Some(schedule::Kind::Dates(2)), Some(86_400_000))
+        );
+    }
+
+    #[test]
+    fn a_flows_page_gives_its_tasks_edges_and_parameters() {
+        let rows = json!({"name": "rows", "from": {"output": {"task": "a", "name": "return"}}});
+        let b = json!({"inputs": [rows], "after": ["c"], "rule": "all_done", "timeout_ms": 5000,
+                       "limits": [{"name": "x", "weight": 2}]});
+        // As the compiler describes `day: date`, `tags: list[str] = ["x"]` and `note: str | None = None`.
+        let params = json!({
+            "day": {"type": {"kind": "date"}},
+            "tags": {"type": {"kind": "list", "item": {"kind": "str"}}, "default": ["x"]},
+            "note": {"type": {"kind": "optional", "of": {"kind": "str"}}, "default": null},
+            "declares-nothing": {"default": 1},
+        });
+        let tasks = [task("a", json!({})), task("b", b), task("c", json!({}))];
+        let node = Node::new(flow("f", &tasks, json!({"params": params})));
+        let page = flow_page(&node.source(), "f").unwrap();
+        let edge = |from: &str, order_only| console::Edge { from: from.into(), to: "b".into(), order_only };
+        assert_eq!(page.edges, [edge("a", false), edge("c", true)]);
+        let spec = console::TaskSpec {
+            id: "b".into(),
+            kind: "python".into(),
+            entrypoint: "m:b".into(),
+            attempts: 3,
+            limits: vec![console::LimitUse { name: "x".into(), weight: 2 }],
+            timeout_ms: Some(5000),
+            rule: "all_done".into(),
+        };
+        assert_eq!(page.tasks[1], spec);
+        let param = |name: &str, type_json: &str, default: Option<&str>| console::Param {
+            name: name.into(),
+            type_json: type_json.into(),
+            default_json: default.map(Into::into),
+        };
+        let expected = [
+            param("day", r#"{"kind":"date"}"#, None),
+            param("note", r#"{"kind":"optional","of":{"kind":"str"}}"#, Some("null")),
+            param("tags", r#"{"item":{"kind":"str"},"kind":"list"}"#, Some(r#"["x"]"#)),
+        ];
+        assert_eq!(page.params, expected);
+        assert_eq!(serde_json::from_str::<Json>(&page.params_json).unwrap(), params);
+        assert_eq!((page.versions, page.max_active_tasks), (vec!["1".to_owned()], 16));
+        assert!(flow_page(&node.source(), "never-published").is_none());
+    }
+
+    /// Run in release: `cargo test --release -p ostro-server --locked -- --ignored --nocapture overview_of_5000`.
+    #[test]
+    #[ignore = "a measurement, for a release build"]
+    fn the_overview_of_5000_runs_is_small_and_quick() {
+        let limits = json!({"limits": [{"name": "warehouse-connections", "weight": 1}]});
+        let tasks: Vec<_> = (0..20).map(|n| task(&format!("load_the_table_number_{n:02}"), limits.clone())).collect();
+        for (what, ready) in [("a mix of states", 5), ("every task ready, each held back", 20)] {
+            let cron = json!({"schedule": {"kind": "cron", "expression": "5 3 * * *", "tz": "Europe/Moscow",
+                                           "interval": false}, "max_active_tasks": 20});
+            let mut node = Node::new(flow("f", &tasks, cron.clone()));
+            for number in 0..500 {
+                node.publish(flow(&format!("a_flow_with_a_usual_name_{number:03}"), &tasks, cron.clone()));
+            }
+            node.limit("warehouse-connections", 1_000_000);
+            let agents: Vec<_> = (0..50).map(|n| format!("agent-{n:02}.workers.internal")).collect();
+            for run in 1..=5000 {
+                node.at += 1;
+                node.start(run);
+                let on = |task: u16| agents[(run as usize + usize::from(task)) % 50].as_str();
+                if ready == 5 {
+                    for task in 0..8 {
+                        node.run(run, task, on(task));
+                        node.succeed(run, task);
+                    }
+                    for task in 8..11 {
+                        node.run(run, task, on(task));
+                    }
+                    node.fail(run, 10, Some(9_999_999), Some(&"a reason of usual length ".repeat(4)));
+                }
+                for task in 20 - ready..20 {
+                    node.ready(run, task);
+                }
+            }
+            node.limit("warehouse-connections", 1);
+            for run in 10_001..=10_200 {
+                node.start(run);
+                for task in 0..20 {
+                    node.run(run, task, &agents[0]);
+                    node.succeed(run, task);
+                }
+                node.finish(run, RunEnd::Succeeded);
+            }
+            node.knows(agents.iter().map(|name| agent(name, 1000, None)).collect(), &[]);
+            let time = |build: &dyn Fn()| {
+                let mut took = [(); 21].map(|()| {
+                    let start = Instant::now();
+                    build();
+                    start.elapsed()
+                });
+                took.sort();
+                (took[10], took[20])
+            };
+            let (usual, slowest) = time(&|| drop(std::hint::black_box(node.overview())));
+            let bytes = node.overview().encoded_len();
+            println!("{what}: median {usual:?}, slowest {slowest:?} of 21 builds, {bytes} bytes encoded");
+            // These are built for every reader.
+            let page = time(&|| drop(std::hint::black_box(node.page(1))));
+            let flow = time(&|| drop(std::hint::black_box(flow_page(&node.source(), "f"))));
+            println!("  median and slowest: a run's page {page:?}, a flow's page {flow:?}");
+            assert!(slowest.as_millis() < 50 && bytes < 1024 * 1024);
+        }
+    }
+}

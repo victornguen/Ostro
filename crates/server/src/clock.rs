@@ -5,6 +5,12 @@ use std::time::Duration;
 use ostro_core::model::Ms;
 use tokio::time::Instant;
 
+/// This machine's clock, for people to read. Nothing is decided by it. 0 if it is set before 1970.
+pub fn wall() -> Ms {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    Ms::try_from(since.as_millis()).unwrap_or(Ms::MAX)
+}
+
 /// The database's time at the takeover plus a monotonic clock: every leader starts from the same clock, and node
 /// clocks may differ. The core keeps journaled time from going back, should the database's clock have.
 // ponytail: follows changes of the database's clock only at the next takeover; re-anchor slowly if that matters.

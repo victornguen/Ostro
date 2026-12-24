@@ -119,3 +119,209 @@ async fn park(fault: &str, reads: mpsc::Receiver<Read>, stop: &mut watch::Receiv
 pub async fn stopped(stop: &mut watch::Receiver<bool>) {
     drop(stop.wait_for(|stop| *stop).await);
 }
+
+/// Three nodes in this process on a real Postgres: nothing outside the process can ask for a page yet.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use std::sync::Arc;
+
+    use ostro_core::fact::{Data, Token, Value};
+    use ostro_core::leader::{Input, Outcome};
+    use ostro_core::model::RunId;
+    use ostro_core::state::State;
+    use ostro_proto::console::{self, SpanKind};
+    use ostro_proto::v2::Agents;
+    use serde_json::json;
+    use sqlx::PgPool;
+    use tokio::sync::oneshot;
+    use tonic::Status;
+
+    use super::*;
+    use crate::hub::{Answer, Command, Reply};
+    use crate::views::tests::{flow, task};
+
+    async fn ask(hub: &Hub, read: impl FnOnce(Reply) -> Read) -> Result<Answer, Status> {
+        let (reply, answer) = oneshot::channel();
+        hub.reads.send(read(reply)).await.ok().unwrap();
+        answer.await.unwrap()
+    }
+
+    async fn decide(hub: &Hub, input: Input) -> Answer {
+        let (_, inbox) = hub.leader().unwrap();
+        let (reply, answer) = oneshot::channel();
+        inbox.send(Command { input, reply: Some(reply) }).await.ok().unwrap();
+        answer.await.unwrap().unwrap()
+    }
+
+    async fn state(hub: &Hub) -> (i64, State) {
+        match ask(hub, |reply| Read::State { reply }).await {
+            Ok(Answer::State { seq, json }) => (seq, serde_json::from_str(&json).unwrap()),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn agents(hub: &Hub) -> Arc<Agents> {
+        match ask(hub, |reply| Read::Agents { reply }).await {
+            Ok(Answer::Agents(agents)) => Arc::new(agents),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn overview(hub: &Hub, agents: Option<Arc<Agents>>) -> console::Overview {
+        match ask(hub, |reply| Read::Overview { agents, reply }).await {
+            Ok(Answer::Overview(overview)) => (*overview).clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn pages(hub: &Hub, agents: &Arc<Agents>, run: RunId) -> (console::FlowPage, console::RunPage) {
+        let given = Some(agents.clone());
+        let flow = match ask(hub, |reply| Read::Flow { flow: "f".into(), agents: given.clone(), reply }).await {
+            Ok(Answer::Flow(Some(page))) => page,
+            other => panic!("{other:?}"),
+        };
+        match ask(hub, |reply| Read::RunPage { run, agents: given, reply }).await {
+            Ok(Answer::RunPage(Some(page))) => (flow, page),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The task's agent accepts it, which starts it.
+    async fn accept(hub: &Hub, run: RunId, position: u16) -> (String, Token) {
+        let (_, state) = state(hub).await;
+        let task = state.task(run, position).unwrap();
+        let (agent, token) = (task.agent.clone().unwrap(), task.token.unwrap());
+        decide(hub, Input::Accepted { agent: agent.clone(), token }).await;
+        (agent, token)
+    }
+
+    async fn trigger(hub: &Hub, key: &str) -> RunId {
+        let input = Input::Trigger { flow: "f".into(), key: key.into(), params: json!({}), existing: None };
+        match decide(hub, input).await {
+            Answer::Run { run, .. } => run,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_standby_with_the_leaders_agents_shows_what_the_leader_shows() {
+        let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
+            assert!(std::env::var_os("CI").is_none(), "SKIPPED: TEST_DATABASE_URL is not set (and CI is set)");
+            eprintln!("SKIPPED: TEST_DATABASE_URL is not set");
+            return;
+        };
+        let admin = PgPool::connect(&admin_url).await.unwrap();
+        let database = format!("ostro_test_server_pages_{}", std::process::id());
+        let sql = |sql: String| sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&admin);
+        sql(format!("drop database if exists {database} with (force)")).await.unwrap();
+        sql(format!("create database {database}")).await.unwrap();
+        let url = format!("{}/{database}", admin_url.rsplit_once('/').unwrap().0);
+
+        let (mut hubs, mut nodes) = (Vec::new(), Vec::new());
+        let (stop, stopping) = watch::channel(false);
+        for number in 0..3 {
+            let plain = Store::connect(&url, 0, 5).await.unwrap();
+            plain.create().await.unwrap();
+            let (reads, inbox) = mpsc::channel(10);
+            let hub = Arc::new(Hub::new(reads));
+            let name = format!("node{number}");
+            let (url, snapshots) = (url.clone(), Duration::from_secs(300));
+            let node = Node { url, shard: 0, holder: name.clone(), address: name, plain, snapshots };
+            hubs.push(hub.clone());
+            let stopping = stopping.clone();
+            nodes.push(tokio::spawn(async move { run(node, &hub, inbox, stopping).await }));
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let leading = loop {
+            if let Some(leading) = hubs.iter().position(|hub| hub.leader().is_some()) {
+                break leading;
+            }
+            assert!(Instant::now() < deadline, "nobody leads");
+            sleep(Duration::from_millis(20)).await;
+        };
+        let leader = hubs.remove(leading);
+
+        for name in ["attempt-times", "failure-cause"] {
+            decide(&leader, Input::EnableFeature { name: name.into() }).await;
+        }
+        decide(&leader, Input::SetLimit { name: "x".into(), capacity: 2 }).await;
+        let after = json!({"after": ["a"], "limits": [{"name": "x", "weight": 2}]});
+        let tasks = [task("a", json!({"lease_ms": 600_000})), task("b", after)];
+        decide(&leader, Input::PutFlow(flow("f", &tasks, json!({"max_active_runs": 4})))).await;
+        let up = |agent: &str| Input::AgentUp { agent: agent.into(), pool: "p".into(), capacity: 2, attempts: vec![] };
+        decide(&leader, up("v")).await;
+        decide(&leader, up("w")).await;
+        let outputs = || vec![Data { name: "return".into(), value: Value::Inline(json!(1)) }];
+        let result = |(agent, token), outcome| Input::Result { agent, token, outcome };
+
+        // One ended, after a retry; one with a task that runs on an agent that is then cut off; one that just runs.
+        let ended = trigger(&leader, "ended").await;
+        let reason = "ValueError: x".to_owned();
+        let failure = result(accept(&leader, ended, 0).await, Outcome::Failure { retry: true, infra: false, reason });
+        decide(&leader, failure).await;
+        for position in [0, 1] {
+            let success = result(accept(&leader, ended, position).await, Outcome::Success { outputs: outputs() });
+            decide(&leader, success).await;
+        }
+        let silent = trigger(&leader, "silent").await;
+        let (cut, _) = accept(&leader, silent, 0).await;
+        let runs = trigger(&leader, "runs").await;
+        accept(&leader, runs, 0).await;
+        decide(&leader, Input::AgentCut { agent: cut }).await;
+        for key in ["ready", "sent", "queued"] {
+            trigger(&leader, key).await;
+        }
+
+        for standby in &hubs {
+            let refused = ask(standby, |reply| Read::Agents { reply }).await.unwrap_err();
+            assert!(ostro_proto::is_standby(&refused), "{refused}");
+            let (known, mut led, mut followed) = loop {
+                let known = agents(&leader).await;
+                // What a leader is given of agents is ignored: it knows better.
+                let led = overview(&leader, Some(Arc::default())).await;
+                let followed = overview(standby, Some(known.clone())).await;
+                let seqs = [&led, &followed].map(|overview| overview.head.as_ref().unwrap().seq);
+                if seqs == [state(&leader).await.0; 2] {
+                    break (known, led, followed);
+                }
+                assert!(Instant::now() < deadline, "the standby does not catch up: {seqs:?}");
+                sleep(Duration::from_millis(50)).await;
+            };
+            let heads = [&mut led, &mut followed].map(|overview| overview.head.take().unwrap());
+            for head in heads {
+                assert!(head.agents_known && head.as_of_ms > 0 && head.time_ms > 0, "{head:?}");
+                assert_eq!(head.features, ["failure-cause", "attempt-times"]);
+            }
+            assert_eq!(led, followed);
+            // Not two empty pages: every part of it has something to differ in.
+            assert_eq!((led.runs.len(), led.ended.len(), led.limits.len(), led.flows.len()), (5, 1, 1, 1));
+            assert_eq!((led.runs[0].run, led.runs[0].rank), (silent, console::Rank::AgentSilent as u32));
+            assert!(led.pools[0].agents.iter().any(|agent| agent.presumed_gone_ms.is_some()), "{:?}", led.pools);
+
+            for run in [silent, ended] {
+                let mut pairs = [pages(&leader, &known, run).await, pages(standby, &known, run).await];
+                for (flow, page) in &mut pairs {
+                    (flow.head, page.head) = (None, None);
+                }
+                assert_eq!(pairs[0], pairs[1]);
+            }
+            let (_, page) = pages(standby, &known, ended).await;
+            let spans = &page.tasks[0].spans;
+            assert_eq!(
+                spans.iter().map(console::Span::kind).collect::<Vec<_>>(),
+                [SpanKind::Failed, SpanKind::Succeeded]
+            );
+            assert!(spans.iter().all(|span| span.from_ms.is_some() && span.to_ms.is_some()), "{spans:?}");
+            assert_eq!(page.tasks[0].since_ms, spans[1].to_ms, "the state's own time, on a node that follows");
+            let (_, page) = pages(standby, &known, silent).await;
+            assert!(page.tasks[0].since_ms.is_some_and(|since| since > 0), "{page:?}");
+        }
+
+        stop.send_replace(true);
+        for node in nodes {
+            node.await.unwrap();
+        }
+        sql(format!("drop database if exists {database} with (force)")).await.unwrap();
+    }
+}

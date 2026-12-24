@@ -21,6 +21,9 @@ service Control {
   // Lets the leader write what the feature adds to the journal, once every node runs a binary that reads it. Recorded
   // once; INVALID_ARGUMENT for a feature the leader does not know. It cannot be undone.
   rpc EnableFeature(EnableFeatureRequest) returns (Done);
+  // The agents as this leader knows them: they are not journaled, so no other node does. A standby refuses it as it
+  // refuses changes.
+  rpc GetAgents(GetAgentsRequest) returns (Agents);
 
   // Any node answers these, from what it has folded.
   rpc GetRun(GetRunRequest) returns (GetRunReply);
@@ -215,6 +218,31 @@ message CancelRequest { int64 run = 1; }
 message AgentGoneRequest { string agent = 1; }
 
 message EnableFeatureRequest { string name = 1; }
+
+message GetAgentsRequest {}
+
+message Agents {
+  int64 epoch = 1;
+  repeated AgentInfo agents = 2;
+  // Only of attempts whose agent is not connected.
+  repeated Deadline deadlines = 3;
+}
+
+message AgentInfo {
+  string name = 1;
+  string pool = 2;
+  uint32 capacity = 3;
+  bool connected = 4;
+  // When it last connected, or when its connection broke if it is not connected.
+  int64 since_ms = 5;
+}
+
+// When the attempt that holds the task's slots is presumed gone.
+message Deadline {
+  int64 run = 1;
+  uint32 task = 2;
+  int64 at_ms = 3;
+}
 
 message GetRunRequest { int64 run = 1; }
 

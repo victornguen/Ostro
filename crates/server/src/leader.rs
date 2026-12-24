@@ -28,7 +28,7 @@ use tracing::{info, warn};
 use crate::clock::Clock;
 use crate::hub::{Answer, Command, Hub, Read, Reply};
 use crate::node::stopped;
-use crate::standby::{Follower, view};
+use crate::standby::{self, Built, Follower, Recent};
 use crate::wire;
 
 pub const LEASE: Duration = Duration::from_secs(5);
@@ -118,7 +118,8 @@ struct Leading<'a> {
     epoch: i64,
     clock: Clock,
     leader: Leader,
-    recent: crate::standby::Recent,
+    recent: Recent,
+    built: Built,
     /// The journal ends here, as far as this term has committed.
     last_seq: i64,
     /// The seq the last fact decided so far will have: the state is the fold of the journal up to here.
@@ -164,6 +165,7 @@ pub async fn lead(
         clock,
         leader,
         recent: follower.recent,
+        built: Built::default(), // the last one was made without what a leader knows
         last_seq: held.last_seq,
         decided: held.last_seq,
         open: VecDeque::new(),
@@ -219,19 +221,20 @@ impl Leading<'_> {
         // Such a leader creates no run. The next epoch starts counting again.
         self.leader.ids_left()?;
         let answer = reply.map(|reply| (reply, answer(&output)));
-        let Output { facts, effects, .. } = output;
+        let Output { facts, effects, ended, .. } = output;
+        for fact in &facts {
+            self.recent.note(fact);
+        }
+        for (run, row) in ended {
+            self.recent.keep(run, row);
+        }
         self.queue(facts, Release { effects, reply: answer })
     }
 
     /// Answers from the state as it will be once everything decided so far is committed.
     fn read(&mut self, read: Read) -> anyhow::Result<()> {
-        let (reply, answer) = match read {
-            Read::Run { run, reply } => (reply, Ok(Answer::View(view(self.leader.state(), &self.recent, run)))),
-            Read::State { reply } => {
-                let json = serde_json::to_string(self.leader.state()).map_err(|e| Status::internal(e.to_string()));
-                (reply, json.map(|json| Answer::State { seq: self.decided, json }))
-            }
-        };
+        let state = (self.leader.state(), self.decided);
+        let (reply, answer) = standby::answer(read, state, &self.recent, Some(&self.leader), &mut self.built);
         self.queue(Vec::new(), Release { effects: Vec::new(), reply: Some((reply, answer)) })
     }
 
@@ -242,7 +245,6 @@ impl Leading<'_> {
         }
         let mut rows = Rows::default();
         for fact in &facts {
-            self.recent.note(fact);
             if let Fact::RunCreated { run, flow, key, .. } = fact {
                 rows.keys.push(Key { flow: flow.clone(), key: key.clone(), run: *run });
             }

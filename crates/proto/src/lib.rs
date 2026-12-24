@@ -1,7 +1,12 @@
-//! Generated from `v2.proto`, the protocol of the core that journals facts, in [`v2`].
+//! Generated from `v2.proto`, the protocol of the core that journals facts, in [`v2`], and from `console.proto`, what a
+//! browser may ask a node, in [`console`].
 
 pub mod v2 {
     tonic::include_proto!("ostro.v2");
+}
+
+pub mod console {
+    tonic::include_proto!("ostro.console.v1");
 }
 
 pub use prost;

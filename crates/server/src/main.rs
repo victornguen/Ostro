@@ -6,6 +6,7 @@ mod hub;
 mod leader;
 mod node;
 mod standby;
+mod views;
 mod wire;
 
 use std::net::SocketAddr;

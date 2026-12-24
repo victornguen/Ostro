@@ -2,16 +2,18 @@
 //! the node about its state.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use ostro_core::leader::Input;
 use ostro_core::model::RunId;
-use ostro_proto::v2::{GetRunReply, ToAgent};
+use ostro_proto::console;
+use ostro_proto::v2::{Agents, GetRunReply, ToAgent};
 use tokio::sync::{mpsc, oneshot};
 use tonic::Status;
 
 /// What the node answers. Sent only once everything the answer depends on is committed.
 #[derive(Debug)]
+#[cfg_attr(not(test), expect(dead_code, reason = "the console's listener, which reads the pages, is not built yet"))]
 pub enum Answer {
     Done,
     Run {
@@ -24,6 +26,10 @@ pub enum Answer {
         seq: i64,
         json: String,
     },
+    Overview(Arc<console::Overview>),
+    Flow(Option<console::FlowPage>),
+    RunPage(Option<console::RunPage>),
+    Agents(Agents),
 }
 
 pub type Reply = oneshot::Sender<Result<Answer, Status>>;
@@ -34,10 +40,17 @@ pub struct Command {
     pub reply: Option<Reply>,
 }
 
-/// Questions any node answers from what it has folded.
+/// Questions any node answers from what it has folded, except `Agents`, which only a leader does.
+///
+/// `agents` is what the leader said of its agents, `None` when it could not be asked. A leader ignores it.
+#[cfg_attr(not(test), expect(dead_code, reason = "the console's listener, which asks for pages, is not built yet"))]
 pub enum Read {
     Run { run: RunId, reply: Reply },
     State { reply: Reply },
+    Overview { agents: Option<Arc<Agents>>, reply: Reply },
+    Flow { flow: String, agents: Option<Arc<Agents>>, reply: Reply },
+    RunPage { run: RunId, agents: Option<Arc<Agents>>, reply: Reply },
+    Agents { reply: Reply },
 }
 
 type Stream = mpsc::Sender<Result<ToAgent, Status>>;
