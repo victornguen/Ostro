@@ -1,0 +1,128 @@
+# A local stack to try the system with: Postgres, an object store, three servers and two agents that run the flows
+# of `examples/demo.py`. Not a deployment: the servers ask nobody who they are, and the passwords below are written
+# here. Nothing is published to the host.
+#
+#   docker compose up -d --build
+#   docker compose run --rm cli trigger chain my-first-run '{"n": 3}'      # prints the run's id
+#   docker compose run --rm cli get-run RUN
+#   docker compose exec agent-1 tail -f /var/lib/ostro/processes           # what the tasks print
+#   docker compose run --rm setup && docker compose restart agent-1 agent-2   # after a change to the flows
+#   docker compose down -v                                                 # stops it and forgets everything
+name: ostro-play
+
+x-servers: &servers http://server-1:7401,http://server-2:7402,http://server-3:7403
+
+x-storage: &storage
+  OSTRO_S3_ENDPOINT: http://storage:9000
+  OSTRO_S3_BUCKET: ostro-play
+  OSTRO_S3_REGION: us-east-1
+  OSTRO_S3_KEY: ostro-play
+  OSTRO_S3_SECRET: ostro-play-secret
+
+x-server: &server
+  image: ostro-play:local
+  build: .
+  command: [ostro-server, serve]
+  depends_on:
+    postgres: { condition: service_healthy }
+  # A node whose task ended leaves it to its supervisor to start it again.
+  restart: unless-stopped
+  stop_grace_period: 15s
+
+x-agent: &agent
+  image: ostro-play:local
+  command: [ostro-agent, python, -m, ostro.runner, demo]
+  # Process 1 reaps the processes of tasks whose parent is gone.
+  init: true
+  depends_on:
+    setup: { condition: service_completed_successfully }
+  restart: unless-stopped
+  # The agent ends its tasks (10 s) and waits for its disk (10 s) before it goes.
+  stop_grace_period: 40s
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ostro-play
+    volumes: [journal:/var/lib/postgresql/data]
+    healthcheck:
+      test: [CMD, pg_isready, -U, postgres]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  storage:
+    image: rustfs/rustfs:1.0.1
+    restart: unless-stopped
+    environment:
+      RUSTFS_ACCESS_KEY: ostro-play
+      RUSTFS_SECRET_KEY: ostro-play-secret
+    volumes: [objects:/data]
+
+  # Each server listens on a port of its own: a node's name in the journal's lease is made of its listen address,
+  # its process id and the time it started, and in containers the process ids are the same.
+  server-1:
+    <<: *server
+    environment: &server-1
+      OSTRO_DATABASE_URL: postgres://postgres:ostro-play@postgres:5432/postgres
+      OSTRO_NO_AUTH: "yes"
+      OSTRO_LISTEN: 0.0.0.0:7401
+      OSTRO_ADDRESS: http://server-1:7401
+  server-2:
+    <<: *server
+    environment:
+      <<: *server-1
+      OSTRO_LISTEN: 0.0.0.0:7402
+      OSTRO_ADDRESS: http://server-2:7402
+  server-3:
+    <<: *server
+    environment:
+      <<: *server-1
+      OSTRO_LISTEN: 0.0.0.0:7403
+      OSTRO_ADDRESS: http://server-3:7403
+
+  # Runs once: creates the bucket and publishes the flows.
+  setup:
+    image: ostro-play:local
+    command: [sh, /flows/setup.sh, demo]
+    depends_on: [storage, server-1, server-2, server-3]
+    environment:
+      <<: *storage
+      OSTRO_SERVERS: *servers
+      OSTRO_POOL: default
+      PYTHONPATH: /opt/ostro:/flows
+    volumes: [./examples:/flows:ro]
+
+  agent-1:
+    <<: *agent
+    environment: &agent-1
+      <<: *storage
+      OSTRO_SERVERS: *servers
+      OSTRO_AGENT: agent-1
+      OSTRO_AGENT_DIR: /var/lib/ostro
+      OSTRO_POOL: default
+      OSTRO_CAPACITY: 8
+      PYTHONPATH: /opt/ostro:/flows
+    volumes: [agent-1:/var/lib/ostro, ./examples:/flows:ro]
+  agent-2:
+    <<: *agent
+    environment:
+      <<: *agent-1
+      OSTRO_AGENT: agent-2
+    volumes: [agent-2:/var/lib/ostro, ./examples:/flows:ro]
+
+  # The command line: `docker compose run --rm cli leader`.
+  cli:
+    image: ostro-play:local
+    profiles: [tools]
+    entrypoint: [ostro-server]
+    environment:
+      OSTRO_SERVERS: *servers
+
+volumes:
+  journal:
+  objects:
+  agent-1:
+  agent-2:

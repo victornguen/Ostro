@@ -1,0 +1,76 @@
+"""Flows to try a local stack with (`compose.yaml`). Importing this module does nothing else.
+
+A task's prints land in its agent's file of task output, not in the container's log.
+"""
+
+import time
+from datetime import date, timedelta
+from decimal import Decimal
+
+import ostro
+from ostro import Ref, Retry, Schema, Table, flow, task
+
+
+def _say(text: str) -> None:
+    running = ostro.context()
+    print(f"[{running.idempotency_key} attempt {running.attempt}] {text}", flush=True)
+
+
+@task
+def double(n: int) -> int:
+    _say(f"double({n})")
+    return n * 2
+
+
+@task(retry=Retry(max_attempts=2, delay=timedelta(seconds=1)))
+def flaky(n: int) -> int:
+    _say(f"flaky({n})")
+    if ostro.context().attempt == 1:
+        raise RuntimeError("the first attempt fails on purpose")
+    return n + 1
+
+
+@task(timeout=timedelta(minutes=10))
+def slow(n: int, seconds: int) -> int:
+    _say(f"slow({n}) sleeps {seconds} s")
+    time.sleep(seconds)
+    return n
+
+
+@task
+def total(a: int, b: int) -> int:
+    _say(f"total({a}, {b}) = {a + b}")
+    return a + b
+
+
+@flow(namespace="demo")
+def chain(n: int, seconds: int = 20) -> None:
+    """n -> double -> flaky (fails once) -> slow; total adds double's value and slow's."""
+    doubled = double(n)
+    total(doubled, slow(flaky(doubled), seconds))
+
+
+class Order(Schema):
+    order_id: int
+    day: date
+    amount: Decimal
+
+
+@task
+def extract_orders(day: date, n: int) -> Ref[Table[Order]]:
+    _say(f"extract_orders({day}, {n})")
+    # Rows one at a time: the runner writes each away before it takes the next.
+    return (Order(order_id=i, day=day, amount=Decimal(i) / 4) for i in range(n))
+
+
+@task
+def order_total(orders: Ref[Table[Order]]) -> Decimal:
+    amount = sum((order.amount for order in orders), Decimal(0))
+    _say(f"order_total = {amount}")
+    return amount
+
+
+@flow(namespace="demo")
+def orders(day: date, n: int = 1000) -> None:
+    """A table that goes through the object store: only its reference is in the journal."""
+    order_total(extract_orders(day, n))
