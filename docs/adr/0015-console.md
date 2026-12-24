@@ -86,8 +86,10 @@ licence, and on an expression it cannot read; of `A OR B` one side must be on th
 licence needs the owner.
 
 **Tested in a browser.** `ui/e2e` runs against the local stack: the three nodes agree on the leader, runs are
-triggered, refused and cancelled, the leader's container is stopped under a run, no page asks another origin for
-anything, and axe finds no serious or critical violation in light or dark among what it can decide (see "Limits known").
+triggered, refused and cancelled, the leader's container is stopped under a run, a page whose calls fail says since
+when and stands still, as does one whose updates are paused, a link gives the focus to the heading of its page, the
+overview fits 390 pixels, no page asks another origin for anything, and axe finds no serious or critical violation in
+light or dark among what it can decide (see "Limits known").
 
 ## Limits known
 
