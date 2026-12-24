@@ -17,6 +17,7 @@ tokio.workspace = true
 tokio-stream.workspace = true
 tonic.workspace = true
 tonic-web.workspace = true
+tower.workspace = true
 tower-http.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -26,10 +27,9 @@ tracing-subscriber.workspace = true
 # A browser's side of the console: a client over HTTP/1.1 and HTTP/2, and what unpacks its answers.
 flate2 = "1.1.11"
 hyper-util = { version = "0.1.22", features = ["client-legacy", "http1", "http2", "tokio"] }
-tower = { version = "0.5.3", features = ["util"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres"] }
 # The test kit's stand-in for a database service address.
-tokio = { workspace = true, features = ["net", "io-util"] }
+tokio = { workspace = true, features = ["net", "io-util", "test-util"] }
 
 [lints]
 workspace = true

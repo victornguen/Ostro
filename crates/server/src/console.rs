@@ -4,7 +4,6 @@
 //! here: the `Host` a request names must be one the console was given, so that a name somebody points at this address
 //! reaches nothing; a call must come from the page's own origin; and no answer allows another origin to read it.
 
-use std::error::Error as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -14,7 +13,7 @@ use axum::extract::{Request as HttpRequest, State};
 use axum::http::header::{
     ALLOW, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, ORIGIN, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
 };
-use axum::http::{HeaderValue, Method, StatusCode, Uri};
+use axum::http::{HeaderValue, Method, StatusCode, Uri, response};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response as HttpResponse};
 use axum::routing::get;
@@ -27,23 +26,28 @@ use ostro_store::LeaderInfo;
 use tokio::sync::{OnceCell, Semaphore};
 use tokio::time::{Instant, timeout, timeout_at};
 use tonic::service::Routes;
-use tonic::transport::Channel;
+use tonic::transport::{Channel, Endpoint};
 use tonic::{Request, Response, Status};
 use tonic_web::GrpcWebLayer;
+use tower::ServiceExt as _;
+use tower::util::MapResponse;
+use tower_http::CompressionLevel;
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::{NotForContentType, Predicate as _, SizeAbove};
 use tracing::warn;
 
 use crate::clock;
 use crate::gateway::{Gateway, unexpected};
-use crate::hub::{Answer, Read, Reply};
+use crate::hub::{Answer, Leads, Read, Reply};
 
 /// Pages this listener asks of the node at once. The node answers them in its main loop.
 const TURNS: usize = 2;
 /// How long a request may wait for its turn. With what follows it stays below the 10 s the app waits for an answer.
 const TURN: Duration = Duration::from_secs(5);
 /// How long the lease row may take to read.
-const LEASE_READ: Duration = Duration::from_secs(3);
+const LEASE_READ: Duration = Duration::from_secs(1);
+/// How long a request may take in all, its body included: one that never ends must not be waited for.
+const REQUEST: Duration = Duration::from_secs(30);
 /// How long the leader may take to tell its agents, and how long what it said, or that it said nothing, is kept.
 const AGENTS: Duration = Duration::from_secs(1);
 /// How long the leader may take over a change passed on to it.
@@ -58,11 +62,16 @@ const POLICY: HeaderValue = HeaderValue::from_static(
 ///
 /// `hosts` are compared with the whole `Host`, without regard to case. Nothing else is evened out: a name with a
 /// trailing dot is another name.
+///
+/// Two answers are given outside of this router and lack its headers: tonic's when the time runs out that the client
+/// named in `grpc-timeout`, and hyper's 400 to what is not HTTP. Neither has a body to show or to run, and neither
+/// allows another origin to read it. A page elsewhere cannot even ask for the first: that header needs a preflight,
+/// which is refused.
 pub fn router(pages: impl Console, dir: PathBuf, hosts: Vec<String>) -> Router {
     let calls = ConsoleServer::new(pages).max_decoding_message_size(MAX_MESSAGE_BYTES);
     let hosts: Arc<[String]> = hosts.iter().map(|host| host.to_ascii_lowercase()).collect();
     // As HTTP's own encoding, which a browser unpacks by itself: its gRPC-web client refuses packed messages. The
-    // fonts are packed already.
+    // fonts are packed already. A large overview is packed on every call, so quickly rather than well.
     let packed = SizeAbove::default().and(NotForContentType::const_new("font/"));
     // Each layer is outside of those before it.
     Routes::new(calls)
@@ -70,7 +79,7 @@ pub fn router(pages: impl Console, dir: PathBuf, hosts: Vec<String>) -> Router {
         .route_layer(GrpcWebLayer::new())
         .route_layer(middleware::from_fn(only_calls))
         .fallback(get(move |uri: Uri| file(dir.clone(), uri)))
-        .layer(CompressionLayer::new().compress_when(packed))
+        .layer(CompressionLayer::new().quality(CompressionLevel::Fastest).compress_when(packed))
         .layer(middleware::from_fn_with_state(hosts, guard))
 }
 
@@ -78,7 +87,10 @@ pub fn router(pages: impl Console, dir: PathBuf, hosts: Vec<String>) -> Router {
 async fn guard(State(hosts): State<Arc<[String]>>, request: HttpRequest, next: Next) -> HttpResponse {
     let mut response = match refusal(&hosts, &request) {
         Some(refusal) => refusal,
-        None => next.run(request).await,
+        // Around the whole of it, as a limit on each piece of a body would let one trickle in for ever.
+        None => {
+            timeout(REQUEST, next.run(request)).await.unwrap_or_else(|_| StatusCode::REQUEST_TIMEOUT.into_response())
+        }
     };
     let headers = response.headers_mut();
     headers.insert(CONTENT_SECURITY_POLICY, POLICY);
@@ -195,8 +207,18 @@ impl Pages {
     /// The node's answer, and who led when it was asked.
     async fn page(
         &self,
-        read: impl FnOnce(Option<Arc<Agents>>, Reply) -> Read + Send + 'static,
+        read: impl FnOnce(Leads, Reply) -> Read + Send + 'static,
     ) -> Result<(Answer, Option<LeaderInfo>), Status> {
+        // Before the turn: a database that does not answer must not make the node look busy.
+        let leader = match timeout(LEASE_READ, self.gateway.store.leader()).await {
+            Ok(Ok(leader)) => leader,
+            failed => {
+                warn!("cannot read the lease: {failed:?}");
+                return Err(Status::unavailable(
+                    "the journal's database did not answer, so this server cannot say who leads",
+                ));
+            }
+        };
         let Ok(Ok(turn)) = timeout(TURN, self.turns.clone().acquire_owned()).await else {
             return Err(Status::unavailable("this node is busy with other pages"));
         };
@@ -205,26 +227,20 @@ impl Pages {
         // is dropped, but its question stays in the node's queue.
         let asked = tokio::spawn(async move {
             let _turn = turn;
-            let leader = match timeout(LEASE_READ, pages.gateway.store.leader()).await {
-                Ok(Ok(leader)) => leader,
-                failed => {
-                    warn!("cannot read the lease: {failed:?}");
-                    return Err(Status::unavailable("the lease cannot be read"));
-                }
-            };
             let agents = pages.agents(leader.as_ref()).await;
-            Ok((pages.gateway.read(|reply| read(agents, reply)).await?, leader))
+            let leads = Leads { epoch: leader.as_ref().map(|leader| leader.epoch), agents };
+            Ok((pages.gateway.read(|reply| read(leads, reply)).await?, leader))
         });
         asked.await.map_err(|_| Status::internal("the page could not be built"))?
     }
 
-    /// The agents of the leader that holds the lease, as it tells them. `None` on the leader itself, which knows.
+    /// The agents of the leader that holds the lease, as it tells them. `None` on that leader itself, which knows.
     async fn agents(&self, leader: Option<&LeaderInfo>) -> Option<Arc<Agents>> {
-        let leader = leader.filter(|_| self.gateway.hub.leader().is_none())?;
+        let own = self.gateway.hub.leader().map(|(epoch, _)| epoch);
+        let leader = leader.filter(|leader| own != Some(leader.epoch))?;
         let ask = async {
-            let request =
-                async |mut control: ControlClient<Channel>| control.get_agents(proto::GetAgentsRequest {}).await;
-            ask(&leader.address, AGENTS, request).await.ok()
+            let request = proto::GetAgentsRequest {};
+            ask(&leader.address, AGENTS, async |mut control| control.get_agents(request).await).await.ok()
         };
         self.told.agents(leader.epoch, ask).await
     }
@@ -269,24 +285,39 @@ impl Told {
     }
 }
 
+type Marking = MapResponse<Channel, fn(response::Response<tonic::body::Body>) -> response::Response<tonic::body::Body>>;
+
+/// Put on a refusal that the other side itself gave.
+const REFUSED: &str = "ostro-refused";
+
+/// tonic makes up a status for an answer that has none, such as a proxy's 502 or one that was cut off, and nothing in
+/// that status says so. A server's refusal of a call like these is in the headers.
+fn mark(mut response: response::Response<tonic::body::Body>) -> response::Response<tonic::body::Body> {
+    if response.headers().contains_key("grpc-status") {
+        response.headers_mut().insert(REFUSED, HeaderValue::from_static("1"));
+    }
+    response
+}
+
 /// Asks the `Control` of the leader at `address` once. An error is for the browser: the leader's refusal as it was, or
 /// what became of the question.
 async fn ask<T>(
     address: &str,
     within: Duration,
-    request: impl AsyncFnOnce(ControlClient<Channel>) -> Answered<T>,
+    request: impl AsyncFnOnce(ControlClient<Marking>) -> Answered<T>,
 ) -> Result<T, Status> {
     let deadline = Instant::now() + within;
-    let Ok(Ok(control)) = timeout_at(deadline, ControlClient::connect(address.to_owned())).await else {
+    let connect = async { Endpoint::from_shared(address.to_owned())?.connect().await };
+    let Ok(Ok(channel)) = timeout_at(deadline, connect).await else {
         return Err(Status::unavailable(format!("the leader at {address} did not answer")));
     };
-    match timeout_at(deadline, request(control.max_decoding_message_size(MAX_MESSAGE_BYTES))).await {
+    let control = ControlClient::new(channel.map_response(mark as _)).max_decoding_message_size(MAX_MESSAGE_BYTES);
+    match timeout_at(deadline, request(control)).await {
         Ok(Ok(answer)) => Ok(answer.into_inner()),
         Ok(Err(refused)) if ostro_proto::is_standby(&refused) => {
             Err(Status::unavailable(format!("the node at {address} does not lead any more, and nothing was changed")))
         }
-        // A refusal came over the wire. What went wrong on the way has a cause.
-        Ok(Err(refused)) if refused.source().is_none() => Err(bare(&refused)),
+        Ok(Err(refused)) if refused.metadata().contains_key(REFUSED) => Err(bare(&refused)),
         _ => Err(Status::unavailable(format!(
             "the leader at {address} did not answer; the change may or may not have been made"
         ))),
@@ -310,7 +341,7 @@ fn elsewhere(refused: &Status) -> Result<String, Status> {
 #[tonic::async_trait]
 impl Console for Pages {
     async fn get_overview(&self, _: Request<console::GetOverviewRequest>) -> Answered<console::Overview> {
-        match self.page(|agents, reply| Read::Overview { agents, reply }).await? {
+        match self.page(|leads, reply| Read::Overview { leads, reply }).await? {
             (Answer::Overview(overview), leader) => {
                 let mut overview = Arc::unwrap_or_clone(overview); // the node hands one out several times
                 self.complete(&mut overview.head, leader);
@@ -322,7 +353,7 @@ impl Console for Pages {
 
     async fn get_flow(&self, request: Request<console::GetFlowRequest>) -> Answered<console::FlowPage> {
         let flow = request.into_inner().flow;
-        match self.page(|agents, reply| Read::Flow { flow, agents, reply }).await? {
+        match self.page(|leads, reply| Read::Flow { flow, leads, reply }).await? {
             (Answer::Flow(Some(mut page)), leader) => {
                 self.complete(&mut page.head, leader);
                 Ok(Response::new(page))
@@ -334,7 +365,7 @@ impl Console for Pages {
 
     async fn get_run(&self, request: Request<console::GetRunRequest>) -> Answered<console::RunPage> {
         let run = request.into_inner().run;
-        match self.page(move |agents, reply| Read::RunPage { run, agents, reply }).await? {
+        match self.page(move |leads, reply| Read::RunPage { run, leads, reply }).await? {
             (Answer::RunPage(Some(mut page)), leader) => {
                 self.complete(&mut page.head, leader);
                 Ok(Response::new(page))
@@ -375,9 +406,8 @@ mod tests {
 
     use axum::body::{Body, Bytes, to_bytes};
     use axum::http::request::Builder;
-    use axum::http::{Method, Version, response};
+    use axum::http::{Method, Version};
     use ostro_proto::prost::Message;
-    use tower::ServiceExt as _;
 
     use super::*;
 
@@ -563,6 +593,10 @@ mod tests {
         ] {
             assert_eq!(refused(&ask(origins).await), StatusCode::FORBIDDEN, "{origins:?}");
         }
+        // A name of somebody else's that leads here. To the browser, that page and this address are of one origin.
+        let rebound = axum::http::Request::post(OVERVIEW).header("host", "evil.test:7481").header("content-type", WEB);
+        let rebound = rebound.header("origin", "http://evil.test:7481").body(frame(&[])).unwrap();
+        assert_eq!(refused(&app.ask(&pages, rebound).await.0), StatusCode::FORBIDDEN);
         assert_eq!(pages.calls(), 0);
         assert_eq!(ask(&[&right]).await.status, StatusCode::OK);
         assert_eq!(ask(&["https://console.test:7481"]).await.status, StatusCode::OK);
@@ -766,6 +800,20 @@ mod tests {
         assert_eq!(pages.calls(), 0);
     }
 
+    /// The clock of the test runs ahead by itself while everybody waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_never_ends_is_not_waited_for() {
+        let (app, pages) = (App::new("stalled"), Pages::default());
+        // A byte every 20 s: each piece comes in time.
+        let bytes = tokio_stream::StreamExt::throttle(tokio_stream::iter(vec![0u8; 100]), Duration::from_secs(20));
+        let bytes = tokio_stream::StreamExt::map(bytes, |byte| Ok::<_, std::convert::Infallible>(vec![byte]));
+        let start = Instant::now();
+        let (parts, _) = app.ask(&pages, call(OVERVIEW).body(Body::from_stream(bytes)).unwrap()).await;
+        assert_eq!(refused(&parts), StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(start.elapsed().as_secs(), REQUEST.as_secs());
+        assert_eq!(pages.calls(), 0);
+    }
+
     fn told(epoch: i64) -> Agents {
         Agents { epoch, ..Default::default() }
     }
@@ -795,13 +843,14 @@ mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), 3);
     }
 
-    /// A server at an address of its own, which answers every call with this status.
-    async fn answers(status: Status) -> String {
+    /// A server at an address of its own, which answers every call with this.
+    async fn answers(answer: HttpResponse) -> String {
+        let (head, _) = answer.into_parts();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let router = Router::new().fallback(move || {
-            let status = status.clone();
-            async move { status.into_http::<Body>() }
+            let head = head.clone();
+            async move { HttpResponse::from_parts(head, Body::empty()) }
         });
         let incoming = tonic::transport::server::TcpIncoming::from(listener);
         tokio::spawn(tonic::transport::Server::builder().add_routes(router.into()).serve_with_incoming(incoming));
@@ -819,11 +868,11 @@ mod tests {
         for refusal in [Status::not_found("no such: naïve"), Status::unavailable("the leader stepped down; perhaps")] {
             let mut sent = refusal.clone();
             sent.metadata_mut().insert("x-inner", "1".parse().unwrap());
-            let heard = cancel(&answers(sent).await).await;
+            let heard = cancel(&answers(sent.into_http()).await).await;
             assert_eq!((heard.code(), heard.message()), (refusal.code(), refusal.message()));
             assert!(heard.metadata().is_empty(), "{heard:?}");
         }
-        let address = answers(ostro_proto::standby_of("http://other.test")).await;
+        let address = answers(ostro_proto::standby_of("http://other.test").into_http()).await;
         let heard = cancel(&address).await;
         let message = format!("the node at {address} does not lead any more, and nothing was changed");
         assert_eq!((heard.code(), heard.message()), (tonic::Code::Unavailable, message.as_str()));
@@ -841,11 +890,18 @@ mod tests {
                 drop(connection);
             }
         });
-        for address in [nobody, silence, end] {
+        // Something between that answers for the leader, and an answer that lost its end: tonic makes up a status.
+        let cut_off = [("content-type", "application/grpc")].into_response();
+        let (between, cut_off) = (answers(StatusCode::BAD_GATEWAY.into_response()).await, answers(cut_off).await);
+        let unknown = "; the change may or may not have been made";
+        for (address, rest) in
+            [(nobody, ""), (silence, unknown), (end, unknown), (between, unknown), (cut_off, unknown)]
+        {
             let start = Instant::now();
             let heard = cancel(&address).await;
-            assert_eq!(heard.code(), tonic::Code::Unavailable, "{heard:?}");
-            assert!(heard.message().starts_with(&format!("the leader at {address} did not answer")), "{heard:?}");
+            let message = format!("the leader at {address} did not answer{rest}");
+            assert_eq!((heard.code(), heard.message()), (tonic::Code::Unavailable, message.as_str()));
+            assert!(heard.metadata().is_empty(), "{heard:?}");
             assert!(start.elapsed() < Duration::from_secs(2));
         }
     }
@@ -889,7 +945,9 @@ mod tests {
         assert!(asked.is_empty());
 
         let answer = |question| {
-            let Read::Overview { agents: None, reply } = question else { panic!("another question") };
+            let Read::Overview { leads: Leads { epoch: None, agents: None }, reply } = question else {
+                panic!("another question")
+            };
             let head = Some(console::Head { seq: 5, as_of_ms: 1, ..Default::default() });
             drop(reply.send(Ok(Answer::Overview(Arc::new(console::Overview { head, ..Default::default() })))));
         };
@@ -902,6 +960,14 @@ mod tests {
         // Nobody holds the lease of an empty journal.
         let expected = console::Head { seq: 5, as_of_ms: 1, node, now_ms: head.now_ms, ..Default::default() };
         assert_eq!(head, expected);
+
+        // Without its database the node says so at once, also when no turn is free.
+        let _browsers = [overview(), overview()];
+        let _questions = [asked.recv().await.unwrap(), asked.recv().await.unwrap()];
+        sql(format!("drop database {database} with (force)")).await.unwrap();
+        let refused = timeout(TURN / 2, overview()).await.expect("it waited for a turn").unwrap().unwrap_err();
+        let message = "the journal's database did not answer, so this server cannot say who leads";
+        assert_eq!((refused.code(), refused.message()), (tonic::Code::Unavailable, message));
         drop(pages);
         sql(format!("drop database if exists {database} with (force)")).await.unwrap();
     }

@@ -10,7 +10,7 @@ use ostro_core::leader::Leader;
 use ostro_core::model::{Ms, RunId};
 use ostro_core::state::{FoldError, Run, State, Task, TaskState};
 use ostro_proto::console::{Head, Overview};
-use ostro_proto::v2::{GetRunReply, TaskView};
+use ostro_proto::v2::{Agents, GetRunReply, TaskView};
 use ostro_store::{Store, StoreError};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -18,7 +18,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval};
 use tracing::{info, warn};
 
 use crate::clock;
-use crate::hub::{Answer, Read, Reply};
+use crate::hub::{Answer, Leads, Read, Reply};
 use crate::node::stopped;
 use crate::views::{self, Blocks, MOST_SPANS, Source};
 use crate::wire::state_name;
@@ -36,7 +36,8 @@ const KEPT: usize = 200;
 const KEPT_TASKS: usize = 20_000;
 /// How long one overview is handed out at least, and how many times as long as it took to build; the same for what
 /// holds ready tasks back. Reads are answered in the node's main loop, so these take no more than about a tenth of it,
-/// however many ask, and twice that while some readers bring agents and others cannot.
+/// however many ask. Readers with agents of another epoch, or with none, have it built anew: a console asks a leader
+/// for its agents once a second at most, so what its readers bring changes no more often.
 const FRESH: Duration = Duration::from_millis(250);
 const FRESH_BUILDS: u32 = 20;
 
@@ -259,16 +260,17 @@ pub fn fold(state: &mut State, recent: &mut Recent, fact: &Fact) -> Result<(), F
 struct Fresh<T> {
     at: Instant,
     took: Duration,
-    /// It was built with the leader's agents.
-    agents: bool,
+    /// The leader with whose agents it was built, by its epoch.
+    agents: Option<i64>,
     value: T,
 }
 
 impl<T: Clone> Fresh<T> {
-    /// What was built, unless it is too old, or this reader brought agents and it was built without.
-    fn get(built: &Option<Self>, now: Instant, agents: bool) -> Option<T> {
+    /// What was built, unless it is too old, or was built with other agents than this reader's: neither those of the
+    /// last leader nor none are the next one's.
+    fn get(built: &Option<Self>, now: Instant, agents: Option<i64>) -> Option<T> {
         let fresh = built.as_ref().filter(|b| now.duration_since(b.at) < FRESH.max(b.took * FRESH_BUILDS));
-        fresh.filter(|built| built.agents || !agents).map(|built| built.value.clone())
+        fresh.filter(|built| built.agents == agents).map(|built| built.value.clone())
     }
 }
 
@@ -283,7 +285,7 @@ impl Built {
     /// Builds a page from what holds ready tasks back as it was a moment ago. If that is too old and the page asks for
     /// it, it is worked out anew and kept.
     fn page<P>(&mut self, clock: impl Fn() -> Instant, source: Source<'_>, build: impl FnOnce(&Source<'_>) -> P) -> P {
-        let (asked, agents) = (clock(), source.agents.is_some());
+        let (asked, agents) = (clock(), source.agents.map(|agents| agents.epoch));
         let kept = Fresh::get(&self.blocks, asked, agents);
         let known = kept.is_some();
         let source = Source { blocks: kept.unwrap_or_default(), ..source };
@@ -296,24 +298,28 @@ impl Built {
         page
     }
 
+    /// `agents` lists those of the leader of `epoch`. A leader works its own out, which is spared if nothing is built.
     fn overview(
         &mut self,
         clock: impl Fn() -> Instant,
         source: Source<'_>,
+        epoch: Option<i64>,
+        agents: impl FnOnce() -> Option<Arc<Agents>>,
         build: impl FnOnce(&Source<'_>) -> Overview,
     ) -> Arc<Overview> {
-        let (asked, agents) = (clock(), source.agents.is_some());
-        if let Some(overview) = Fresh::get(&self.overview, asked, agents) {
+        let asked = clock();
+        if let Some(overview) = Fresh::get(&self.overview, asked, epoch) {
             return overview;
         }
-        let value = Arc::new(self.page(&clock, source, build));
+        let agents = agents();
+        let value = Arc::new(self.page(&clock, Source { agents: agents.as_deref(), ..source }, build));
         let at = clock();
-        self.overview = Some(Fresh { at, took: at.duration_since(asked), agents, value: value.clone() });
+        self.overview = Some(Fresh { at, took: at.duration_since(asked), agents: epoch, value: value.clone() });
         value
     }
 }
 
-/// What a node answers: `leader` is there while it leads. A leader knows its agents and ignores what it is given.
+/// What a node answers: `leader` is there while it leads.
 pub fn answer(
     read: Read,
     (state, seq): (&State, i64),
@@ -321,7 +327,9 @@ pub fn answer(
     leader: Option<&Leader>,
     built: &mut Built,
 ) -> (Reply, Result<Answer, tonic::Status>) {
-    let known = |given| leader.map(|leader| Arc::new(views::agents(leader))).or(given);
+    // This node itself, if it is the leader the reader means.
+    let own = |leads: &Leads| leader.filter(|leader| Some(leader.epoch()) == leads.epoch);
+    let known = |leads: Leads| own(&leads).map(|leader| Arc::new(views::agents(leader))).or(leads.agents);
     let base = Source { state, recent, seq, agents: None, blocks: Arc::default() };
     let stamp = |head: &mut Option<Head>| {
         if let Some(head) = head {
@@ -334,17 +342,23 @@ pub fn answer(
             let json = serde_json::to_string(state).map_err(|error| tonic::Status::internal(error.to_string()));
             (reply, json.map(|json| Answer::State { seq, json }))
         }
-        Read::Overview { agents, reply } => {
-            let agents = known(agents);
-            let overview = built.overview(Instant::now, Source { agents: agents.as_deref(), ..base }, |source| {
-                let mut overview = views::overview(source);
-                stamp(&mut overview.head);
-                overview
-            });
+        Read::Overview { leads, reply } => {
+            let epoch = own(&leads).map(Leader::epoch).or(leads.agents.as_ref().map(|agents| agents.epoch));
+            let overview = built.overview(
+                Instant::now,
+                base,
+                epoch,
+                || known(leads),
+                |source| {
+                    let mut overview = views::overview(source);
+                    stamp(&mut overview.head);
+                    overview
+                },
+            );
             (reply, Ok(Answer::Overview(overview)))
         }
-        Read::Flow { flow, agents, reply } => {
-            let agents = known(agents);
+        Read::Flow { flow, leads, reply } => {
+            let agents = known(leads);
             let source = Source { agents: agents.as_deref(), ..base };
             let mut page = built.page(Instant::now, source, |source| views::flow_page(source, &flow));
             if let Some(page) = &mut page {
@@ -352,8 +366,8 @@ pub fn answer(
             }
             (reply, Ok(Answer::Flow(page)))
         }
-        Read::RunPage { run, agents, reply } => {
-            let agents = known(agents);
+        Read::RunPage { run, leads, reply } => {
+            let agents = known(leads);
             let source = Source { agents: agents.as_deref(), ..base };
             let mut page = built.page(Instant::now, source, |source| views::run_page(source, run));
             if let Some(page) = &mut page {
@@ -566,23 +580,34 @@ pub async fn tail(store: Store, seen: watch::Sender<i64>) {
 mod tests {
     use std::cell::Cell;
 
-    use ostro_proto::v2::Agents;
-
     use super::*;
 
     /// Asks `built` for an overview, a while after the last one was answered; building one takes `took`. Its
-    /// `flows_left_out` is the number of the build.
-    fn ask(built: &mut Built, now: &Cell<Instant>, builds: &mut u32, after: u64, took: u64, agents: bool) -> u32 {
+    /// `flows_left_out` is how many times the agents were listed, which is once for each build and never without one.
+    fn ask(
+        built: &mut Built,
+        now: &Cell<Instant>,
+        lists: &Cell<u32>,
+        after: u64,
+        took: u64,
+        epoch: Option<i64>,
+    ) -> u32 {
         now.set(now.get() + Duration::from_millis(after));
-        let (state, recent, agents) = (State::default(), Recent::new(&State::default()), agents.then(Agents::default));
-        let source = Source { state: &state, recent: &recent, seq: 0, agents: agents.as_ref(), blocks: Arc::default() };
+        let (state, recent) = (State::default(), Recent::new(&State::default()));
+        let source = Source { state: &state, recent: &recent, seq: 0, agents: None, blocks: Arc::default() };
+        let agents = || {
+            lists.set(lists.get() + 1);
+            epoch.map(|epoch| Arc::new(Agents { epoch, ..Default::default() }))
+        };
         let overview = built.overview(
             || now.get(),
             source,
-            |_| {
+            epoch,
+            agents,
+            |source| {
+                assert_eq!(source.agents.map(|agents| agents.epoch), epoch);
                 now.set(now.get() + Duration::from_millis(took));
-                *builds += 1;
-                Overview { flows_left_out: *builds, ..Default::default() }
+                Overview { flows_left_out: lists.get(), ..Default::default() }
             },
         );
         overview.flows_left_out
@@ -590,8 +615,8 @@ mod tests {
 
     #[test]
     fn an_overview_is_handed_out_until_it_is_20_builds_old() {
-        let (now, mut built, mut builds) = (Cell::new(Instant::now()), Built::default(), 0);
-        let mut ask = |after, took| ask(&mut built, &now, &mut builds, after, took, true);
+        let (now, mut built, lists) = (Cell::new(Instant::now()), Built::default(), Cell::new(0));
+        let mut ask = |after, took| ask(&mut built, &now, &lists, after, took, Some(1));
         assert_eq!(ask(0, 1), 1);
         assert_eq!(ask(249, 1), 1, "a quick build is handed out for a quarter of a second");
         assert_eq!(ask(1, 30), 2);
@@ -600,16 +625,18 @@ mod tests {
     }
 
     #[test]
-    fn an_overview_built_without_agents_is_not_for_a_reader_who_brings_them() {
-        let (now, mut built, mut builds) = (Cell::new(Instant::now()), Built::default(), 0);
-        let mut ask = |agents| ask(&mut built, &now, &mut builds, 1, 1, agents);
-        assert_eq!([ask(false), ask(false), ask(true), ask(true), ask(false)], [1, 1, 2, 2, 2]);
+    fn an_overview_is_only_for_readers_with_the_agents_it_was_built_with() {
+        let (now, mut built, lists) = (Cell::new(Instant::now()), Built::default(), Cell::new(0));
+        let ask = |epoch| ask(&mut built, &now, &lists, 1, 1, epoch);
+        let epochs = [None, None, Some(1), Some(1), None, Some(1), Some(2), Some(2), Some(1)];
+        assert_eq!(epochs.map(ask), [1, 1, 2, 2, 3, 4, 5, 5, 6]);
     }
 
     #[test]
     fn what_holds_tasks_back_is_worked_out_once_for_many_pages_and_only_if_one_asks() {
         let now = Cell::new(Instant::now());
-        let (state, recent, agents) = (State::default(), Recent::new(&State::default()), Agents::default());
+        let (state, recent) = (State::default(), Recent::new(&State::default()));
+        let [agents, next] = [1, 2].map(|epoch| Agents { epoch, ..Default::default() });
         let mut built = Built::default();
         // Whether this page found it worked out.
         let mut page = |after: u64, asks: bool, agents: Option<&Agents>| {
@@ -633,6 +660,8 @@ mod tests {
         assert!(page(0, true, None));
         assert!(!page(0, true, Some(&agents)), "it was worked out without agents");
         assert!(page(379, true, Some(&agents)));
-        assert!(!page(1, false, Some(&agents)), "20 times 20 ms after it was worked out");
+        assert!(!page(1, true, Some(&agents)), "20 times 20 ms after it was worked out");
+        assert!(!page(0, true, Some(&next)), "it was worked out with the last leader's agents");
+        assert!(!page(0, true, None), "nor is it for a reader without agents");
     }
 }

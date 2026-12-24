@@ -41,7 +41,7 @@ pub struct Command {
 
 /// Questions any node answers from what it has folded, except `Agents`, which only a leader does.
 ///
-/// `agents` is what the leader said of its agents, `None` when it could not be asked. A leader ignores it.
+/// A page is built with the agents of the leader that its reader names in `Leads`, or with none.
 ///
 /// A read is answered in the node's main loop, before an agent's message on a leader and before the next facts on a
 /// follower, so reads that keep coming hold those up. The overview, and what holds ready tasks back, are built once for
@@ -51,10 +51,21 @@ pub struct Command {
 pub enum Read {
     Run { run: RunId, reply: Reply },
     State { reply: Reply },
-    Overview { agents: Option<Arc<Agents>>, reply: Reply },
-    Flow { flow: String, agents: Option<Arc<Agents>>, reply: Reply },
-    RunPage { run: RunId, agents: Option<Arc<Agents>>, reply: Reply },
+    Overview { leads: Leads, reply: Reply },
+    Flow { flow: String, leads: Leads, reply: Reply },
+    RunPage { run: RunId, leads: Leads, reply: Reply },
     Agents { reply: Reply },
+}
+
+/// Who leads, as the reader of a page found it in the lease.
+#[derive(Clone, Default)]
+pub struct Leads {
+    /// `None`: nobody.
+    pub epoch: Option<i64>,
+    /// What that leader said of its agents. `None` when it could not be asked, or is the node that answers: it knows
+    /// better, but only while it leads in this very epoch. A node that changes its role in the meantime would show
+    /// one leader's agents under the name of another.
+    pub agents: Option<Arc<Agents>>,
 }
 
 type Stream = mpsc::Sender<Result<ToAgent, Status>>;

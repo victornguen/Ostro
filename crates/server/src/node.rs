@@ -130,7 +130,7 @@ mod tests {
     use ostro_core::leader::{Input, Outcome};
     use ostro_core::model::RunId;
     use ostro_core::state::State;
-    use ostro_proto::console::{self, SpanKind};
+    use ostro_proto::console::{self, SpanKind, remark::Why};
     use ostro_proto::v2::Agents;
     use serde_json::json;
     use sqlx::PgPool;
@@ -138,7 +138,7 @@ mod tests {
     use tonic::Status;
 
     use super::*;
-    use crate::hub::{Answer, Command, Reply};
+    use crate::hub::{Answer, Command, Leads, Reply};
     use crate::views::tests::{flow, task};
 
     async fn ask(hub: &Hub, read: impl FnOnce(Reply) -> Read) -> Result<Answer, Status> {
@@ -168,23 +168,37 @@ mod tests {
         }
     }
 
-    async fn overview(hub: &Hub, agents: Option<Arc<Agents>>) -> console::Overview {
-        match ask(hub, |reply| Read::Overview { agents, reply }).await {
+    /// With what the leader itself said of its agents.
+    fn told(agents: &Arc<Agents>) -> Leads {
+        Leads { epoch: Some(agents.epoch), agents: Some(agents.clone()) }
+    }
+
+    async fn overview(hub: &Hub, leads: Leads) -> console::Overview {
+        match ask(hub, |reply| Read::Overview { leads, reply }).await {
             Ok(Answer::Overview(overview)) => (*overview).clone(),
             other => panic!("{other:?}"),
         }
     }
 
-    async fn pages(hub: &Hub, agents: &Arc<Agents>, run: RunId) -> (console::FlowPage, console::RunPage) {
-        let given = Some(agents.clone());
-        let flow = match ask(hub, |reply| Read::Flow { flow: "f".into(), agents: given.clone(), reply }).await {
+    async fn pages(hub: &Hub, leads: Leads, run: RunId) -> (console::FlowPage, console::RunPage) {
+        let given = leads.clone();
+        let flow = match ask(hub, |reply| Read::Flow { flow: "f".into(), leads: given, reply }).await {
             Ok(Answer::Flow(Some(page))) => page,
             other => panic!("{other:?}"),
         };
-        match ask(hub, |reply| Read::RunPage { run, agents: given, reply }).await {
+        match ask(hub, |reply| Read::RunPage { run, leads, reply }).await {
             Ok(Answer::RunPage(Some(page))) => (flow, page),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// What the remarks of a page say of the room in a pool: whether it is known, and the agents connected.
+    fn waits<'a>(remarks: impl Iterator<Item = &'a Option<console::Remark>>) -> Vec<(bool, u32)> {
+        let wait = |remark: &Option<console::Remark>| match remark.as_ref()?.why.as_ref()? {
+            Why::PoolWait(wait) => Some((wait.known, wait.connected)),
+            _ => None,
+        };
+        remarks.filter_map(wait).collect()
     }
 
     /// The task's agent accepts it, which starts it.
@@ -278,9 +292,9 @@ mod tests {
             assert!(ostro_proto::is_standby(&refused), "{refused}");
             let (known, mut led, mut followed) = loop {
                 let known = agents(&leader).await;
-                // What a leader is given of agents is ignored: it knows better.
-                let led = overview(&leader, Some(Arc::default())).await;
-                let followed = overview(standby, Some(known.clone())).await;
+                // What a leader is given of its own agents is ignored: it knows better.
+                let led = overview(&leader, Leads { agents: Some(Arc::default()), ..told(&known) }).await;
+                let followed = overview(standby, told(&known)).await;
                 let seqs = [&led, &followed].map(|overview| overview.head.as_ref().unwrap().seq);
                 if seqs == [state(&leader).await.0; 2] {
                     break (known, led, followed);
@@ -300,13 +314,13 @@ mod tests {
             assert!(led.pools[0].agents.iter().any(|agent| agent.presumed_gone_ms.is_some()), "{:?}", led.pools);
 
             for run in [silent, ended] {
-                let mut pairs = [pages(&leader, &known, run).await, pages(standby, &known, run).await];
+                let mut pairs = [pages(&leader, told(&known), run).await, pages(standby, told(&known), run).await];
                 for (flow, page) in &mut pairs {
                     (flow.head, page.head) = (None, None);
                 }
                 assert_eq!(pairs[0], pairs[1]);
             }
-            let (_, page) = pages(standby, &known, ended).await;
+            let (_, page) = pages(standby, told(&known), ended).await;
             let spans = &page.tasks[0].spans;
             assert_eq!(
                 spans.iter().map(console::Span::kind).collect::<Vec<_>>(),
@@ -314,8 +328,32 @@ mod tests {
             );
             assert!(spans.iter().all(|span| span.from_ms.is_some() && span.to_ms.is_some()), "{spans:?}");
             assert_eq!(page.tasks[0].since_ms, spans[1].to_ms, "the state's own time, on a node that follows");
-            let (_, page) = pages(standby, &known, silent).await;
+            let (_, page) = pages(standby, told(&known), silent).await;
             assert!(page.tasks[0].since_ms.is_some_and(|since| since > 0), "{page:?}");
+
+            // Right after one another, so from what was kept if that were allowed. A page never knows the agents and
+            // not the room of a pool, or the reverse, and never shows those of a leader its reader does not mean.
+            let waiting = led.runs.iter().find(|row| !waits([&row.remark].into_iter()).is_empty()).unwrap().run;
+            let epoch = Some(known.epoch + 1);
+            let next = Arc::new(Agents { epoch: known.epoch + 1, ..Default::default() });
+            let another = || Leads { epoch, agents: None };
+            for (hub, leads, seen) in [
+                (standby, told(&known), (true, 1)),
+                (standby, another(), (false, 0)),
+                (standby, told(&next), (true, 0)),
+                (standby, told(&known), (true, 1)),
+                (standby, Leads::default(), (false, 0)),
+                (&leader, told(&known), (true, 1)),
+                (&leader, another(), (false, 0)),
+                (&leader, told(&next), (true, 0)),
+                (&leader, Leads::default(), (false, 0)),
+            ] {
+                let overview = overview(hub, leads.clone()).await;
+                let (flow, page) = pages(hub, leads, waiting).await;
+                assert_eq!([overview.head, flow.head, page.head].map(|head| head.unwrap().agents_known), [seen.0; 3]);
+                assert_eq!(waits(overview.runs.iter().map(|row| &row.remark)), [seen], "{:?}", overview.runs);
+                assert_eq!(waits(page.tasks.iter().map(|task| &task.remark)), [seen], "{:?}", page.tasks);
+            }
         }
 
         stop.send_replace(true);

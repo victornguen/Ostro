@@ -197,6 +197,26 @@ fn a_console_that_could_not_work_or_is_open_unasked_stops_the_start() {
     std::fs::remove_dir_all(&app).unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::disallowed_types)] // starts servers, as the test kit does
+async fn a_port_that_is_taken_is_named_with_its_setting() {
+    let app = app("taken");
+    let Some(cluster) = cluster("taken", &app).await else { return };
+    // Held by the test, so that no server can get it.
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = held.local_addr().unwrap().to_string();
+    for (setting, other) in [("OSTRO_LISTEN", "OSTRO_CONSOLE_LISTEN"), ("OSTRO_CONSOLE_LISTEN", "OSTRO_LISTEN")] {
+        let mut command = std::process::Command::new(SERVER);
+        command.arg("serve").env("OSTRO_DATABASE_URL", &cluster.url).env("OSTRO_CONSOLE_DIR", &app);
+        let output = command.env(setting, &taken).env(other, "127.0.0.1:0").output().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(!output.status.success() && error.contains(&format!("Error: {setting} {taken}")), "{error}");
+        assert!(error.contains("in use"), "{error}");
+    }
+    std::fs::remove_dir_all(&cluster.directory).unwrap();
+    std::fs::remove_dir_all(&app).unwrap();
+}
+
 /// Agents are not journaled: the leader tells them, and a standby refuses, naming the leader.
 #[tokio::test(flavor = "multi_thread")]
 async fn only_the_leader_tells_its_agents() {

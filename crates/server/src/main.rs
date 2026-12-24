@@ -38,7 +38,9 @@ const USAGE: &str = "usage:
                                         OSTRO_CONSOLE_LISTEN, an address under the same rule: whoever reaches it
                                         may read, trigger and cancel; OSTRO_CONSOLE_DIR, the built app;
                                         OSTRO_CONSOLE_HOSTS (localhost:PORT,127.0.0.1:PORT,[::1]:PORT), what a
-                                        browser may have in its address bar, HOST:PORT separated by commas
+                                        browser may have in its address bar, HOST:PORT separated by commas.
+                                        On port 80 or 443, or behind a proxy, a browser may send the host alone:
+                                        name it as it is sent, without a port
   ostro-server check-flow IR_JSON_FILE ...   needs no server
   ostro-server put-flow IR_JSON_FILE
   ostro-server deactivate FLOW
@@ -113,19 +115,22 @@ async fn serve() -> anyhow::Result<()> {
         .http2_keepalive_interval(Some(Duration::from_secs(10)))
         .http2_keepalive_timeout(Some(Duration::from_secs(10)));
     let control = builder.add_service(service).serve_with_shutdown(listen, end_of(ended.clone()));
+    let control = async { control.await.with_context(|| format!("OSTRO_LISTEN {listen}")) };
     let console = async {
         // Without a console this waits for nothing, and the other server goes on alone.
         let Some((listen, dir, hosts)) = console else { return Ok(()) };
         tracing::info!(%listen, ?hosts, "the console is open to whoever reaches it");
         let router = console::router(console::Pages::new(gateway, address), dir, hosts);
         // tonic's server closes a connection over HTTP/1.1 that has been idle for 30 s, so none stays open for good.
-        builder.clone().accept_http1(true).add_routes(router.into()).serve_with_shutdown(listen, end_of(ended)).await
+        let server = builder.clone().accept_http1(true).add_routes(router.into());
+        let served = server.serve_with_shutdown(listen, end_of(ended)).await;
+        served.with_context(|| format!("OSTRO_CONSOLE_LISTEN {listen}"))
     };
     let server = async { tokio::try_join!(control, console) };
     tokio::pin!(server);
     let mut terminate = signal(SignalKind::terminate())?;
     tokio::select! {
-        result = &mut server => return Ok(result.map(drop)?),
+        result = &mut server => return result.map(drop),
         result = tokio::signal::ctrl_c() => result?,
         _ = terminate.recv() => {}
         // A node that no longer follows or leads would serve as a gateway for ever: let the supervisor restart it.
