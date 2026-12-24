@@ -1,4 +1,5 @@
-// The console's time: the servers' clock as far as the last answer told it, and how old that answer is.
+// What the calls have told of the servers: the top bar, the servers' clock and the age of the data all read it.
+import { useSyncExternalStore } from "react";
 import type { Head } from "../gen/console_pb";
 import { settings } from "./settings";
 
@@ -11,27 +12,56 @@ export function ms(value?: bigint): number | undefined {
   return value === undefined ? undefined : Number(value);
 }
 
-let last: { now: number; behind: number; wall: number; monotonic: number } | undefined;
+type Heard = {
+  // The latest head, and when it arrived by both clocks.
+  head?: Head;
+  wall: number;
+  monotonic: number;
+  // The latest call failed, and none has been answered since.
+  failed: boolean;
+};
 
-export function noteHead(head: Head | undefined): void {
-  if (!head) return;
-  const now = ms(head.nowMs);
-  last = { now, behind: now - ms(head.asOfMs), wall: Date.now(), monotonic: performance.now() };
+let record: Heard = { wall: 0, monotonic: 0, failed: false };
+const listeners = new Set<() => void>();
+
+function keep(next: Heard) {
+  record = next;
+  for (const listener of listeners) listener();
+}
+
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export const heard = (): Heard => record;
+
+export const useHeard = () => useSyncExternalStore(subscribe, heard);
+
+// A page comes with its head; an accepted change and a refusal are answers without one.
+export function noteAnswer(head?: Head): void {
+  keep(head ? { head, wall: Date.now(), monotonic: performance.now(), failed: false } : { ...record, failed: false });
+}
+
+export function noteFailure(): void {
+  keep({ ...record, failed: true });
 }
 
 // The larger of the two clocks: the monotonic one may stand still while a laptop sleeps, and the wall clock may be
 // set back. Either way, data must not look younger than it is.
-function since(answer: NonNullable<typeof last>): number {
-  return Math.max(Date.now() - answer.wall, performance.now() - answer.monotonic);
+function since({ wall, monotonic }: Heard): number {
+  return Math.max(Date.now() - wall, performance.now() - monotonic);
 }
 
 export function serverNow(): number | undefined {
-  return last && last.now + since(last);
+  return record.head && ms(record.head.nowMs) + since(record);
 }
 
 // A node may hand out one answer for a while: its age when it left the node counts too.
 export function age(): number | undefined {
-  return last && since(last) + last.behind;
+  return record.head && since(record) + ms(record.head.nowMs) - ms(record.head.asOfMs);
 }
 
 export function isStale(ageMs: number, updates: number): boolean {

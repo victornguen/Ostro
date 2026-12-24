@@ -1,11 +1,9 @@
 // What every page has: the areas, who leads, how old the data is, and the settings.
-import { useQuery } from "@tanstack/react-query";
 import { Link, Outlet } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
-import { overviewQuery } from "../api/client";
-import { age, formatDuration, isStale } from "../api/clock";
+import { age, formatDuration, isStale, useHeard } from "../api/clock";
+import { PROJECT } from "../api/project";
 import { useSettings } from "../api/settings";
-import { PRODUCT } from "./PageHead";
 import { SettingsMenu } from "./SettingsMenu";
 import { cn } from "./ui/cn";
 
@@ -27,10 +25,10 @@ function useEverySecond() {
 }
 
 function Cluster() {
-  const { data, isError } = useQuery(overviewQuery());
+  // The bar asks nothing itself: it says what the screens' calls have told.
+  const { head, failed } = useHeard();
   const { updates } = useSettings();
   useEverySecond();
-  const head = data?.head;
   const old = age();
   const stale = old !== undefined && isStale(old, updates);
   const silent = head ? `${head.node} is not answering` : "Not answering";
@@ -44,14 +42,14 @@ function Cluster() {
             Leader <b>{head.leader}</b>, epoch {String(head.epoch)}
           </span>
         ))}
-      <span className={cn("age", (stale || (!head && isError)) && "is-warn")}>
+      <span className={cn("age", (stale || (!head && failed)) && "is-warn")}>
         {head && <span className="pulse" aria-hidden="true" />}
         {!head ? (
-          <span>{isError ? silent : "Connecting"}</span>
+          <span>{failed ? silent : "Connecting"}</span>
         ) : stale ? (
           <span>
             {updates === 0 && "Paused, "}
-            {formatDuration(old)} old{isError && `, ${silent}`}
+            {formatDuration(old)} old{failed && `, ${silent}`}
           </span>
         ) : (
           <span>
@@ -61,7 +59,7 @@ function Cluster() {
       </span>
       {/* Said once when a server falls silent; the age above changes every second and is not read out. */}
       <span role="status" className="sr-only">
-        {isError && (!head || stale) ? silent : ""}
+        {failed && (!head || stale) ? silent : ""}
       </span>
       <SettingsMenu />
     </div>
@@ -79,7 +77,7 @@ export function Shell() {
       </a>
       <header className="shell">
         <Link to="/" activeOptions={{ exact: true }} className="brand">
-          {PRODUCT}
+          {PROJECT}
         </Link>
         <nav className="areas" aria-label="Areas">
           {AREAS.map(([to, name]) => (

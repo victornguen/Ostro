@@ -1,11 +1,9 @@
 import { useEffect } from "react";
-
-// A working name: written here and in `index.html` only.
-export const PRODUCT = "Ostro";
+import { PROJECT } from "../api/project";
 
 export function PageHead({ title }: { title: string }) {
   useEffect(() => {
-    document.title = `${title} - ${PRODUCT}`;
+    document.title = `${title} - ${PROJECT}`;
   }, [title]);
   return (
     <div className="page-head">

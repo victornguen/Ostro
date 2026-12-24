@@ -1,6 +1,7 @@
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vitest/config";
+import { PROJECT } from "./src/api/project";
 
 // A server of the local stack. It refuses a call whose Origin is not its own host, hence the header.
 const server = "http://127.0.0.1:7481";
@@ -10,7 +11,13 @@ export default defineConfig({
   // The servers' content policy allows no `data:` font, and Vite would inline a small one.
   build: { assetsInlineLimit: 0 },
   server: {
-    proxy: { "/ostro.console.v1.Console": { target: server, changeOrigin: true, headers: { origin: server } } },
+    proxy: {
+      [`/${PROJECT.toLowerCase()}.console.v1.Console`]: {
+        target: server,
+        changeOrigin: true,
+        headers: { origin: server },
+      },
+    },
   },
   test: { environment: "jsdom", include: ["src/**/*.test.{ts,tsx}"] },
 });

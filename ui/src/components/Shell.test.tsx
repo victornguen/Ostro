@@ -1,20 +1,31 @@
+import { Code } from "@connectrpc/connect";
 import "@testing-library/jest-dom/vitest";
-import { QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider, QueryObserver, type QueryObserverOptions } from "@tanstack/react-query";
 import { RouterProvider } from "@tanstack/react-router";
 import { act, cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { queryClient } from "../api/client";
-import { changeSettings, settings } from "../api/settings";
-import { router } from "../router";
-import { node } from "../test/transport";
+import { PROJECT } from "../api/project";
 
 vi.mock("@connectrpc/connect-web", () => import("../test/transport"));
 
-beforeEach(() => {
+// What has been heard from the servers lives as long as the page, so each test gets a page of its own.
+async function load() {
+  vi.resetModules();
+  return {
+    ...(await import("../api/client")),
+    ...(await import("../api/settings")),
+    ...(await import("../router")),
+    // The fake node the client talks to: a reset does not renew a mocked module, so ask for it as the client does.
+    ...((await import("@connectrpc/connect-web")) as unknown as typeof import("../test/transport")),
+  };
+}
+
+let app: Awaited<ReturnType<typeof load>>;
+const stops: (() => void)[] = [];
+
+beforeEach(async () => {
   localStorage.clear();
-  node.down = false;
-  node.epoch = 2n;
   // jsdom has no layout, which the menu's positioning asks about, and no scrolling.
   vi.stubGlobal(
     "ResizeObserver",
@@ -25,23 +36,36 @@ beforeEach(() => {
     },
   );
   vi.stubGlobal("scrollTo", () => {});
+  app = await load();
+  app.resetNode();
 });
 afterEach(() => {
   cleanup();
-  queryClient.clear();
+  for (const stop of stops.splice(0)) stop();
+  app.queryClient.clear();
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
+// The shell asks nothing itself: the screens do. This stands in for one that shows the overview.
+function showOverview() {
+  const query = app.overviewQuery() as unknown as QueryObserverOptions<unknown, Error>;
+  stops.push(new QueryObserver(app.queryClient, query).subscribe(() => {}));
+}
+
+const banner = () => screen.getByRole("banner");
+const status = () => within(banner()).getByRole("status");
+const pass = (milliseconds: number) => act(() => vi.advanceTimersByTimeAsync(milliseconds));
+
 async function open(path = "/") {
   render(
-    <QueryClientProvider client={queryClient}>
-      <RouterProvider router={router} />
+    <QueryClientProvider client={app.queryClient}>
+      <RouterProvider router={app.router} />
     </QueryClientProvider>,
   );
   await screen.findByRole("banner");
   // Only now: `navigate` waits for a view to be mounted.
-  await act(() => router.navigate({ to: path }));
+  await act(() => app.router.navigate({ to: path }));
 }
 
 const areas = () => within(screen.getByRole("navigation", { name: "Areas" }));
@@ -62,7 +86,7 @@ test.each([
 ])("%s has its heading, its title and its area", async (path, heading, area) => {
   await open(path);
   expect(await screen.findByRole("heading", { level: 1, name: heading })).toBeVisible();
-  expect(document.title).toBe(`${heading} - Ostro`);
+  expect(document.title).toBe(`${heading} - ${PROJECT}`);
   expect(current()).toStrictEqual([area]);
 });
 
@@ -80,42 +104,74 @@ test("the areas are in order, and the first thing in the page skips to its conte
   expect(screen.getByRole("main")).toHaveAttribute("id", "content");
 });
 
+test("the bar asks nothing of its own: it says what the screens' calls told", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  await open("/pools");
+  await pass(3000);
+  expect(app.node.calls).toStrictEqual([]);
+  expect(banner()).toHaveTextContent("Connecting");
+  expect(banner()).toHaveTextContent(PROJECT);
+});
+
 test("the bar names the leader and the answering node, then how old the data is", async () => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   await open();
-  const bar = screen.getByRole("banner");
-  await vi.waitFor(() => expect(bar).toHaveTextContent("Live from server-1"));
-  expect(bar).toHaveTextContent("Leader server-3, epoch 2");
+  showOverview();
+  await pass(0);
+  expect(banner()).toHaveTextContent("Live from server-1");
+  expect(banner()).toHaveTextContent("Leader server-3, epoch 2");
 
-  node.down = true;
-  await act(() => vi.advanceTimersByTimeAsync(5000));
-  expect(bar).toHaveTextContent(/\d s old, server-1 is not answering/);
-  expect(bar).not.toHaveTextContent("Live from");
-  expect(within(bar).getByRole("status")).toHaveTextContent("server-1 is not answering");
+  app.node.down = true;
+  await pass(5000);
+  expect(banner()).toHaveTextContent(/\d s old, server-1 is not answering/);
+  expect(banner()).not.toHaveTextContent("Live from");
+  expect(status()).toHaveTextContent("server-1 is not answering");
+});
+
+test("with no answer yet it says so steadily, also while the next call is out", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  app.node.down = true;
+  app.node.delay = 300;
+  await open();
+  showOverview();
+  await pass(400);
+  const asked = app.node.calls.length;
+  for (let elapsed = 0; elapsed < 4000; elapsed += 100) {
+    await pass(100);
+    expect(status().textContent, `after ${elapsed + 100} ms`).toBe("Not answering");
+    expect(banner()).not.toHaveTextContent("Connecting");
+  }
+  expect(app.node.calls.length - asked).toBeGreaterThanOrEqual(3);
+  expect(banner()).not.toHaveTextContent("Leader");
+  expect(banner()).not.toHaveTextContent("Live");
+});
+
+test("a page's answer after the overview failed shows the node as answering", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  app.node.fails = { getOverview: Code.Unavailable };
+  await open();
+  showOverview();
+  await pass(0);
+  expect(status()).toHaveTextContent("Not answering");
+  await act(() => app.queryClient.fetchQuery(app.flowQuery("chain")));
+  expect(banner()).toHaveTextContent("Live from server-1");
+  expect(status()).toBeEmptyDOMElement();
 });
 
 test("paused data is not called live", async () => {
-  changeSettings({ updates: 0 });
+  app.changeSettings({ updates: 0 });
   await open();
-  const bar = screen.getByRole("banner");
-  await vi.waitFor(() => expect(bar).toHaveTextContent("Paused, 0 s old"));
-  expect(bar).not.toHaveTextContent("Live from");
+  showOverview();
+  await vi.waitFor(() => expect(banner()).toHaveTextContent("Paused, 0 s old"));
+  expect(banner()).not.toHaveTextContent("Live from");
 });
 
 test("says when nobody leads", async () => {
-  node.epoch = undefined;
+  app.node.epoch = undefined;
   await open();
-  await vi.waitFor(() => expect(screen.getByRole("banner")).toHaveTextContent("No leader"));
-  expect(screen.getByRole("banner")).not.toHaveTextContent("epoch");
-});
-
-test("says so when nothing has answered at all", async () => {
-  node.down = true;
-  await open();
-  const bar = screen.getByRole("banner");
-  await vi.waitFor(() => expect(bar).toHaveTextContent("Not answering"));
-  expect(bar).not.toHaveTextContent("Leader");
-  expect(bar).not.toHaveTextContent("Live");
+  showOverview();
+  await vi.waitFor(() => expect(banner()).toHaveTextContent("No leader"));
+  expect(banner()).not.toHaveTextContent("epoch");
 });
 
 test("the settings are chosen from the keyboard", async () => {
@@ -130,12 +186,12 @@ test("the settings are chosen from the keyboard", async () => {
   expect(screen.getByRole("menuitemradio", { name: "System" })).toBeChecked();
   await act(async () => dark.focus());
   await user.keyboard("{Enter}");
-  expect(settings().theme).toBe("dark");
+  expect(app.settings().theme).toBe("dark");
   expect(document.documentElement.dataset.theme).toBe("dark");
 
   screen.getByRole("button", { name: "Settings" }).focus();
   await user.keyboard("{Enter}");
   await act(async () => screen.getByRole("menuitemradio", { name: "Paused" }).focus());
   await user.keyboard("{Enter}");
-  expect(settings().updates).toBe(0);
+  expect(app.settings().updates).toBe(0);
 });

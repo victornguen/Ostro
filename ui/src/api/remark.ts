@@ -7,18 +7,25 @@ export type RemarkText = { text: string; when?: string };
 // A recorded reason is shown as it was recorded; it gets a full stop only if it ends no sentence itself.
 const sentence = (text: string) => (/[.!?]$/.test(text) ? text : `${text}.`);
 
+const is = (count: number) => (count === 1 ? "is" : "are");
+
 // `_row` is the row the remark belongs to. Every wording so far is said from the remark alone.
 export function remarkText(remark: Remark | undefined, _row: RunRow | TaskRow): RemarkText {
   const why = remark?.why ?? { case: undefined };
   switch (why.case) {
     case undefined:
       return { text: "" };
-    case "flowFull":
-      return { text: `The flow runs ${why.value.most} at a time and ${why.value.running} are running.` };
+    case "flowFull": {
+      const { most, running } = why.value;
+      return { text: `The flow runs ${most} at a time and ${running} ${is(running)} running.` };
+    }
     case "upstream":
       return { text: `Waiting for ${why.value.tasks.join(", ")}.` };
-    case "runFull":
-      return { text: `The run works on ${why.value.most} tasks at a time and ${why.value.active} are active.` };
+    case "runFull": {
+      const { most, active } = why.value;
+      const tasks = most === 1 ? "task" : "tasks";
+      return { text: `The run works on ${most} ${tasks} at a time and ${active} ${is(active)} active.` };
+    }
     case "limitMissing":
       return {
         text: `Limit ${why.value.limit} does not exist.`,

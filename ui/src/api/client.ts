@@ -1,14 +1,38 @@
 // The console's calls, and how often its pages ask again.
 import type { MessageInitShape } from "@bufbuild/protobuf";
-import { createClient } from "@connectrpc/connect";
+import { Code, ConnectError, createClient, type Interceptor } from "@connectrpc/connect";
 import { createGrpcWebTransport } from "@connectrpc/connect-web";
 import { QueryClient, queryOptions } from "@tanstack/react-query";
 import { Console, type Head, type TriggerRequestSchema } from "../gen/console_pb";
-import { noteHead } from "./clock";
+import { noteAnswer, noteFailure } from "./clock";
 import { settings, subscribe } from "./settings";
 
-// A request that never answers would hold back every later one of its kind.
-const client = createClient(Console, createGrpcWebTransport({ baseUrl: location.origin, defaultTimeoutMs: 10_000 }));
+// With these a server says no: it is there, and has answered.
+const REFUSALS = new Set([Code.NotFound, Code.InvalidArgument]);
+
+// Every call passes here, so what the console says of the servers has one source.
+const observe: Interceptor = (next) => async (request) => {
+  try {
+    const response = await next(request);
+    noteAnswer((response.message as { head?: Head }).head);
+    return response;
+  } catch (error) {
+    if (REFUSALS.has(ConnectError.from(error).code)) noteAnswer();
+    // A call the console gave up itself says nothing of the server. The signal tells it from a deadline that passed.
+    else if (request.signal.reason?.name !== "AbortError") noteFailure();
+    throw error;
+  }
+};
+
+const client = createClient(
+  Console,
+  createGrpcWebTransport({
+    baseUrl: location.origin,
+    interceptors: [observe],
+    // A request that never answers would hold back every later one of its kind.
+    defaultTimeoutMs: 10_000,
+  }),
+);
 
 export const queryClient = new QueryClient({
   defaultOptions: {
@@ -34,31 +58,25 @@ const polled = {
   refetchOnReconnect: () => settings().updates !== 0,
 };
 
-async function heard<T extends { head?: Head }>(answer: Promise<T>): Promise<T> {
-  const page = await answer;
-  noteHead(page.head);
-  return page;
-}
-
 export const overviewQuery = () =>
   queryOptions({
     ...polled,
     queryKey: ["overview"],
-    queryFn: ({ signal }) => heard(client.getOverview({}, { signal })),
+    queryFn: ({ signal }) => client.getOverview({}, { signal }),
   });
 
 export const flowQuery = (flow: string) =>
   queryOptions({
     ...polled,
     queryKey: ["flow", flow],
-    queryFn: ({ signal }) => heard(client.getFlow({ flow }, { signal })),
+    queryFn: ({ signal }) => client.getFlow({ flow }, { signal }),
   });
 
 export const runQuery = (run: string) =>
   queryOptions({
     ...polled,
     queryKey: ["run", run],
-    queryFn: ({ signal }) => heard(client.getRun({ run }, { signal })),
+    queryFn: ({ signal }) => client.getRun({ run }, { signal }),
   });
 
 export const trigger = (request: MessageInitShape<typeof TriggerRequestSchema>) => client.trigger(request);

@@ -1,8 +1,9 @@
+import { Code } from "@connectrpc/connect";
 import { focusManager, type QueryKey, QueryObserver, type QueryObserverOptions } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { node } from "../test/transport";
+import { node, resetNode } from "../test/transport";
 import { cancel, flowQuery, overviewQuery, queryClient, runQuery, trigger } from "./client";
-import { age, serverNow } from "./clock";
+import { age, heard, serverNow } from "./clock";
 import { changeSettings } from "./settings";
 
 vi.mock("@connectrpc/connect-web", () => import("../test/transport"));
@@ -19,9 +20,9 @@ function watch() {
 
 beforeEach(() => {
   localStorage.clear();
+  window.dispatchEvent(new StorageEvent("storage"));
   vi.useFakeTimers();
-  node.down = false;
-  node.calls = [];
+  resetNode();
   queryClient.mount();
 });
 afterEach(() => {
@@ -112,4 +113,59 @@ test("trigger and cancel pass on what they are given", async () => {
   await trigger({ flow: "chain", key: "k2", paramsJson: '{"n":1}' });
   await cancel("4294967297");
   expect(node.calls).toStrictEqual(["trigger chain k ", 'trigger chain k2 {"n":1}', "cancel 4294967297"]);
+});
+
+test("a call that fails is remembered until one is answered, whichever call that is", async () => {
+  await queryClient.fetchQuery(overviewQuery());
+  node.fails = { getOverview: Code.Unavailable };
+  await expect(queryClient.fetchQuery(overviewQuery())).rejects.toThrow();
+  expect(heard().failed).toBe(true);
+  expect(heard().head?.node).toBe("server-1");
+  await queryClient.fetchQuery(flowQuery("chain"));
+  expect(heard().failed).toBe(false);
+});
+
+test.each([
+  ["a run it does not know", Code.NotFound],
+  ["parameters it will not take", Code.InvalidArgument],
+])("a server that refuses (%s) has answered", async (_name, code) => {
+  node.down = true;
+  await expect(queryClient.fetchQuery(overviewQuery())).rejects.toThrow();
+  node.down = false;
+  node.fails = { getRun: code };
+  await expect(queryClient.fetchQuery(runQuery("7"))).rejects.toThrow();
+  expect(heard().failed).toBe(false);
+});
+
+test("an accepted trigger is an answer, though it has no head", async () => {
+  await queryClient.fetchQuery(overviewQuery());
+  const before = heard().head;
+  node.down = true;
+  await expect(cancel("7")).rejects.toThrow();
+  node.down = false;
+  await trigger({ flow: "chain", key: "k" });
+  expect(heard().failed).toBe(false);
+  expect(heard().head).toBe(before);
+});
+
+test("a call that gets no answer in time is a failure", async () => {
+  await queryClient.fetchQuery(overviewQuery());
+  node.delay = 60_000;
+  const call = cancel("7");
+  const settled = expect(call).rejects.toThrow();
+  await pass(10_000);
+  await settled;
+  expect(heard().failed).toBe(true);
+});
+
+test("a call the console itself gave up says nothing of the server", async () => {
+  await queryClient.fetchQuery(overviewQuery());
+  node.delay = 60_000;
+  const observer = watch();
+  await pass(100);
+  await queryClient.cancelQueries();
+  await pass(0);
+  expect(node.calls).toHaveLength(2);
+  expect(observer.getCurrentResult().isError).toBe(false);
+  expect(heard().failed).toBe(false);
 });

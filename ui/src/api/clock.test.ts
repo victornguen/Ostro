@@ -1,11 +1,12 @@
 import { create } from "@bufbuild/protobuf";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { HeadSchema } from "../gen/console_pb";
-import { age, formatDuration, formatTime, isStale, ms, noteHead, serverNow } from "./clock";
+import { age, formatDuration, formatTime, isStale, ms, noteAnswer, serverNow } from "./clock";
 import { changeSettings } from "./settings";
 
 beforeEach(() => {
   localStorage.clear();
+  window.dispatchEvent(new StorageEvent("storage"));
   // A zone with a half hour, so that local and UTC never read alike, also where the tests run in UTC.
   vi.stubEnv("TZ", "Asia/Kolkata");
   vi.useFakeTimers();
@@ -20,7 +21,7 @@ afterEach(() => {
 test("nothing is known before an answer", () => {
   expect(serverNow()).toBeUndefined();
   expect(age()).toBeUndefined();
-  noteHead(undefined);
+  noteAnswer(undefined);
   expect(age()).toBeUndefined();
 });
 
@@ -31,7 +32,7 @@ test("ms is the one conversion, and keeps an absent time absent", () => {
 });
 
 test("the server's now and the data's age move on from the last answer", () => {
-  noteHead(create(HeadSchema, { nowMs: 1000n, asOfMs: 400n }));
+  noteAnswer(create(HeadSchema, { nowMs: 1000n, asOfMs: 400n }));
   expect(serverNow()).toBe(1000);
   expect(age()).toBe(600);
   vi.advanceTimersByTime(2000);
@@ -40,11 +41,11 @@ test("the server's now and the data's age move on from the last answer", () => {
 });
 
 test("the time a laptop slept counts, and a clock set back does not make data young", () => {
-  noteHead(create(HeadSchema, { nowMs: 1000n, asOfMs: 1000n }));
+  noteAnswer(create(HeadSchema, { nowMs: 1000n, asOfMs: 1000n }));
   // The wall clock moves on while the monotonic one stands still.
   vi.setSystemTime(Date.now() + 3_600_000);
   expect(age()).toBe(3_600_000);
-  noteHead(create(HeadSchema, { nowMs: 1000n, asOfMs: 1000n }));
+  noteAnswer(create(HeadSchema, { nowMs: 1000n, asOfMs: 1000n }));
   vi.advanceTimersByTime(5000);
   vi.setSystemTime(Date.now() - 3_600_000);
   expect(age()).toBe(5000);
@@ -61,7 +62,7 @@ test("data is stale when older than three intervals, and always while updates ar
 // "Today" is the servers', so here the browser's own clock is a week ahead of theirs.
 function hearFromServers() {
   vi.setSystemTime(Date.UTC(2026, 11, 31));
-  noteHead(create(HeadSchema, { nowMs: BigInt(Date.UTC(2026, 11, 24, 3, 12, 30)) }));
+  noteAnswer(create(HeadSchema, { nowMs: BigInt(Date.UTC(2026, 11, 24, 3, 12, 30)) }));
 }
 
 test("times in UTC", () => {

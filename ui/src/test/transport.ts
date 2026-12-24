@@ -1,47 +1,65 @@
 // Stands in for the gRPC-web transport: a node that answers the generated service from memory.
-import { Code, ConnectError, createRouterTransport } from "@connectrpc/connect";
+import { Code, ConnectError, createRouterTransport, type Interceptor } from "@connectrpc/connect";
 import { Console } from "../gen/console_pb";
+
+type Method = keyof typeof Console.method;
 
 export const node = {
   down: false,
+  // Milliseconds before an answer, so that a call can be seen while it is out.
+  delay: 0,
+  // Calls of one kind that fail with this code.
+  fails: {} as Partial<Record<Method, Code>>,
   epoch: 2n as bigint | undefined,
   // Every call, as "method argument".
   calls: [] as string[],
 };
+
+const START = { ...node };
+
+export function resetNode() {
+  Object.assign(node, START, { fails: {}, calls: [] });
+}
 
 function head() {
   const now = BigInt(Date.now());
   return { node: "server-1", leader: "server-3", epoch: node.epoch, nowMs: now, asOfMs: now };
 }
 
-function hear(call: string) {
+async function hear(method: Method, call: string) {
   node.calls.push(call);
-  if (node.down) throw new ConnectError("connection refused", Code.Unavailable);
+  if (node.delay) await new Promise((resolve) => setTimeout(resolve, node.delay));
+  const code = node.down ? Code.Unavailable : node.fails[method];
+  if (code) throw new ConnectError("refused", code);
 }
 
-export function createGrpcWebTransport() {
-  return createRouterTransport(({ service }) => {
-    service(Console, {
-      getOverview() {
-        hear("getOverview");
-        return { head: head() };
-      },
-      getFlow({ flow }) {
-        hear(`getFlow ${flow}`);
-        return { head: head() };
-      },
-      getRun({ run }) {
-        hear(`getRun ${run}`);
-        return { head: head() };
-      },
-      trigger({ flow, key, paramsJson }) {
-        hear(`trigger ${flow} ${key} ${paramsJson}`);
-        return { run: "4294967297" };
-      },
-      cancel({ run }) {
-        hear(`cancel ${run}`);
-        return {};
-      },
-    });
-  });
+// The console's own options are passed on, so that its interceptors and its time limit apply here too.
+export function createGrpcWebTransport(options: { interceptors?: Interceptor[]; defaultTimeoutMs?: number }) {
+  return createRouterTransport(
+    ({ service }) => {
+      service(Console, {
+        async getOverview() {
+          await hear("getOverview", "getOverview");
+          return { head: head() };
+        },
+        async getFlow({ flow }) {
+          await hear("getFlow", `getFlow ${flow}`);
+          return { head: head() };
+        },
+        async getRun({ run }) {
+          await hear("getRun", `getRun ${run}`);
+          return { head: head() };
+        },
+        async trigger({ flow, key, paramsJson }) {
+          await hear("trigger", `trigger ${flow} ${key} ${paramsJson}`);
+          return { run: "4294967297" };
+        },
+        async cancel({ run }) {
+          await hear("cancel", `cancel ${run}`);
+          return {};
+        },
+      });
+    },
+    { transport: { interceptors: options.interceptors ?? [], defaultTimeoutMs: options.defaultTimeoutMs } },
+  );
 }

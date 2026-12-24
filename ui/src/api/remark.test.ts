@@ -8,6 +8,7 @@ const at = (hour: number, minute: number, second: number) => BigInt(Date.UTC(202
 
 beforeEach(() => {
   localStorage.clear();
+  window.dispatchEvent(new StorageEvent("storage"));
   vi.useFakeTimers();
   vi.setSystemTime(Date.UTC(2026, 11, 24, 3, 12, 30));
   changeSettings({ times: "utc" });
@@ -18,6 +19,26 @@ type Why = MessageInitShape<typeof RemarkSchema>["why"];
 
 const rows: [string, Why, string, string?][] = [
   ["flow_full", { case: "flowFull", value: { running: 2, most: 2 } }, "The flow runs 2 at a time and 2 are running."],
+  [
+    "flow_full, one",
+    { case: "flowFull", value: { running: 1, most: 1 } },
+    "The flow runs 1 at a time and 1 is running.",
+  ],
+  [
+    "run_full, one",
+    { case: "runFull", value: { active: 1, most: 1 } },
+    "The run works on 1 task at a time and 1 is active.",
+  ],
+  [
+    "run_full, the noun follows most and the verb active",
+    { case: "runFull", value: { active: 2, most: 1 } },
+    "The run works on 1 task at a time and 2 are active.",
+  ],
+  [
+    "run_full, one active of several",
+    { case: "runFull", value: { active: 1, most: 3 } },
+    "The run works on 3 tasks at a time and 1 is active.",
+  ],
   ["upstream", { case: "upstream", value: { tasks: ["a", "b"] } }, "Waiting for a, b."],
   [
     "run_full",
