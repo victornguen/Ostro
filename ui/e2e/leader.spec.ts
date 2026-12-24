@@ -11,11 +11,22 @@ const compose = (...what: string[]) =>
 let stopped: string | undefined;
 
 // Not in the test: this runs too when the test fails or its time is up.
-test.afterAll(async () => {
+test.afterAll(async ({ browser }) => {
   if (!stopped) return;
+  // The start of the container, at most a minute, and then half a minute for each server.
+  test.setTimeout(180_000);
   await compose("start", stopped);
+  const page = await browser.newPage();
+  // Each names itself and a leader: more than its files, which it serves before it has read the journal.
+  const nodes: string[] = [];
   for (const server of SERVERS)
-    await expect.poll(() => fetch(server).then(({ status }) => status, String), { timeout: 60_000 }).toBe(200);
+    await expect(async () => {
+      await page.goto(server, { timeout: 5_000 });
+      await expect(page.getByRole("banner").getByText(/^Leader \S+, epoch \d+$/)).toBeVisible({ timeout: 5_000 });
+      nodes.push(new URL(await nodeOf(page)).hostname);
+    }).toPass({ timeout: 30_000 });
+  await page.close();
+  expect(nodes).toContain(stopped);
 });
 
 test("another server leads when the leader stops, and the run goes on to its end", async ({ page }) => {

@@ -53,9 +53,10 @@ ones, 200 a run. It is filled from the facts the node folds and is lost when the
 different ended runs, and a node may know nothing of a run that another still shows. The page says since when its node
 has followed the journal.
 
-**Pages are capped, and say what they leave out.** An overview has at most 500 unfinished runs and 2,000 flows, 50
-holders of a limit, 24 spans a run, 200 bytes of a reason, and no span that ended more than 2 hours ago. A run's page
-has its latest 200 spans.
+**Pages are capped.** An overview has at most 500 unfinished runs and 2,000 flows, and 50 holders of a limit; the page
+counts the ones left out of each. It has at most 200 bytes of a reason, and one that was cut ends in "…". It has at most
+24 spans a run and none that ended more than 2 hours ago, and a run's page has the run's latest 200 spans: spans left
+out are not counted, and the page does not say that there were more.
 
 **JavaScript licences.** What the console installs, tools included, must be under MIT, ISC, Apache-2.0, BSD-2-Clause,
 BSD-3-Clause, MPL-2.0, MIT-0, Unlicense, PSF-2.0, OFL-1.1 (the typeface), 0BSD, CC-BY-4.0, BlueOak-1.0.0, Zlib or
@@ -65,23 +66,30 @@ licence needs the owner.
 
 **Tested in a browser.** `ui/e2e` runs against the local stack: the three nodes agree on the leader, runs are
 triggered, refused and cancelled, the leader's container is stopped under a run, no page asks another origin for
-anything, and axe finds no serious or critical violation in light or dark.
+anything, and axe finds no serious or critical violation in light or dark among what it can decide (see "Limits known").
 
 ## Limits known
 
 - **Size.** An overview of 5,000 unfinished runs of 20 tasks is 990,700 bytes (0.99 MB) before compression and took
   12.0 ms to build at the slowest; with every task ready and held back, 804,873 bytes and 31.8 ms. Spans repeat the
-  names of their task and agent, and a task's id has no length limit of its own: with ids of 250 bytes the overview is
-  8.5 MB.
-  Two ways out if that is met: a length limit on task ids where a flow is registered, or a budget of bytes for the
-  spans of an overview.
+  names of their task and agent, and a task's id has no length limit of its own. The largest case measured is 8,554,850
+  bytes (8.5 MB): task ids and agent names of 250 bytes, the longest reasons, and 24 spans on every row, all at once.
+  The size with long task ids alone was not measured. Two ways out if such a size is met: a length limit on task ids
+  where a flow is registered, or a budget of bytes for the spans of an overview.
 - **The main loop.** A node answers page reads in the loop that also folds the journal and, on the leader, decides. The
   listener has at most two of them in flight; the others wait up to 5 s and are then told that the node is busy.
 - **Age.** The app asks every second unless set otherwise. An overview is handed out again for 250 ms, or for 20 times
-  what it took to build if that is longer (about 240 ms at 12 ms, 640 ms at 32 ms). What holds tasks back is kept under
-  the same rule and may be older than the page it is on by as much. Agents, on a standby, are up to 1 s older. A
-  standby is also behind by the time the journal takes to reach it. The top bar gives the age of the data once it
-  passes three times the interval.
+  what it took to build if that is longer (so 250 ms when it took 12 ms, 640 ms when it took 32 ms). What
+  holds tasks back is kept under the same rule and may be older than the page it is on by as much. Agents, on a
+  standby, are up to 1 s older. A standby is also behind by the time the journal takes to reach it. The top bar gives
+  the age of the data once it passes three times the interval.
+- **Spans left out.** What a cap or the 2 hours takes from the clock is missing there without a word (above).
+- **Memory.** What a node remembers of ended runs is about 60 MB at worst, and about 250 MB if every run carries 64 KiB
+  of small parameter values. This was reasoned from the sizes of the types, not measured.
+- **Contrast.** The contrast of the graph's plates and legend and of the clock's labels is not checked by machine: axe
+  cannot tell what is behind them. Each test attaches the list of what axe left undecided, and fails if that is
+  anything but contrast. The tests check the overview, a run's page and a flow's page with the dialog open, of which axe
+  judges the dialog's contrast and not that of the page behind it. The other pages are not checked.
 - Behind a proxy, or on port 80 or 443, a browser leaves the port out of `Host`, so `OSTRO_CONSOLE_HOSTS` must name the
   host as the browser sends it.
 

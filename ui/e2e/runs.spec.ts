@@ -1,6 +1,7 @@
 import { expect } from "@playwright/test";
 import {
   ANY,
+  countTriggers,
   fillTrigger,
   leaderOf,
   listedRun,
@@ -42,12 +43,14 @@ test("a run of orders succeeds, on the board and on its own page", async ({ page
 
 test("a trigger without a required parameter is refused, and no run is made", async ({ page }) => {
   const key = newKey("refused");
+  const calls = countTriggers(page);
   const dialog = await fillTrigger(page, ANY, "chain", key);
   await dialog.getByRole("button", { name: "Trigger run" }).click();
   // The page itself says so, at the field.
   const field = dialog.getByLabel(/^n\b/);
   await expect(field).toHaveAccessibleDescription(/Needs a value: this parameter has no default\.$/);
   await expect(field).toBeFocused();
+  expect(calls, "the server was not asked").toEqual([]);
   await dialog.getByRole("button", { name: "Close" }).click();
   await expect(dialog).toBeHidden();
   await page.goto(`${ANY}/runs`);
@@ -56,9 +59,11 @@ test("a trigger without a required parameter is refused, and no run is made", as
 });
 
 test("what only the server refuses is said in the server's words", async ({ page }) => {
+  const calls = countTriggers(page);
   const dialog = await fillTrigger(page, ANY, "chain", newKey("long").padEnd(251, "-"), { n: 3 });
   await dialog.getByRole("button", { name: "Trigger run" }).click();
   await expect(dialog.getByRole("alert")).toHaveText("key: must have 1 to 250 bytes and no zero character");
+  expect(calls).toHaveLength(1);
 });
 
 test("a run that is cancelled reads Cancelled", async ({ page }) => {

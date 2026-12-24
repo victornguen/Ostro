@@ -3,7 +3,9 @@
 **Result: the overview of 5,000 unfinished runs of 20 tasks is 990,700 bytes before compression and takes 11.4 ms to
 build at the median, 12.0 ms at the slowest of 21.** The measurement asserts two bounds for this case, 1 MiB and 50 ms.
 The build is time in the node's main loop, which also folds the journal and, on the leader, decides
-([0015](../adr/0015-console.md)). Task ids of 250 bytes make the overview 8.5 MB; that case is printed, not asserted.
+([0015](../adr/0015-console.md)). The largest case measured, with task ids and agent names of 250 bytes, the longest
+reasons and 24 spans on every row, is 8,554,850 bytes (8.5 MB); it is printed, not asserted. The size with long task ids
+alone was not measured.
 
 ## The overview
 
@@ -15,10 +17,10 @@ of about 25 bytes. The overview lists 500 unfinished runs and the 200 ended ones
 | (i) 5,000 runs of 20 tasks | 990,700 | 17 to 20 | 11.4 ms | 12.0 ms |
 | (i), but every task is ready and held back | 804,873 | 20 | 30.7 ms | 31.8 ms |
 | (ii) every row at the cap of spans | 1,304,600 | 24 | 12.4 ms | 13.0 ms |
-| (iii) and names of 250 bytes and the longest reasons | 8,554,850 | 24 | 14.5 ms | 16.2 ms |
+| (iii) as (ii), with task ids and agent names of 250 bytes and the longest reasons | 8,554,850 | 24 | 14.5 ms | 16.2 ms |
 
-In (iii) the names of tasks and agents inside the spans are 7,758,600 of the bytes (measured with a temporary change,
-not kept).
+In (iii) the names of tasks and agents inside the spans are 7,758,600 of the bytes (measured with a temporary change;
+neither it nor its raw output was kept).
 
 ## A run's page and a flow's page
 
@@ -50,26 +52,56 @@ into.
 ## From the running stack
 
 The local stack (`compose.yaml`) built from `0c2f735`, whose gzip is at the default level, with two flows, two agents,
-no unfinished run and 22 that ended, asked over HTTP/1.1 on the same machine, 21 times each, a new connection every time
-(load about 4):
+no unfinished run and 23 that ended. The first server, a standby then, was asked over HTTP/1.1 on the same machine, 21
+times each way, with a new connection every time (load average 5.4):
 
 | `GetOverview` | Bytes of the answer | Median | Slowest |
 | --- | --- | --- | --- |
-| plain | 5,229 | 0.9 ms | 4.1 ms |
-| with `Accept-Encoding: gzip` | 1,874 or 1,875 | 0.9 ms | 1.2 ms |
+| plain | 5,475 | 1.3 ms | 7.3 ms |
+| with gzip | 1,951 or 1,954 | 1.3 ms | 1.5 ms |
 
-Most of these were answered with an overview built for one before, as the freshness rule has it. The bytes can be asked
-for again with
+The time is `curl`'s, from its start to the last byte. Most of these were answered with an overview built for one
+before, as the freshness rule has it. The command, with `identity` or `gzip` for `$ENCODING`, run 21 times:
 
 ```sh
-printf '\0\0\0\0\0' | curl -s --data-binary @- -H 'Origin: http://localhost:7481' -H 'Accept-Encoding: gzip' \
-    -H 'Content-Type: application/grpc-web+proto' -o /dev/null -w '%{size_download}\n' \
+printf '\0\0\0\0\0' | curl -s --data-binary @- -H 'Origin: http://localhost:7481' -H "Accept-Encoding: $ENCODING" \
+    -H 'Content-Type: application/grpc-web+proto' -o /dev/null -w '%{size_download} %{time_total}\n' \
     http://localhost:7481/ostro.console.v1.Console/GetOverview
 ```
 
-The built app is 1,036,702 bytes in the image (`du -sb /usr/share/ostro/console`). Its largest file, the script every
-page loads, is 659,365 bytes, and 209,127 as the listener sends it with gzip; the graph's, which only a page with a
-graph loads, 234,451 and 78,848.
+Raw output, bytes and seconds, in the order asked:
+
+```text
+identity
+  5475 0.004447   5475 0.001915   5475 0.007289   5475 0.001545   5475 0.001316   5475 0.001221
+  5475 0.001323   5475 0.001237   5475 0.001286   5475 0.001341   5475 0.001407   5475 0.001401
+  5475 0.001335   5475 0.001366   5475 0.001154   5475 0.001230   5475 0.002429   5475 0.001173
+  5475 0.001228   5475 0.001212   5475 0.001133
+gzip
+  1954 0.001502   1954 0.001243   1954 0.001248   1954 0.001379   1954 0.001212   1951 0.001332
+  1954 0.001248   1954 0.001549   1954 0.001466   1954 0.001335   1954 0.001308   1954 0.001176
+  1954 0.001451   1954 0.001226   1954 0.001335   1954 0.001415   1954 0.001526   1954 0.001164
+  1954 0.001175   1954 0.001151   1954 0.001319
+```
+
+The built app is 1,036,702 bytes in the image. Its largest file, the script every page loads, is 659,365 bytes, and
+209,127 as the listener sends it with gzip; the graph's, which only a page with a graph loads, 234,451 and 78,848. The
+commands, the second for each file under `assets/` and both encodings, and what they printed:
+
+```text
+$ docker run --rm ostro-play:local du -sb /usr/share/ostro/console
+1036702	/usr/share/ostro/console
+$ curl -s -H "Accept-Encoding: $ENCODING" -o /dev/null -w "$ENCODING %{size_download} $FILE\n" \
+    http://localhost:7481/$FILE
+identity 16454 assets/FlowGraph-Bn0OnW5n.css
+gzip 3415 assets/FlowGraph-Bn0OnW5n.css
+identity 234451 assets/FlowGraph-ENcqfJ0S.js
+gzip 78848 assets/FlowGraph-ENcqfJ0S.js
+identity 659365 assets/index-DxUW2_V9.js
+gzip 209127 assets/index-DxUW2_V9.js
+identity 27123 assets/index-yIYWPtnG.css
+gzip 7184 assets/index-yIYWPtnG.css
+```
 
 ## Method
 
@@ -78,20 +110,29 @@ graph loads, 234,451 and 78,848.
 Apple M4 Pro, 14 cores, rustc 1.100.0, 2026-12-24.
 
 - The first two tables were measured by the author of the pages on the code committed as `c594e4c`, at a load average of
-  5 to 8; the sizes after `gzip -6` by the same, in the round of that work before, on messages of the same size.
+  5 to 8; the sizes after `gzip -6` by the same, in the round of that work before, on messages of
+  the same size; no raw output of these was kept.
 - The second round and the listener's numbers were measured by the author of the listener on the code committed as
   `0c2f735`, with other programs running (load about 4). The made-up overview was a throwaway test that was not kept,
   so no command repeats it.
-- The numbers from the running stack were measured by the author of this file, with a short script
-  that made the requests, and `curl` for the app's files.
+- The numbers from the running stack were measured by the author of this file, with the commands given there.
 
-Raw output of the first two tables, for the cases they show (`µ` written as `u`):
+The raw output of the measurement is the lines the test prints. They are quoted here as they were kept (`µ` written as
+`u`). Of the first two tables:
 
 ```text
 (ii) every row at the cap of spans: 1304600 bytes, Some(24) to Some(24) spans a row
   median and slowest of 21, the overview: (12.4205ms, 12.962542ms)
+  what holds tasks back, alone: (4.765583ms, 4.9865ms)
+  a run's page: (4.947ms, 5.127625ms) alone, (7.833us, 10.792us) after
+  its flow's page: (8.151208ms, 11.416042ms) alone, (2.907916ms, 3.116458ms) after
+  an ended run's page: (9.583us, 25.916us)
 (iii) and the longest names and reasons: 8554850 bytes, Some(24) to Some(24) spans a row
   median and slowest of 21, the overview: (14.526292ms, 16.236916ms)
+  what holds tasks back, alone: (5.144541ms, 5.216417ms)
+  a run's page: (4.872583ms, 5.157917ms) alone, (12.25us, 14.667us) after
+  its flow's page: (9.949833ms, 10.344542ms) alone, (4.700791ms, 5.064792ms) after
+  an ended run's page: (14.167us, 29.292us)
 (i), but every task is ready and held back: 804873 bytes, Some(20) to Some(20) spans a row
   median and slowest of 21, the overview: (30.722375ms, 31.779334ms)
   what holds tasks back, alone: (19.816333ms, 20.408208ms)
@@ -106,11 +147,34 @@ Raw output of the first two tables, for the cases they show (`µ` written as `u`
   an ended run's page: (7.667us, 17.334us)
 ```
 
+Of the second round, of which cases (ii) and (iii) were not kept, and of the listener:
+
+```text
+(i) 5,000 runs of 20 tasks: 990700 bytes
+  the overview: (11.318791ms, 12.652708ms)
+  what holds tasks back, alone: (4.591792ms, 4.697333ms)
+  a run's page: (4.624708ms, 4.766416ms) alone, (6.917us, 9.167us) after
+  its flow's page: (7.079375ms, 7.540334ms) alone, (2.441083ms, 2.5595ms) after
+  an ended run's page: (7.166us, 17.958us)
+(i), but every task is ready and held back: 804873 bytes
+  the overview: (29.453625ms, 31.043667ms)
+  what holds tasks back, alone: (17.990709ms, 18.683625ms)
+  a run's page: (18.019959ms, 18.804625ms) alone, (6.792us, 11.416us) after
+  its flow's page: (22.762959ms, 24.209625ms) alone, (4.880541ms, 5.575666ms) after
+  an ended run's page: (7.708us, 21.792us)
+the listener, a made-up overview of 700 rows with 18 spans each: 787850 bytes
+  copy (426.167us, 677.459us)
+  encode (365.958us, 470.5us)
+  gzip, default level: 152482 bytes (10.851875ms, 13.019416ms)
+  gzip, fastest level: 187846 bytes (1.318584ms, 1.753834ms)
+```
+
 ## What this does not show
 
 - A node under load: nothing else ran in the loop while the pages were built. How a leader's decisions slow down while
   browsers read was not measured.
 - 5,000 runs over the wire. The stack's overview is small.
 - The browser's side: how long the app takes to read and draw such an overview.
-- The memory of what a node remembers of ended runs.
+- The memory of what a node remembers of ended runs: about 60 MB at worst, or 250 MB if every run carries 64 KiB of
+  small parameter values, is reasoned and not measured.
 - Other machines.

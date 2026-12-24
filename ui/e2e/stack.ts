@@ -1,5 +1,5 @@
 // What the tests share: where the servers are, the rule every page is held to, and the steps a person takes.
-import { test as base, expect, type Page } from "@playwright/test";
+import { test as base, expect, type Page, type Request } from "@playwright/test";
 
 // The console of each server.
 export const SERVERS = (
@@ -8,19 +8,34 @@ export const SERVERS = (
 export const [ANY = ""] = SERVERS;
 
 export const test = base.extend<{ ownOrigin: undefined }>({
-  // For every test: the page asks nobody but the server it came from, and does not try to.
+  // For every test: the page asks nobody but the server it came from, and goes to no other. Only a test does, by `goto`.
   ownOrigin: [
     async ({ context }, use) => {
       const wrong: string[] = [];
       let seen = 0;
-      const origins = SERVERS.map((server) => new URL(server).origin);
+      // Where the test last sent each page. A window that a page opens was sent nowhere.
+      const sent = new Map<Page, string>();
+      context.on("page", (page) => {
+        const goto = page.goto.bind(page);
+        page.goto = (url, options) => {
+          sent.set(page, new URL(url).origin);
+          return goto(url, options);
+        };
+      });
+      const allowed = (request: Request) => {
+        // A subresource goes by its own document, which may still ask while the next one is on its way.
+        if (!request.isNavigationRequest()) return new URL(request.frame().url()).origin;
+        try {
+          return sent.get(request.frame().page());
+        } catch {
+          return undefined; // A new window's first request comes before its page is known.
+        }
+      };
       context.on("request", (request) => {
         const { protocol, origin } = new URL(request.url());
         if (["data:", "blob:", "about:"].includes(protocol)) return;
         seen += 1;
-        // A page being opened has no address yet: it is one of the servers that the test named.
-        const allowed = request.isNavigationRequest() ? origins : [new URL(request.frame().url()).origin];
-        if (!allowed.includes(origin)) wrong.push(request.url());
+        if (origin !== allowed(request)) wrong.push(request.url());
       });
       // The servers' content policy stops some requests before they are made. The browser says so here.
       context.on("console", (message) => {
@@ -68,6 +83,15 @@ export async function trigger(page: Page, server: string, flow: string, key: str
   const dialog = await fillTrigger(page, server, flow, key, fields);
   await dialog.getByRole("button", { name: "Trigger run" }).click();
   await expect(page.getByRole("heading", { level: 1, name: `${flow}, run ${key}` })).toBeVisible();
+}
+
+// The calls to `Trigger` that this page makes from now on.
+export function countTriggers(page: Page) {
+  const calls: string[] = [];
+  page.on("request", (request) => {
+    if (request.url().endsWith("/Trigger")) calls.push(request.url());
+  });
+  return calls;
 }
 
 // The state that stands beside the run's name.

@@ -150,7 +150,7 @@ jobs:
           name: console-report
           path: ui/playwright-report
       - name: what the stack said
-        if: failure()
+        if: failure() || cancelled()
         run: docker compose ps -a && docker compose logs --no-color setup server-1 server-2 server-3 agent-1 agent-2
 
   python:
