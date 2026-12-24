@@ -31,14 +31,21 @@ export function Flow() {
   return <OneFlow key={flow} id={flow} />;
 }
 
+// The code of a query's latest answer, if that was an error. Kept, since a query without data forgets its error each
+// time it asks again.
+function useFailure({ error, isSuccess }: { error: Error | null; isSuccess: boolean }, of: string): Code | undefined {
+  const [kept, setKept] = useState<{ of: string; code?: Code }>({ of });
+  let code = kept.of === of && !isSuccess ? kept.code : undefined;
+  if (error) code = ConnectError.from(error).code;
+  if (kept.of !== of || kept.code !== code) setKept({ of, code });
+  return code;
+}
+
 function OneFlow({ id }: { id: string }) {
-  const { data, error } = useQuery(flowQuery(id));
+  const answer = useQuery(flowQuery(id));
+  const { data } = answer;
+  const unknown = useFailure(answer, id) === Code.NotFound;
   useSettings(); // How times are written.
-  // Kept: the query forgets its error each time it asks again.
-  const [unknown, setUnknown] = useState(false);
-  const refused = !data && error && ConnectError.from(error).code === Code.NotFound;
-  if (refused && !unknown) setUnknown(true);
-  if (data && unknown) setUnknown(false);
   const [triggering, setTriggering] = useState(false);
   const opener = useRef<HTMLButtonElement>(null);
   function onClose() {
@@ -118,19 +125,26 @@ function Tasks({ page, flow }: { page: FlowPage; flow: FlowRow }) {
   const shown = chosen ?? unfinished.at(0);
   if (shown && !chosen) setShown(shown);
   const answer = useQuery({ ...runQuery(shown?.run ?? ""), enabled: shown !== undefined });
-  const run = answer.data;
+  const failure = useFailure(answer, shown?.run ?? "");
+  // The query keeps its last data when a later answer is an error. Drawn, that would be old states that look live.
+  const run = failure === undefined ? answer.data : undefined;
   const listed = unfinished.some((each) => each.run === shown?.run);
   const choices = shown && !listed ? [shown, ...unfinished] : unfinished;
   const words = (each: RunRow) => {
-    const now = each.run === shown?.run ? (run?.run ?? each) : each;
-    const over = now.endedMs !== undefined || ended.some((other) => other.run === each.run);
-    return `${each.key}, ${over ? "ended" : runState(now).word.toLowerCase()}`;
+    const isShown = each.run === shown?.run;
+    if (isShown && failure === Code.NotFound) return `${each.key}, no longer known`;
+    const last = isShown ? answer.data?.run : undefined;
+    const over = last?.endedMs !== undefined || ended.some((other) => other.run === each.run);
+    if (over) return `${each.key}, ended`;
+    // Neither the flow's page nor the run's own answer says how it is now.
+    if (isShown && !listed && !run) return `${each.key}, state not known`;
+    return `${each.key}, ${runState(run && last ? last : each).word.toLowerCase()}`;
   };
   const select = useId();
   let note: string | undefined;
-  // The count, since the error itself goes away each time the page asks again.
-  if (shown && !run)
-    note = answer.errorUpdateCount === 0 ? "Waiting for this run's tasks." : "This run's tasks could not be read.";
+  if (failure === Code.NotFound) note = "This server no longer knows this run: it ended before this server started.";
+  else if (failure !== undefined) note = "This run's tasks could not be read.";
+  else if (shown && !run) note = "Waiting for this run's tasks.";
   return (
     <section aria-labelledby="tasks">
       <div className="section-head">

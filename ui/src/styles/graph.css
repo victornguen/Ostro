@@ -166,12 +166,6 @@
   .is-flowing :is(.way, .way-head) {
     stroke: var(--run);
   }
-  /* Without motion the line into a running task has dashes of its own, so that it is not told by colour alone. */
-  :root:not([data-motion="full"]) .is-flowing .way {
-    stroke-width: 2.5;
-    stroke-dasharray: 7 4;
-    stroke-linecap: butt;
-  }
   .way-flow {
     display: none;
   }
@@ -242,6 +236,12 @@
       stroke-width: 3;
       stroke-dasharray: 9 11;
     }
+    /* Larger dots over the small ones, on every second of them. */
+    .is-order .way-flow {
+      stroke-width: 4.5;
+      stroke-dasharray: 0 10;
+      stroke-linecap: round;
+    }
     /* In the drawing only: the legend stands still. */
     .graph .way-flow {
       animation: way-flow 800ms linear infinite;
@@ -254,6 +254,18 @@
     .graph.is-hidden *::before {
       /* biome-ignore lint/complexity/noImportantStyles: each motion's own rule names its elements more closely */
       animation-play-state: paused !important;
+    }
+  }
+  /* Without motion the line into a running task has dashes of its own, so that it is not told by colour alone. One of
+     order only keeps its dots, and they are larger. */
+  :root:not([data-motion="full"]) .is-flowing {
+    .way {
+      stroke-width: 2.5;
+      stroke-dasharray: 7 4;
+    }
+    &.is-order .way {
+      stroke-width: 3.5;
+      stroke-dasharray: 0 5;
     }
   }
   @keyframes hatch-drift {
