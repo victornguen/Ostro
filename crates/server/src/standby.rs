@@ -5,11 +5,11 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use ostro_core::fact::{self, Fact, RunEnd};
+use ostro_core::fact::{self, Cause, Fact, Feature, RunEnd};
 use ostro_core::leader::Leader;
 use ostro_core::model::{Ms, RunId};
 use ostro_core::state::{FoldError, Run, State, Task, TaskState};
-use ostro_proto::console::{Head, Overview};
+use ostro_proto::console::{FailedBy, Head, Overview};
 use ostro_proto::v2::{Agents, GetRunReply, TaskView};
 use ostro_store::{Store, StoreError};
 use tokio::sync::{mpsc, watch};
@@ -58,6 +58,9 @@ pub struct Recent {
     /// The state's time when the node loaded it, or the first fact's if it started with an empty one: from then on
     /// the node has seen every fact. 0 until it has seen one.
     pub since: Ms,
+    /// `failure-cause` as of the latest fact noted: without it a failure's cause does not tell the task's own code from
+    /// the platform. Kept here because a leader's state may already hold a feature that a fact before it did not have.
+    tells_causes: bool,
     /// How and when the latest runs ended, `RECENT` of them.
     ends: HashMap<RunId, (RunEnd, Ms)>,
     order: VecDeque<RunId>,
@@ -87,15 +90,18 @@ pub struct Attempt {
     pub ended: Option<Ms>,
     /// Its failure gave no reason, or that is not known: the one in the state may be of an attempt before it.
     pub no_reason: bool,
+    /// Who caused its failure, if it failed.
+    pub failed_by: FailedBy,
 }
 
 impl Attempt {
     fn new(number: u32, agent: String) -> Self {
-        Self { number, agent, ran: false, started: None, failed: false, ended: None, no_reason: false }
+        let failed_by = FailedBy::Unknown;
+        Self { number, agent, ran: false, started: None, failed: false, ended: None, no_reason: false, failed_by }
     }
 
     /// The latest attempt of a task, as far as the state keeps it.
-    fn of(task: &Task) -> Self {
+    fn of(task: &Task, tells_causes: bool) -> Self {
         // A ready task lost its latest attempt to a failure, or the assignment was abandoned.
         let failures = task.user_failures.saturating_add(task.infra_failures);
         let failed = match task.state {
@@ -106,6 +112,18 @@ impl Attempt {
             _ => false,
         };
         let cancelled = task.state == TaskState::Cancelled;
+        // The state counts failures of each kind but not their order: of two kinds, either may have been the last.
+        let failed_by = match (task.suspected, task.user_failures, task.infra_failures) {
+            _ if !failed => FailedBy::Unknown,
+            (true, ..) => FailedBy::Lost,
+            // A reason is journaled only with `failure-cause`, so one here proves that the latest `TaskFailed` came
+            // after it was enabled. Without one, a failure of the platform may have been recorded as the task's own.
+            (false, 1.., 0) if task.reason.is_some() => FailedBy::Task,
+            // Needs no reason: `Cause::Infra` is written only for what is the platform's, and an agent confirmed gone
+            // gives none.
+            (false, 0, 1..) if tells_causes => FailedBy::Platform,
+            _ => FailedBy::Unknown,
+        };
         Self {
             ran: failed || task.started_at.is_some() || matches!(task.state, TaskState::Running | TaskState::Succeeded),
             started: task.started_at,
@@ -115,6 +133,7 @@ impl Attempt {
             // The state keeps the latest reason that was given, but not by which failure. Of one failure it can only
             // be that one's; of several it may be an older one's, and no reason is better than a wrong one.
             no_reason: task.suspected || failures > 1,
+            failed_by,
             ..Self::new(task.attempts, task.agent.clone().unwrap_or_default())
         }
     }
@@ -123,13 +142,15 @@ impl Attempt {
 impl Recent {
     /// Of a node that starts from this state.
     pub fn new(state: &State) -> Self {
+        let tells_causes = state.enabled(Feature::FailureCause);
         let attempts = state.runs().iter().map(|(&run, row)| {
             let tried = (0u16..).zip(&row.tasks).filter(|(_, task)| task.attempts > 0);
-            let latest = tried.map(|(position, task)| (position, Attempt::of(task))).collect();
+            let latest = tried.map(|(position, task)| (position, Attempt::of(task, tells_causes))).collect();
             (run, Attempts { latest, earlier: Vec::new() })
         });
         Self {
             since: state.time(),
+            tells_causes,
             ends: HashMap::new(),
             order: VecDeque::new(),
             kept: VecDeque::new(),
@@ -162,8 +183,16 @@ impl Recent {
                     (attempt.ran, attempt.started) = (true, Some(at));
                 }
             }
-            &Fact::TaskFailed { at, run, task, ref reason, .. } => self.failed(run, task, at, reason.is_none()),
-            &Fact::AttemptSuspected { at, run, task, .. } => self.failed(run, task, at, true),
+            Fact::FeatureEnabled { feature: Feature::FailureCause, .. } => self.tells_causes = true,
+            &Fact::TaskFailed { at, run, task, cause, ref reason, .. } => {
+                let by = match cause {
+                    _ if !self.tells_causes => FailedBy::Unknown,
+                    Cause::User => FailedBy::Task,
+                    Cause::Infra => FailedBy::Platform,
+                };
+                self.failed(run, task, at, reason.is_none(), by);
+            }
+            &Fact::AttemptSuspected { at, run, task, .. } => self.failed(run, task, at, true, FailedBy::Lost),
             // A success or a cancellation is always of the latest attempt, whose end the state keeps.
             &Fact::RunFinished { at, run, end } => {
                 self.ends.insert(run, (end, at));
@@ -182,9 +211,9 @@ impl Recent {
         self.attempts.get_mut(&run)?.latest.get_mut(&task)
     }
 
-    fn failed(&mut self, run: RunId, task: u16, at: Ms, no_reason: bool) {
+    fn failed(&mut self, run: RunId, task: u16, at: Ms, no_reason: bool, by: FailedBy) {
         if let Some(attempt) = self.latest(run, task) {
-            (attempt.failed, attempt.ended, attempt.no_reason) = (true, Some(at), no_reason);
+            (attempt.failed, attempt.ended, attempt.no_reason, attempt.failed_by) = (true, Some(at), no_reason, by);
         }
     }
 

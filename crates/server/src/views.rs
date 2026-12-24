@@ -554,6 +554,8 @@ impl<'a> View<'a> {
             let none = self.latest(run, position).is_some_and(|attempt| attempt.no_reason);
             task.reason.clone().filter(|_| !none).unwrap_or_default()
         };
+        let failed_by =
+            || self.latest(run, position).map_or(console::FailedBy::Unknown, |attempt| attempt.failed_by).into();
         let why = match task.state {
             TaskState::Ready => match self.held_back(run, position, task)? {
                 Some(block) => blocked(block.clone()),
@@ -577,9 +579,12 @@ impl<'a> View<'a> {
                 retry_ms: task.retry_at?,
                 user_failures: task.user_failures,
                 platform_failures: task.infra_failures,
+                latest: failed_by(),
             }),
             TaskState::Cancelling => Why::Stopping(console::Stopping { agent: agent(), task: spec.id.clone() }),
-            TaskState::Failed => Why::Failed(console::Failed { reason: reason(), attempts: task.attempts }),
+            TaskState::Failed => {
+                Why::Failed(console::Failed { reason: reason(), attempts: task.attempts, latest: failed_by() })
+            }
             TaskState::UpstreamFailed => {
                 let tasks = upstream(|state| {
                     matches!(state, TaskState::Failed | TaskState::UpstreamFailed | TaskState::Cancelled)
@@ -887,6 +892,11 @@ pub mod tests {
             self.fold(Fact::FlowActivated { at, flow: id, version });
         }
 
+        /// From here on the journal tells a task's own failures from the platform's.
+        fn tell_causes(&mut self) {
+            self.fold(Fact::FeatureEnabled { at: self.at, feature: Feature::FailureCause });
+        }
+
         fn limit(&mut self, name: &str, capacity: u32) {
             self.fold(Fact::LimitSet { at: self.at, name: name.into(), capacity });
         }
@@ -1132,6 +1142,7 @@ pub mod tests {
     #[test]
     fn a_task_that_waits_to_retry_says_why_it_failed_and_when_it_goes_on() {
         let mut node = Node::new(one(json!({})));
+        node.tell_causes();
         node.start(1);
         node.at = 10;
         node.run(1, 0, "w");
@@ -1144,6 +1155,7 @@ pub mod tests {
             retry_ms: 90,
             user_failures: 1,
             platform_failures: 0,
+            latest: console::FailedBy::Task.into(),
         };
         assert_eq!(node.why(1, 0), Some(Why::RetryWait(wait)));
         let row = &node.overview().runs[0];
@@ -1156,6 +1168,7 @@ pub mod tests {
     #[test]
     fn a_reason_is_never_shown_for_an_attempt_that_gave_none() {
         let mut node = Node::new(one(json!({})));
+        node.tell_causes();
         node.start(1);
         node.run(1, 0, "w");
         node.fail(1, 0, Some(1), Some("ValueError: x"));
@@ -1167,9 +1180,38 @@ pub mod tests {
             other => panic!("{other:?}"),
         };
         assert_eq!(reason(&node), (2, String::new(), 1), "the state still has the first attempt's reason");
+        assert_eq!(latest_failure(&node), console::FailedBy::Lost);
         node.run(1, 0, "w");
         node.fail(1, 0, None, None);
         assert_eq!(reason(&node), (3, String::new(), 0));
+        assert_eq!(latest_failure(&node), console::FailedBy::Task);
+    }
+
+    /// Who the remark on the first task of run 1 says caused its latest failure.
+    fn latest_failure(node: &Node) -> console::FailedBy {
+        match node.why(1, 0) {
+            Some(Why::RetryWait(wait)) => wait.latest(),
+            Some(Why::Failed(failed)) => failed.latest(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The first task of run 1 runs again, and its agent reports a failure that is not the task's.
+    fn platform_failure(node: &mut Node, retry_at: Option<Ms>) {
+        node.run(1, 0, "w");
+        node.fold(Fact::TaskFailed { at: 1, run: 1, task: 0, cause: Cause::Infra, retry_at, reason: None });
+    }
+
+    #[test]
+    fn a_failure_the_agent_reports_as_not_the_tasks_is_the_platforms() {
+        let mut node = Node::new(one(json!({})));
+        node.tell_causes();
+        node.start(1);
+        platform_failure(&mut node, Some(1));
+        assert_eq!(latest_failure(&node), console::FailedBy::Platform);
+        platform_failure(&mut node, None);
+        assert!(matches!(node.why(1, 0), Some(Why::Failed(_))));
+        assert_eq!(latest_failure(&node), console::FailedBy::Platform);
     }
 
     #[test]
@@ -1261,6 +1303,7 @@ pub mod tests {
         let after = |up: &str| json!({"after": [up]});
         let tasks = [task("a", json!({})), task("b", after("a")), task("c", after("b"))];
         let mut node = Node::new(flow("f", &tasks, json!({})));
+        node.tell_causes();
         node.start(1);
         node.at = 10;
         node.run(1, 0, "w");
@@ -1274,7 +1317,8 @@ pub mod tests {
 
     #[test]
     fn a_failed_task_says_why() {
-        let failed = console::Failed { reason: "ValueError: x".into(), attempts: 1 };
+        let latest = console::FailedBy::Task.into();
+        let failed = console::Failed { reason: "ValueError: x".into(), attempts: 1, latest };
         assert_eq!(failed_chain().why(1, 0), Some(Why::Failed(failed)));
     }
 
@@ -1529,6 +1573,101 @@ pub mod tests {
         assert_eq!(reason(&node), "", "seen: the second failure gave none");
         node.recent = restart(&node);
         assert_eq!(reason(&node), "", "the state cannot say that it is the first one's");
+    }
+
+    #[test]
+    fn after_a_snapshot_who_caused_a_failure_is_said_only_if_the_state_can_tell() {
+        use console::FailedBy::{Lost, Platform, Task, Unknown};
+        let started = || {
+            let mut node = Node::new(one(json!({})));
+            node.tell_causes();
+            node.start(1);
+            node
+        };
+        let user = |node: &mut Node| {
+            node.run(1, 0, "w");
+            node.fail(1, 0, Some(1), Some("ValueError: x"));
+        };
+        let silent_user = |node: &mut Node| {
+            node.run(1, 0, "w");
+            node.fail(1, 0, Some(1), None);
+        };
+        let lost = |node: &mut Node| {
+            node.run(1, 0, "w");
+            node.fold(Fact::AttemptSuspected { at: 1, run: 1, task: 0, retry_at: Some(1) });
+        };
+        let platform = |node: &mut Node| platform_failure(node, Some(1));
+        let loaded = |failures: &[&dyn Fn(&mut Node)]| {
+            let mut node = started();
+            for failure in failures {
+                failure(&mut node);
+            }
+            node.recent = restart(&node);
+            latest_failure(&node)
+        };
+        assert_eq!(loaded(&[&user, &user]), Task);
+        assert_eq!(loaded(&[&silent_user]), Unknown, "without a reason it may be from before the feature");
+        assert_eq!(loaded(&[&silent_user, &user]), Task);
+        assert_eq!(loaded(&[&user, &silent_user]), Task, "an earlier reason proves that the later failure came after");
+        assert_eq!(loaded(&[&platform]), Platform);
+        assert_eq!(loaded(&[&lost]), Lost);
+        assert_eq!(loaded(&[&user, &lost]), Lost, "a suspected attempt is the latest one");
+        assert_eq!(loaded(&[&user, &platform]), Unknown, "the state does not say which came last");
+        assert_eq!(loaded(&[&lost, &user]), Unknown);
+        let mut node = started();
+        node.recent = restart(&node);
+        user(&mut node);
+        assert_eq!(latest_failure(&node), Task, "folded by a node whose state had the feature already");
+    }
+
+    #[test]
+    fn without_failure_causes_only_a_suspected_attempt_says_who_caused_it() {
+        use console::FailedBy::{Lost, Task, Unknown};
+        let mut node = Node::new(one(json!({})));
+        node.start(1);
+        node.run(1, 0, "w");
+        node.fail(1, 0, Some(1), None);
+        assert_eq!(latest_failure(&node), Unknown);
+        node.recent = restart(&node);
+        assert_eq!(latest_failure(&node), Unknown, "nor can the state's counts tell");
+        platform_failure(&mut node, Some(1));
+        assert_eq!(latest_failure(&node), Unknown);
+        node.run(1, 0, "w");
+        node.fold(Fact::AttemptSuspected { at: 1, run: 1, task: 0, retry_at: Some(1) });
+        assert_eq!(latest_failure(&node), Lost);
+        node.recent = restart(&node);
+        assert_eq!(latest_failure(&node), Lost);
+        // Enabling the feature says nothing about what failed before it.
+        node.run(1, 0, "w");
+        node.fail(1, 0, Some(1), None);
+        node.tell_causes();
+        assert_eq!(latest_failure(&node), Unknown);
+        node.run(1, 0, "w");
+        node.fail(1, 0, Some(1), None);
+        assert_eq!(latest_failure(&node), Task);
+        let mut platform_only = Node::new(one(json!({})));
+        platform_only.start(1);
+        platform_failure(&mut platform_only, Some(1));
+        platform_only.recent = restart(&platform_only);
+        assert_eq!(latest_failure(&platform_only), Unknown);
+        // Recorded as the task's own before the feature, and loaded by a node after it: it may be the platform's.
+        let mut upgraded = Node::new(one(json!({})));
+        upgraded.start(1);
+        upgraded.run(1, 0, "w");
+        upgraded.fail(1, 0, Some(1), None);
+        upgraded.tell_causes();
+        upgraded.recent = restart(&upgraded);
+        assert_eq!(latest_failure(&upgraded), Unknown);
+    }
+
+    #[test]
+    fn a_suspected_attempt_with_none_to_follow_failed_the_task_because_it_was_lost() {
+        let mut node = Node::new(one(json!({})));
+        node.start(1);
+        node.run(1, 0, "w");
+        node.fold(Fact::AttemptSuspected { at: 1, run: 1, task: 0, retry_at: None });
+        assert!(matches!(node.why(1, 0), Some(Why::Failed(_))));
+        assert_eq!(latest_failure(&node), console::FailedBy::Lost);
     }
 
     #[test]
