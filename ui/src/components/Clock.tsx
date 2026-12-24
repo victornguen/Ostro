@@ -1,11 +1,19 @@
-// The runs of the board drawn against the clock. A picture of what the board says in text, so a screen reader gets one
+// Runs, or the tasks of one, drawn against the clock. A picture of what the table beside it says in text, so a screen reader gets one
 // sentence per lane and not the bars.
-import { type CSSProperties, memo, useEffect, useRef, useState } from "react";
+import { type CSSProperties, memo, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { formatTime, ms, serverNow } from "../api/clock";
 import { remarkText } from "../api/remark";
 import { dueText, runState, spanText } from "../api/run";
 import { useSettings } from "../api/settings";
-import { type FlowRow, type Head, type Overview, type RunRow, type Span, SpanKind } from "../gen/console_pb";
+import {
+  type FlowRow,
+  type Head,
+  type Overview,
+  type RunRow,
+  type Span,
+  SpanKind,
+  type TaskRow,
+} from "../gen/console_pb";
 import { at, axisAt, dueMarks, fits, type Minutes, NARROW, place, type Range, ticks } from "./axis";
 import { type Linked, useLinkedRow } from "./linked";
 import { pack } from "./pack";
@@ -37,6 +45,18 @@ const BARS: Record<SpanKind, string> = {
   [SpanKind.CANCELLING]: "off",
   [SpanKind.AGENT_SILENT]: "risk",
   [SpanKind.CANCELLED]: "end",
+};
+
+// What one lane shows. `task` is the one that the row's remark is about.
+export type LaneRow = {
+  id: string;
+  name: string;
+  word: string;
+  task: string;
+  label: ReactNode;
+  row: RunRow | TaskRow;
+  // Said in a lane that has no spans.
+  empty?: string;
 };
 
 const percent = (fraction: number) => `${fraction * 100}%`;
@@ -76,11 +96,11 @@ function useWidth() {
   return [ref, width] as const;
 }
 
-function Bar({ span, subrow, axis, row }: { span: Span; subrow: number; axis: Range; row: RunRow }) {
+function Bar({ span, subrow, axis, row }: { span: Span; subrow: number; axis: Range; row: LaneRow }) {
   const where = place(axis, ms(span.fromMs), ms(span.toMs));
   if (!where) return null;
   const why = span.kind === SpanKind.WAITING && span.toMs === undefined && span.task === row.task;
-  const reason = why ? remarkText(row.remark, row).text : "";
+  const reason = why ? remarkText(row.row.remark, row.row).text : "";
   return (
     <span
       className={`bar bar-${BARS[span.kind] ?? "unknown"}${span.fromMs === undefined ? " open-left" : ""}`}
@@ -115,23 +135,22 @@ function Pin({ span, axis, width, passed }: PinProps) {
   );
 }
 
-function laneText(row: RunRow): string {
-  const open = row.spans.filter(({ toMs }) => toMs === undefined);
+function laneText({ name, word, task: named, row: { spans }, empty }: LaneRow): string {
+  const open = spans.filter(({ toMs }) => toMs === undefined);
   // The state is that of the run's named task, so its span goes with it.
-  const current = open.find(({ task }) => task === row.task) ?? open.at(-1) ?? row.spans.at(-1);
-  return `${row.flow} ${row.key}: ${runState(row).word}${current ? `. ${spanText(current)}` : ""}`;
+  const current = open.find(({ task }) => task === named) ?? open.at(-1) ?? spans.at(-1);
+  const detail = current ? spanText(current) : empty;
+  return `${name}: ${word}${detail ? `. ${detail}` : ""}`;
 }
 
-type LaneProps = { row: RunRow; linked: Linked; axis: Range; width: number; passed: number };
+type LaneProps = { row: LaneRow; linked: Linked; axis: Range; width: number; passed: number };
 
 function Lane({ row, linked, axis, width, passed }: LaneProps) {
-  const { lit, handlers } = useLinkedRow(linked, row.run);
-  const { bars, count } = pack(row.spans);
+  const { lit, handlers } = useLinkedRow(linked, row.id);
+  const { bars, count } = pack(row.row.spans);
   return (
     <div className={lit ? "lane-row is-linked" : "lane-row"} {...handlers}>
-      <div className="label">
-        <RunLink row={row} />
-      </div>
+      <div className="label">{row.label}</div>
       <div
         className={`lane of-${count}`}
         role="img"
@@ -142,20 +161,21 @@ function Lane({ row, linked, axis, width, passed }: LaneProps) {
           // biome-ignore lint/suspicious/noArrayIndexKey: a span has no id, and nothing is kept per bar
           <Bar key={index} span={span} subrow={subrow} axis={axis} row={row} />
         ))}
-        {row.spans.map((span, index) => (
+        {row.row.spans.map((span, index) => (
           // biome-ignore lint/suspicious/noArrayIndexKey: as above
           <Pin key={index} span={span} axis={axis} width={width} passed={passed} />
         ))}
+        {bars.length === 0 && row.empty && <span className="lane-note">{row.empty}</span>}
       </div>
     </div>
   );
 }
 
 // The latest due time that has passed. It changes only when a pin's time comes, unlike now.
-function lastPassed(rows: RunRow[], now: number): number {
+function lastPassed(rows: LaneRow[], now: number): number {
   let last = 0;
-  for (const { spans } of rows) {
-    for (const { dueMs } of spans) {
+  for (const { row } of rows) {
+    for (const { dueMs } of row.spans) {
       const due = ms(dueMs);
       if (due !== undefined && due <= now && due > last) last = due;
     }
@@ -164,8 +184,9 @@ function lastPassed(rows: RunRow[], now: number): number {
 }
 
 type LanesProps = {
-  rows: RunRow[];
-  flows: FlowRow[];
+  rows: LaneRow[];
+  // Absent: nothing is said of what is due by schedule.
+  flows?: FlowRow[];
   linked: Linked;
   start: number;
   end: number;
@@ -173,36 +194,42 @@ type LanesProps = {
   passed: number;
 };
 
+function DueLane({ flows, axis, width }: { flows: FlowRow[]; axis: Range; width: number }) {
+  const due = dueMarks(axis, flows, width);
+  const dueNames = due.map(({ time, flows }) => `${flows.join(", ")} ${formatTime(time)}`);
+  return (
+    <div className="lane-row">
+      <div className="label">
+        <span className="aside">Due by schedule</span>
+      </div>
+      <div
+        className="lane"
+        role="img"
+        aria-label={`Due by schedule: ${dueNames.join("; ") || "nothing in the time shown"}`}
+      >
+        {due.map(({ time, left, label }, index) => (
+          <span key={time} className="due" style={{ left: percent(left) }} title={dueNames[index]}>
+            {label && (
+              <span className="due-label">
+                {label} {hourAndMinute(time)}
+              </span>
+            )}
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 // Apart from the clock and remembered, so that a second that passes moves the line of now and draws no lane.
 const Lanes = memo(function Lanes({ rows, flows, linked, start, end, width, passed }: LanesProps) {
   useSettings(); // How times are written.
   const axis = { start, end };
-  const due = dueMarks(axis, flows, width);
-  const dueNames = due.map(({ time, flows }) => `${flows.join(", ")} ${formatTime(time)}`);
   return (
     <>
-      <div className="lane-row">
-        <div className="label">
-          <span className="aside">Due by schedule</span>
-        </div>
-        <div
-          className="lane"
-          role="img"
-          aria-label={`Due by schedule: ${dueNames.join("; ") || "nothing in the time shown"}`}
-        >
-          {due.map(({ time, left, label }, index) => (
-            <span key={time} className="due" style={{ left: percent(left) }} title={dueNames[index]}>
-              {label && (
-                <span className="due-label">
-                  {label} {hourAndMinute(time)}
-                </span>
-              )}
-            </span>
-          ))}
-        </div>
-      </div>
+      {flows && <DueLane flows={flows} axis={axis} width={width} />}
       {rows.map((row) => (
-        <Lane key={row.run} row={row} linked={linked} axis={axis} width={width} passed={passed} />
+        <Lane key={row.id} row={row} linked={linked} axis={axis} width={width} passed={passed} />
       ))}
     </>
   );
@@ -233,29 +260,70 @@ function Notes({ head, flowsLeftOut }: { head: Head; flowsLeftOut: number }) {
 // `rows` are the overview's runs in the board's order.
 export function Clock(props: { overview: Overview; head: Head; rows: RunRow[]; linked: Linked }) {
   const { overview, head, rows, linked } = props;
+  const lanes = useMemo(
+    () =>
+      rows.map((row) => ({
+        id: row.run,
+        name: `${row.flow} ${row.key}`,
+        word: runState(row).word,
+        task: row.task,
+        label: <RunLink row={row} />,
+        row,
+      })),
+    [rows],
+  );
+  return (
+    <LaneClock
+      title="Against the clock"
+      about="A picture of the unfinished runs over time, one row per run in the order of the board. The board above says in text where each run is and why."
+      column="Run"
+      head={head}
+      rows={lanes}
+      linked={linked}
+      flows={overview.flows}
+      flowsLeftOut={overview.flowsLeftOut}
+    />
+  );
+}
+
+type LaneClockProps = {
+  title: string;
+  // For who does not see the picture.
+  about: string;
+  column: string;
+  head: Head;
+  // The same array until something in it changes: the lanes are drawn again only then.
+  rows: LaneRow[];
+  linked: Linked;
+  flows?: FlowRow[];
+  flowsLeftOut?: number;
+  // When all of it was over: the line stands there instead of at now.
+  endedAt?: number;
+};
+
+export function LaneClock(props: LaneClockProps) {
+  const { title, about, column, head, rows, linked, flows, flowsLeftOut = 0, endedAt } = props;
   const [minutes, setMinutes] = useState<Minutes>(40);
   const [ref, width] = useWidth();
-  const now = useNow(head);
-  const axis = axisAt(now, minutes);
+  const running = useNow(head);
+  const now = endedAt ?? running;
+  const axis = axisAt(now, minutes, endedAt !== undefined);
   const position = at(axis, now);
   return (
     <section aria-labelledby="clock">
       <div className="section-head">
-        <h2 id="clock">Against the clock</h2>
+        <h2 id="clock">{title}</h2>
         <div className="right">
           <Segmented label="Time shown" choices={SPANS} value={minutes} onChange={setMinutes} />
         </div>
       </div>
-      <p className="sr-only">
-        A picture of the unfinished runs over time, one row per run in the order of the board. The board above says in
-        text where each run is and why.
-      </p>
+      <p className="sr-only">{about}</p>
       <div
         className="sheet diagram"
         style={{ "--grid": percent(axis.step / (axis.end - axis.start)) } as CSSProperties}
       >
         <div className="axis">
-          <div className="label">Run</div>
+          <div className="label">{column}</div>
           <div className="ticks" ref={ref} aria-hidden="true">
             {ticks(axis, now, width).map(
               ({ time, left, hidden }) =>
@@ -270,7 +338,7 @@ export function Clock(props: { overview: Overview; head: Head; rows: RunRow[]; l
         <div className="lanes" style={{ "--now": position } as CSSProperties}>
           <Lanes
             rows={rows}
-            flows={overview.flows}
+            flows={flows}
             linked={linked}
             start={axis.start}
             end={axis.end}
@@ -292,7 +360,8 @@ export function Clock(props: { overview: Overview; head: Head; rows: RunRow[]; l
           ))}
         </div>
       </div>
-      <Notes head={head} flowsLeftOut={overview.flowsLeftOut} />
+      {endedAt !== undefined && <p className="note">The line stands where the run ended.</p>}
+      <Notes head={head} flowsLeftOut={flowsLeftOut} />
     </section>
   );
 }

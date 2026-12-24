@@ -1,0 +1,63 @@
+@layer components {
+  .crumbs {
+    color: var(--ink-2);
+    font-size: 0.875rem;
+    margin-bottom: 8px;
+    overflow-wrap: anywhere;
+  }
+  .page-head .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  /* The task that the address names */
+  .board tbody tr[aria-current] {
+    background: var(--select);
+  }
+  .board tbody tr:focus-visible {
+    outline-offset: -2px;
+  }
+  /* A line of its own: the reason before it is as recorded and may end without a stop. */
+  .board .failures {
+    display: block;
+  }
+  .filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 20px;
+  }
+  .lane-note {
+    position: absolute;
+    left: 10px;
+    top: 50%;
+    transform: translateY(-50%);
+    color: var(--ink-2);
+    font-size: 0.8125rem;
+  }
+
+  /* A page that is one list: a figure stays near the name it belongs to. */
+  .reading {
+    max-width: 860px;
+  }
+  .list .holders {
+    margin-top: 8px;
+    border-top: 1px solid var(--rule);
+    li {
+      padding: 6px 0 6px 16px;
+    }
+    li + li {
+      border-top: 0;
+      padding-top: 0;
+    }
+    li:not(:last-child) {
+      border-bottom: 0;
+    }
+    .of-task {
+      color: var(--ink-2);
+      overflow-wrap: anywhere;
+    }
+    .run-link {
+      overflow-wrap: anywhere;
+    }
+  }
+}

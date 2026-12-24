@@ -94,6 +94,12 @@ const rows: [string, Why, string, string?][] = [
     "Retries at 03:13:40.",
   ],
   [
+    "retry_wait, a reason the servers cut short",
+    { case: "retryWait", value: { attempt: 2, reason: "RuntimeError: the ta…", retryMs: at(3, 13, 40) } },
+    "Attempt 2 failed: RuntimeError: the ta…",
+    "Retries at 03:13:40.",
+  ],
+  [
     "retry_wait, reason not recorded",
     { case: "retryWait", value: { attempt: 1, retryMs: at(3, 13, 40) } },
     "Attempt 1 failed; the reason was not recorded.",

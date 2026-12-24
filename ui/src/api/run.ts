@@ -43,6 +43,36 @@ export function runState({ state, remark }: RunRow): StateView {
   }
 }
 
+export const isUnfinished = ({ state }: RunRow) =>
+  state === RunState.QUEUED || state === RunState.RUNNING || state === RunState.CANCELLING;
+
+// `state` is `unfinished`, `ended`, or a state's word as the list shows it.
+export type RunFilter = { flow?: string; state?: string };
+
+export function filtered(runs: RunRow[], { flow, state }: RunFilter): RunRow[] {
+  return runs.filter((row) => {
+    if (flow !== undefined && row.flow !== flow) return false;
+    if (state === undefined) return true;
+    if (state === "unfinished" || state === "ended") return isUnfinished(row) === (state === "unfinished");
+    return runState(row).word === state;
+  });
+}
+
+// Empty: none were given.
+export function paramWords(json: string): string {
+  // A number read by JavaScript would lose digits past 2^53, so then the text is shown as it was sent.
+  if (/\d{16}/.test(json)) return json;
+  let params: unknown;
+  try {
+    params = JSON.parse(json || "{}");
+  } catch {
+    return json;
+  }
+  return Object.entries(params ?? {})
+    .map(([name, value]) => `${name} = ${typeof value === "string" ? value : JSON.stringify(value)}`)
+    .join(", ");
+}
+
 const GROUPS: [Group, string][] = [
   ["running", "running"],
   ["waiting", "waiting"],

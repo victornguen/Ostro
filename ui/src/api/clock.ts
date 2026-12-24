@@ -17,11 +17,13 @@ type Heard = {
   head?: Head;
   wall: number;
   monotonic: number;
+  // Some call was answered, be it by a refusal, which has no head.
+  answered: boolean;
   // The latest call failed, and none has been answered since.
   failed: boolean;
 };
 
-let record: Heard = { wall: 0, monotonic: 0, failed: false };
+let record: Heard = { wall: 0, monotonic: 0, answered: false, failed: false };
 const listeners = new Set<() => void>();
 
 function keep(next: Heard) {
@@ -42,7 +44,8 @@ export const useHeard = () => useSyncExternalStore(subscribe, heard);
 
 // A page comes with its head; an accepted change and a refusal are answers without one.
 export function noteAnswer(head?: Head): void {
-  keep(head ? { head, wall: Date.now(), monotonic: performance.now(), failed: false } : { ...record, failed: false });
+  const arrived = head && { head, wall: Date.now(), monotonic: performance.now() };
+  keep({ ...record, ...arrived, answered: true, failed: false });
 }
 
 export function noteFailure(): void {

@@ -15,9 +15,11 @@ export type Axis = Range & { step: number };
 // stands still between two ticks and only now moves.
 const BEHIND = 0.5;
 
-export function axisAt(now: number, minutes: Minutes): Axis {
+// `over`: nothing comes after `now`, so it lies near the right edge, with room for its label.
+export function axisAt(now: number, minutes: Minutes, over = false): Axis {
   const step = STEPS[minutes] * MINUTE;
-  const start = Math.floor((now - BEHIND * minutes * MINUTE) / step) * step;
+  const behind = over ? 1 - (2 * STEPS[minutes]) / minutes : BEHIND;
+  const start = Math.floor((now - behind * minutes * MINUTE) / step) * step;
   return { start, end: start + minutes * MINUTE, step };
 }
 

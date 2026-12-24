@@ -12,7 +12,8 @@ import {
   SpanKind,
   type SpanSchema,
 } from "../gen/console_pb";
-import { flowPage, flowRows, runPage, trigger } from "./flows";
+import { flowPage, flowRows, trigger } from "./flows";
+import { canceller, onePage } from "./runs";
 
 // The times below are those of an imagined 03:12:30 and are moved to when the page was loaded.
 const LOADED = Date.now();
@@ -217,7 +218,35 @@ const runs: MessageInitShape<typeof RunRowSchema>[] = [
   },
 ];
 
-const ended = (
+const lost = { attempt: 1, agent: "agent-1" };
+const failure = "ValueError: 14 products of the stock file have no price; see match_products for the list";
+// What some of the runs that ended left behind; of the others the attempts are not kept.
+const ENDINGS: Record<string, MessageInitShape<typeof RunRowSchema>> = {
+  "4294967300": {
+    tasksDone: 2,
+    spans: [
+      span("extract_orders", SUCCEEDED, "03:02:21", "03:03:50", first),
+      span("order_total", SUCCEEDED, "03:03:51", "03:04:50", first),
+    ],
+  },
+  "4294967298": {
+    tasksDone: 6,
+    task: "match_products",
+    agent,
+    remark: { why: { case: "failed", value: { reason: failure, attempts: 2 } } },
+    spans: [
+      span("load_stock", SUCCEEDED, "02:45:01", "02:46:30", first),
+      span("load_prices", FAILED, "02:45:01", "02:46:00", lost),
+      span("load_prices", WAITING, "02:46:00", "02:46:30"),
+      span("load_prices", SUCCEEDED, "02:46:30", "02:47:40", { attempt: 2, agent }),
+      span("match_products", FAILED, "02:47:41", "02:49:00", first),
+      span("match_products", WAITING, "02:49:00", "02:50:00"),
+      span("match_products", FAILED, "02:50:00", "02:51:39", { attempt: 2, agent }),
+    ],
+  },
+};
+
+const ended: MessageInitShape<typeof RunRowSchema>[] = (
   [
     ["4294967300", "orders", "2026-12-23", RunState.SUCCEEDED, "03:02:20", "03:04:51"],
     ["4294967299", "chain", "nightly-0245", RunState.SUCCEEDED, "02:45:00", "02:56:02"],
@@ -233,6 +262,8 @@ const ended = (
   startedMs: at(from),
   endedMs: at(to),
   rank: Rank.ENDED,
+  tasks: flow === "orders" ? 2 : flow === "chain" ? 4 : 6,
+  ...ENDINGS[run],
 }));
 
 const connected = (name: string, held: number, capacity: number): MessageInitShape<typeof AgentRowSchema> => ({
@@ -247,8 +278,26 @@ const connected = (name: string, held: number, capacity: number): MessageInitSha
 const overview = {
   flows: flowRows(at, runs),
   limits: [
-    { name: "warehouse", exists: true, capacity: 4, held: 4, waiting: 1, waitingSinceMs: at("03:00:02") },
-    { name: "reports", exists: true, capacity: 2, held: 1 },
+    {
+      name: "warehouse",
+      exists: true,
+      capacity: 4,
+      held: 4,
+      waiting: 1,
+      waitingSinceMs: at("03:00:02"),
+      holders: [
+        { run: "4294967301", flow: "ledger_close", key: "2026-12-23", task: "post_entries", weight: 2 },
+        { run: "4294967308", flow: "orders", key: "2026-12-24", task: "order_total", weight: 1 },
+      ],
+      holdersLeftOut: 1,
+    },
+    {
+      name: "reports",
+      exists: true,
+      capacity: 2,
+      held: 1,
+      holders: [{ run: "4294967309", flow: "region_reports", key: "2026-12-24", task: "south", weight: 1 }],
+    },
     { name: "crm", waiting: 1, waitingSinceMs: at("03:05:10") },
   ],
   pools: [
@@ -294,8 +343,9 @@ export function createGrpcWebTransport({ interceptors = [] }: { interceptors?: I
       service(Console, {
         getOverview: () => ({ ...overview, head: head() }),
         getFlow: ({ flow }) => flowPage(flow, overview.flows, runs, ended, head()),
-        getRun: ({ run }) => runPage(run, [...runs, ...ended], head()),
+        getRun: ({ run }) => onePage(run, runs, ended, head()),
         trigger: (request) => trigger(request, runs),
+        cancel: canceller(runs, ended),
       });
     },
     { transport: { interceptors } },

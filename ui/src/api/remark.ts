@@ -4,8 +4,9 @@ import { formatTime, ms } from "./clock";
 
 export type RemarkText = { text: string; when?: string };
 
-// A recorded reason is shown as it was recorded; it gets a full stop only if it ends no sentence itself.
-const sentence = (text: string) => (/[.!?]$/.test(text) ? text : `${text}.`);
+// A recorded reason is shown as it was recorded; it gets a full stop only if it ends no sentence itself
+// and was not cut short.
+const sentence = (text: string) => (/[.!?…]$/.test(text) ? text : `${text}.`);
 
 const is = (count: number) => (count === 1 ? "is" : "are");
 

@@ -19,18 +19,20 @@ function Ready({ pool: { ready, agents }, agentsKnown }: { pool: PoolRow; agents
   );
 }
 
-function why({ known, connected, held, sinceMs, presumedGoneMs }: AgentRow): string {
+function why({ known, connected, held, sinceMs, presumedGoneMs }: AgentRow, detailed: boolean): string {
   if (!known) return "The leader does not know this agent; only what it holds is known.";
-  if (connected) return "";
   const since = sinceMs === undefined ? "Since when is not recorded. " : `Since ${formatTime(ms(sinceMs))}. `;
+  if (connected) return detailed ? since : "";
   if (held === 0) return since;
   const first = presumedGoneMs === undefined ? "" : `, the first at ${formatTime(ms(presumedGoneMs))}`;
   return `${since}Its tasks keep their slots until they are presumed gone${first}, or until it is confirmed gone.`;
 }
 
-function Agent({ agent, agentsKnown }: { agent: AgentRow; agentsKnown: boolean }) {
+type AgentProps = { agent: AgentRow; agentsKnown: boolean; detailed: boolean };
+
+function Agent({ agent, agentsKnown, detailed }: AgentProps) {
   const { name, known, connected, held, capacity } = agent;
-  const text = agentsKnown && why(agent);
+  const text = agentsKnown && why(agent, detailed);
   return (
     <li className="child">
       <div className="line">
@@ -49,6 +51,7 @@ function Agent({ agent, agentsKnown }: { agent: AgentRow; agentsKnown: boolean }
           ) : (
             <>
               holds <b>{held}</b>
+              {detailed && agentsKnown && known && ` of ${capacity}`}
             </>
           )}
         </span>
@@ -58,7 +61,22 @@ function Agent({ agent, agentsKnown }: { agent: AgentRow; agentsKnown: boolean }
   );
 }
 
-export function PoolList({ pools, head: { agentsKnown, leader } }: { pools: PoolRow[]; head: Head }) {
+// What the page of the pools says of one beyond the overview's list.
+function PoolText({ pool, agentsKnown }: { pool: PoolRow; agentsKnown: boolean }) {
+  const { ready, readySinceMs, agents } = pool;
+  const waits =
+    readySinceMs === undefined
+      ? "Since when is not recorded."
+      : `${ready === 1 ? "It" : "The longest"} has been ready since ${formatTime(ms(readySinceMs))}.`;
+  const none = agentsKnown && agents.length === 0 && "The leader knows no agent of this pool.";
+  const text = [ready > 0 && waits, none].filter(Boolean).join(" ");
+  return text && <p className="why">{text}</p>;
+}
+
+type PoolListProps = { pools: PoolRow[]; head: Head; detailed?: boolean };
+
+// `detailed`: with since when tasks wait and agents are connected.
+export function PoolList({ pools, head: { agentsKnown, leader }, detailed = false }: PoolListProps) {
   return (
     <>
       {pools.length === 0 ? (
@@ -74,9 +92,10 @@ export function PoolList({ pools, head: { agentsKnown, leader } }: { pools: Pool
                     <Ready pool={pool} agentsKnown={agentsKnown} />
                   </span>
                 </div>
+                {detailed && <PoolText pool={pool} agentsKnown={agentsKnown} />}
               </li>
               {pool.agents.map((agent) => (
-                <Agent key={agent.name} agent={agent} agentsKnown={agentsKnown} />
+                <Agent key={agent.name} agent={agent} agentsKnown={agentsKnown} detailed={detailed} />
               ))}
             </Fragment>
           ))}

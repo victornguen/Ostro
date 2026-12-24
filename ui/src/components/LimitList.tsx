@@ -1,6 +1,7 @@
 import { formatTime, ms } from "../api/clock";
 import type { LimitRow } from "../gen/console_pb";
 import { Measure } from "./Measure";
+import { RunLink } from "./RunLink";
 import { StateMark } from "./StateMark";
 
 function why({ exists, held, capacity, waiting, waitingSinceMs }: LimitRow): string {
@@ -20,7 +21,31 @@ function why({ exists, held, capacity, waiting, waitingSinceMs }: LimitRow): str
   return `${full} ${one ? "1 task waits" : `${waiting} tasks wait`} for it, ${since}.`;
 }
 
-export function LimitList({ limits }: { limits: LimitRow[] }) {
+const Holders = ({ limit: { holders, holdersLeftOut } }: { limit: LimitRow }) => (
+  <>
+    {holders.length > 0 && (
+      <ul className="holders">
+        {holders.map((holder) => (
+          <li key={`${holder.run} ${holder.task}`} className="line">
+            <RunLink row={holder} />
+            <span className="of-task">{holder.task}</span>
+            <span className="figure">
+              holds <b>{holder.weight}</b>
+            </span>
+          </li>
+        ))}
+      </ul>
+    )}
+    {holdersLeftOut > 0 && (
+      <p className="why">
+        {holdersLeftOut} more {holdersLeftOut === 1 ? "holder is" : "holders are"} not listed.
+      </p>
+    )}
+  </>
+);
+
+// `detailed`: with who holds each limit.
+export function LimitList({ limits, detailed = false }: { limits: LimitRow[]; detailed?: boolean }) {
   if (limits.length === 0) return <p className="sheet empty">There are no limits.</p>;
   return (
     <ul className="sheet list">
@@ -41,6 +66,7 @@ export function LimitList({ limits }: { limits: LimitRow[] }) {
             </div>
             {exists && <Measure held={held} capacity={capacity} />}
             {text && <p className="why">{text}</p>}
+            {detailed && <Holders limit={limit} />}
           </li>
         );
       })}

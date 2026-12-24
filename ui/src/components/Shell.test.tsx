@@ -106,7 +106,8 @@ test("the areas are in order, and the first thing in the page skips to its conte
 
 test("the bar asks nothing of its own: it says what the screens' calls told", async () => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
-  await open("/pools");
+  // The one page that asks nothing: every other runs a polled query.
+  await open("/nowhere");
   await pass(3000);
   expect(app.node.calls).toStrictEqual([]);
   expect(banner()).toHaveTextContent("Connecting");
@@ -156,6 +157,15 @@ test("a page's answer after the overview failed shows the node as answering", as
   await act(() => app.queryClient.fetchQuery(app.flowQuery("chain")));
   expect(banner()).toHaveTextContent("Live from server-1");
   expect(status()).toBeEmptyDOMElement();
+});
+
+test("a refusal before any page shows that the server answers, and claims no leader and no age", async () => {
+  app.node.fails = { getRun: Code.NotFound };
+  await open("/runs/99");
+  await vi.waitFor(() => expect(banner()).toHaveTextContent("Answering"));
+  expect(banner()).not.toHaveTextContent(/Connecting|Leader|Live|old/);
+  app.node.down = true;
+  await vi.waitFor(() => expect(status()).toHaveTextContent("Not answering"), { timeout: 3000 });
 });
 
 test("paused data is not called live", async () => {

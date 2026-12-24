@@ -8,7 +8,8 @@ import { Body, Cell, ColumnHead, Head, Row, Table } from "./ui/table";
 
 const None = ({ children = "none" }: { children?: string }) => <span className="muted">{children}</span>;
 
-export function TaskTable({ tasks, edges, run }: { tasks: GraphTask[]; edges: Edge[]; run?: string }) {
+// What each task waits for, in words.
+export function upstreamWords(edges: Edge[]): Map<string, string> {
   // The same two tasks may be joined more than once: by each value that passes, and by order.
   const before = new Map<string, Map<string, boolean>>();
   for (const { from, to, orderOnly } of edges) {
@@ -16,6 +17,13 @@ export function TaskTable({ tasks, edges, run }: { tasks: GraphTask[]; edges: Ed
     upstream.set(from, orderOnly && (upstream.get(from) ?? true));
     before.set(to, upstream);
   }
+  const words = (upstream: Map<string, boolean>) =>
+    [...upstream].map(([id, orderOnly]) => (orderOnly ? `${id} (order only)` : id)).join(", ");
+  return new Map([...before].map(([to, upstream]) => [to, words(upstream)]));
+}
+
+export function TaskTable({ tasks, edges, run }: { tasks: GraphTask[]; edges: Edge[]; run?: string }) {
+  const upstream = upstreamWords(edges);
   return (
     <div className="sheet">
       <Table className="board tasks">
@@ -50,9 +58,7 @@ export function TaskTable({ tasks, edges, run }: { tasks: GraphTask[]; edges: Ed
               {run && <Cell data-label="Attempt">{task.attempt || <None />}</Cell>}
               <Cell data-label="Kind">{task.kind || <None>not known</None>}</Cell>
               <Cell className="upstream" data-label="Upstream">
-                {[...(before.get(task.id) ?? [])]
-                  .map(([id, orderOnly]) => (orderOnly ? `${id} (order only)` : id))
-                  .join(", ") || <None />}
+                {upstream.get(task.id) || <None />}
               </Cell>
             </Row>
           ))}

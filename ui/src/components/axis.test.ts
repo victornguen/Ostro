@@ -12,6 +12,16 @@ test("the axis starts on a tick and stands still until now passes the next one",
   expect(axisAt(NOW + 5 * MINUTE, 40).start).toBe(at(2, 55));
 });
 
+test("the end of what is over lies near the right edge, with a step or two after it", () => {
+  for (const minutes of [10, 40, 120] as const) {
+    for (let now = NOW; now < NOW + 30 * MINUTE; now += 35_000) {
+      const { end, step } = axisAt(now, minutes, true);
+      expect(end - now).toBeGreaterThan(step);
+      expect(end - now).toBeLessThanOrEqual(2 * step);
+    }
+  }
+});
+
 test("a span on the axis", () => {
   const axis = axisAt(NOW, 40);
   expect(place(axis, at(3, 0), at(3, 10))).toStrictEqual({ from: 0.25, to: 0.5 });

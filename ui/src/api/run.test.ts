@@ -1,7 +1,7 @@
 import { create, type MessageInitShape } from "@bufbuild/protobuf";
 import { beforeEach, expect, test, vi } from "vitest";
 import { OverviewSchema, RunRowSchema, RunState, SpanKind, SpanSchema } from "../gen/console_pb";
-import { emptyBoard, ordered, runState, spanText, summary } from "./run";
+import { emptyBoard, ordered, paramWords, runState, spanText, summary } from "./run";
 import { changeSettings } from "./settings";
 
 const at = (hour: number, minute: number, second: number) => BigInt(Date.UTC(2026, 11, 24, hour, minute, second));
@@ -133,4 +133,14 @@ test.each<[MessageInitShape<typeof SpanSchema>, string]>([
   ],
 ])("a span in words: %#", (span, text) => {
   expect(spanText(create(SpanSchema, span))).toBe(text);
+});
+
+test.each([
+  ["", ""],
+  ["{}", ""],
+  ['{"n":3,"mode":"fast","regions":["north"],"since":null}', 'n = 3, mode = fast, regions = ["north"], since = null'],
+  // More digits than a number of the browser holds: as it was sent.
+  ['{"n":9007199254740993}', '{"n":9007199254740993}'],
+])("the parameters of a run: %s", (json, words) => {
+  expect(paramWords(json)).toBe(words);
 });

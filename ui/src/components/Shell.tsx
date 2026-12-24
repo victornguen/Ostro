@@ -26,7 +26,7 @@ function useEverySecond() {
 
 function Cluster() {
   // The bar asks nothing itself: it says what the screens' calls have told.
-  const { head, failed } = useHeard();
+  const { head, answered, failed } = useHeard();
   const { updates } = useSettings();
   useEverySecond();
   const old = age();
@@ -45,7 +45,7 @@ function Cluster() {
       <span className={cn("age", (stale || (!head && failed)) && "is-warn")}>
         {head && <span className="pulse" aria-hidden="true" />}
         {!head ? (
-          <span>{failed ? silent : "Connecting"}</span>
+          <span>{failed ? silent : answered ? "Answering" : "Connecting"}</span>
         ) : stale ? (
           <span>
             {updates === 0 && "Paused, "}
