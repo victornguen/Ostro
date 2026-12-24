@@ -17,21 +17,12 @@ import {
   useStore,
   useStoreApi,
 } from "@xyflow/react";
-import {
-  type KeyboardEvent,
-  type ReactNode,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  useSyncExternalStore,
-} from "react";
+import { type KeyboardEvent, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { type Look, taskState } from "../api/flow";
 import { useSettings } from "../api/settings";
 import type { Remark, TaskState } from "../gen/console_pb";
 import "../styles/graph.css";
-import { type Link as Line, layout, middle, PLATE } from "./layout";
+import { type Link as Line, layout, middle, opening, PLATE } from "./layout";
 import { StateMark } from "./StateMark";
 import { Button } from "./ui/button";
 import { cn } from "./ui/cn";
@@ -54,6 +45,9 @@ const viewOf = ({ state, remark }: GraphTask) => (state === undefined ? undefine
 // How a line looks by the task it leaves: that one has handed over, or never will. Otherwise it is plain.
 const WAY_FROM: Partial<Record<Look, string>> = { done: "is-passed", fail: "is-quiet", end: "is-quiet" };
 
+// The looks of a task that has ended; one without a state has not begun, and none of a plain graph has.
+const OVER = new Set<Look>(["done", "fail", "end"]);
+
 type Fresh = { changed: string[]; moved: boolean };
 const SETTLED_ALREADY: Fresh = { changed: [], moved: false };
 
@@ -71,29 +65,39 @@ export function whatChanged(
   };
 }
 
-function useFresh(run: string | undefined, states: string, shape: string): Fresh {
-  const before = useRef({ run, states, shape });
+// Since when an answer counts as seen when it arrived: since the graph appeared, or the tab was last shown again.
+function useSeenSince(): number {
+  const [since, setSince] = useState(() => (document.hidden ? Infinity : Date.now()));
+  useEffect(() => {
+    const listener = () => setSince(document.hidden ? Infinity : Date.now());
+    document.addEventListener("visibilitychange", listener);
+    return () => document.removeEventListener("visibilitychange", listener);
+  }, []);
+  return since;
+}
+
+function useFresh(run: string | undefined, states: string, shape: string, answeredAt: number, since: number): Fresh {
+  const before = useRef({ run, states, shape, answeredAt, seen: false });
   const [fresh, setFresh] = useState(SETTLED_ALREADY);
   // Before the browser paints, so that a mark is never seen drawn and then drawn again.
   useLayoutEffect(() => {
     const was = before.current;
-    before.current = { run, states, shape };
-    const read = (it: typeof was) => ({ ...it, states: JSON.parse(it.states) });
-    const next = whatChanged(read(was), read(before.current));
-    if (next.changed.length === 0 && !next.moved) return;
-    setFresh(next);
+    // An answer kept from before says what was, and one that arrived unseen has nothing to show for it: the next one
+    // that is seen to arrive is only what later changes are told from. A run chosen again starts with a kept answer,
+    // older than the last one drawn.
+    const seen = answeredAt > since && (run === was.run || answeredAt >= was.answeredAt);
+    before.current = { run, states, shape, answeredAt, seen };
+    const read = (it: typeof was) => ({ ...it, states: it.seen && seen ? JSON.parse(it.states) : {} });
+    const next = whatChanged(read(was), { ...before.current, states: JSON.parse(states) });
+    if (next.changed.length > 0 || next.moved) setFresh(next);
+    else if (run !== was.run) setFresh(SETTLED_ALREADY);
+  }, [run, states, shape, answeredAt, since]);
+  useEffect(() => {
+    if (fresh === SETTLED_ALREADY) return;
     const timer = setTimeout(() => setFresh(SETTLED_ALREADY), SETTLED);
-    return () => {
-      clearTimeout(timer);
-      setFresh(SETTLED_ALREADY);
-    };
-  }, [run, states, shape]);
+    return () => clearTimeout(timer);
+  }, [fresh]);
   return fresh;
-}
-
-function subscribeVisibility(listener: () => void) {
-  document.addEventListener("visibilitychange", listener);
-  return () => document.removeEventListener("visibilitychange", listener);
 }
 
 function TaskPlate({ id, data: { task, run, changed }, positionAbsoluteX, positionAbsoluteY }: NodeProps<Plate>) {
@@ -184,6 +188,9 @@ type Props = {
   edges: Line[];
   // The run whose states the tasks have: each plate then leads to its task on the run's page.
   run?: string;
+  // When the answer with these states arrived (`dataUpdatedAt` of its query): only a change between two answers that
+  // were seen to arrive is played. Without it every new state is.
+  answeredAt?: number;
 };
 
 export const FlowGraph = (props: Props) => (
@@ -192,7 +199,7 @@ export const FlowGraph = (props: Props) => (
   </ReactFlowProvider>
 );
 
-function Drawing({ tasks, edges, run }: Props) {
+function Drawing({ tasks, edges, run, answeredAt = Infinity }: Props) {
   // Every answer brings new objects; the texts tell whether anything in them is new, so that a page that only asks
   // again neither lays the graph out nor draws it again.
   const shape = JSON.stringify([
@@ -202,8 +209,8 @@ function Drawing({ tasks, edges, run }: Props) {
   const placed = useMemo(() => layout(...(JSON.parse(shape) as [string[], Line[]])), [shape]);
   const states = JSON.stringify(Object.fromEntries(tasks.map((task) => [task.id, viewOf(task)?.word ?? ""])));
   const plates = JSON.stringify(tasks.map(({ id, kind, attempt }) => [id, kind, attempt]));
-  const { changed, moved } = useFresh(run, states, shape);
-  const hidden = useSyncExternalStore(subscribeVisibility, () => document.hidden);
+  const since = useSeenSince();
+  const { changed, moved } = useFresh(run, states, shape, answeredAt, since);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: `states` and `plates` stand for `tasks`
   const [nodes, ways] = useMemo(() => {
@@ -247,13 +254,14 @@ function Drawing({ tasks, edges, run }: Props) {
   const width = useStore((store) => store.width);
   const height = useStore((store) => store.height);
   // Reckoned from the layout: the library's own `fitView` goes by the plates it has measured, and leaves out new ones.
-  const fitAll = (duration: number) => {
+  const whole = () => {
     const bounds = { x: 0, y: 0, width: placed.width, height: placed.height };
-    const viewport = getViewportForBounds(bounds, width, height, ZOOM.least, ZOOM.fitted, PADDING);
-    void setViewport(viewport, { ...EASE_OUT, duration });
+    return getViewportForBounds(bounds, width, height, ZOOM.least, ZOOM.fitted, PADDING);
   };
+  const fitAll = () => void setViewport(whole(), { ...EASE_OUT, duration });
 
-  // Fitted when it appears, when the layout changes and when the sheet's size does; only the second is seen to move.
+  // Placed when it appears, for another run, when the layout changes and when the sheet's size does; only a new layout
+  // is seen to move.
   const fitted = useRef({ placed, until: 0 });
   // biome-ignore lint/correctness/useExhaustiveDependencies: only what needs a new fit, and not the setting for motion
   useEffect(() => {
@@ -261,8 +269,10 @@ function Drawing({ tasks, edges, run }: Props) {
     const now = performance.now();
     if (fitted.current.placed !== placed) fitted.current = { placed, until: now + GLIDE };
     // The sheet takes its new height a moment after the layout changed, still during the glide.
-    fitAll(now < fitted.current.until ? duration : 0);
-  }, [placed, width, height]);
+    const over = new Set(tasks.filter((task) => OVER.has(viewOf(task)?.look ?? "end")).map(({ id }) => id));
+    const viewport = opening(placed, { width, height }, whole(), (id) => !over.has(id));
+    void setViewport(viewport, { ...EASE_OUT, duration: now < fitted.current.until ? duration : 0 });
+  }, [placed, run, width, height]);
 
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.ctrlKey || event.metaKey || event.altKey) return;
@@ -272,7 +282,7 @@ function Drawing({ tasks, edges, run }: Props) {
       void setViewport({ x: x + step[0], y: y + step[1], zoom });
     } else if (event.key === "+" || event.key === "=") void zoomIn({ duration });
     else if (event.key === "-") void zoomOut({ duration });
-    else if (event.key === "0") fitAll(duration);
+    else if (event.key === "0") fitAll();
     else return;
     event.preventDefault();
   };
@@ -281,7 +291,7 @@ function Drawing({ tasks, edges, run }: Props) {
     <>
       <div style={{ height: Math.min(560, Math.max(180, placed.height + 72)) }}>
         <ReactFlow
-          className={cn("graph", moved && "is-moved", hidden && "is-hidden")}
+          className={cn("graph", moved && "is-moved", since === Infinity && "is-hidden")}
           aria-label="Graph of the tasks"
           aria-describedby="graph-keys"
           tabIndex={0}
@@ -290,8 +300,6 @@ function Drawing({ tasks, edges, run }: Props) {
           edges={ways}
           nodeTypes={nodeTypes}
           edgeTypes={edgeTypes}
-          fitView
-          fitViewOptions={{ padding: PADDING, maxZoom: ZOOM.fitted }}
           minZoom={ZOOM.least}
           maxZoom={ZOOM.most}
           nodesDraggable={false}
@@ -312,13 +320,19 @@ function Drawing({ tasks, edges, run }: Props) {
         <div className="graph-legend">
           <Key words="Passes a value" />
           <Key words="Order only" className="is-order" />
-          {run && <Key words="Work flows into a running task" className="is-flowing" />}
+          {run && (
+            <>
+              <Key words="Work flows into a running task" className="is-flowing" />
+              <Key words="From a task that succeeded" className="is-passed" />
+              <Key words="From a task that ended without success" className="is-quiet" />
+            </>
+          )}
         </div>
-        <p id="graph-keys">With the graph in focus, arrow keys move it, + and - zoom, 0 fits it.</p>
+        <p id="graph-keys">When focused: arrows move, + and - zoom, 0 fits.</p>
         <div className="graph-tools">
           <Tool name="Zoom out" path="M3 7h8" onClick={() => void zoomOut({ duration })} />
           <Tool name="Zoom in" path="M3 7h8M7 3v8" onClick={() => void zoomIn({ duration })} />
-          <Tool name="Fit the graph" path="M2 5V2h3M9 2h3v3M12 9v3H9M5 12H2V9" onClick={() => fitAll(duration)} />
+          <Tool name="Fit the graph" path="M2 5V2h3M9 2h3v3M12 9v3H9M5 12H2V9" onClick={fitAll} />
         </div>
       </div>
     </>

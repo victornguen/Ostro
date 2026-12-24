@@ -166,7 +166,12 @@
   .is-flowing :is(.way, .way-head) {
     stroke: var(--run);
   }
-  /* Only in motion: dashes that stand still would say no more than the line's colour does. */
+  /* Without motion the line into a running task has dashes of its own, so that it is not told by colour alone. */
+  :root:not([data-motion="full"]) .is-flowing .way {
+    stroke-width: 2.5;
+    stroke-dasharray: 7 4;
+    stroke-linecap: butt;
+  }
   .way-flow {
     display: none;
   }
@@ -247,7 +252,8 @@
     /* The browser rests a hidden page by itself in most cases; this makes it certain. */
     .graph.is-hidden *,
     .graph.is-hidden *::before {
-      animation-play-state: paused;
+      /* biome-ignore lint/complexity/noImportantStyles: each motion's own rule names its elements more closely */
+      animation-play-state: paused !important;
     }
   }
   @keyframes hatch-drift {

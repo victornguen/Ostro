@@ -8,6 +8,7 @@ const ARROW = 7;
 
 export type Link = { from: string; to: string; orderOnly: boolean };
 type Point = { x: number; y: number };
+type Viewport = Point & { zoom: number };
 export type Placed = {
   // In reading order: from left to right, then from top to bottom. `x` and `y` are a plate's top left corner.
   nodes: ({ id: string } & Point)[];
@@ -72,6 +73,34 @@ function drawn(from: Point, bends: Point[], to: Point) {
   // The line stops at the arrow, so that its head is not drawn over.
   go({ x: end - ARROW, y: to.y });
   return { path, arrow: `M${end - ARROW} ${to.y - 4} L${end} ${to.y} L${end - ARROW} ${to.y + 4}` };
+}
+
+// The least zoom at which a plate is read without effort: its name is then 13.5 px, 90% of the page's text.
+const READABLE = 0.9;
+const MARGIN = 14;
+
+// Where the drawing opens: whole if it can be read whole, else at the first task that `isOpen` picks, or at the roots.
+export function opening(
+  { nodes, width, height }: Placed,
+  sheet: { width: number; height: number },
+  whole: Viewport,
+  isOpen: (id: string) => boolean,
+): Viewport {
+  if (whole.zoom >= READABLE) return whole;
+  const target = nodes.find(({ id }) => isOpen(id));
+  const roots = nodes.filter(({ x }) => x === nodes[0].x);
+  const first = target ?? { x: 0, y: (roots[0].y + roots[roots.length - 1].y) / 2 };
+  // As near to the wanted place as leaves no empty strip beside the drawing; in the middle if there is room for all.
+  const along = (size: number, room: number, wanted: number) => {
+    const spare = room - size * READABLE;
+    return spare >= 2 * MARGIN ? spare / 2 : Math.min(MARGIN, Math.max(spare - MARGIN, wanted));
+  };
+  return {
+    // With the gap before the plate, where the lines into it are seen.
+    x: along(width, sheet.width, (GAP / 2 - first.x) * READABLE),
+    y: along(height, sheet.height, sheet.height / 2 - (first.y + PLATE.height / 2) * READABLE),
+    zoom: READABLE,
+  };
 }
 
 const MOST = 26;

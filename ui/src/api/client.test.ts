@@ -128,6 +128,7 @@ test("a call that fails is remembered until one is answered, whichever call that
 test.each([
   ["a run it does not know", Code.NotFound],
   ["parameters it will not take", Code.InvalidArgument],
+  ["a state that does not allow it", Code.FailedPrecondition],
 ])("a server that refuses (%s) has answered", async (_name, code) => {
   node.down = true;
   await expect(queryClient.fetchQuery(overviewQuery())).rejects.toThrow();

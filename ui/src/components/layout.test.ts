@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { layout, middle, PLATE } from "./layout";
+import { layout, middle, opening, PLATE } from "./layout";
 
 const edge = (from: string, to: string, orderOnly = false) => ({ from, to, orderOnly });
 const ids = ["double", "flaky", "slow", "total"];
@@ -34,6 +34,36 @@ test("two edges between the same tasks are one, and an edge to an unknown task i
   expect(drawn).toHaveLength(1);
   expect(drawn[0]).toMatchObject({ from: "a", to: "b", orderOnly: false });
   expect(layout([], [])).toMatchObject({ nodes: [], edges: [] });
+});
+
+test("a graph too wide to be read whole opens at the task that matters, at a size that can be read", () => {
+  const names = Array.from({ length: 9 }, (_, place) => `t${place}`);
+  const placed = layout(
+    names,
+    names.slice(1).map((to, place) => edge(names[place], to)),
+  );
+  const sheet = { width: 360, height: 180 };
+  const whole = { x: 1, y: 2, zoom: 0.15 };
+  const open = (isOpen: (id: string) => boolean) => opening(placed, sheet, whole, isOpen);
+  const seen = (id: string, { x, zoom }: { x: number; zoom: number }) => {
+    const left = (placed.nodes.find((node) => node.id === id)?.x ?? 0) * zoom + x;
+    return left >= 0 && left + PLATE.width * zoom <= sheet.width;
+  };
+  const isLate = (id: string) => id > "t3";
+  expect(open(isLate).zoom).toBeGreaterThanOrEqual(0.85);
+  expect(seen("t4", open(isLate))).toBe(true);
+  expect(seen("t0", open(isLate))).toBe(false);
+  // Everything is over: from the roots. At the last task the drawing ends at the sheet's edge, not in its middle.
+  expect(
+    seen(
+      "t0",
+      open(() => false),
+    ),
+  ).toBe(true);
+  const last = open((id) => id === "t8");
+  expect(last.x + placed.width * last.zoom).toBeCloseTo(sheet.width - 14);
+  // One that can be read whole is shown whole.
+  expect(opening(placed, sheet, { ...whole, zoom: 0.95 }, isLate)).toStrictEqual({ ...whole, zoom: 0.95 });
 });
 
 test("a long name is cut in the middle", () => {

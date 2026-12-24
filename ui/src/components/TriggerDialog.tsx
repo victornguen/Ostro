@@ -3,18 +3,22 @@ import { ConnectError } from "@connectrpc/connect";
 import { useMutation } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { type FormEvent, useEffect, useId, useRef, useState } from "react";
-import { trigger } from "../api/client";
+import { isRefusal, trigger } from "../api/client";
 import { buildParams, onlySchema, wholeParams } from "../api/params";
 import type { FlowPage, FlowRow } from "../gen/console_pb";
 import { LabelledField, ParamField } from "./ParamField";
 import { Button } from "./ui/button";
 
 const KEY_ERROR = "Needs a key.";
+const DATE_ERROR = "This is not a complete date.";
+const NO_ANSWER =
+  "No answer from the server. Triggering again with the same key is safe: it returns the run if it was created.";
 export const EXISTED = "This key already had a run.";
 
 export function TriggerDialog({ flow, page, onClose }: { flow: FlowRow; page: FlowPage; onClose: () => void }) {
   const title = useId();
   const dialog = useRef<HTMLDialogElement>(null);
+  const failure = useRef<HTMLDivElement>(null);
   const navigate = useNavigate();
   const [errors, setErrors] = useState<{ key?: string; whole?: string; params: Map<string, string> }>({
     params: new Map(),
@@ -22,7 +26,13 @@ export function TriggerDialog({ flow, page, onClose }: { flow: FlowRow; page: Fl
   const { mutate, isPending, error } = useMutation({ mutationFn: trigger });
   const whole = onlySchema(page.params, page.paramsJson);
 
-  useEffect(() => dialog.current?.showModal(), []);
+  useEffect(() => {
+    dialog.current?.showModal();
+    dialog.current?.querySelector<HTMLElement>("[name=key]")?.focus();
+  }, []);
+  useEffect(() => {
+    if (error) failure.current?.focus();
+  }, [error]);
   // The first wrong field takes the focus, once it says what is wrong.
   useEffect(() => {
     if (errors.key || errors.whole || errors.params.size > 0)
@@ -36,6 +46,10 @@ export function TriggerDialog({ flow, page, onClose }: { flow: FlowRow; page: Fl
     const read = (name: string) => typed.get(name) as string | null;
     const key = read("key") ?? "";
     const params = buildParams(page.params, (name) => read(`param:${name}`));
+    // A date that is half typed or does not exist reads as empty, and would be sent as the default unseen.
+    for (const field of event.currentTarget.elements)
+      if (field instanceof HTMLInputElement && field.validity.badInput)
+        params.errors.set(field.name.slice("param:".length), DATE_ERROR);
     const object = whole ? wholeParams(read("params") ?? "") : params;
     const wrong = {
       key: key.trim() ? undefined : KEY_ERROR,
@@ -83,8 +97,8 @@ export function TriggerDialog({ flow, page, onClose }: { flow: FlowRow; page: Fl
             </LabelledField>
           )}
         </div>
-        <div role="alert">
-          {error && !isPending && <p className="refusal">{ConnectError.from(error).rawMessage}</p>}
+        <div role="alert" tabIndex={-1} ref={failure}>
+          {error && !isPending && <Failure error={error} />}
         </div>
         <div className="buttons">
           <Button onClick={() => dialog.current?.close()}>Close</Button>
@@ -95,5 +109,17 @@ export function TriggerDialog({ flow, page, onClose }: { flow: FlowRow; page: Fl
         </div>
       </form>
     </dialog>
+  );
+}
+
+// A server that says no has said why. After anything else nobody knows whether the run was created.
+function Failure({ error }: { error: Error }) {
+  const { rawMessage } = ConnectError.from(error);
+  if (isRefusal(error)) return <p className="refusal">{rawMessage}</p>;
+  return (
+    <div className="refusal">
+      <p>{NO_ANSWER}</p>
+      <p className="raw">{rawMessage}</p>
+    </div>
   );
 }

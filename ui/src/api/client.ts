@@ -8,7 +8,8 @@ import { noteAnswer, noteFailure } from "./clock";
 import { settings, subscribe } from "./settings";
 
 // With these a server says no: it is there, and has answered.
-const REFUSALS = new Set([Code.NotFound, Code.InvalidArgument]);
+const REFUSALS = new Set([Code.NotFound, Code.InvalidArgument, Code.FailedPrecondition, Code.AlreadyExists]);
+export const isRefusal = (error: unknown) => REFUSALS.has(ConnectError.from(error).code);
 
 // Every call passes here, so what the console says of the servers has one source.
 const observe: Interceptor = (next) => async (request) => {
@@ -17,7 +18,7 @@ const observe: Interceptor = (next) => async (request) => {
     noteAnswer((response.message as { head?: Head }).head);
     return response;
   } catch (error) {
-    if (REFUSALS.has(ConnectError.from(error).code)) noteAnswer();
+    if (isRefusal(error)) noteAnswer();
     // A call the console gave up itself says nothing of the server. The signal tells it from a deadline that passed.
     else if (request.signal.reason?.name !== "AbortError") noteFailure();
     throw error;

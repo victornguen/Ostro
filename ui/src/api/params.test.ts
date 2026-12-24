@@ -91,6 +91,38 @@ test("a date and time has the one form a task accepts", () => {
     expect(sent(kind("datetime"), wrong)).toMatch(/2026-12-24T03:00:00/);
 });
 
+// Each pair is what the runner's own reader (`_scalar` in `python/ostro/runner.py`) says of the text.
+test.each([
+  ["date", "2024-02-29", true],
+  ["date", "0001-01-01", true],
+  ["date", "0000-01-01", false],
+  ["date", "2026-02-29", false],
+  ["date", "2026-13-01", false],
+  ["date", "20261224", false],
+  ["datetime", "2026-12-24T03:00:00.500000", true],
+  ["datetime", "2026-12-24T23:59:59.000001-11:30", true],
+  ["datetime", "2026-12-24T03:00:00+02:30:17", true],
+  ["datetime", "2026-13-24T03:00:00", false],
+  ["datetime", "2026-02-30T03:00:00", false],
+  ["datetime", "2026-12-24T24:00:00", false],
+  ["datetime", "2026-12-24T03:60:00", false],
+  ["datetime", "2026-12-24T03:00:00.5", false],
+  ["datetime", "2026-12-24T03:00:00.", false],
+  ["datetime", "2026-12-24T03:00:00.000000", false],
+  ["datetime", "2026-12-24T03:00:00-00:00", false],
+  ["datetime", "2026-12-24T03:00:00+24:00", false],
+])("a %s written %s is taken: %s", (name, text, taken) => {
+  expect(sent(kind(name), text) === JSON.stringify({ p: text })).toBe(taken);
+});
+
+test("a decimal number is sent in the one form a task accepts", () => {
+  const forms = { ".5": "0.5", "5.": "5", "+007.10": "7.10", "-0": "-0", "1e2": "1E+2", "120e1": "1.20E+3" };
+  const small = { "0.000001": "0.000001", "0.0000001": "1E-7", "0.00": "0.00", "12.5e-9": "1.25E-8" };
+  for (const [text, form] of Object.entries({ ...forms, ...small }))
+    expect(sent(kind("decimal"), text)).toBe(`{"p":"${form}"}`);
+  for (const wrong of [".", "1_0", "1 0", "e5", "NaN"]) expect(sent(kind("decimal"), wrong)).toMatch(/12\.50/);
+});
+
 test("a checkbox is sent when it differs from its default, and always when there is none", () => {
   expect(sent(kind("bool"), null)).toBe('{"p":false}');
   expect(sent(kind("bool"), "on")).toBe('{"p":true}');
@@ -104,6 +136,18 @@ test("a choice keeps the type of its value", () => {
   expect(paramField(param("p", type)).choices).toStrictEqual(['"1"', "1"]);
   expect(sent(type, "1")).toBe('{"p":1}');
   expect(sent(type, "")).toMatch(/no default/);
+  // Read as JavaScript numbers these would be 1, 100 and 9007199254740992.
+  const numbers = '{"kind": "enum", "values": [1.0, 1e2, 9007199254740993, "2.0", "\\"3.0", null, [4.0]]}';
+  expect(paramField(param("p", numbers)).choices).toStrictEqual([
+    "1.0",
+    "1e2",
+    "9007199254740993",
+    '"2.0"',
+    '"\\"3.0"',
+    "null",
+    "[4.0]",
+  ]);
+  expect(typeWords('{"kind": "enum", "values": [1.0, "a"]}')).toBe('one of 1.0, "a"');
 });
 
 test("a JSON field is parsed before it is sent", () => {

@@ -1,8 +1,9 @@
 import "@testing-library/jest-dom/vitest";
 import { createRootRoute, createRouter, RouterProvider } from "@tanstack/react-router";
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { useState } from "react";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { changeSettings } from "../api/settings";
 import { TaskState } from "../gen/console_pb";
 import { FlowGraph, type GraphTask, whatChanged } from "./FlowGraph";
 
@@ -11,7 +12,7 @@ const edges = [
   { from: "a", to: "b", orderOnly: false },
   { from: "a", to: "c", orderOnly: true },
 ];
-type Props = { tasks: GraphTask[]; run?: string };
+type Props = { tasks: GraphTask[]; edges?: typeof edges; run?: string; answeredAt?: number };
 const states = (a: TaskState, b: TaskState, c: TaskState, run = "7"): Props => ({
   tasks: [
     { id: "c", state: c, attempt: 0 },
@@ -50,6 +51,8 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  changeSettings({ motion: "full" });
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -84,13 +87,14 @@ test("work flows into a running task; the first answer is still, whatever its st
 
 test("a task that succeeds between two answers hands over once along each line out of it", async () => {
   await show(states(RUNNING, PENDING, PENDING));
+  vi.useFakeTimers();
   change(states(SUCCEEDED, PENDING, PENDING));
   expect(count(".way-pulse")).toBe(2);
   expect(count(".plate.is-changed")).toBe(1);
   // The same answer again changes nothing, and when the motion is over nothing is left to be played again.
   change(states(SUCCEEDED, PENDING, PENDING));
   expect(count(".way-pulse")).toBe(2);
-  await act(() => new Promise((resolve) => setTimeout(resolve, 1000)));
+  act(() => void vi.advanceTimersByTime(1000));
   expect(count(".way-pulse, .is-changed")).toBe(0);
 });
 
@@ -121,4 +125,126 @@ test("nothing plays while the tab is hidden", async () => {
   vi.spyOn(document, "hidden", "get").mockReturnValue(true);
   act(() => void document.dispatchEvent(new Event("visibilitychange")));
   expect(graph).toHaveClass("is-hidden");
+});
+
+// jsdom has no layout: the sheet's size is given, and the rest follows from it.
+function giveSize(width: number, height: number) {
+  vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(width);
+  vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(height);
+  vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(width);
+  vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(height);
+}
+const numbers = (element: Element | null) =>
+  ((element as HTMLElement | null)?.style.transform.match(/-?[\d.]+/g) ?? []).map(Number);
+const view = () => numbers(screen.getByRole("application").querySelector(".react-flow__viewport"));
+// Each plate's left and right side on the sheet.
+const sides = () =>
+  [...screen.getByRole("application").querySelectorAll(".react-flow__node")].map((node) => {
+    const [x, , zoom] = view();
+    const left = numbers(node)[0] * zoom + x;
+    return [left, left + 212 * zoom];
+  });
+
+test("every line is drawn between two plates that have a place for it", async () => {
+  await show(states(SUCCEEDED, RUNNING, PENDING));
+  expect(count(".way")).toBe(2);
+  // Without these a browser, which measures them, draws no line at all.
+  expect(count(".react-flow__node .react-flow__handle.source")).toBe(3);
+  expect(count(".react-flow__node .react-flow__handle.target")).toBe(3);
+});
+
+test("another run's layout is shown whole, its new tasks too", async () => {
+  giveSize(1400, 300);
+  await show(states(SUCCEEDED, RUNNING, PENDING));
+  const ids = ["a", "b", "c", "d"];
+  change({
+    tasks: ids.map((id) => ({ id, state: PENDING })),
+    edges: ids.slice(1).map((to, place) => ({ from: ids[place], to, orderOnly: false })),
+    run: "8",
+  });
+  await vi.waitFor(() => {
+    expect(sides()).toHaveLength(4);
+    for (const [left, right] of sides()) {
+      expect(left).toBeGreaterThanOrEqual(0);
+      expect(right).toBeLessThanOrEqual(1400);
+    }
+  });
+});
+
+test("the keys move the graph, zoom it and fit it", async () => {
+  giveSize(300, 200);
+  changeSettings({ motion: "simple" }); // Without the glide each key's effect is there at once.
+  await show(states(SUCCEEDED, RUNNING, PENDING));
+  const graph = screen.getByRole("application");
+  const press = async (key: string) => {
+    const before = view();
+    fireEvent.keyDown(graph, { key });
+    await vi.waitFor(() => expect(view()).not.toStrictEqual(before));
+    return view().map((value, place) => value - before[place]);
+  };
+  // Too wide to be read whole: it opens at the task under way, which is not the first.
+  const opened = view();
+  expect(opened[2]).toBeGreaterThanOrEqual(0.85);
+  expect(sides()[0][1]).toBeLessThan(sides()[1][0]);
+  expect(sides()[1][0]).toBeGreaterThanOrEqual(0);
+  expect(await press("ArrowRight")).toStrictEqual([-80, 0, 0]);
+  expect(await press("ArrowLeft")).toStrictEqual([80, 0, 0]);
+  expect(await press("ArrowDown")).toStrictEqual([0, -60, 0]);
+  expect(await press("ArrowUp")).toStrictEqual([0, 60, 0]);
+  expect((await press("+"))[2]).toBeGreaterThan(0);
+  expect((await press("-"))[2]).toBeLessThan(0);
+  await press("0");
+  await vi.waitFor(() => {
+    for (const [left, right] of sides()) {
+      expect(left).toBeGreaterThanOrEqual(0);
+      expect(right).toBeLessThanOrEqual(300);
+    }
+  });
+});
+
+describe("what happened unseen is not played", () => {
+  const MINUTE = 60_000;
+  const at = (answeredAt: number, a: TaskState, run = "7") => ({ ...states(a, PENDING, PENDING, run), answeredAt });
+  let shownAt: number;
+  beforeEach(() => {
+    shownAt = Date.now();
+  });
+  function hide(hidden: boolean) {
+    vi.spyOn(document, "hidden", "get").mockReturnValue(hidden);
+    act(() => void document.dispatchEvent(new Event("visibilitychange")));
+  }
+
+  test("a kept answer drawn on return is not what changes are told from", async () => {
+    await show(at(shownAt - MINUTE, RUNNING));
+    change(at(shownAt + MINUTE, SUCCEEDED));
+    expect(count(".plate[data-look=done]")).toBe(1);
+    expect(count(".way-pulse, .is-changed")).toBe(0);
+    // From here on every answer is seen.
+    change(at(shownAt + 2 * MINUTE, FAILED));
+    expect(count(".plate.is-changed")).toBe(1);
+  });
+
+  test("nor is the last answer before the tab was hidden", async () => {
+    await show(at(shownAt - 1, PENDING));
+    change(at(shownAt + 1000, RUNNING));
+    vi.useFakeTimers({ now: shownAt + MINUTE, toFake: ["Date"] });
+    hide(true);
+    // One that was under way arrives after all.
+    change(at(shownAt + MINUTE, SUCCEEDED));
+    expect(count(".way-pulse, .is-changed")).toBe(0);
+    hide(false);
+    change(at(shownAt + 2 * MINUTE, RUNNING));
+    expect(count(".way-pulse, .is-changed")).toBe(0);
+    change(at(shownAt + 3 * MINUTE, SUCCEEDED));
+    expect(count(".way-pulse")).toBe(2);
+  });
+
+  test("nor is what was kept of a run that is chosen again", async () => {
+    await show(at(shownAt - 1, RUNNING));
+    change(at(shownAt + 1000, RUNNING));
+    change(at(shownAt + MINUTE, RUNNING, "8"));
+    change(at(shownAt + 1000, RUNNING));
+    change(at(shownAt + 2 * MINUTE, SUCCEEDED));
+    expect(count(".way-pulse, .is-changed")).toBe(0);
+  });
 });

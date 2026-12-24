@@ -33,10 +33,18 @@ function parsed(json: string): unknown {
   }
 }
 
+// A type, with its numbers as text behind a mark: an enum's 1.0 read by JavaScript is 1, which is another value there.
+const NUMBER = "\\u0000";
+const parsedType = (json: string) =>
+  parsed(
+    json.replace(/"(?:[^"\\]|\\.)*"|-?\d[\d.eE+-]*/g, (token) => (token[0] === '"' ? token : `"${NUMBER}${token}"`)),
+  );
+const written = (value: unknown) => JSON.stringify(value).replace(/"\\u0000(-?\d[\d.eE+-]*)"/g, "$1");
+
 const descriptor = (value: unknown): Descriptor => (typeof value === "object" && value !== null ? value : {});
 
 export function paramField({ name, typeJson, defaultJson }: Param): ParamField {
-  const declared = descriptor(parsed(typeJson));
+  const declared = descriptor(parsedType(typeJson));
   const optional = declared.kind === "optional";
   const { kind, values } = optional ? descriptor(declared.of) : declared;
   const base = {
@@ -51,7 +59,7 @@ export function paramField({ name, typeJson, defaultJson }: Param): ParamField {
       return optional ? { ...base, input: "choice", choices: ["true", "false"] } : { ...base, input: "bool" };
     case "enum":
       if (!Array.isArray(values)) break;
-      return { ...base, input: "choice", choices: values.map((value) => JSON.stringify(value)) };
+      return { ...base, input: "choice", choices: values.map(written) };
     case "str":
     case "date":
     case "datetime":
@@ -70,7 +78,7 @@ export function plain(json: string): string {
 }
 
 export function typeWords(typeJson: string): string {
-  return words(parsed(typeJson));
+  return words(parsedType(typeJson));
 }
 
 function words(type: unknown): string {
@@ -83,7 +91,7 @@ function words(type: unknown): string {
     case "list":
       return `list of ${words(item)}`;
     case "enum":
-      return Array.isArray(values) ? `one of ${values.map((value) => JSON.stringify(value)).join(", ")}` : kind;
+      return Array.isArray(values) ? `one of ${values.map(written).join(", ")}` : kind;
     case "record":
     case "table": {
       const inside = Object.entries(fields ?? columns ?? {}).map(([name, type]) => `${name}: ${words(type)}`);
@@ -94,10 +102,40 @@ function words(type: unknown): string {
   }
 }
 
-// The forms Python writes and reads back unchanged; `datetime-local` leaves out seconds that are zero.
-const DATETIME = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{6})?([+-]\d\d:\d\d)?$/;
-const DECIMAL = /^-?(0|[1-9]\d*)(\.\d+)?(E[+-]\d+)?$/;
+// The task's side takes a date or a time only in the form Python's `isoformat` writes: seconds always (`datetime-local`
+// leaves them out when they are zero), a fraction of six digits and not of zeros, an offset under a day and never
+// -00:00. It would also take an offset with a fraction of a second, which no place has.
+const CLOCK = "(?:[01]\\d|2[0-3]):[0-5]\\d";
+const DATETIME = new RegExp(
+  `^(.{10})T${CLOCK}:[0-5]\\d(?:\\.(?!000000)\\d{6})?(?:(?!-00:00$)[+-]${CLOCK}(?::(?!00$)[0-5]\\d)?)?$`,
+);
 const MOST = 2n ** 63n;
+
+// A day of the calendar, from the year 1: an impossible one is not read, or is read as another.
+function isDate(text: string): boolean {
+  if (!/^(?!0000)\d{4}-\d\d-\d\d$/.test(text)) return false;
+  const day = new Date(`${text}T00:00:00Z`);
+  return !Number.isNaN(day.getTime()) && day.toISOString().startsWith(text);
+}
+
+// A decimal number as Python's `str(Decimal(...))` writes it, the one form the task's side takes: `.5` is `0.5`, and
+// `0.0000001` is `1E-7`. The number stays the same, and so do its zeros at the end.
+function decimal(text: string): string | undefined {
+  const [, sign, whole = "", part = "", power = "0"] =
+    /^([+-]?)(?=\.?\d)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d{1,9}))?$/.exec(text) ?? [];
+  if (sign === undefined) return undefined;
+  const digits = (whole + part).replace(/^0+(?=\d)/, "");
+  const exponent = Number(power) - part.length;
+  const point = digits.length + exponent;
+  const minus = sign === "-" ? "-" : "";
+  if (exponent <= 0 && point > -6) {
+    const padded = digits.padStart(1 - exponent, "0");
+    const at = padded.length + exponent;
+    return `${minus}${padded.slice(0, at)}${exponent < 0 ? `.${padded.slice(at)}` : ""}`;
+  }
+  const rest = digits.length > 1 ? `.${digits.slice(1)}` : "";
+  return `${minus}${digits[0]}${rest}E${point > 0 ? "+" : ""}${point - 1}`;
+}
 
 // The JSON of what was typed into a field that is not empty, or what is wrong with it. Numbers and JSON stay the text
 // they were typed as: a number read by JavaScript would lose digits past 2^53.
@@ -112,10 +150,14 @@ function jsonOf(input: Input, text: string): { json: string } | { error: string 
     }
     case "float":
       return Number.isFinite(parsed(trimmed)) ? { json: trimmed } : { error: "Needs a number, such as 0.5." };
-    case "decimal":
-      return DECIMAL.test(trimmed) ? { json: `"${trimmed}"` } : { error: "Needs a decimal number, such as 12.50." };
+    case "decimal": {
+      const number = decimal(trimmed);
+      return number ? { json: `"${number}"` } : { error: "Needs a decimal number, such as 12.50." };
+    }
+    case "date":
+      return isDate(trimmed) ? { json: `"${trimmed}"` } : { error: "Needs a date such as 2026-12-24." };
     case "datetime":
-      return DATETIME.test(trimmed)
+      return isDate(DATETIME.exec(trimmed)?.[1] ?? "")
         ? { json: `"${trimmed}"` }
         : { error: "Needs a date and time such as 2026-12-24T03:00:00 or 2026-12-24T03:00:00+00:00." };
     case "json":

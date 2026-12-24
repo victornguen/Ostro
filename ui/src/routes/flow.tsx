@@ -1,9 +1,9 @@
 // One flow: its graph with the states of a run, what it declares, its runs, and "Trigger run".
 import { create } from "@bufbuild/protobuf";
 import { Code, ConnectError } from "@connectrpc/connect";
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { CatchBoundary, useParams } from "@tanstack/react-router";
-import { lazy, type ReactNode, Suspense, useId, useState } from "react";
+import { lazy, type ReactNode, Suspense, useId, useRef, useState } from "react";
 import { flowQuery, runQuery } from "../api/client";
 import { scheduleWords, shortVersion } from "../api/flow";
 import { onlySchema, paramField, typeWords } from "../api/params";
@@ -40,6 +40,12 @@ function OneFlow({ id }: { id: string }) {
   if (refused && !unknown) setUnknown(true);
   if (data && unknown) setUnknown(false);
   const [triggering, setTriggering] = useState(false);
+  const opener = useRef<HTMLButtonElement>(null);
+  function onClose() {
+    setTriggering(false);
+    // The browser gives the focus back by itself only if the button had it: in Safari a click does not focus one.
+    opener.current?.focus();
+  }
   if (!data?.head || !data.flow) {
     return (
       <>
@@ -60,12 +66,12 @@ function OneFlow({ id }: { id: string }) {
       <PageHead title={id}>
         <Active flow={flow} />
         <div className="actions">
-          <Button variant="primary" onClick={() => setTriggering(true)}>
+          <Button ref={opener} variant="primary" onClick={() => setTriggering(true)}>
             Trigger run
           </Button>
         </div>
       </PageHead>
-      {triggering && <TriggerDialog flow={flow} page={data} onClose={() => setTriggering(false)} />}
+      {triggering && <TriggerDialog flow={flow} page={data} onClose={onClose} />}
       <Facts page={data} flow={flow} />
       <Tasks page={data} flow={flow} />
       <div className="columns">
@@ -104,26 +110,27 @@ const Facts = ({ page, flow }: { page: FlowPage; flow: FlowRow }) => (
 );
 
 function Tasks({ page, flow }: { page: FlowPage; flow: FlowRow }) {
-  const unfinished = ordered(page.runs?.runs ?? [], "newest");
-  const [picked, setPicked] = useState<string>();
-  // The run last shown stays when it ends, so that its last states are seen and not taken away.
-  const [latest, setLatest] = useState<RunRow>();
-  const newest = unfinished.at(0);
-  if (newest && newest.run !== latest?.run) setLatest(newest);
-  const shown = picked ?? (newest ?? latest)?.run;
-  const answer = useQuery({
-    ...runQuery(shown ?? ""),
-    enabled: shown !== undefined,
-    placeholderData: keepPreviousData,
-  });
-  const run = shown === undefined ? undefined : answer.data;
-  const row = run?.run;
-  const choices = row && !unfinished.some((each) => each.run === row.run) ? [row, ...unfinished] : unfinished;
+  const { runs = [], ended = [] } = page.runs ?? {};
+  const unfinished = ordered(runs, "newest");
+  // The newest when the page opens, or the first to start after that. From then on only the person changes it: not a
+  // newer run, nor the end of this one.
+  const [chosen, setShown] = useState<RunRow>();
+  const shown = chosen ?? unfinished.at(0);
+  if (shown && !chosen) setShown(shown);
+  const answer = useQuery({ ...runQuery(shown?.run ?? ""), enabled: shown !== undefined });
+  const run = answer.data;
+  const listed = unfinished.some((each) => each.run === shown?.run);
+  const choices = shown && !listed ? [shown, ...unfinished] : unfinished;
+  const words = (each: RunRow) => {
+    const now = each.run === shown?.run ? (run?.run ?? each) : each;
+    const over = now.endedMs !== undefined || ended.some((other) => other.run === each.run);
+    return `${each.key}, ${over ? "ended" : runState(now).word.toLowerCase()}`;
+  };
   const select = useId();
-  // Drawn once the states are known: a plain graph that then takes on its states would look like a change. The count,
-  // since the error itself goes away each time the page asks again.
-  const missing = shown !== undefined && !run;
-  const waiting = missing && answer.errorUpdateCount === 0;
+  let note: string | undefined;
+  // The count, since the error itself goes away each time the page asks again.
+  if (shown && !run)
+    note = answer.errorUpdateCount === 0 ? "Waiting for this run's tasks." : "This run's tasks could not be read.";
   return (
     <section aria-labelledby="tasks">
       <div className="section-head">
@@ -133,28 +140,28 @@ function Tasks({ page, flow }: { page: FlowPage; flow: FlowRow }) {
         {choices.length > 0 && (
           <div className="right pick">
             <label htmlFor={select}>As in run</label>
-            <select id={select} value={shown} onChange={(event) => setPicked(event.target.value)}>
+            <select
+              id={select}
+              value={shown?.run}
+              onChange={(event) => setShown(choices.find((each) => each.run === event.target.value))}
+            >
               {choices.map((each) => (
                 <option key={each.run} value={each.run}>
-                  {each.key}, {runState(each).word.toLowerCase()}
+                  {words(each)}
                 </option>
               ))}
             </select>
           </div>
         )}
       </div>
-      {waiting ? (
-        <p className="sheet empty">Waiting for the run's tasks.</p>
-      ) : (
-        <Picture page={page} flow={flow} run={run} />
-      )}
-      {missing && !waiting && <p className="note">The states of this run could not be asked for.</p>}
+      <Picture page={page} flow={flow} run={run} answeredAt={answer.dataUpdatedAt} note={note} />
     </section>
   );
 }
 
 // A run is drawn from its own answer: it may be of an older version, with other tasks.
-function Picture({ page, flow, run }: { page: FlowPage; flow: FlowRow; run?: RunPage }) {
+type PictureProps = { page: FlowPage; flow: FlowRow; run?: RunPage; answeredAt: number; note?: string };
+function Picture({ page, flow, run, answeredAt, note }: PictureProps) {
   const ofRun = run?.tasksKept ? run : undefined;
   const id = ofRun?.run?.run;
   const other = ofRun !== undefined && ofRun.version !== flow.version;
@@ -172,10 +179,15 @@ function Picture({ page, flow, run }: { page: FlowPage; flow: FlowRow; run?: Run
           errorComponent={() => <p className="empty">The graph could not be loaded. The table below says the same.</p>}
         >
           <Suspense fallback={<p className="empty graph-wait">Drawing the graph.</p>}>
-            <FlowGraph tasks={tasks} edges={edges} run={id} />
+            <FlowGraph tasks={tasks} edges={edges} run={id} answeredAt={answeredAt} />
           </Suspense>
         </CatchBoundary>
       </div>
+      {note && (
+        <p className="note" role="status">
+          {note}
+        </p>
+      )}
       {run && !run.tasksKept && (
         <p className="note">This run ended. Its tasks are not kept yet, so no states are shown.</p>
       )}

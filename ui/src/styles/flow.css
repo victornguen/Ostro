@@ -168,12 +168,21 @@
       padding: 4px 20px 18px;
       overflow-y: auto;
     }
+    [role="alert"]:focus-visible {
+      outline-offset: -2px;
+    }
     .refusal {
       padding: 12px 20px;
       border-top: 1px solid var(--rule);
       color: var(--fail-ink);
       font-weight: 600;
       overflow-wrap: anywhere;
+    }
+    .raw {
+      margin-top: 4px;
+      color: var(--ink-2);
+      font-weight: 400;
+      font-size: 0.875rem;
     }
     .buttons {
       display: flex;
