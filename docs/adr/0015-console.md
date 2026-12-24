@@ -16,8 +16,15 @@ on it is refused. The two contracts also change apart: the console's messages ar
 
 **Any node answers reads.** A node builds pages from its own fold of the journal, so the console works on a standby and
 through a change of leader. Every page says which node answered, how far in the journal it is and when it was built, and
-who holds the lease. Only the leader knows which agents are connected: a standby asks it (`Control.GetAgents`, 1 s
-deadline, the answer or its absence kept for 1 s), and without an answer the page says that agents are not known.
+who holds the lease. That is read from the lease row for each page, so a page needs the journal's database too: when it
+does not answer within 1 s the call is answered UNAVAILABLE, with a message that says so, and the app goes on showing
+its last answer and how old it is.
+
+**A page shows agents only of the leader it names.** Only the leader knows which agents are connected: any other node
+asks the one the lease names (`Control.GetAgents`, 1 s deadline, the answer or its absence kept for 1 s). Agents of
+another epoch than the lease's are left out, whoever told of them, and so are a node's own when it leads in another
+epoch. A page built with one leader's agents is not handed out under the next one's. Without an answer the page says
+that agents are not known.
 
 **Changes go to the leader.** The browser talks only to the node its page came from. A standby passes `Trigger` and
 `Cancel` on to the leader, once, with a deadline of 5 s, and a refusal comes back with its code and in its words. If no
@@ -35,10 +42,12 @@ requests to it. So the listener holds every request to these rules, before it re
 - `Host` must be one of `OSTRO_CONSOLE_HOSTS`, port included. This stops a foreign name that resolves to this machine.
 - Only GET, HEAD and POST. A POST must carry one `Origin`, that of the host it names. A service call must be a POST of
   gRPC-web in its binary framing. No answer carries a header that would open it to another origin.
+- A request may take 30 s as a whole, its body included, and is then answered 408: one that trickles in is not waited
+  for.
 - Every answer carries a content policy (`default-src 'self'`, with inline styles and `data:` images allowed, no
-  framing, no form target), `nosniff` and `no-referrer`. The page loads its fonts, scripts and styles from its node. Two
-  answers are given outside these rules and lack the headers, with no body: to a call whose own time ran out, and to
-  what is not HTTP.
+  framing, no form target), `nosniff` and `no-referrer`, the refusals and the 408 too. The page loads its fonts, scripts
+  and styles from its node. Two answers are given outside these rules and lack the headers, with no body: to a call
+  whose own time ran out, and to what is not HTTP.
 
 **Reasons are typed, and are dispatch's own.** Why a ready task is held back (the run is full; a limit is missing,
 full, too small, or kept for a task ahead) comes from `State::block`, which is what dispatch itself decides by. The
@@ -70,19 +79,23 @@ anything, and axe finds no serious or critical violation in light or dark among 
 
 ## Limits known
 
-- **Size.** An overview of 5,000 unfinished runs of 20 tasks is 990,700 bytes (0.99 MB) before compression and took
-  12.0 ms to build at the slowest; with every task ready and held back, 804,873 bytes and 31.8 ms. Spans repeat the
-  names of their task and agent, and a task's id has no length limit of its own. The largest case measured is 8,554,850
-  bytes (8.5 MB): task ids and agent names of 250 bytes, the longest reasons, and 24 spans on every row, all at once.
-  The size with long task ids alone was not measured. Two ways out if such a size is met: a length limit on task ids
-  where a flow is registered, or a budget of bytes for the spans of an overview.
+- **Size.** An overview of 5,000 unfinished runs of 20 tasks is 990,700 bytes (0.99 MB) before compression and took 12.0
+  to 12.7 ms to build at the slowest, in three rounds; with every task ready and held back, 804,873 bytes and 30.4 to
+  31.8 ms. Spans repeat the names of their task and agent, and a task's id has no length limit of its own. The largest
+  case measured is 8,554,850 bytes (8.5 MB): task ids and agent names of 250 bytes, the longest reasons, and 24 spans on
+  every row, all at once. The size with long task ids alone was not measured. Two ways out if such a size is met: a
+  length limit on task ids where a flow is registered, or a budget of bytes for the spans of an overview.
 - **The main loop.** A node answers page reads in the loop that also folds the journal and, on the leader, decides. The
   listener has at most two of them in flight; the others wait up to 5 s and are then told that the node is busy.
+- **Compression.** The listener packs each answer but the fonts anew, at gzip's fastest level: for an overview of 788 KB
+  1.3 ms instead of 10.9 ms, and 188 KB instead of 152 KB. The app's scripts and styles are larger on the wire for it
+  too, by about 60 KB for the script every page loads.
 - **Age.** The app asks every second unless set otherwise. An overview is handed out again for 250 ms, or for 20 times
-  what it took to build if that is longer (so 250 ms when it took 12 ms, 640 ms when it took 32 ms). What
-  holds tasks back is kept under the same rule and may be older than the page it is on by as much. Agents, on a
-  standby, are up to 1 s older. A standby is also behind by the time the journal takes to reach it. The top bar gives
-  the age of the data once it passes three times the interval.
+  what it took to build if that is longer (so 250 ms when it took 12 ms, 640 ms when it took 32 ms). What holds tasks
+  back is kept under the same rule and may be older than the page it is on by as much. Agents, on a standby, are up to 1
+  s older. Who leads is read before a page waits for its turn, so it may be up to 5 s old on a busy node. A standby is
+  also behind by the time the journal takes to reach it. The top bar gives the age of the data once it passes three
+  times the interval.
 - **Spans left out.** What a cap or the 2 hours takes from the clock is missing there without a word (above).
 - **Memory.** What a node remembers of ended runs is about 60 MB at worst, and about 250 MB if every run carries 64 KiB
   of small parameter values. This was reasoned from the sizes of the types, not measured.
