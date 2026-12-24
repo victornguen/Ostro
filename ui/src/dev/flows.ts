@@ -1,0 +1,212 @@
+// Development only: the flows behind the fixture's overview, runs whose tasks advance so that the graph can be seen
+// moving, and a trigger that one flow refuses.
+import type { MessageInitShape } from "@bufbuild/protobuf";
+import { Code, ConnectError } from "@connectrpc/connect";
+import {
+  type FlowPageSchema,
+  type FlowRowSchema,
+  type HeadSchema,
+  type ParamSchema,
+  type RunPageSchema,
+  type RunRowSchema,
+  RunState,
+  type TaskRowSchema,
+  TaskState,
+} from "../gen/console_pb";
+
+type RunInit = MessageInitShape<typeof RunRowSchema>;
+type FlowInit = MessageInitShape<typeof FlowRowSchema>;
+type Graph = Record<string, string[]>;
+
+// Each task with what it takes values from; a name that begins with `~` is order only.
+const GRAPHS: Record<string, Graph> = {
+  chain: { double: [], flaky: ["double"], slow: ["flaky"], total: ["double", "slow"] },
+  inventory_sync: {
+    load_stock: [],
+    load_prices: [],
+    match_products: ["load_stock", "load_prices"],
+    find_differences_against_the_warehouse_ledger: ["match_products"],
+    write_stock: ["find_differences_against_the_warehouse_ledger"],
+    notify: ["~write_stock"],
+  },
+  ledger_close: { open_period: [], post_entries: ["open_period"], close_period: ["post_entries"] },
+  orders: { extract_orders: [], order_total: ["extract_orders"] },
+  refresh_marts: {
+    load_dims: [],
+    load_rates: ["~load_dims"],
+    build_facts: ["load_dims", "load_rates"],
+    build_summary: ["build_facts"],
+    publish: ["build_summary", "~build_facts"],
+  },
+  region_reports: {
+    collect: [],
+    north: ["collect"],
+    south: ["collect"],
+    east: ["collect"],
+    west: ["collect"],
+    centre: ["collect"],
+    islands: ["collect"],
+    combine: ["north", "south", "east", "west", "centre", "islands"],
+  },
+};
+// A run of an earlier version, which had other tasks: choosing it changes the layout.
+const OLD_RUN = "4294967307";
+const OLD_GRAPH: Graph = {
+  double: [],
+  flaky: ["double"],
+  slow: ["double"],
+  check: ["flaky"],
+  total: ["slow", "check"],
+};
+
+const VERSION = "f4017147ad3d5c0be2917d1c";
+const OLD_VERSION = "09be33c1a7742f80d5e6aa10";
+
+const param = (name: string, type: object, value?: unknown): MessageInitShape<typeof ParamSchema> => ({
+  name,
+  typeJson: JSON.stringify(type),
+  defaultJson: value === undefined ? undefined : JSON.stringify(value),
+});
+const PARAMS: Record<string, MessageInitShape<typeof ParamSchema>[]> = {
+  chain: [param("n", { kind: "int" }), param("seconds", { kind: "int" }, 20)],
+  orders: [
+    param("day", { kind: "date" }),
+    param("n", { kind: "int" }, 1000),
+    param("since", { kind: "optional", of: { kind: "datetime" } }),
+    param("least_amount", { kind: "decimal" }, "0.50"),
+    param("mode", { kind: "enum", values: ["fast", "exact"] }, "fast"),
+    param("dry_run", { kind: "bool" }, false),
+    param("regions", { kind: "list", item: { kind: "str" } }, ["north"]),
+  ],
+};
+const REFUSING = "ledger_close";
+
+const EVERY = 60_000n;
+export function flowRows(at: (clock: string) => bigint, runs: RunInit[]): FlowInit[] {
+  const count = (id: string, queued: boolean) =>
+    runs.filter(({ flow, state }) => flow === id && (state === RunState.QUEUED) === queued).length;
+  const row = (id: string, more: FlowInit = {}): FlowInit => ({
+    id,
+    active: true,
+    version: VERSION,
+    pool: "default",
+    queued: count(id, true),
+    running: count(id, false),
+    maxActiveRuns: 2,
+    ...more,
+  });
+  return [
+    row("chain", {
+      schedule: { kind: { case: "cron", value: { expression: "25 * * * *", tz: "Europe/Moscow" } } },
+      nextDueMs: at("03:25:00"),
+    }),
+    row("inventory_sync", {
+      schedule: { kind: { case: "everyMs", value: 15n * EVERY } },
+      nextDueMs: at("03:15:00"),
+      pool: "heavy",
+    }),
+    row(REFUSING, { maxActiveRuns: 1 }),
+    row("orders"),
+    row("refresh_marts", { schedule: { kind: { case: "dates", value: 12 } }, nextDueMs: at("04:00:00") }),
+    row("region_reports"),
+    row("yearly_archive", { active: false, version: "" }),
+  ];
+}
+
+const edgesOf = (graph: Graph) =>
+  Object.entries(graph).flatMap(([to, before]) =>
+    before.map((from) => ({ from: from.replace("~", ""), to, orderOnly: from.startsWith("~") })),
+  );
+
+export function flowPage(
+  id: string,
+  flows: FlowInit[],
+  runs: RunInit[],
+  ended: RunInit[],
+  head: MessageInitShape<typeof HeadSchema>,
+): MessageInitShape<typeof FlowPageSchema> {
+  const flow = flows.find((each) => each.id === id);
+  if (!flow) throw new ConnectError("no such flow", Code.NotFound);
+  const graph = GRAPHS[id] ?? {};
+  return {
+    head,
+    flow,
+    tasks: Object.keys(graph).map((task) => ({ id: task, kind: task === "publish" ? "container" : "python" })),
+    edges: edgesOf(graph),
+    params: PARAMS[id] ?? [],
+    paramsJson: "{}",
+    maxActiveTasks: 16,
+    versions: flow.version ? [VERSION, OLD_VERSION] : [],
+    runs: { runs: runs.filter((run) => run.flow === id), ended: ended.filter((run) => run.flow === id) },
+  };
+}
+
+// Which tasks a run has done depends on the time alone. A task takes two steps; `flaky` fails first and runs again, and
+// `centre` fails for good. At the end the run rests for a while and then begins again.
+const STEP = 1500;
+function taskRows(graph: Graph): MessageInitShape<typeof TaskRowSchema>[] {
+  const starts = new Map<string, number>();
+  const failed = new Set<string>();
+  const length = (id: string) => (id === "flaky" ? 6 : id === "slow" || id === "south" ? 5 : 2);
+  let last = 0;
+  for (const [id, before] of Object.entries(graph)) {
+    const names = before.map((from) => from.replace("~", ""));
+    const start = Math.max(1, ...names.map((from) => (starts.get(from) ?? 0) + length(from)));
+    starts.set(id, start);
+    if (id === "centre" || names.some((from) => failed.has(from))) failed.add(id);
+    last = Math.max(last, start + length(id));
+  }
+  const now = Math.floor(Date.now() / STEP) % (last + 4);
+  return Object.keys(graph).map((id) => {
+    const step = now - (starts.get(id) ?? 0);
+    const base = { id, most: 3, attempt: step < 0 ? 0 : 1 };
+    if (step < 0) return { ...base, state: step === -1 ? TaskState.READY : TaskState.PENDING };
+    if (id === "combine" && failed.has(id)) return { ...base, attempt: 0, state: TaskState.UPSTREAM_FAILED };
+    if (id === "flaky" && step >= 2) {
+      if (step < 4) return { ...base, state: TaskState.RETRY_WAIT };
+      return { ...base, attempt: 2, state: step < length(id) ? TaskState.RUNNING : TaskState.SUCCEEDED };
+    }
+    if (step < length(id)) return { ...base, state: TaskState.RUNNING };
+    return { ...base, state: failed.has(id) ? TaskState.FAILED : TaskState.SUCCEEDED };
+  });
+}
+
+export function runPage(
+  id: string,
+  runs: RunInit[],
+  head: MessageInitShape<typeof HeadSchema>,
+): MessageInitShape<typeof RunPageSchema> {
+  const run = runs.find((each) => each.run === id);
+  if (!run) throw new ConnectError("no such run", Code.NotFound);
+  const old = id === OLD_RUN;
+  const graph = old ? OLD_GRAPH : (GRAPHS[run.flow ?? ""] ?? {});
+  let tasks = run.state === RunState.QUEUED ? Object.keys(graph).map((id) => ({ id })) : taskRows(graph);
+  // One run whose agent went silent: nothing in it moves.
+  if (run.remark?.why?.case === "agentSilent") {
+    const states = [TaskState.SUCCEEDED, TaskState.RUNNING, TaskState.PENDING];
+    tasks = Object.keys(graph).map((id, place) => ({
+      id,
+      state: states[place],
+      attempt: place < 2 ? 1 : 0,
+      remark: place === 1 ? run.remark : undefined,
+    }));
+  }
+  return {
+    head,
+    run,
+    version: old ? OLD_VERSION : VERSION,
+    trigger: "manual",
+    paramsJson: "{}",
+    tasksKept: true,
+    tasks: tasks.map((task) => ({ state: TaskState.PENDING, ...task })),
+    edges: edgesOf(graph),
+  };
+}
+
+export async function trigger({ flow, key }: { flow: string; key: string }, runs: RunInit[]) {
+  // Long enough to see that the request is under way.
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  if (flow === REFUSING) throw new ConnectError("key: this form is reserved for scheduled runs", Code.InvalidArgument);
+  const existing = runs.find((run) => run.flow === flow && run.key === key);
+  return { run: existing?.run ?? runs[0].run, existed: existing !== undefined };
+}

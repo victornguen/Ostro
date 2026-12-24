@@ -28,4 +28,8 @@ declare module "@tanstack/react-router" {
   interface Register {
     router: typeof router;
   }
+  interface HistoryState {
+    // What the page before has to say on this one, once: it is not part of the address.
+    note?: string;
+  }
 }

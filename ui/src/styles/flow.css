@@ -1,0 +1,200 @@
+@layer components {
+  /* A page's own action, at the right end of its heading */
+  .page-head .actions {
+    margin-left: auto;
+    align-self: center;
+  }
+  .facts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 36px;
+    padding: 14px;
+    font-family: var(--font-table);
+    div {
+      min-width: 0;
+    }
+    dt {
+      color: var(--ink-3);
+      font-size: 0.8125rem;
+      font-weight: 600;
+    }
+    dd {
+      margin-top: 1px;
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+      overflow-wrap: anywhere;
+    }
+  }
+
+  .flow-name,
+  .task-name {
+    font-weight: 650;
+    font-variant-numeric: normal;
+    a {
+      text-decoration: none;
+      &:hover {
+        text-decoration: underline;
+        text-decoration-thickness: 1px;
+      }
+    }
+  }
+  .board .count {
+    text-align: right;
+  }
+  .board .upstream {
+    width: 50%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .task-table {
+    margin-top: 14px;
+  }
+  .graph-wait {
+    min-height: 220px;
+  }
+  .pick {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    font-size: 0.875rem;
+    label {
+      color: var(--ink-2);
+      white-space: nowrap;
+    }
+    select {
+      min-width: 0;
+      max-width: 34ch;
+      text-overflow: ellipsis;
+    }
+  }
+  .versions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 18px;
+    padding: 12px 14px;
+    font-family: var(--font-table);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Fields */
+  .pick select,
+  .field :is(input, select, textarea) {
+    height: 32px;
+    padding: 0 10px;
+    border: 1px solid var(--ink-3);
+    border-radius: 3px;
+    background-color: var(--sheet);
+    color: var(--ink);
+    transition: border-color 150ms;
+    &:hover {
+      border-color: var(--ink);
+    }
+    &::placeholder {
+      color: var(--ink-3);
+      opacity: 1;
+    }
+  }
+  .field {
+    display: grid;
+    gap: 4px;
+    justify-items: start;
+    label {
+      font-weight: 600;
+      overflow-wrap: anywhere;
+    }
+    .required {
+      color: var(--ink-2);
+      font-weight: 400;
+      font-size: 0.875rem;
+    }
+    :is(input, select, textarea) {
+      width: 100%;
+    }
+    input[type="date"] {
+      width: auto;
+    }
+    input[type="checkbox"] {
+      width: 18px;
+      height: 18px;
+      margin: 2px 0;
+    }
+    textarea {
+      height: auto;
+      padding: 7px 10px;
+      line-height: 1.4;
+    }
+    [aria-invalid="true"] {
+      border-color: var(--fail);
+    }
+    .hint {
+      color: var(--ink-2);
+      font-size: 0.875rem;
+      line-height: 1.35;
+      overflow-wrap: anywhere;
+    }
+    .wrong {
+      color: var(--fail-ink);
+      font-size: 0.875rem;
+      font-weight: 600;
+    }
+  }
+
+  .dialog {
+    margin: auto;
+    width: min(520px, calc(100vw - 28px));
+    max-height: calc(100dvh - 48px);
+    padding: 0;
+    border: 1px solid var(--rule-2);
+    border-radius: 3px;
+    background: var(--sheet);
+    color: var(--ink);
+    &::backdrop {
+      background: rgb(10 20 34 / 55%);
+    }
+    form {
+      display: flex;
+      flex-direction: column;
+      max-height: calc(100dvh - 50px);
+    }
+    h2 {
+      padding: 18px 20px 14px;
+      overflow-wrap: anywhere;
+    }
+    /* A flow may declare many parameters: the fields scroll, the buttons stay. */
+    .fields {
+      display: grid;
+      gap: 16px;
+      padding: 4px 20px 18px;
+      overflow-y: auto;
+    }
+    .refusal {
+      padding: 12px 20px;
+      border-top: 1px solid var(--rule);
+      color: var(--fail-ink);
+      font-weight: 600;
+      overflow-wrap: anywhere;
+    }
+    .buttons {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      padding: 14px 20px;
+      border-top: 1px solid var(--rule);
+    }
+  }
+
+  @media (max-width: 720px) {
+    .board .count {
+      text-align: left;
+    }
+    .board :is(.upstream, .flow-name, .task-name) {
+      width: auto;
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+    .board .upstream {
+      grid-column: 1 / -1;
+    }
+  }
+}

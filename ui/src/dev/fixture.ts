@@ -12,6 +12,7 @@ import {
   SpanKind,
   type SpanSchema,
 } from "../gen/console_pb";
+import { flowPage, flowRows, runPage, trigger } from "./flows";
 
 // The times below are those of an imagined 03:12:30 and are moved to when the page was loaded.
 const LOADED = Date.now();
@@ -244,13 +245,7 @@ const connected = (name: string, held: number, capacity: number): MessageInitSha
 });
 
 const overview = {
-  flows: [
-    { id: "chain", nextDueMs: at("03:25:00") },
-    { id: "inventory_sync", nextDueMs: at("03:15:00") },
-    { id: "ledger_close" },
-    { id: "orders" },
-    { id: "refresh_marts" },
-  ],
+  flows: flowRows(at, runs),
   limits: [
     { name: "warehouse", exists: true, capacity: 4, held: 4, waiting: 1, waitingSinceMs: at("03:00:02") },
     { name: "reports", exists: true, capacity: 2, held: 1 },
@@ -296,7 +291,12 @@ function head() {
 export function createGrpcWebTransport({ interceptors = [] }: { interceptors?: Interceptor[] }) {
   return createRouterTransport(
     ({ service }) => {
-      service(Console, { getOverview: () => ({ ...overview, head: head() }) });
+      service(Console, {
+        getOverview: () => ({ ...overview, head: head() }),
+        getFlow: ({ flow }) => flowPage(flow, overview.flows, runs, ended, head()),
+        getRun: ({ run }) => runPage(run, [...runs, ...ended], head()),
+        trigger: (request) => trigger(request, runs),
+      });
     },
     { transport: { interceptors } },
   );

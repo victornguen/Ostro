@@ -1,0 +1,99 @@
+// "Trigger run": the run's key, a field for each parameter the flow declares, and the servers' own words when they refuse.
+import { ConnectError } from "@connectrpc/connect";
+import { useMutation } from "@tanstack/react-query";
+import { useNavigate } from "@tanstack/react-router";
+import { type FormEvent, useEffect, useId, useRef, useState } from "react";
+import { trigger } from "../api/client";
+import { buildParams, onlySchema, wholeParams } from "../api/params";
+import type { FlowPage, FlowRow } from "../gen/console_pb";
+import { LabelledField, ParamField } from "./ParamField";
+import { Button } from "./ui/button";
+
+const KEY_ERROR = "Needs a key.";
+export const EXISTED = "This key already had a run.";
+
+export function TriggerDialog({ flow, page, onClose }: { flow: FlowRow; page: FlowPage; onClose: () => void }) {
+  const title = useId();
+  const dialog = useRef<HTMLDialogElement>(null);
+  const navigate = useNavigate();
+  const [errors, setErrors] = useState<{ key?: string; whole?: string; params: Map<string, string> }>({
+    params: new Map(),
+  });
+  const { mutate, isPending, error } = useMutation({ mutationFn: trigger });
+  const whole = onlySchema(page.params, page.paramsJson);
+
+  useEffect(() => dialog.current?.showModal(), []);
+  // The first wrong field takes the focus, once it says what is wrong.
+  useEffect(() => {
+    if (errors.key || errors.whole || errors.params.size > 0)
+      dialog.current?.querySelector<HTMLElement>("[aria-invalid=true]")?.focus();
+  }, [errors]);
+
+  function onSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (isPending) return;
+    const typed = new FormData(event.currentTarget);
+    const read = (name: string) => typed.get(name) as string | null;
+    const key = read("key") ?? "";
+    const params = buildParams(page.params, (name) => read(`param:${name}`));
+    const object = whole ? wholeParams(read("params") ?? "") : params;
+    const wrong = {
+      key: key.trim() ? undefined : KEY_ERROR,
+      whole: "error" in object ? object.error : undefined,
+      params: params.errors,
+    };
+    setErrors(wrong);
+    if (wrong.key || !("json" in object) || params.errors.size > 0) return;
+    mutate(
+      { flow: flow.id, key, paramsJson: object.json },
+      {
+        // Not called once the dialog is closed: a person who left it is not taken to the run.
+        onSuccess: ({ run, existed }) => {
+          onClose();
+          void navigate({ to: "/runs/$run", params: { run }, state: { note: existed ? EXISTED : undefined } });
+        },
+      },
+    );
+  }
+
+  return (
+    <dialog ref={dialog} className="dialog" aria-labelledby={title} onClose={onClose}>
+      <form onSubmit={onSubmit} noValidate>
+        <h2 id={title}>Trigger a run of {flow.id}</h2>
+        <div className="fields">
+          <LabelledField
+            label="Key"
+            hint="A key names one run. The same key returns the run that exists."
+            required
+            error={errors.key}
+          >
+            {(described) => <input type="text" name="key" autoComplete="off" spellCheck={false} {...described} />}
+          </LabelledField>
+          {page.params.map((param) => (
+            <ParamField key={param.name} param={param} error={errors.params.get(param.name)} />
+          ))}
+          {whole && (
+            <LabelledField
+              label="Parameters"
+              hint={`One JSON object. The flow's schema cannot be shown as fields: ${page.paramsJson}`}
+              required={false}
+              error={errors.whole}
+            >
+              {(described) => <textarea name="params" rows={5} spellCheck={false} placeholder="{}" {...described} />}
+            </LabelledField>
+          )}
+        </div>
+        <div role="alert">
+          {error && !isPending && <p className="refusal">{ConnectError.from(error).rawMessage}</p>}
+        </div>
+        <div className="buttons">
+          <Button onClick={() => dialog.current?.close()}>Close</Button>
+          {/* Not `disabled`: that would take the focus away from it while the servers answer. */}
+          <Button type="submit" variant="primary" aria-disabled={isPending} className="aria-disabled:opacity-60">
+            {isPending ? "Triggering" : "Trigger run"}
+          </Button>
+        </div>
+      </form>
+    </dialog>
+  );
+}

@@ -1,0 +1,345 @@
+// The flow as a picture: tasks on plates, work moving along the lines between them. Loaded only where it is shown.
+//
+// What moves, and why: dashes run into a task that runs, the hatch of a running task drifts, a task that has succeeded
+// hands over with one pulse along each line out of it, and a task that changes state has its mark drawn again. The
+// motion itself is in `graph.css`; this file only says what has changed since the answer before.
+import { Link } from "@tanstack/react-router";
+import {
+  type Edge as FlowEdge,
+  type Node as FlowNode,
+  getViewportForBounds,
+  Handle,
+  type NodeProps,
+  Position,
+  ReactFlow,
+  ReactFlowProvider,
+  useReactFlow,
+  useStore,
+  useStoreApi,
+} from "@xyflow/react";
+import {
+  type KeyboardEvent,
+  type ReactNode,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import { type Look, taskState } from "../api/flow";
+import { useSettings } from "../api/settings";
+import type { Remark, TaskState } from "../gen/console_pb";
+import "../styles/graph.css";
+import { type Link as Line, layout, middle, PLATE } from "./layout";
+import { StateMark } from "./StateMark";
+import { Button } from "./ui/button";
+import { cn } from "./ui/cn";
+
+// A task of a flow, or of a run: then it has a state.
+export type GraphTask = { id: string; kind?: string; state?: TaskState; attempt?: number; remark?: Remark };
+
+type Plate = FlowNode<{ task: GraphTask; run?: string; changed: boolean }, "task">;
+type Way = FlowEdge<{ path: string; arrow: string; flowing: boolean; pulse: boolean }, "task">;
+
+const GLIDE = 240;
+// Longer than any motion that a change starts, shorter than the time between two answers.
+const SETTLED = 900;
+const ZOOM = { least: 0.1, most: 2, fitted: 1 };
+const PADDING = 0.08;
+const EASE_OUT = { interpolate: "linear", ease: (t: number) => 1 - (1 - t) ** 3 } as const;
+
+const viewOf = ({ state, remark }: GraphTask) => (state === undefined ? undefined : taskState({ state, remark }));
+
+// How a line looks by the task it leaves: that one has handed over, or never will. Otherwise it is plain.
+const WAY_FROM: Partial<Record<Look, string>> = { done: "is-passed", fail: "is-quiet", end: "is-quiet" };
+
+type Fresh = { changed: string[]; moved: boolean };
+const SETTLED_ALREADY: Fresh = { changed: [], moved: false };
+
+// What is new between two answers. Another run is another story and not a change: nothing moves then but the layout.
+export function whatChanged(
+  before: { run?: string; states: Record<string, string>; shape: string },
+  now: { run?: string; states: Record<string, string>; shape: string },
+): Fresh {
+  const same = before.run === now.run;
+  return {
+    changed: same
+      ? Object.keys(now.states).filter((id) => Object.hasOwn(before.states, id) && before.states[id] !== now.states[id])
+      : [],
+    moved: before.shape !== now.shape,
+  };
+}
+
+function useFresh(run: string | undefined, states: string, shape: string): Fresh {
+  const before = useRef({ run, states, shape });
+  const [fresh, setFresh] = useState(SETTLED_ALREADY);
+  // Before the browser paints, so that a mark is never seen drawn and then drawn again.
+  useLayoutEffect(() => {
+    const was = before.current;
+    before.current = { run, states, shape };
+    const read = (it: typeof was) => ({ ...it, states: JSON.parse(it.states) });
+    const next = whatChanged(read(was), read(before.current));
+    if (next.changed.length === 0 && !next.moved) return;
+    setFresh(next);
+    const timer = setTimeout(() => setFresh(SETTLED_ALREADY), SETTLED);
+    return () => {
+      clearTimeout(timer);
+      setFresh(SETTLED_ALREADY);
+    };
+  }, [run, states, shape]);
+  return fresh;
+}
+
+function subscribeVisibility(listener: () => void) {
+  document.addEventListener("visibilitychange", listener);
+  return () => document.removeEventListener("visibilitychange", listener);
+}
+
+function TaskPlate({ id, data: { task, run, changed }, positionAbsoluteX, positionAbsoluteY }: NodeProps<Plate>) {
+  const store = useStoreApi();
+  const { setCenter } = useReactFlow();
+  const view = viewOf(task);
+  const short = middle(id);
+  const shared = {
+    className: cn("plate", changed && "is-changed"),
+    "data-look": view?.look,
+    title: id,
+    // The keyboard may reach a plate that was moved out of sight.
+    onFocus: () => {
+      const { transform, width, height } = store.getState();
+      const [x, y, zoom] = transform;
+      const left = positionAbsoluteX * zoom + x;
+      const top = positionAbsoluteY * zoom + y;
+      if (left < 0 || top < 0 || left + PLATE.width * zoom > width || top + PLATE.height * zoom > height)
+        void setCenter(positionAbsoluteX + PLATE.width / 2, positionAbsoluteY + PLATE.height / 2, { zoom });
+    },
+  };
+  const inside: ReactNode = (
+    <>
+      <span className="plate-id">
+        {short === id ? (
+          id
+        ) : (
+          <>
+            <span aria-hidden="true">{short}</span>
+            <span className="sr-only">{id}</span>
+          </>
+        )}
+      </span>{" "}
+      <span className="plate-line">
+        {view ? <StateMark {...view} /> : task.kind}{" "}
+        {task.attempt ? <span className="plate-attempt">attempt {task.attempt}</span> : null}
+      </span>
+      {view && <i className="plate-band" aria-hidden="true" />}
+      <Handle type="target" position={Position.Left} isConnectable={false} />
+      <Handle type="source" position={Position.Right} isConnectable={false} />
+    </>
+  );
+  if (run) {
+    return (
+      <Link to="/runs/$run" params={{ run }} hash={`task-${id}`} draggable={false} {...shared}>
+        {inside}
+      </Link>
+    );
+  }
+  return (
+    // biome-ignore lint/a11y/useSemanticElements: a fieldset would be a form's
+    // biome-ignore lint/a11y/noNoninteractiveTabindex: focus brings a plate out of sight into view
+    <div role="group" tabIndex={0} aria-label={task.kind ? `${id}, ${task.kind}` : id} {...shared}>
+      {inside}
+    </div>
+  );
+}
+
+function TaskEdge({ data }: { data?: Way["data"] }) {
+  if (!data) return null;
+  return (
+    <>
+      <path className="way" d={data.path} />
+      <path className="way-head" d={data.arrow} />
+      {data.flowing && <path className="way-flow" d={data.path} />}
+      {data.pulse && <path className="way-pulse" d={data.path} pathLength={100} />}
+    </>
+  );
+}
+
+const nodeTypes = { task: TaskPlate };
+const edgeTypes = { task: TaskEdge };
+// The same two places as the handles on a plate, for the time before the library has measured those.
+const handles: Plate["handles"] = [
+  { type: "target", position: Position.Left, x: 0, y: PLATE.height / 2 },
+  { type: "source", position: Position.Right, x: PLATE.width, y: PLATE.height / 2 },
+];
+
+const PAN: Record<string, [number, number]> = {
+  ArrowLeft: [80, 0],
+  ArrowRight: [-80, 0],
+  ArrowUp: [0, 60],
+  ArrowDown: [0, -60],
+};
+
+type Props = {
+  tasks: GraphTask[];
+  edges: Line[];
+  // The run whose states the tasks have: each plate then leads to its task on the run's page.
+  run?: string;
+};
+
+export const FlowGraph = (props: Props) => (
+  <ReactFlowProvider>
+    <Drawing {...props} />
+  </ReactFlowProvider>
+);
+
+function Drawing({ tasks, edges, run }: Props) {
+  // Every answer brings new objects; the texts tell whether anything in them is new, so that a page that only asks
+  // again neither lays the graph out nor draws it again.
+  const shape = JSON.stringify([
+    tasks.map(({ id }) => id),
+    edges.map(({ from, to, orderOnly }) => ({ from, to, orderOnly })),
+  ]);
+  const placed = useMemo(() => layout(...(JSON.parse(shape) as [string[], Line[]])), [shape]);
+  const states = JSON.stringify(Object.fromEntries(tasks.map((task) => [task.id, viewOf(task)?.word ?? ""])));
+  const plates = JSON.stringify(tasks.map(({ id, kind, attempt }) => [id, kind, attempt]));
+  const { changed, moved } = useFresh(run, states, shape);
+  const hidden = useSyncExternalStore(subscribeVisibility, () => document.hidden);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `states` and `plates` stand for `tasks`
+  const [nodes, ways] = useMemo(() => {
+    const byId = new Map(tasks.map((task) => [task.id, task]));
+    const lookAt = (id: string) => viewOf(byId.get(id) ?? { id })?.look;
+    const isNew = new Set(changed);
+    return [
+      placed.nodes.map(
+        ({ id, x, y }): Plate => ({
+          id,
+          type: "task",
+          position: { x, y },
+          ...PLATE,
+          handles,
+          // Without this the library takes the pointer from a node that can be neither dragged nor selected.
+          style: { pointerEvents: "all" },
+          domAttributes: { "aria-roledescription": undefined },
+          data: { task: byId.get(id) ?? { id }, run, changed: isNew.has(id) },
+        }),
+      ),
+      placed.edges.map(({ from, to, orderOnly, path, arrow }): Way => {
+        const source = lookAt(from);
+        const flowing = lookAt(to) === "run";
+        return {
+          id: JSON.stringify([from, to]),
+          type: "task",
+          source: from,
+          target: to,
+          // The table under the graph says the same in words.
+          domAttributes: { "aria-hidden": true },
+          className: cn(orderOnly && "is-order", flowing ? "is-flowing" : source && WAY_FROM[source]),
+          data: { path, arrow, flowing, pulse: source === "done" && isNew.has(from) },
+        };
+      }),
+    ];
+  }, [placed, states, plates, changed, run]);
+
+  const { setViewport, getViewport, zoomIn, zoomOut } = useReactFlow();
+  const { motion } = useSettings();
+  const duration = motion === "full" ? GLIDE : 0;
+  const width = useStore((store) => store.width);
+  const height = useStore((store) => store.height);
+  // Reckoned from the layout: the library's own `fitView` goes by the plates it has measured, and leaves out new ones.
+  const fitAll = (duration: number) => {
+    const bounds = { x: 0, y: 0, width: placed.width, height: placed.height };
+    const viewport = getViewportForBounds(bounds, width, height, ZOOM.least, ZOOM.fitted, PADDING);
+    void setViewport(viewport, { ...EASE_OUT, duration });
+  };
+
+  // Fitted when it appears, when the layout changes and when the sheet's size does; only the second is seen to move.
+  const fitted = useRef({ placed, until: 0 });
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only what needs a new fit, and not the setting for motion
+  useEffect(() => {
+    if (width === 0 || height === 0) return;
+    const now = performance.now();
+    if (fitted.current.placed !== placed) fitted.current = { placed, until: now + GLIDE };
+    // The sheet takes its new height a moment after the layout changed, still during the glide.
+    fitAll(now < fitted.current.until ? duration : 0);
+  }, [placed, width, height]);
+
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    const step = PAN[event.key];
+    if (step) {
+      const { x, y, zoom } = getViewport();
+      void setViewport({ x: x + step[0], y: y + step[1], zoom });
+    } else if (event.key === "+" || event.key === "=") void zoomIn({ duration });
+    else if (event.key === "-") void zoomOut({ duration });
+    else if (event.key === "0") fitAll(duration);
+    else return;
+    event.preventDefault();
+  };
+
+  return (
+    <>
+      <div style={{ height: Math.min(560, Math.max(180, placed.height + 72)) }}>
+        <ReactFlow
+          className={cn("graph", moved && "is-moved", hidden && "is-hidden")}
+          aria-label="Graph of the tasks"
+          aria-describedby="graph-keys"
+          tabIndex={0}
+          onKeyDown={onKeyDown}
+          nodes={nodes}
+          edges={ways}
+          nodeTypes={nodeTypes}
+          edgeTypes={edgeTypes}
+          fitView
+          fitViewOptions={{ padding: PADDING, maxZoom: ZOOM.fitted }}
+          minZoom={ZOOM.least}
+          maxZoom={ZOOM.most}
+          nodesDraggable={false}
+          nodesConnectable={false}
+          nodesFocusable={false}
+          edgesFocusable={false}
+          elementsSelectable={false}
+          disableKeyboardA11y
+          deleteKeyCode={null}
+          // The wheel goes on scrolling the page.
+          zoomOnScroll={false}
+          zoomOnDoubleClick={false}
+          preventScrolling={false}
+          proOptions={{ hideAttribution: true }}
+        />
+      </div>
+      <div className="graph-foot">
+        <div className="graph-legend">
+          <Key words="Passes a value" />
+          <Key words="Order only" className="is-order" />
+          {run && <Key words="Work flows into a running task" className="is-flowing" />}
+        </div>
+        <p id="graph-keys">With the graph in focus, arrow keys move it, + and - zoom, 0 fits it.</p>
+        <div className="graph-tools">
+          <Tool name="Zoom out" path="M3 7h8" onClick={() => void zoomOut({ duration })} />
+          <Tool name="Zoom in" path="M3 7h8M7 3v8" onClick={() => void zoomIn({ duration })} />
+          <Tool name="Fit the graph" path="M2 5V2h3M9 2h3v3M12 9v3H9M5 12H2V9" onClick={() => fitAll(duration)} />
+        </div>
+      </div>
+    </>
+  );
+}
+
+const Key = ({ words, className }: { words: string; className?: string }) => (
+  <span>
+    <svg viewBox="0 0 34 10" aria-hidden="true" className={className}>
+      <path className="way" d="M0 5h26" />
+      <path className="way-head" d="M26 1l7 4-7 4" />
+      {className === "is-flowing" && <path className="way-flow" d="M0 5h26" />}
+    </svg>
+    {words}
+  </span>
+);
+
+const Tool = ({ name, path, onClick }: { name: string; path: string; onClick: () => void }) => (
+  <Button className="size-8 px-0" aria-label={name} title={name} onClick={onClick}>
+    <svg viewBox="0 0 14 14" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.5">
+      <path d={path} strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  </Button>
+);
