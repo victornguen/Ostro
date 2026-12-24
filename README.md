@@ -15,11 +15,30 @@ travels through the journal. No code of the run path imports Airflow.
 | `crates/server` | gateway and core in one binary: leader, standbys, takeover |
 | `crates/agent` | the three-step start, leases, the runner host, the result spool, storage URLs |
 | `crates/sim` | the deterministic simulator |
+| `ui` | the browser console: a React app that each server serves |
 | `python/ostro` | the SDK, the compiler (`python -m ostro compile`) and the runner |
 
 `python/analyzer`, `python/compiler`, `python/oracle`, the decision records 0002 to 0006 and `docs/evidence/step-*.md`
 belong to the earlier design, which ran Airflow's Task SDK in the workers, and are kept for now. (`python/oracle`
 recorded the answers that the core's cron test compares with.)
+
+## The console
+
+A page in the browser that shows which runs are unfinished and why, starts a run and cancels one. A server serves it
+when `OSTRO_CONSOLE_LISTEN` is set, a standby too. It has no sign-in: whoever reaches it may trigger and cancel, so an
+address other than loopback also needs `OSTRO_NO_AUTH=yes` (`docs/adr/0015-console.md`). With the local stack of
+`compose.yaml` up, the three servers' consoles are at <http://localhost:7481>, <http://localhost:7482> and
+<http://localhost:7483>.
+
+The app is in `ui`. Its checks need Node:
+
+```sh
+(cd ui && npm ci && npm run check && npm run build)     # types, lint, unit tests, the built app
+python3 scripts/check_npm_licenses.py
+(cd ui && npm run e2e)                                  # in a browser, against the local stack
+```
+
+`VITE_FIXTURE=1 npm run dev` in `ui` shows the pages with made-up data and needs no servers.
 
 ## Checks
 

@@ -1,0 +1,428 @@
+---
+name: Console
+description: "The orchestrator's console: runs and tasks drawn against a clock, with the recorded reason beside each wait."
+colors:
+  ground: "light-dark(#f3f5f7, #0a1422)"
+  sheet: "light-dark(#ffffff, #0f1c2e)"
+  ink: "light-dark(#0f1720, #e7ecf2)"
+  ink-2: "light-dark(#47525e, #a9b6c6)"
+  ink-3: "light-dark(#626c78, #8794a6)"
+  rule: "light-dark(#dde2e8, #1c2b42)"
+  rule-2: "light-dark(#b9c1cb, #30425e)"
+  shell: "#0b2a4a"
+  shell-rule: "light-dark(#0b2a4a, #1f3a5c)"
+  shell-ink: "#ffffff"
+  shell-ink-2: "#b9c9dc"
+  shell-hover: "#153a61"
+  shell-wait: "#f0be55"
+  run: "light-dark(#1f6feb, #5b9bff)"
+  run-ink: "light-dark(#1557c0, #8db8ff)"
+  wait: "light-dark(#b97a00, #e0a526)"
+  wait-ink: "light-dark(#7f5300, #f0be55)"
+  fail: "light-dark(#c8281e, #ff6a5c)"
+  fail-ink: "light-dark(#a51d14, #ff8d82)"
+  done: "light-dark(#1b8a4b, #3fbf77)"
+  done-ink: "light-dark(#136b39, #6fd79b)"
+  "off": "light-dark(#7a8491, #7f8c9e)"
+  off-ink: "light-dark(#56606c, #a9b6c6)"
+  select: "light-dark(#e8f0fe, #13294a)"
+  focus: "light-dark(#0b57d0, #9cc2ff)"
+typography:
+  headline:
+    fontFamily: "\"Sofia Sans\", system-ui, sans-serif"
+    fontSize: "1.5rem"
+    fontWeight: 700
+    lineHeight: 1.2
+    letterSpacing: "-0.02em"
+  title:
+    fontFamily: "\"Sofia Sans\", system-ui, sans-serif"
+    fontSize: "1.0625rem"
+    fontWeight: 700
+    lineHeight: 1.3
+    letterSpacing: "-0.01em"
+  body:
+    fontFamily: "\"Sofia Sans\", system-ui, sans-serif"
+    fontSize: "0.9375rem"
+    fontWeight: 400
+    lineHeight: 1.45
+  table:
+    fontFamily: "\"Sofia Sans Semi Condensed\", \"Sofia Sans\", system-ui, sans-serif"
+    fontSize: "0.9375rem"
+    fontWeight: 400
+  meta:
+    fontFamily: "\"Sofia Sans\", system-ui, sans-serif"
+    fontSize: "0.875rem"
+    fontWeight: 400
+  label:
+    fontFamily: "\"Sofia Sans Semi Condensed\", \"Sofia Sans\", system-ui, sans-serif"
+    fontSize: "0.8125rem"
+    fontWeight: 600
+rounded:
+  xs: "1px"
+  sm: "2px"
+  md: "3px"
+spacing:
+  cell: "14px"
+  gutter: "24px"
+  gap: "32px"
+  row: "36px"
+  section: "36px"
+components:
+  top-bar:
+    backgroundColor: "{colors.shell}"
+    textColor: "{colors.shell-ink}"
+    height: "48px"
+    padding: "0 24px"
+  nav-link:
+    textColor: "{colors.shell-ink-2}"
+    padding: "0 12px"
+  nav-link-current:
+    textColor: "{colors.shell-ink}"
+  button-default:
+    backgroundColor: "{colors.sheet}"
+    textColor: "{colors.ink}"
+    rounded: "{rounded.md}"
+    height: "32px"
+    padding: "0 12px"
+  button-default-active:
+    backgroundColor: "{colors.ground}"
+  button-primary:
+    backgroundColor: "{colors.shell}"
+    textColor: "#fff"
+    rounded: "{rounded.md}"
+    height: "32px"
+    padding: "0 12px"
+  button-primary-hover:
+    backgroundColor: "{colors.shell-hover}"
+  button-danger:
+    backgroundColor: "{colors.sheet}"
+    textColor: "{colors.fail-ink}"
+    rounded: "{rounded.md}"
+    height: "32px"
+    padding: "0 12px"
+  button-bar:
+    textColor: "{colors.shell-ink-2}"
+    rounded: "{rounded.md}"
+    size: "32px"
+  button-bar-hover:
+    backgroundColor: "{colors.shell-hover}"
+    textColor: "{colors.shell-ink}"
+  segment:
+    backgroundColor: "{colors.sheet}"
+    textColor: "{colors.ink-2}"
+    height: "30px"
+    padding: "0 12px"
+  segment-pressed:
+    backgroundColor: "{colors.shell}"
+    textColor: "#fff"
+  field:
+    backgroundColor: "{colors.sheet}"
+    textColor: "{colors.ink}"
+    rounded: "{rounded.md}"
+    height: "32px"
+    padding: "0 10px"
+  sheet:
+    backgroundColor: "{colors.sheet}"
+    rounded: "{rounded.md}"
+  table-row:
+    height: "{spacing.row}"
+    padding: "0 14px"
+  table-row-linked:
+    backgroundColor: "{colors.select}"
+  plate:
+    backgroundColor: "{colors.sheet}"
+    textColor: "{colors.ink}"
+    rounded: "{rounded.md}"
+    width: "212px"
+    height: "60px"
+  dialog:
+    backgroundColor: "{colors.sheet}"
+    textColor: "{colors.ink}"
+    rounded: "{rounded.md}"
+    width: "min(520px, calc(100vw - 28px))"
+---
+
+# Design System: Console
+
+## Overview
+
+**Creative North Star: "The Graphic Timetable"**
+
+The console reads like the working papers of a railway: a board that says where every run is and why, and under it
+the same runs drawn against the clock. Time goes from left to right, one lane to a run or a task, with a line at now.
+What has happened is solid or hatched to its left; what is due is marked to its right. A flow is drawn as a graph
+whose lines show work moving into the task that runs.
+
+It is built for an operator who arrives because something is late, often at night and on a laptop. It is dense, quiet
+and literal. Rows are low, ruled with hairlines and set in a semi-condensed face. Navigation and controls are the
+ordinary ones; the character is in the clock, the board and the marks. Sentences are plain and say what the servers
+recorded, what they did not, and how old the answer is.
+
+**Key Characteristics:**
+
+- A dark blue top bar in both themes, over cool paper by day and deep navy by night.
+- Five status tones, each always with a shape and a word.
+- Flat sheets with a 1px border and 3px corners. No drop shadows.
+- One family in two widths, self-hosted, with tabular figures where numbers align. No monospace face for data.
+- Motion only where it means that work or a state changed, and none on stale data.
+
+### What a person can change
+
+The settings menu on the top bar keeps four choices in the browser. A new screen must honour all four.
+
+| Setting | Choices | Effect |
+| --- | --- | --- |
+| Theme | System, Light, Dark | Sets `color-scheme`; every token is a `light-dark()` pair or one value for both. |
+| Animation | Full, Simple | Simple stops everything that moves by itself. It is the default under reduced motion. |
+| Updates | Every 1 s, 2 s, 5 s, Paused | How often the page asks. Data older than three intervals is stale. |
+| Times | Local, UTC | How every time is written: `HH:MM:SS`, with the date when it is not today. |
+
+## Colors
+
+Cool neutrals carry the page; saturated colour is kept for state. Every colour is a custom property, given as a
+`light-dark()` pair unless it is the same in both themes.
+
+### Primary
+
+- **Carriage blue** (`shell`, with `shell-hover`, `shell-rule`): the top bar, the primary button and the pressed
+  segment of a segmented control. White text sits on it (`shell-ink`), quieter links in `shell-ink-2`.
+- **Lamp amber** (`shell-wait`): a warning on the top bar, which is dark in both themes.
+
+### Secondary
+
+- **Running blue** (`run`, `run-ink`): work under way. It also marks text selection, the caret, native controls and
+  the held part of a capacity.
+
+### Tertiary
+
+- **Caution amber** (`wait`, `wait-ink`): waiting, retrying, an agent that is not connected, a full limit, old data.
+- **Stop red** (`fail`, `fail-ink`): failed, a limit that does not exist, a refusal.
+- **Clear green** (`done`, `done-ink`): succeeded, connected, active.
+- **Withdrawn grey** (`off`, `off-ink`): cancelled, cancelling, not taken, upstream failed, not active.
+
+### Neutral
+
+- **Cool paper / deep navy** (`ground`): the page behind the sheets.
+- **Sheet** (`sheet`): every surface that holds data, fields, menus and dialogs.
+- **Ink** (`ink`, `ink-2`, `ink-3`): text; secondary text and column heads; counts, notes and absent values.
+- **Rules** (`rule`, `rule-2`): hairlines between rows; the stronger line under a head and around controls.
+- **Selection wash** (`select`): the row under the pointer, the linked run, the task named by the address.
+- **Focus blue** (`focus`): the focus ring. On the top bar and on a pressed segment the ring is white.
+
+### Named Rules
+
+**The Mark And Word Rule.** A state is never shown by colour alone. It has a shape, a colour and a word, and the
+word cannot be left out. Fills and marks use the base token; words use its `-ink` partner.
+
+**The Shape Follows The Work Rule.** Only work known to be under way has the hatched shape in blue. The same shape in
+amber is an agent that is not connected, and in grey a cancel in progress.
+
+## Typography
+
+**Body Font:** Sofia Sans (with system-ui, sans-serif)
+**Table Font:** Sofia Sans Semi Condensed (with Sofia Sans, system-ui, sans-serif)
+
+**Character:** A signage family in two widths: the regular cut for headings and prose, the semi-condensed one wherever
+data is dense. Both are variable fonts served by the console's own server, in their Latin files only.
+
+### Hierarchy
+
+- **Headline** (700, 1.5rem, 1.2): the one heading of a page, balanced when it wraps.
+- **Title** (700, 1.0625rem, 1.3): section and dialog headings, with a count in `ink-3` at weight 400 where listed.
+- **Body** (400, 0.9375rem, 1.45): text. A summary line stops at 75ch, a note under a sheet at 110ch.
+- **Table** (400, 0.9375rem): boards, lists, facts and plates. Names are weight 650.
+- **Meta** (400, 0.875rem): notes, breadcrumbs, the line under a heading, the top bar's right end, buttons (600).
+- **Label** (600, 0.8125rem): column heads, fact names and the clock's axis. Legends use the size at weight 400.
+
+The product's name on the top bar is weight 800 at 1.125rem. The time tag on the line of now is 700 at 0.75rem.
+
+### Named Rules
+
+**The Figures Line Up Rule.** Times, durations and counts in tables, lists, facts, the clock and the top bar use
+tabular figures. Names and reasons stay proportional.
+
+## Layout
+
+One column of sections under a 48px top bar, centred and at most 1680px wide, with a 24px side gutter. Sections are
+36px apart (28px when stacked within a column) and start with a heading row that holds the section's own control at
+its right end. A page's action sits at the right end of its heading.
+
+Where a main list has companions, a two-column grid gives it three parts to one (the narrow column at least 280px,
+32px apart). On the overview the board is first and full width; the clock and the latest ended runs take the wide
+column, limits and pools the narrow one. A page that is a single list stops at 860px, so a figure stays near its name.
+
+Table rows are 36px with 14px cell padding, and column heads 32px. The tables that show the state of runs and tasks
+as it changes have fixed column widths, so that a change of state moves no column.
+
+The page is usable at 390px wide without sideways scrolling of the page itself.
+
+- **At 1100px and narrower:** the two columns become one, and the board's task and agent columns are dropped.
+- **At 720px and narrower:** the top bar wraps and the areas become a row of their own that scrolls; the leader
+  moves into the settings menu unless it is a warning. Each table row becomes a two-column block, column heads are
+  hidden from sight only, and values carry their own labels. The clock's label column shrinks to 140px.
+- **Above 720px:** a board with fixed columns is at least 800px wide, and its sheet scrolls sideways if need be.
+
+## Elevation & Depth
+
+The system is flat. Depth is the step from `ground` to `sheet`, a 1px `rule` border and hairlines between rows.
+There are no drop shadows and no hover lift. A menu is a sheet with a `rule-2` border; a dialog adds a dimmed backdrop
+(`rgb(10 20 34 / 55%)`).
+
+Two other things look like depth and are information. The row of the task that the address names has an inset 3px bar
+on its left (`box-shadow: inset 3px 0 0 var(--ink-2)`). On the clock, the time that has not come yet is tinted behind
+the bars.
+
+### Named Rules
+
+**The Flat Sheet Rule.** Separate with a border, a rule or space. Never add a shadow to lift something.
+
+## Shapes
+
+Corners are small. Sheets, buttons, fields, menus, dialogs and plates have 3px; bars, the tag of now and the focus
+ring 2px; the cells of a capacity measure 1px. Circles are kept for the 8px dot that says live and the ring that says
+warning. A scheduled time is a small square stood on a corner; a time something falls due is a dashed vertical line.
+
+State has a shape in each place it appears:
+
+| State | Mark (12px square) | Bar on the clock | Band on a plate |
+| --- | --- | --- | --- |
+| Succeeded | solid with a tick | solid | solid |
+| Failed | solid with a cross | solid, with a cross at its end while the failure stands | solid |
+| Running | hatched in a frame | hatched one way | hatched |
+| Agent not connected | hatched, amber | hatched upright, amber | hatched upright |
+| Cancelling | hatched, grey | hatched the other way, grey | hatched the other way |
+| Waiting | dotted frame | dotted line | dotted line |
+| Cancelled, or ended otherwise | frame struck through | hollow outline | thin grey line |
+| A kind the page does not know | not applicable | plain thin line | not applicable |
+
+## Components
+
+### Top bar and navigation
+
+A 48px bar in carriage blue: the product's name, then Overview, Flows, Runs, Pools and Limits. A link is
+`shell-ink-2` at weight 500; the current one is white, weight 600, underlined by 2px. Hover fills with `shell-hover`.
+
+At the right end are the leader and its epoch, the age of the data and the settings button. Fresh data reads
+"Live from" and the server's name after a green dot. Stale or paused data turns amber, the dot becomes a ring, and
+the text gives the age and, after a failure, the server's own words on at most two lines, whole in the tooltip.
+"No leader" is amber too. The settings button opens a menu with four groups of choices, a tick beside the chosen one.
+
+### Page heading
+
+The heading takes focus when the page changes, unless the address names a task, which then takes it. Under it is a
+line whose place is kept while it is empty (at least 28px). When the page is stale it reads, in amber with a ring,
+"This page has not been refreshed since HH:MM:SS."
+
+### Buttons
+
+Compact and plain: 32px high, 12px side padding, 3px corners, a 1px border, 0.875rem at weight 600.
+
+- **Default:** sheet with a `rule-2` border that darkens to `ink-3` on hover; `ground` while pressed.
+- **Primary:** carriage blue with white text, one to a place: "Trigger run".
+- **Danger:** a default button with red text and a red border on hover: "Cancel run". It is never filled red.
+- **Bar:** a 32px icon button on the top bar.
+- **Unavailable or waiting:** 60% opacity with `aria-disabled`, so focus is not lost. The label says what is
+  happening ("Triggering", "Cancelling").
+
+Colour, background and border change over 150ms.
+
+### Segmented control
+
+A framed row of 30px choices with one pressed, filled carriage blue. It orders the board and sets the clock's span.
+
+### State mark
+
+The 12px mark, an 8px gap, then the word at weight 600. Tones are run, wait, fail, done and off.
+
+### Board and tables
+
+A sheet holding a ruled table in the semi-condensed face. The unfinished runs' board has Run, State, Since, Tasks
+ended, On task, Agent and Remark. A run is named by its flow (weight 650) and its key (`ink-2`), and the flow is
+underlined on hover. The remark wraps, and its follow-on ("Retries at ...") is in `ink-2`. Pointing at or focusing a
+run lights its row on the board and its lane on the clock.
+
+### The clock
+
+The signature view. A sheet with a time axis, one 32px lane per run or task, hairlines at the ticks, the line of now
+in `ink` with a filled time tag, dashed lines for retries and presumed losses, and diamonds for runs due by schedule.
+Tasks of one run that overlap share its lane in up to three rows of thinner bars. A bar whose start is not known
+fades in from the left, and a pointed or focused lane has a light blue wash. The legend lists only the kinds drawn.
+Spans are 10 min, 40 min and 2 h, plus "Whole run" on a run's page.
+Each lane is read out as one sentence, and a note below says what is not drawn.
+
+### Limits, pools and agents
+
+Ruled lists on a sheet: a name, a figure at the right ("4 of 4 held") and a line of explanation in `ink-2`. Agents
+are indented under their pool. Under a limit, a measure shows one cell per unit up to 24 and a single bar above that;
+held cells are blue, amber when the limit is full. The figures always stand beside it.
+
+### Facts
+
+A sheet of short names (0.8125rem, `ink-3`) over their values, wrapping in a row.
+
+### Flow graph
+
+Tasks are 212 by 60px plates laid out left to right, on a sheet 180 to 560px high. A plate carries the task's id,
+cut in the middle when long, then its kind or state mark, the attempt, and the state's band along its foot. The plates
+of a running task, a failed one and one whose agent is not connected have a light tint of their tone. A solid line
+passes a value; dots are order only. A line is green from a task that succeeded, faint from one that ended otherwise
+and blue into a running task. The foot holds the legend, the keys (arrows move, + and - zoom, 0 fits) and zoom and
+fit buttons. The wheel scrolls the page. The same dependencies are always given in words as well.
+
+### Fields and dialogs
+
+Fields are 32px sheets with an `ink-3` border that turns `ink` on hover and red when invalid. The label is weight 600
+with "required" after it, the hint below in `ink-2`, the error under that in red. A text field shows its default as a
+placeholder and leaves an empty value to the server.
+
+Dialogs are native modal dialogs, at most 520px wide. The title names what will happen to what, the fields scroll
+and the buttons stay at the foot, right-aligned under a rule. A refusal is shown in the server's words, at its field
+when it names one. When it is not known whether a call was carried out, the dialog says what is safe to do.
+
+### Empty and unanswered
+
+A sheet with a short statement, its first phrase in `ink`: "Nothing is running.", with the next run due by schedule.
+Before the first answer: "Waiting for the first answer."
+
+### Motion and freshness
+
+With full animation and fresh data the following move. A change is played only if it arrived while the page was
+seen; nothing is played on load.
+
+- Dashes run along the line into a running task (800ms) and the hatch of its band drifts (900ms).
+- A task that changed state has its mark drawn again (200ms).
+- A task that succeeded sends one pulse down each line out of it (700ms).
+- A new layout glides (240ms), and its lines return when the plates have arrived (480ms).
+- The clock's line of now and its open bars advance each second.
+
+Colour changes stay with simple animation: 150ms on rows and controls, 200ms on plates and lines. Simple animation
+removes all the movement above. The clock is not frozen by it: the line of now and the open bars move once with each
+answer. The line into a running task gets still dashes (larger dots, if it is order only). The system's
+reduced-motion request also removes transitions, unless full animation was chosen. A graph that is stale or paused
+is framed in amber and tagged "Not live", stops moving and drops the hatch from a running band. A stale or paused
+clock stands at the time of its answer.
+
+## Do's and Don'ts
+
+### Do:
+
+- **Do** give every state its mark, its word and its tone, using the existing state mark.
+- **Do** put the recorded reason next to anything that makes a person wait.
+- **Do** show a value that was not recorded as "not recorded", in `ink-3`. Never guess or compute a stand-in.
+- **Do** show text from a server as text, in the server's words.
+- **Do** say since when a page is old, in one amber line whose place is reserved.
+- **Do** stop all loops and growth while data is stale or updates are paused.
+- **Do** keep column widths fixed in a table whose states change while it is watched.
+- **Do** send focus to the page heading on a page change, and back to the opening button when a dialog closes.
+- **Do** keep a new screen usable at 390px without sideways scrolling of the page, and from the keyboard alone.
+- **Do** use the existing tokens, in both themes.
+
+### Don't:
+
+- **Don't** tell two states apart by colour alone; bars differ in shape and hatch.
+- **Don't** animate for decoration or on load. Motion means that work flows or a state changed.
+- **Don't** animate the focus ring.
+- **Don't** request anything from another host: fonts, scripts and images are the console's own.
+- **Don't** add drop shadows or larger corner radii.
+- **Don't** set data in a monospace face.
+- **Don't** use `disabled` on a button that may hold focus while a call is out.
