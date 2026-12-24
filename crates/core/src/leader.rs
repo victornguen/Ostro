@@ -22,7 +22,7 @@ use serde_json::Value as Json;
 use crate::fact::{Data, Fact, Feature, Token};
 use crate::ir::{Flow, Kind, MAX_TASKS, OutputIr};
 use crate::model::{Ms, RunId};
-use crate::state::{FoldError, State, TaskState};
+use crate::state::{FoldError, Run, State, TaskState};
 
 /// An assigned attempt that is not accepted within this time is abandoned. It never ran.
 pub const ACCEPT_MS: Ms = 10_000;
@@ -235,6 +235,8 @@ pub struct Output {
     /// A fact this leader made could not be folded: a bug. It is left out of `facts`, and the caller must give up
     /// the lease without committing this output.
     pub fault: Option<FoldError>,
+    /// The runs this decision finished, as they were when they finished: the state no longer has them. Not journaled.
+    pub ended: Vec<(RunId, Run)>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -246,6 +248,18 @@ struct Agent {
     pool: String,
     capacity: u32,
     connected: bool,
+    since: Ms,
+}
+
+/// An agent as this leader knows it. Not journaled: a new leader knows an agent once it connects again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentInfo<'a> {
+    pub name: &'a str,
+    pub pool: &'a str,
+    pub capacity: u32,
+    pub connected: bool,
+    /// When it last connected, or when its connection broke if it is not connected.
+    pub since: Ms,
 }
 
 /// Work a decision left for the next because its batch was full. Not journaled: a new leader looks at every flow's
@@ -362,8 +376,9 @@ impl Leader {
             Input::Tick => {}
             Input::AgentUp { agent, pool, capacity, attempts } => self.agent_up(agent, pool, capacity, &attempts),
             Input::AgentCut { agent } => {
-                if let Some(entry) = self.agents.get_mut(&agent) {
+                if let Some(entry) = self.agents.get_mut(&agent).filter(|entry| entry.connected) {
                     entry.connected = false;
+                    entry.since = self.now;
                 }
             }
             Input::AgentGone { agent } => self.agent_gone(&agent),
@@ -391,6 +406,23 @@ impl Leader {
 
     pub fn epoch(&self) -> i64 {
         self.epoch
+    }
+
+    /// Every agent that connected to this leader and is not confirmed gone, by name.
+    pub fn agents(&self) -> impl Iterator<Item = AgentInfo<'_>> {
+        self.agents.iter().map(|(name, agent)| AgentInfo {
+            name,
+            pool: &agent.pool,
+            capacity: agent.capacity,
+            connected: agent.connected,
+            since: agent.since,
+        })
+    }
+
+    /// When each holding attempt is presumed gone: its accept deadline, or its lease plus the margin. A task that
+    /// holds nothing any more may still have an entry, which means nothing: it goes when it comes due.
+    pub fn deadlines(&self) -> &BTreeMap<(RunId, u16), Ms> {
+        &self.deadlines
     }
 
     /// When a [`Input::Tick`] has something to do next. May be early, never late. The caller takes a due wakeup

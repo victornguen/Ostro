@@ -9,6 +9,7 @@ use ostro_core::leader::{Effect, Input, Leader};
 use ostro_core::state::State;
 
 use super::agents::Up;
+use super::checks::check_waiting;
 use super::{Act, SECOND, World};
 use crate::db::{LEASE, Ms};
 
@@ -151,6 +152,7 @@ impl World {
         if lead.leader.ids_left().is_err() {
             return self.step_down(node);
         }
+        check_waiting(&lead.leader, &out.facts, now);
         lead.facts.extend(out.facts);
         let need = lead.sent + lead.facts.len();
         let (epoch, base) = (lead.epoch, lead.base);

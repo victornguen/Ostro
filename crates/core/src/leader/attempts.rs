@@ -15,8 +15,8 @@ use crate::state::{Place, Task, TaskState};
 impl Leader {
     /// Per pool, the longest waiting task first, to the least loaded connected agent with room.
     ///
-    /// A task that lacks room in a limit reserves it: no task behind it takes that limit in this pass, so a heavy
-    /// task is not starved by a stream of light ones. Other tasks may pass it.
+    /// [`crate::state::State::block`] says which tasks do not fit, and reserves limits for them in this pass. Other
+    /// tasks may pass them.
     // ponytail: walks every ready task of a pool while agents have room, and every agent of the pool per
     // assignment. Index blocked tasks by limit and agents by pool if queues or pools grow large.
     pub(super) fn dispatch(&mut self) {
@@ -28,7 +28,7 @@ impl Leader {
                 from = Some(place);
                 let Some(agent) = self.pick_agent(&pool) else { break };
                 let (_, run, task) = place;
-                if self.fits(run, task, &mut reserved) {
+                if self.state.block(run, task, &mut reserved).is_none() {
                     if self.out.facts.len() >= MAX_FACTS {
                         self.more_to_assign = true;
                         return;
@@ -53,30 +53,6 @@ impl Leader {
             .map(|(name, entry)| (load(name), name, entry.capacity))
             .filter(|(load, _, capacity)| u32::try_from(*load).is_ok_and(|load| load < *capacity));
         with_room.min().map(|(_, name, _)| name.clone())
-    }
-
-    fn fits(&self, run: RunId, task: u16, reserved: &mut BTreeSet<String>) -> bool {
-        let (Some(flow), Some(row)) = (self.state.flow_of(run), self.state.run(run)) else { return false };
-        let Some(spec) = flow.task(task) else { return false };
-        if row.active >= flow.ir().max_active_tasks {
-            return false;
-        }
-        // A limit nobody created makes the task wait, without holding up others: it reserves nothing.
-        if spec.limits.iter().any(|limit| !self.state.limits().contains_key(&limit.name)) {
-            return false;
-        }
-        let mut fits = true;
-        for limit in &spec.limits {
-            let Some(state) = self.state.limits().get(&limit.name) else { continue };
-            if reserved.contains(&limit.name) || state.capacity.saturating_sub(state.held) < limit.weight {
-                fits = false;
-                // A task that can never fit reserves nothing, or it would block the limit for good.
-                if limit.weight <= state.capacity {
-                    reserved.insert(limit.name.clone());
-                }
-            }
-        }
-        fits
     }
 
     fn assign(&mut self, run: RunId, task: u16, agent: String) {

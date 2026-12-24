@@ -19,8 +19,8 @@ impl State {
     }
 
     fn apply(&mut self, fact: &Fact) -> Result<(), String> {
-        // What the times of attempts and cancellations are set to: none until their feature is enabled, and there is
-        // none to lose by then, since a feature is never disabled.
+        // What the times of attempts and cancellations are set to. Before their feature it is `None`, and writing it
+        // changes nothing: every such field is `None` until then. A feature is never disabled.
         let time = self.enabled(Feature::AttemptTimes).then_some(fact.at());
         match fact {
             Fact::LimitSet { name, capacity, .. } => {

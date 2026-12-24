@@ -46,6 +46,7 @@ LEADER = "crates/core/src/leader.rs"
 ATTEMPTS = "crates/core/src/leader/attempts.rs"
 STATE = "crates/core/src/state.rs"
 FOLD = "crates/core/src/state/fold.rs"
+WAIT = "crates/core/src/state/wait.rs"
 DB = "crates/sim/src/db.rs"
 NODES = "crates/sim/src/world/nodes.rs"
 AGENTS = "crates/sim/src/world/agents.rs"
@@ -188,6 +189,19 @@ MUTANTS = [
         "for limit in flow.task(position).map_or(&[][..], |task| &task.limits) {",
         "for limit in flow.task(position).filter(|_| task.state != TaskState::Cancelling)"
         ".map_or(&[][..], |task| &task.limits) {",
+    ),
+    Mutant(
+        "a limit with exactly the task's weight free counts as full",
+        WAIT,
+        "let full = capacity.saturating_sub(held) < *weight;",
+        "let full = capacity.saturating_sub(held) <= *weight;",
+    ),
+    Mutant(
+        "a task that names a missing limit reserves its other limits",
+        WAIT,
+        "            return Some(Block::LimitMissing { limit: missing.name.clone() });\n",
+        "            reserved.extend(limits.iter().map(|limit| limit.name.clone()));\n"
+        "            return Some(Block::LimitMissing { limit: missing.name.clone() });\n",
     ),
     Mutant(
         "the key of a finished run is forgotten at once",

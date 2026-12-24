@@ -70,6 +70,8 @@ pub struct Plan {
     pub feature_at: Option<Ms>,
     /// The same for the feature that keeps the times of attempts.
     pub times_at: Option<Ms>,
+    /// When the second limit is created, after the start: until then tasks that name it wait. With the first if none.
+    pub limit_at: Option<Ms>,
 }
 
 impl Plan {
@@ -106,6 +108,7 @@ impl Plan {
             // Drawn last, so that the draws above stay those of each seed before there was a feature.
             feature_at: rng.chance(75).then(|| rng.range(0, 90) * MINUTE),
             times_at: rng.chance(75).then(|| rng.range(0, 90) * MINUTE),
+            limit_at: rng.chance(20).then(|| rng.range(1, 30) * MINUTE),
         }
     }
 
@@ -146,6 +149,7 @@ impl Plan {
             chaos_for: at + lasts + 10 * MINUTE,
             feature_at: None,
             times_at: None,
+            limit_at: None,
             ..Self::chaos(seed)
         }
     }

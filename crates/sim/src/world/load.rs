@@ -26,7 +26,7 @@ impl World {
             self.feed(node, Input::PutFlow(flow));
         }
         for (name, capacity) in self.limits.clone() {
-            self.feed(node, Input::SetLimit { name, capacity });
+            self.set_limit(node, name, capacity);
         }
         let flow = self.rng.range(0, self.flows.len() as i64 - 1) as usize;
         match self.rng.range(0, 99) {
@@ -50,7 +50,7 @@ impl World {
                 let name = LIMITS[self.rng.range(0, 1) as usize].to_owned();
                 let capacity = self.rng.range(0, 5) as u32;
                 self.limits.insert(name.clone(), capacity);
-                self.feed(node, Input::SetLimit { name, capacity });
+                self.set_limit(node, name, capacity);
             }
             80..=89 => {
                 self.versions += 1;
@@ -62,6 +62,14 @@ impl World {
                 self.feed(node, Input::Deactivate { flow: id });
             }
             _ => {}
+        }
+    }
+
+    /// Not before the limit is there to set. The calm creates it if nothing did before.
+    fn set_limit(&mut self, node: usize, name: String, capacity: u32) {
+        let missing = !self.calm && self.plan.limit_at.is_some_and(|at| self.now < START + at);
+        if !(missing && name == LIMITS[1]) {
+            self.feed(node, Input::SetLimit { name, capacity });
         }
     }
 
@@ -89,7 +97,7 @@ impl World {
         self.after(2 * SECOND, Act::Calm);
         let Some(node) = self.leader() else { return };
         for (name, capacity) in self.limits.clone() {
-            self.feed(node, Input::SetLimit { name, capacity });
+            self.set_limit(node, name, capacity);
         }
         for flow in self.flows.clone() {
             self.feed(node, Input::Deactivate { flow: flow.id().to_owned() });

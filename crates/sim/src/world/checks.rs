@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ostro_core::fact::{Cause, Data, Fact, Feature, SkipReason, Token, Value};
 use ostro_core::ir::{Flow, Source, TaskIr};
-use ostro_core::leader::Outcome;
-use ostro_core::state::{State, TaskState};
+use ostro_core::leader::{Leader, Outcome};
+use ostro_core::state::{Limit, State, TaskState};
 use serde_json::Value as Json;
 
 use super::World;
@@ -474,6 +474,64 @@ impl Model {
             let ours = self.runs[id].tasks.iter().map(|task| task.times);
             assert!(theirs.eq(ours), "invariant 4: the times of run {id}'s tasks differ from the journal");
             assert_eq!(run.cancel_at, self.runs[id].cancel_at, "invariant 4: run {id} was cancelled at another time");
+        }
+    }
+}
+
+/// After a decision of a leader with nothing left to do at once: every ready task waits for a reason. An agent of its
+/// pool has no room, or its run or a limit it names has none, or a task ahead of it keeps a limit it names. `facts` are
+/// the decision's, and `clock` is what the leader decided by.
+///
+/// By the design, a pass looks at a task only while an agent of its pool has room, and the task keeps a limit only if
+/// its run has room, every limit it names exists, and it lacks room in that limit but could ever fit it. Room only
+/// shrinks during a pass, and only by what the pass assigns. So a run or a pool that has no room now and was assigned
+/// nothing in this decision had none when the pass came to it.
+pub(super) fn check_waiting(leader: &Leader, facts: &[Fact], clock: Ms) {
+    let state = leader.state();
+    // Journaled time never goes back, so a leader whose clock is behind it decides at the journal's time.
+    if leader.next_wakeup().is_some_and(|at| at <= clock.max(state.time())) {
+        return;
+    }
+    let held = |agent: &str| state.held_by().get(agent).map_or(0, BTreeSet::len);
+    let open = leader.agents().filter(|agent| agent.connected && held(agent.name) < agent.capacity as usize);
+    let open: BTreeSet<&str> = open.map(|agent| agent.pool).collect();
+    let assigned = facts.iter().filter_map(|fact| match fact {
+        Fact::TaskAssigned { token, .. } => Some(token.run),
+        _ => None,
+    });
+    let assigned: BTreeSet<RunId> = assigned.collect();
+    let served: BTreeSet<&str> =
+        assigned.iter().filter_map(|&run| state.flow_of(run)).map(|flow| flow.ir().pool.as_str()).collect();
+    // Limits that a task ahead may keep for itself.
+    let mut kept = BTreeSet::new();
+    for (pool, queue) in state.ready() {
+        for &(_, run, task) in queue {
+            let flow = state.flow_of(run).expect("invariant 4: a ready task of an unknown run");
+            let uses = &flow.task(task).expect("invariant 4: a ready task outside its version").limits;
+            let (active, most) = (state.runs()[&run].active, flow.ir().max_active_tasks);
+            // Each limit it names, with the task's weight and what the state has of it, if it exists.
+            let limits: Vec<_> =
+                uses.iter().map(|used| (used.name.as_str(), used.weight, state.limits().get(&used.name))).collect();
+            let lacks = |weight: u32, limit: Option<&Limit>| limit.is_none_or(|l| l.held + weight > l.capacity);
+            let no_agent = !open.contains(pool.as_str());
+            let no_room = active >= most || limits.iter().any(|&(_, weight, limit)| lacks(weight, limit));
+            let behind = limits.iter().any(|(name, ..)| kept.contains(name));
+            assert!(
+                no_agent || no_room || behind,
+                "a ready task waits for no reason: task {task} of run {run}; pool {pool} has an agent with room; its run \
+                 has {active} of {most} tasks active and its limits have room (name, weight, limit): {limits:?}; \
+                 no task ahead keeps one of them, only {kept:?}"
+            );
+            let looked_at = !no_agent || served.contains(pool.as_str());
+            let run_had_room = active < most || assigned.contains(&run);
+            if looked_at && run_had_room && limits.iter().all(|(.., limit)| limit.is_some()) {
+                let waits_for = |weight, limit: Option<&Limit>| {
+                    lacks(weight, limit) && limit.is_some_and(|limit| weight <= limit.capacity)
+                };
+                kept.extend(
+                    limits.iter().filter(|&&(_, weight, limit)| waits_for(weight, limit)).map(|(name, ..)| *name),
+                );
+            }
         }
     }
 }

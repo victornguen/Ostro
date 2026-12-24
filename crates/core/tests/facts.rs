@@ -618,8 +618,8 @@ fn a_feature_is_enabled_once_and_an_unknown_one_is_refused() {
 /// A task and its assigned, started and ended times, in milliseconds after `T0`.
 type Times = (u16, [Option<i64>; 3]);
 
-/// How many facts of [`times_script`] come before the feature: task 0 runs by then.
-const ENABLED_AFTER: usize = 6;
+/// How many facts of [`times_script`] come before the feature: task 0 runs by then, and task 7 is assigned.
+const ENABLED_AFTER: usize = 8;
 
 /// One run through every fact that changes a task's times, each `n` milliseconds after `T0`, with the times its task
 /// must have after it once `attempt-times` is enabled.
@@ -643,7 +643,7 @@ fn times_script() -> Vec<(Fact, Option<Times>)> {
         retry_at: Some(T0 + n + 1),
         reason: None,
     };
-    let tasks = ["old", "retried", "abandoned", "suspected", "skipped", "cancelled", "killed"];
+    let tasks = ["old", "retried", "abandoned", "suspected", "skipped", "cancelled", "killed", "early"];
     let flow = flow(tasks.into_iter().map(|id| task(id, json!({}))).collect(), json!({}));
     let created = Fact::RunCreated {
         at: T0,
@@ -663,7 +663,11 @@ fn times_script() -> Vec<(Fact, Option<Times>)> {
         (ready(1, 0), None),
         (assigned(2, 0, 1), None),
         (running(3, 0), None),
+        (ready(4, 7), None),
+        (assigned(4, 7, 1), None),
         // Here the feature is enabled. What came before it is not made up.
+        (running(6, 7), Some((7, [None, Some(6), None]))),
+        (succeeded(7, 7, 1, 4), Some((7, [None, Some(6), Some(7)]))),
         (succeeded(10, 0, 1, 2), Some((0, [None, None, Some(10)]))),
         // Fails, and its second attempt starts from nothing.
         (ready(11, 1), Some((1, [None, None, None]))),
@@ -730,7 +734,7 @@ fn the_state_keeps_the_times_of_the_latest_attempts_once_their_feature_is_enable
     }
     let cancel_at = |state: &State| state.run(1).unwrap().cancel_at;
     assert_eq!((cancel_at(&without), cancel_at(&with)), (None, Some(T0 + 50)));
-    for task in 0..7 {
+    for task in 0..8 {
         assert_eq!(times(&without, task), [None; 3]);
     }
     let read: State = serde_json::from_slice(&serde_json::to_vec(&with).unwrap()).unwrap();

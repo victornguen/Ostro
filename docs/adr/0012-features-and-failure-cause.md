@@ -99,7 +99,8 @@ times, and nothing in the core reads them.
 - Each is left out of a snapshot while there is none, so until the feature is enabled a snapshot keeps its bytes. The
   third golden pair (`times-*`) pins the form with it.
 - Not kept: the times of earlier attempts, which only the journal has, and whatever happened before the feature was
-  enabled. An attempt that was running then has an end and no start, and its times are missing, not guessed.
+  enabled. An attempt that was running then has an end and no start, one that was assigned then and started after has
+  a start time and no assignment time, and the missing times are not guessed.
 - `ended_at` is the latest end: a suspected attempt that succeeds after all ended with its success, and a task that is
   cancelled while it waits for a retry ended with the cancellation. A task that is skipped, or cancelled before any
   attempt, has only an end.

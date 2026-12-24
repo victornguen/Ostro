@@ -236,8 +236,9 @@ impl Leader {
             _ if failed => RunEnd::Failed,
             _ => RunEnd::Succeeded,
         };
-        let flow = row.flow.clone();
+        let (flow, row) = (row.flow.clone(), row.clone());
         self.emit(Fact::RunFinished { at: self.now, run, end });
+        self.out.ended.push((run, row));
         self.start_queued(&flow);
     }
 

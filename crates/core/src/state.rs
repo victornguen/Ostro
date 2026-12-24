@@ -5,6 +5,9 @@
 //! They change only together with the task they belong to, in [`State::set_task`], and are part of the snapshot.
 
 mod fold;
+mod wait;
+
+pub use wait::Block;
 
 use std::collections::{BTreeMap, BTreeSet};
 
