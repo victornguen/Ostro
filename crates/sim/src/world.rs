@@ -68,6 +68,8 @@ pub struct Plan {
     pub outage: Option<(Ms, Ms)>,
     /// When the operator enables the feature that records a failure's cause, after the start; never if none.
     pub feature_at: Option<Ms>,
+    /// The same for the feature that keeps the times of attempts.
+    pub times_at: Option<Ms>,
 }
 
 impl Plan {
@@ -103,6 +105,7 @@ impl Plan {
             outage: None,
             // Drawn last, so that the draws above stay those of each seed before there was a feature.
             feature_at: rng.chance(75).then(|| rng.range(0, 90) * MINUTE),
+            times_at: rng.chance(75).then(|| rng.range(0, 90) * MINUTE),
         }
     }
 
@@ -142,6 +145,7 @@ impl Plan {
             outage: Some((at, lasts)),
             chaos_for: at + lasts + 10 * MINUTE,
             feature_at: None,
+            times_at: None,
             ..Self::chaos(seed)
         }
     }
@@ -171,6 +175,8 @@ pub struct Stats {
     pub faults: usize,
     /// Simulations in which the feature that records a failure's cause was enabled.
     pub enabled: usize,
+    /// Simulations in which the feature that keeps the times of attempts was enabled.
+    pub timed: usize,
     /// Failures an agent reported as not the task's that the journal charged to the platform's budget.
     pub infra_reported: usize,
     /// A hash of the journal, so two runs of one seed can be compared; over many seeds, their XOR.
@@ -194,6 +200,7 @@ impl Stats {
         self.overruns += other.overruns;
         self.faults += other.faults;
         self.enabled += other.enabled;
+        self.timed += other.timed;
         self.infra_reported += other.infra_reported;
         self.journal ^= other.journal;
     }
@@ -428,6 +435,7 @@ impl World {
         stats.started = self.model.started.len();
         stats.lost = self.model.lost;
         stats.enabled = usize::from(self.model.enabled_at.is_some());
+        stats.timed = usize::from(self.model.timed);
         stats.infra_reported = self.model.infra_reported;
         stats.journal = self.db.hash();
         // No plan makes the core fail to fold its own facts.

@@ -2,7 +2,7 @@
 //! Fold decides nothing: which task becomes ready, skipped or cancelled is always a fact of its own.
 
 use super::{FlowEntry, FoldError, Limit, RECENT_KEYS_MS, Run, RunState, State, Task, TaskState};
-use crate::fact::{Cause, Fact, SkipReason};
+use crate::fact::{Cause, Fact, Feature, SkipReason};
 use crate::model::{Ms, RunId};
 
 use TaskState::*;
@@ -19,6 +19,9 @@ impl State {
     }
 
     fn apply(&mut self, fact: &Fact) -> Result<(), String> {
+        // What the times of attempts and cancellations are set to: none until their feature is enabled, and there is
+        // none to lose by then, since a feature is never disabled.
+        let time = self.enabled(Feature::AttemptTimes).then_some(fact.at());
         match fact {
             Fact::LimitSet { name, capacity, .. } => {
                 self.limits.entry(name.clone()).or_insert(Limit { capacity: 0, held: 0 }).capacity = *capacity;
@@ -84,6 +87,7 @@ impl State {
                     tasks: Vec::new(),
                     open: 0,
                     active: 0,
+                    cancel_at: None,
                 };
                 self.runs.insert(*run, row);
             }
@@ -123,6 +127,7 @@ impl State {
                     t.agent = Some(agent.clone());
                     t.suspected = false;
                     t.ready_at = None;
+                    (t.assigned_at, t.started_at, t.ended_at) = (time, None, None);
                 });
             }
             Fact::AssignmentAbandoned { at, run, task } => {
@@ -131,11 +136,15 @@ impl State {
                     t.state = Ready;
                     t.agent = None;
                     t.ready_at = Some(*at);
+                    t.assigned_at = None;
                 });
             }
             Fact::TaskRunning { run, task, .. } => {
                 self.task_in(*run, *task, &[Assigned])?;
-                self.set_task(*run, *task, |t| t.state = Running);
+                self.set_task(*run, *task, |t| {
+                    t.state = Running;
+                    t.started_at = time;
+                });
             }
             Fact::TaskSucceeded { token, outputs, .. } => {
                 let (run, task) = (&token.run, &token.task);
@@ -152,6 +161,7 @@ impl State {
                     t.ready_at = None;
                     t.retry_at = None;
                     t.outputs = outputs.clone();
+                    t.ended_at = time;
                 });
             }
             Fact::TaskFailed { run, task, cause, retry_at, reason, .. } => {
@@ -162,6 +172,7 @@ impl State {
                         Cause::Infra => t.infra_failures = t.infra_failures.saturating_add(1),
                     }
                     t.agent = None;
+                    t.ended_at = time;
                     if reason.is_some() {
                         t.reason = reason.clone();
                     }
@@ -175,6 +186,7 @@ impl State {
                     t.suspected = true;
                     // Kept: only this agent may still deliver the suspected attempt's success.
                     t.retry(*retry_at);
+                    t.ended_at = time;
                 });
             }
             Fact::TaskSkipped { run, task, reason, .. } => {
@@ -183,7 +195,8 @@ impl State {
                     t.state = match reason {
                         SkipReason::UpstreamFailed => UpstreamFailed,
                         SkipReason::NotTaken => NotTaken,
-                    }
+                    };
+                    t.ended_at = time;
                 });
             }
             Fact::TaskCancelling { run, task, .. } => {
@@ -195,6 +208,7 @@ impl State {
                 self.task_in(*run, *task, &[Pending, Ready, RetryWait, Cancelling])?;
                 self.set_task(*run, *task, |t| {
                     t.state = Cancelled;
+                    t.ended_at = time;
                     t.agent = None;
                     t.ready_at = None;
                     t.retry_at = None;
@@ -204,6 +218,7 @@ impl State {
                 let flow = self.run_in(*run, &[RunState::Queued, RunState::Running])?.flow.clone();
                 if let Some(row) = self.runs.get_mut(run) {
                     row.state = RunState::Cancelling;
+                    row.cancel_at = time;
                 }
                 // A queued run that is cancelled never starts.
                 if let Some(entry) = self.flows.get_mut(&flow) {
@@ -288,6 +303,9 @@ impl Task {
             retry_at: None,
             outputs: Vec::new(),
             reason: None,
+            assigned_at: None,
+            started_at: None,
+            ended_at: None,
         }
     }
 

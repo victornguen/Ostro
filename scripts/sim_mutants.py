@@ -198,7 +198,10 @@ MUTANTS = [
     Mutant(
         "fold ignores that an attempt started",
         FOLD,
-        "                self.set_task(*run, *task, |t| t.state = Running);\n",
+        "                self.set_task(*run, *task, |t| {\n"
+        "                    t.state = Running;\n"
+        "                    t.started_at = time;\n"
+        "                });\n",
         "",
     ),
     Mutant(
@@ -236,6 +239,42 @@ MUTANTS = [
         ATTEMPTS,
         "!reason.is_empty() && self.state.enabled(Feature::FailureCause)",
         "!reason.is_empty()",
+    ),
+    Mutant(
+        "the times of attempts are kept before their feature is enabled",
+        FOLD,
+        "self.enabled(Feature::AttemptTimes).then_some(fact.at())",
+        "Some(fact.at())",
+    ),
+    Mutant(
+        "a new assignment keeps the start and the end of the attempt before",
+        FOLD,
+        "(t.assigned_at, t.started_at, t.ended_at) = (time, None, None);",
+        "t.assigned_at = time;",
+    ),
+    Mutant(
+        "an abandoned assignment keeps its time",
+        FOLD,
+        "                    t.assigned_at = None;\n",
+        "",
+    ),
+    Mutant(
+        "a start is recorded without its time",
+        FOLD,
+        "                    t.started_at = time;\n",
+        "",
+    ),
+    Mutant(
+        "a failure is recorded without the time the attempt ended",
+        FOLD,
+        "                    t.ended_at = time;\n                    if reason.is_some() {\n",
+        "                    if reason.is_some() {\n",
+    ),
+    Mutant(
+        "a run's cancellation is recorded without its time",
+        FOLD,
+        "                    row.cancel_at = time;\n",
+        "",
     ),
     Mutant(
         "time may go back: no clamp in the core and no check in fold",

@@ -15,8 +15,12 @@ impl World {
         self.after(next, Act::Work);
         let Some(node) = self.leader() else { return };
         // What the workload wants, again: inputs that change nothing make no facts.
-        if self.plan.feature_at.is_some_and(|at| self.now >= START + at) {
-            self.feed(node, Input::EnableFeature { name: Feature::FailureCause.name().into() });
+        for (at, feature) in
+            [(self.plan.feature_at, Feature::FailureCause), (self.plan.times_at, Feature::AttemptTimes)]
+        {
+            if at.is_some_and(|at| self.now >= START + at) {
+                self.feed(node, Input::EnableFeature { name: feature.name().into() });
+            }
         }
         for flow in self.flows.clone() {
             self.feed(node, Input::PutFlow(flow));

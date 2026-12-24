@@ -11,6 +11,7 @@
 //!
 //! A second pair, `feature-*`, is written by a script that enables a feature: it pins the new content and the kind
 //! that enables it. It is written the same way with `OSTRO_WRITE_GOLDEN=feature`, which never touches the first pair.
+//! A third pair, `times-*`, does the same for the times in the state, with `OSTRO_WRITE_GOLDEN=times`.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod bench;
@@ -204,6 +205,41 @@ fn feature_script() -> Bench {
     bench
 }
 
+/// `attempt-times` alone, enabled while an attempt runs. Time moves between the steps of an attempt, and the runs
+/// left are in the states that hold different times: a second attempt that runs, one being killed in a cancelled run, one
+/// that waits for its retry, and one that is assigned.
+fn times_script() -> Bench {
+    let mut bench = Bench::new();
+    let later = |bench: &mut Bench| bench.wait_until(bench.now + 100);
+    let end = |bench: &mut Bench, outcome: Outcome| {
+        let (agent, token) = bench.token("a");
+        bench.send(Input::Result { agent, token, outcome });
+    };
+    bench.send(Input::PutFlow(retrying_flow()));
+    bench.agent("w", 10);
+    trigger_in(&mut bench, "h", "running", json!({}));
+    bench.start("a");
+    later(&mut bench);
+    bench.send(Input::EnableFeature { name: Feature::AttemptTimes.name().into() });
+    later(&mut bench);
+    end(&mut bench, failed());
+    bench.wait_until(bench.now + SECOND);
+    later(&mut bench);
+    bench.start("a");
+    trigger_in(&mut bench, "h", "cancelling", json!({}));
+    later(&mut bench);
+    let (_, token) = bench.start("a");
+    later(&mut bench);
+    bench.send(Input::Cancel { run: token.run });
+    trigger_in(&mut bench, "h", "retrying", json!({}));
+    later(&mut bench);
+    bench.start("a");
+    later(&mut bench);
+    end(&mut bench, failed());
+    trigger_in(&mut bench, "h", "assigned", json!({}));
+    bench
+}
+
 /// One line per fact: its kind and the encoder's exact bytes, which are JSON without a line break.
 fn journal(bench: &Bench) -> String {
     let mut text = String::new();
@@ -291,14 +327,21 @@ fn the_feature_script_records_the_feature_journal_and_snapshot() {
 }
 
 #[test]
+fn the_times_script_records_the_times_journal_and_snapshot() {
+    check_pair(&times_script(), "times-", "times");
+}
+
+#[test]
 fn folding_the_golden_journal_gives_the_golden_snapshot() {
     let ungated: Vec<&str> = KINDS.into_iter().filter(|kind| !GATED.contains(kind)).collect();
     let mut ungated = ungated.into_iter().map(str::to_owned).collect::<Vec<_>>();
     ungated.sort_unstable();
     assert_eq!(fold_pair(""), ungated, "the golden journal must hold every kind of fact but the gated ones");
-    let with_feature = fold_pair("feature-");
-    for kind in GATED {
-        assert!(with_feature.iter().any(|known| known == kind), "the feature journal lacks {kind}");
+    for prefix in ["feature-", "times-"] {
+        let with_feature = fold_pair(prefix);
+        for kind in GATED {
+            assert!(with_feature.iter().any(|known| known == kind), "the {prefix} journal lacks {kind}");
+        }
     }
 }
 

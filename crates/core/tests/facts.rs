@@ -7,7 +7,7 @@ mod bench;
 use bench::ops::{apply, drain, ops, prelude, shapes};
 use bench::*;
 use ostro_core::fact::Token;
-use ostro_core::fact::{Cause, CodecError, Fact, Feature, RunEnd, Value, decode, encode};
+use ostro_core::fact::{Cause, CodecError, Fact, Feature, RunEnd, SkipReason, Trigger, Value, decode, encode};
 use ostro_core::ir::{Flow, Ir, IrError};
 use ostro_core::leader::{
     ACCEPT_MS, Effect, INLINE_MAX, Input, LEASE_MARGIN_MS, Outcome, PARAMS_ROOM, Phase, Refusal, Reply, SCHEMA_MAX,
@@ -613,6 +613,128 @@ fn a_feature_is_enabled_once_and_an_unknown_one_is_refused() {
     let mut state = bench.replica.clone();
     assert!(state.fold(&fact).is_err(), "enabled twice");
     assert!(state == bench.replica);
+}
+
+/// A task and its assigned, started and ended times, in milliseconds after `T0`.
+type Times = (u16, [Option<i64>; 3]);
+
+/// How many facts of [`times_script`] come before the feature: task 0 runs by then.
+const ENABLED_AFTER: usize = 6;
+
+/// One run through every fact that changes a task's times, each `n` milliseconds after `T0`, with the times its task
+/// must have after it once `attempt-times` is enabled.
+fn times_script() -> Vec<(Fact, Option<Times>)> {
+    let (run, agent, outputs) = (1, "w".to_owned(), vec![]);
+    let assigned = |n: i64, task, attempt| {
+        let token = Token { run, task, attempt, nonce: n as u64 };
+        Fact::TaskAssigned { at: T0 + n, token, agent: agent.clone() }
+    };
+    let succeeded = |n: i64, task, attempt, nonce| {
+        let token = Token { run, task, attempt, nonce };
+        Fact::TaskSucceeded { at: T0 + n, token, outputs: outputs.clone() }
+    };
+    let ready = |n: i64, task| Fact::TaskReady { at: T0 + n, run, task };
+    let running = |n: i64, task| Fact::TaskRunning { at: T0 + n, run, task };
+    let failed = |n: i64, task, cause| Fact::TaskFailed {
+        at: T0 + n,
+        run,
+        task,
+        cause,
+        retry_at: Some(T0 + n + 1),
+        reason: None,
+    };
+    let tasks = ["old", "retried", "abandoned", "suspected", "skipped", "cancelled", "killed"];
+    let flow = flow(tasks.into_iter().map(|id| task(id, json!({}))).collect(), json!({}));
+    let created = Fact::RunCreated {
+        at: T0,
+        run,
+        flow: "f".into(),
+        version: "1".into(),
+        key: "k".into(),
+        partition: None,
+        generation: 1,
+        params: json!({}),
+        trigger: Trigger::Manual,
+    };
+    vec![
+        (Fact::FlowRegistered { at: T0, flow }, None),
+        (created, None),
+        (Fact::RunStarted { at: T0, run }, None),
+        (ready(1, 0), None),
+        (assigned(2, 0, 1), None),
+        (running(3, 0), None),
+        // Here the feature is enabled. What came before it is not made up.
+        (succeeded(10, 0, 1, 2), Some((0, [None, None, Some(10)]))),
+        // Fails, and its second attempt starts from nothing.
+        (ready(11, 1), Some((1, [None, None, None]))),
+        (assigned(12, 1, 1), Some((1, [Some(12), None, None]))),
+        (running(13, 1), Some((1, [Some(12), Some(13), None]))),
+        (failed(14, 1, Cause::User), Some((1, [Some(12), Some(13), Some(14)]))),
+        (ready(15, 1), Some((1, [Some(12), Some(13), Some(14)]))),
+        (assigned(16, 1, 2), Some((1, [Some(16), None, None]))),
+        (running(17, 1), Some((1, [Some(16), Some(17), None]))),
+        (succeeded(18, 1, 2, 16), Some((1, [Some(16), Some(17), Some(18)]))),
+        (ready(20, 2), Some((2, [None, None, None]))),
+        (assigned(21, 2, 1), Some((2, [Some(21), None, None]))),
+        (Fact::AssignmentAbandoned { at: T0 + 22, run, task: 2 }, Some((2, [None, None, None]))),
+        (assigned(23, 2, 2), Some((2, [Some(23), None, None]))),
+        // Given up on, then its success arrives after all.
+        (ready(30, 3), Some((3, [None, None, None]))),
+        (assigned(31, 3, 1), Some((3, [Some(31), None, None]))),
+        (running(32, 3), Some((3, [Some(31), Some(32), None]))),
+        (
+            Fact::AttemptSuspected { at: T0 + 33, run, task: 3, retry_at: Some(T0 + 34) },
+            Some((3, [Some(31), Some(32), Some(33)])),
+        ),
+        (succeeded(35, 3, 1, 31), Some((3, [Some(31), Some(32), Some(35)]))),
+        (
+            Fact::TaskSkipped { at: T0 + 40, run, task: 4, reason: SkipReason::NotTaken },
+            Some((4, [None, None, Some(40)])),
+        ),
+        (ready(41, 6), Some((6, [None, None, None]))),
+        (assigned(42, 6, 1), Some((6, [Some(42), None, None]))),
+        (running(43, 6), Some((6, [Some(42), Some(43), None]))),
+        (Fact::RunCancelling { at: T0 + 50, run }, None),
+        (Fact::TaskCancelled { at: T0 + 51, run, task: 5 }, Some((5, [None, None, Some(51)]))),
+        // Being killed is not the end of it.
+        (Fact::TaskCancelling { at: T0 + 52, run, task: 6 }, Some((6, [Some(42), Some(43), None]))),
+        (Fact::TaskCancelled { at: T0 + 53, run, task: 6 }, Some((6, [Some(42), Some(43), Some(53)]))),
+    ]
+}
+
+#[test]
+fn the_state_keeps_the_times_of_the_latest_attempts_once_their_feature_is_enabled() {
+    let times = |state: &State, task| {
+        let task = state.task(1, task).unwrap();
+        [task.assigned_at, task.started_at, task.ended_at].map(|at| at.map(|at| at - T0))
+    };
+    let (mut without, mut with) = (State::default(), State::default());
+    for (n, (fact, expected)) in times_script().into_iter().enumerate() {
+        if n == ENABLED_AFTER {
+            with.fold(&Fact::FeatureEnabled { at: T0 + 5, feature: Feature::AttemptTimes }).unwrap();
+        }
+        without.fold(&fact).unwrap();
+        with.fold(&fact).unwrap();
+        if let Some((task, expected)) = expected {
+            assert_eq!(times(&with, task), expected, "after {fact:?}");
+        }
+        // Without the feature the snapshot has the fields it had before there was one. A run always had `started_at`.
+        let snapshot = serde_json::to_value(&without).unwrap();
+        for run in snapshot["runs"].as_object().unwrap().values() {
+            assert!(run.get("cancel_at").is_none(), "after {fact:?}");
+            for task in run["tasks"].as_array().unwrap() {
+                let named = ["assigned_at", "started_at", "ended_at"].map(|name| task.get(name).is_some());
+                assert_eq!(named, [false; 3], "after {fact:?}");
+            }
+        }
+    }
+    let cancel_at = |state: &State| state.run(1).unwrap().cancel_at;
+    assert_eq!((cancel_at(&without), cancel_at(&with)), (None, Some(T0 + 50)));
+    for task in 0..7 {
+        assert_eq!(times(&without, task), [None; 3]);
+    }
+    let read: State = serde_json::from_slice(&serde_json::to_vec(&with).unwrap()).unwrap();
+    assert_eq!(read, with, "the times survive a snapshot");
 }
 
 #[test]

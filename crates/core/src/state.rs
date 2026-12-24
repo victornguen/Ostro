@@ -71,6 +71,15 @@ pub struct Task {
     /// snapshot while there is none, which is always so before [`Feature::FailureCause`] is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// When the latest attempt was assigned, started and ended. Kept only from [`Feature::AttemptTimes`] on, and left
+    /// out of a snapshot while there is none, so that a binary without the feature reads it until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_at: Option<Ms>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<Ms>,
+    /// Also when a task that never had an attempt was skipped or cancelled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<Ms>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -92,6 +101,9 @@ pub struct Run {
     pub open: u32,
     /// Tasks holding slots: limited by `max_active_tasks`.
     pub active: u32,
+    /// When its cancellation began. Kept, and left out of a snapshot, as a task's times are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_at: Option<Ms>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -61,15 +61,19 @@ pub enum Feature {
     /// A failure reported by an agent says whose it is and why: an infrastructure failure spends the platform's
     /// budget, and `TaskFailed` carries the reason.
     FailureCause,
+    /// The state keeps when each task's latest attempt was assigned, started and ended, and when its run's
+    /// cancellation began. The facts already carry these times; only snapshots change.
+    AttemptTimes,
 }
 
 /// Every feature this binary knows.
-pub const FEATURES: [Feature; 1] = [Feature::FailureCause];
+pub const FEATURES: [Feature; 2] = [Feature::FailureCause, Feature::AttemptTimes];
 
 impl Feature {
     pub fn name(self) -> &'static str {
         match self {
             Self::FailureCause => "failure-cause",
+            Self::AttemptTimes => "attempt-times",
         }
     }
 

@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ostro_core::fact::{Cause, Data, Fact, SkipReason, Token, Value};
+use ostro_core::fact::{Cause, Data, Fact, Feature, SkipReason, Token, Value};
 use ostro_core::ir::{Flow, Source, TaskIr};
 use ostro_core::leader::Outcome;
 use ostro_core::state::{State, TaskState};
@@ -53,6 +53,8 @@ pub struct Model {
     pub lost: usize,
     /// The journal position of the fact that enabled recording a failure's cause and reason.
     pub enabled_at: Option<usize>,
+    /// The state keeps the times of attempts from here on.
+    pub timed: bool,
     /// Failures an agent reported as not the task's that the journal charged to the platform's budget.
     pub infra_reported: usize,
 }
@@ -62,6 +64,7 @@ struct RunModel {
     version: String,
     params: Json,
     tasks: Vec<TaskModel>,
+    cancel_at: Option<Ms>,
 }
 
 #[derive(Clone)]
@@ -74,6 +77,15 @@ struct TaskModel {
     /// Failures in user code and failures of the infrastructure so far.
     user: u32,
     infra: u32,
+    times: Times,
+}
+
+/// When the latest attempt was assigned, started and ended, as far as the journal says since the times are kept.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Times {
+    assigned: Option<Ms>,
+    started: Option<Ms>,
+    ended: Option<Ms>,
 }
 
 struct Assignment {
@@ -174,14 +186,22 @@ impl Model {
                     version: version.clone(),
                     params: params.clone(),
                     tasks: Vec::new(),
+                    cancel_at: None,
                 };
                 assert!(self.runs.insert(*run, row).is_none(), "invariant 4: run {run} was created twice");
             }
             Fact::RunStarted { run, .. } => {
                 let row = self.runs.get_mut(run).expect("invariant 4: an unknown run started");
                 let count = self.versions[&(row.flow.clone(), row.version.clone())].tasks().len();
-                let fresh =
-                    TaskModel { state: Pending, token: None, suspected: false, outputs: None, user: 0, infra: 0 };
+                let fresh = TaskModel {
+                    state: Pending,
+                    token: None,
+                    suspected: false,
+                    outputs: None,
+                    user: 0,
+                    infra: 0,
+                    times: Times::default(),
+                };
                 row.tasks = vec![fresh; count];
             }
             Fact::TaskReady { run, task, .. } => self.step(fact, *run, *task, &[Pending, RetryWait], Ready),
@@ -220,8 +240,8 @@ impl Model {
                     declared(self.spec(token), outputs),
                     "a success of {token:?} with other outputs than declared was accepted"
                 );
+                self.enter(*run, *task, Succeeded);
                 let entry = self.task_mut(*run, *task);
-                entry.state = Succeeded;
                 entry.outputs = Some(outputs.clone());
                 self.accepted.insert(token);
                 self.journaled.insert(token, true);
@@ -296,7 +316,8 @@ impl Model {
                 self.step(fact, *run, *task, &[Pending, Ready, RetryWait, Cancelling], Cancelled);
             }
             Fact::RunCancelling { run, .. } => {
-                assert!(self.runs.contains_key(run), "invariant 4: unknown run");
+                let row = self.runs.get_mut(run).expect("invariant 4: unknown run");
+                row.cancel_at = self.timed.then_some(self.time);
                 self.cancelled.insert(*run);
             }
             Fact::RunFinished { run, .. } => {
@@ -305,7 +326,11 @@ impl Model {
                 self.finished_runs += 1;
                 self.finished_with_tasks += usize::from(!row.tasks.is_empty());
             }
-            Fact::FeatureEnabled { .. } => {
+            Fact::FeatureEnabled { feature: Feature::AttemptTimes, .. } => {
+                assert!(!self.timed, "invariant 4: a feature was enabled twice");
+                self.timed = true;
+            }
+            Fact::FeatureEnabled { feature: Feature::FailureCause, .. } => {
                 assert!(self.enabled_at.is_none(), "invariant 4: a feature was enabled twice");
                 self.enabled_at = Some(seq);
             }
@@ -381,7 +406,25 @@ impl Model {
             fact.kind(),
             entry.state
         );
-        entry.state = to;
+        self.enter(run, task, to);
+    }
+
+    /// Moves a task to a state. While times are kept, the move itself says which one it sets: an attempt ends when its
+    /// task gets a final state or waits for a retry, and a task that is only being killed has not ended.
+    fn enter(&mut self, run: RunId, task: u16, to: TaskState) {
+        let (timed, now) = (self.timed, Some(self.time));
+        let entry = self.task_mut(run, task);
+        let from = std::mem::replace(&mut entry.state, to);
+        if !timed {
+            return;
+        }
+        match to {
+            Assigned => entry.times = Times { assigned: now, ..Times::default() },
+            Ready if from == Assigned => entry.times.assigned = None,
+            Running => entry.times.started = now,
+            _ if to == RetryWait || final_state(to) => entry.times.ended = now,
+            _ => {}
+        }
     }
 
     /// The journal's own view of invariant 9: when a task is assigned, every limit it uses has room for it,
@@ -414,7 +457,7 @@ impl Model {
         uses
     }
 
-    /// The replicas' state agrees with this account on every unfinished run and the state of each task.
+    /// The replicas' state agrees with this account on every unfinished run, and on the state and times of each task.
     pub fn compare(&self, state: &State) {
         let live: Vec<RunId> = state.runs().keys().copied().collect();
         let mine: Vec<RunId> = self.runs.keys().copied().collect();
@@ -423,6 +466,14 @@ impl Model {
             let theirs = run.tasks.iter().map(|task| (task.state, task.token));
             let ours = self.runs[id].tasks.iter().map(|task| (task.state, task.token));
             assert!(theirs.eq(ours), "invariant 4: run {id} folded differs from the journal");
+            let theirs = run.tasks.iter().map(|task| Times {
+                assigned: task.assigned_at,
+                started: task.started_at,
+                ended: task.ended_at,
+            });
+            let ours = self.runs[id].tasks.iter().map(|task| task.times);
+            assert!(theirs.eq(ours), "invariant 4: the times of run {id}'s tasks differ from the journal");
+            assert_eq!(run.cancel_at, self.runs[id].cancel_at, "invariant 4: run {id} was cancelled at another time");
         }
     }
 }

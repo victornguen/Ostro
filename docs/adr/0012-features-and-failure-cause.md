@@ -83,6 +83,28 @@ safe until the feature is enabled, and not after.
   reads it, and no server logs a reason an agent sent.
 - Before the feature, every failure an agent reports is the task's own and has no reason, as before.
 
+**The second feature, `attempt-times`.** From the fact that enables it on, the state keeps when each task's latest
+attempt was assigned, started and ended, and when its run's cancellation began, so that a page can show since when.
+The facts do not change, since they always carried these times; only the state and its snapshots do. `fold` writes the
+times, and nothing in the core reads them.
+
+| Fact | Change |
+| --- | --- |
+| `TaskAssigned { at }` | the task's `assigned_at` is `at`; `started_at` and `ended_at` are cleared |
+| `AssignmentAbandoned` | `assigned_at` is cleared |
+| `TaskRunning { at }` | `started_at` is `at` |
+| `TaskSucceeded`, `TaskFailed`, `AttemptSuspected`, `TaskSkipped`, `TaskCancelled` `{ at }` | `ended_at` is `at` |
+| `RunCancelling { at }` | the run's `cancel_at` is `at` |
+
+- Each is left out of a snapshot while there is none, so until the feature is enabled a snapshot keeps its bytes. The
+  third golden pair (`times-*`) pins the form with it.
+- Not kept: the times of earlier attempts, which only the journal has, and whatever happened before the feature was
+  enabled. An attempt that was running then has an end and no start, and its times are missing, not guessed.
+- `ended_at` is the latest end: a suspected attempt that succeeds after all ended with its success, and a task that is
+  cancelled while it waits for a retry ended with the cancellation. A task that is skipped, or cancelled before any
+  attempt, has only an end.
+- The times go with the run when it ends, as the rest of its state does.
+
 ## Not built
 
 The simulator does not run nodes of two versions, so a standby that does not know a feature is not one of its faults;
