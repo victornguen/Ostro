@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ostro_core::fact::{Cause, Data, Fact, Feature, SkipReason, Token, Value};
 use ostro_core::ir::{Flow, Source, TaskIr};
-use ostro_core::leader::{Leader, Outcome};
-use ostro_core::state::{Limit, State, TaskState};
+use ostro_core::leader::{AgentInfo, Leader, Outcome};
+use ostro_core::state::{Place, State, TaskState};
 use serde_json::Value as Json;
 
 use super::World;
@@ -478,59 +478,91 @@ impl Model {
     }
 }
 
-/// After a decision of a leader with nothing left to do at once: every ready task waits for a reason. An agent of its
-/// pool has no room, or its run or a limit it names has none, or a task ahead of it keeps a limit it names. `facts` are
-/// the decision's, and `clock` is what the leader decided by.
+/// A limit as a task names it: its name, the task's weight, and the slots held and the capacity if the limit exists.
+type Used<'a> = (&'a str, u32, Option<(u32, u32)>);
+
+/// After a decision of a leader with nothing left to do at once: every task its dispatch pass left ready waits for a
+/// reason, and none that it handed out had one. `before` is what was ready before the decision, `facts` are the
+/// decision's, and `clock` is what the leader decided by.
 ///
-/// By the design, a pass looks at a task only while an agent of its pool has room, and the task keeps a limit only if
-/// its run has room, every limit it names exists, and it lacks room in that limit but could ever fit it. Room only
-/// shrinks during a pass, and only by what the pass assigns. So a run or a pool that has no room now and was assigned
-/// nothing in this decision had none when the pass came to it.
-pub(super) fn check_waiting(leader: &Leader, facts: &[Fact], clock: Ms) {
+/// By the design, a pass goes over the pools by name and over each pool's tasks, the longest waiting first, and leaves a
+/// pool once no connected agent of it has room. A task it comes to waits while its run is at `max_active_tasks`, while a
+/// limit it names does not exist, while one has too little free, or while a task ahead keeps one. A task keeps the
+/// limits it lacks room in, if it waits for nothing but limits that exist, except one it could never fit. What the pass
+/// hands out takes its room at once. So the pass is replayed here, from the counts at its beginning, and each task is
+/// judged by the counts of the moment the pass came to it.
+///
+/// Not judged: a decision that left work for the next one, whose pass was cut short or did not run. The pass that ends
+/// that work is judged. Nor is the choice among a pool's agents.
+pub(super) fn check_waiting(leader: &Leader, before: &BTreeMap<String, BTreeSet<Place>>, facts: &[Fact], clock: Ms) {
     let state = leader.state();
     // Journaled time never goes back, so a leader whose clock is behind it decides at the journal's time.
     if leader.next_wakeup().is_some_and(|at| at <= clock.max(state.time())) {
         return;
     }
-    let held = |agent: &str| state.held_by().get(agent).map_or(0, BTreeSet::len);
-    let open = leader.agents().filter(|agent| agent.connected && held(agent.name) < agent.capacity as usize);
-    let open: BTreeSet<&str> = open.map(|agent| agent.pool).collect();
-    let assigned = facts.iter().filter_map(|fact| match fact {
-        Fact::TaskAssigned { token, .. } => Some(token.run),
-        _ => None,
-    });
-    let assigned: BTreeSet<RunId> = assigned.collect();
-    let served: BTreeSet<&str> =
-        assigned.iter().filter_map(|&run| state.flow_of(run)).map(|flow| flow.ir().pool.as_str()).collect();
-    // Limits that a task ahead may keep for itself.
+    let ir = |run: RunId| state.flow_of(run).expect("invariant 4: a task of an unknown run is ready").ir();
+    let uses = |run: RunId, task: u16| &ir(run).tasks[usize::from(task)].limits;
+    // Dispatch comes last in a decision, so without what it assigned the state is the one its pass began with.
+    let mut active: BTreeMap<RunId, u32> = state.runs().iter().map(|(&id, run)| (id, run.active)).collect();
+    let mut held: BTreeMap<&str, u32> =
+        state.limits().iter().map(|(name, limit)| (name.as_str(), limit.held)).collect();
+    let mut load: BTreeMap<&str, usize> =
+        state.held_by().iter().map(|(agent, tasks)| (agent.as_str(), tasks.len())).collect();
+    let mut queues = state.ready().clone();
+    let mut since: BTreeMap<(RunId, u16), Ms> =
+        before.values().flatten().map(|&(at, run, task)| ((run, task), at)).collect();
+    let mut assigned = BTreeMap::new();
+    for fact in facts {
+        match fact {
+            Fact::TaskReady { at, run, task } | Fact::AssignmentAbandoned { at, run, task } => {
+                since.insert((*run, *task), *at);
+            }
+            Fact::TaskAssigned { token: Token { run, task, .. }, agent, .. } => {
+                *active.get_mut(run).expect("invariant 4: a task of an unknown run was assigned") -= 1;
+                for used in uses(*run, *task) {
+                    *held.get_mut(used.name.as_str()).expect("invariant 9: a task was assigned an unknown limit") -=
+                        used.weight;
+                }
+                *load.get_mut(agent.as_str()).expect("an agent holds what it is assigned") -= 1;
+                let at = *since.get(&(*run, *task)).expect("invariant 4: a task that was not ready was assigned");
+                queues.entry(ir(*run).pool.clone()).or_default().insert((at, *run, *task));
+                assigned.insert((*run, *task), agent.as_str());
+            }
+            _ => {}
+        }
+    }
     let mut kept = BTreeSet::new();
-    for (pool, queue) in state.ready() {
+    for (pool, queue) in &queues {
         for &(_, run, task) in queue {
-            let flow = state.flow_of(run).expect("invariant 4: a ready task of an unknown run");
-            let uses = &flow.task(task).expect("invariant 4: a ready task outside its version").limits;
-            let (active, most) = (state.runs()[&run].active, flow.ir().max_active_tasks);
-            // Each limit it names, with the task's weight and what the state has of it, if it exists.
-            let limits: Vec<_> =
-                uses.iter().map(|used| (used.name.as_str(), used.weight, state.limits().get(&used.name))).collect();
-            let lacks = |weight: u32, limit: Option<&Limit>| limit.is_none_or(|l| l.held + weight > l.capacity);
-            let no_agent = !open.contains(pool.as_str());
-            let no_room = active >= most || limits.iter().any(|&(_, weight, limit)| lacks(weight, limit));
-            let behind = limits.iter().any(|(name, ..)| kept.contains(name));
+            let has_room = |agent: &AgentInfo<'_>| load.get(agent.name).copied().unwrap_or(0) < agent.capacity as usize;
+            let open = leader.agents().any(|agent| agent.connected && agent.pool == pool && has_room(&agent));
+            let (now, most) = (active[&run], ir(run).max_active_tasks);
+            let limits = uses(run, task).iter().map(|used| {
+                let name = used.name.as_str();
+                (name, used.weight, state.limits().get(name).map(|limit| (held[name], limit.capacity)))
+            });
+            let limits: Vec<Used<'_>> = limits.collect();
+            let looked_at = open && now < most && limits.iter().all(|(.., limit)| limit.is_some());
+            let lacks = |&(_, weight, limit): &Used<'_>| limit.is_some_and(|(held, capacity)| held + weight > capacity);
+            let fits = looked_at && !limits.iter().any(|limit| lacks(limit) || kept.contains(limit.0));
+            let agent = assigned.get(&(run, task));
+            let found = match agent {
+                Some(_) => "a task was handed out that had to wait",
+                None => "a ready task waits for no reason",
+            };
             assert!(
-                no_agent || no_room || behind,
-                "a ready task waits for no reason: task {task} of run {run}; pool {pool} has an agent with room; its run \
-                 has {active} of {most} tasks active and its limits have room (name, weight, limit): {limits:?}; \
-                 no task ahead keeps one of them, only {kept:?}"
+                fits == agent.is_some(),
+                "{found}: task {task} of run {run}; when the pass came to it, pool {pool} had an agent with room: \
+                 {open}; its run had {now} of {most} tasks active; its limits were (name, weight, held and capacity) \
+                 {limits:?}; tasks ahead kept {kept:?}"
             );
-            let looked_at = !no_agent || served.contains(pool.as_str());
-            let run_had_room = active < most || assigned.contains(&run);
-            if looked_at && run_had_room && limits.iter().all(|(.., limit)| limit.is_some()) {
-                let waits_for = |weight, limit: Option<&Limit>| {
-                    lacks(weight, limit) && limit.is_some_and(|limit| weight <= limit.capacity)
-                };
-                kept.extend(
-                    limits.iter().filter(|&&(_, weight, limit)| waits_for(weight, limit)).map(|(name, ..)| *name),
-                );
+            if let Some(agent) = agent {
+                *active.entry(run).or_default() += 1;
+                limits.iter().for_each(|limit| *held.entry(limit.0).or_default() += limit.1);
+                *load.entry(agent).or_default() += 1;
+            } else if looked_at {
+                let ever_fits = |&(_, weight, limit): &Used<'_>| limit.is_some_and(|(_, capacity)| weight <= capacity);
+                kept.extend(limits.iter().filter(|limit| lacks(limit) && ever_fits(limit)).map(|limit| limit.0));
             }
         }
     }

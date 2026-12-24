@@ -204,6 +204,28 @@ MUTANTS = [
         "            return Some(Block::LimitMissing { limit: missing.name.clone() });\n",
     ),
     Mutant(
+        "dispatch asks once for a pool's room, so tasks behind its last place reserve limits",
+        ATTEMPTS,
+        "            let mut from: Option<Place> = None;\n"
+        "            while let Some(place) = self.next_ready(&pool, from) {\n"
+        "                from = Some(place);\n"
+        "                let Some(agent) = self.pick_agent(&pool) else { break };\n",
+        "            let mut from: Option<Place> = None;\n"
+        "            let room = self.pick_agent(&pool).is_some();\n"
+        "            while let Some(place) = self.next_ready(&pool, from).filter(|_| room) {\n"
+        "                from = Some(place);\n"
+        "                let Some(agent) = self.pick_agent(&pool) else {\n"
+        "                    self.state.block(place.1, place.2, &mut reserved);\n"
+        "                    continue;\n"
+        "                };\n",
+    ),
+    Mutant(
+        "dispatch ignores the limits that tasks ahead reserved",
+        WAIT,
+        "let kept = reserved.contains(name);",
+        "let kept = false;",
+    ),
+    Mutant(
         "the key of a finished run is forgotten at once",
         FOLD,
         "self.forget_keys(at.saturating_sub(RECENT_KEYS_MS));",

@@ -1,10 +1,9 @@
 //! Why a ready task is not handed out. Dispatch itself decides by [`State::block`], so what a view shows is what held
 //! the task back, not a second opinion.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Limit, State, TaskState};
+use super::{Limit, State};
 use crate::ir::LimitUse;
 use crate::model::RunId;
 
@@ -38,17 +37,32 @@ pub enum Block {
     },
 }
 
+/// What a walk of [`State::blocks`] handed out so far, which the state does not count.
+#[derive(Default)]
+struct Given<'a> {
+    /// Tasks by run.
+    active: BTreeMap<RunId, u32>,
+    /// Weight by limit.
+    held: BTreeMap<&'a str, u32>,
+}
+
 impl State {
     /// What keeps this ready task from being handed out, if anything: the first reason, with the limits in the
     /// task's order. `reserved` holds the limits that tasks ahead of it in the pass wait for. Every limit this task
     /// lacks room in joins them, so that no task behind it takes that limit and a heavy task is not starved by a
     /// stream of light ones. `None` too for a task the state does not have.
     pub fn block(&self, run: RunId, task: u16, reserved: &mut BTreeSet<String>) -> Option<Block> {
+        self.judge(run, task, reserved, &Given::default())
+    }
+
+    /// [`State::block`] as if `given` were counted in the state.
+    fn judge(&self, run: RunId, task: u16, reserved: &mut BTreeSet<String>, given: &Given<'_>) -> Option<Block> {
         let (flow, row) = (self.flow_of(run)?, self.run(run)?);
         let limits = &flow.task(task)?.limits;
         let most = flow.ir().max_active_tasks;
-        if row.active >= most {
-            return Some(Block::RunFull { active: row.active, most });
+        let active = row.active.saturating_add(given.active.get(&run).copied().unwrap_or(0));
+        if active >= most {
+            return Some(Block::RunFull { active, most });
         }
         // A limit nobody created makes the task wait, without holding up others: it reserves nothing.
         if let Some(missing) = limits.iter().find(|limit| !self.limits.contains_key(&limit.name)) {
@@ -57,21 +71,25 @@ impl State {
         let mut first = None;
         for LimitUse { name, weight } in limits {
             let Some(&Limit { capacity, held }) = self.limits.get(name) else { continue };
+            let held = held.saturating_add(given.held.get(name.as_str()).copied().unwrap_or(0));
             let full = capacity.saturating_sub(held) < *weight;
-            if !full && !reserved.contains(name) {
+            let kept = reserved.contains(name);
+            if !full && !kept {
                 continue;
             }
-            let (limit, weight) = (name.clone(), *weight);
             // A task that can never fit reserves nothing, or it would block the limit for good.
-            if weight <= capacity {
+            if !kept && *weight <= capacity {
                 reserved.insert(name.clone());
             }
-            first.get_or_insert(if weight > capacity {
-                Block::LimitTooSmall { limit, capacity, weight }
-            } else if full {
-                Block::LimitFull { limit, held, capacity, weight }
-            } else {
-                Block::LimitKept { limit }
+            first.get_or_insert_with(|| {
+                let (limit, weight) = (name.clone(), *weight);
+                if weight > capacity {
+                    Block::LimitTooSmall { limit, capacity, weight }
+                } else if full {
+                    Block::LimitFull { limit, held, capacity, weight }
+                } else {
+                    Block::LimitKept { limit }
+                }
             });
         }
         first
@@ -85,25 +103,33 @@ impl State {
     /// without room, or of which nothing is known, is not walked by dispatch: its tasks reserve nothing, and only
     /// what the state alone says holds them back, never [`Block::LimitKept`].
     pub fn blocks(&self, room: impl Fn(&str) -> Option<bool>) -> BTreeMap<(RunId, u16), Block> {
-        // Copied only when something fits, which is never so right after a pass.
-        let mut state = Cow::Borrowed(self);
+        let mut given = Given::default();
         let mut reserved = BTreeSet::new();
         let mut blocks = BTreeMap::new();
         for (pool, queue) in &self.ready {
             let walked = room(pool) == Some(true);
             for &(_, run, task) in queue {
                 let block = if walked {
-                    state.block(run, task, &mut reserved)
+                    self.judge(run, task, &mut reserved, &given)
                 } else {
                     self.block(run, task, &mut BTreeSet::new())
                 };
                 match block {
                     Some(block) => drop(blocks.insert((run, task), block)),
-                    None if walked => state.to_mut().set_task(run, task, |t| t.state = TaskState::Assigned),
+                    None if walked => self.give(run, task, &mut given),
                     None => {}
                 }
             }
         }
         blocks
+    }
+
+    /// Counts the slots this task takes once it is handed out.
+    fn give<'a>(&'a self, run: RunId, task: u16, given: &mut Given<'a>) {
+        *given.active.entry(run).or_default() += 1;
+        for limit in self.flow_of(run).and_then(|flow| flow.task(task)).map_or(&[][..], |spec| &spec.limits) {
+            let held = given.held.entry(&limit.name).or_default();
+            *held = held.saturating_add(limit.weight);
+        }
     }
 }

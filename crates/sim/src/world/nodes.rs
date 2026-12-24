@@ -143,6 +143,7 @@ impl World {
         if lead.handing_off {
             return;
         }
+        let ready = lead.leader.state().ready().clone();
         let out = lead.leader.decide(input, now);
         // The core's contract: give up the lease without committing this output.
         if out.fault.is_some() {
@@ -152,7 +153,7 @@ impl World {
         if lead.leader.ids_left().is_err() {
             return self.step_down(node);
         }
-        check_waiting(&lead.leader, &out.facts, now);
+        check_waiting(&lead.leader, &ready, &out.facts, now);
         lead.facts.extend(out.facts);
         let need = lead.sent + lead.facts.len();
         let (epoch, base) = (lead.epoch, lead.base);

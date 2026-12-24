@@ -1,10 +1,10 @@
 //! Why a ready task waits, as dispatch itself decides it, and what the leader tells a view besides its state.
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod bench;
 
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bench::ops::{Op, apply, ops, prelude, shapes};
 use bench::*;
@@ -55,6 +55,30 @@ fn left_ready(state: &State) -> BTreeSet<(RunId, u16)> {
 
 fn blocked(state: &State) -> BTreeSet<(RunId, u16)> {
     state.blocks(|_| Some(true)).into_keys().collect()
+}
+
+/// Why dispatch left each task of the pass that began at `state`, the bench's latest: each judged on the state with
+/// the assignments dispatch had really made when it came to it.
+fn judged(state: &State, bench: &Bench) -> BTreeMap<(RunId, u16), Block> {
+    let assigned = bench.journal.iter().rev().take_while(|fact| matches!(fact, Fact::TaskAssigned { .. }));
+    let mut assigned: BTreeMap<_, _> = assigned
+        .filter_map(|fact| match fact {
+            Fact::TaskAssigned { token, .. } => Some(((token.run, token.task), fact)),
+            _ => None,
+        })
+        .collect();
+    let (mut now, mut reserved, mut blocks) = (state.clone(), BTreeSet::new(), BTreeMap::new());
+    for &(_, run, task) in state.ready().values().flatten() {
+        let block = now.block(run, task, &mut reserved);
+        match assigned.remove(&(run, task)) {
+            Some(fact) => {
+                assert_eq!(block, None, "task {task} of run {run} was handed out");
+                now.fold(fact).unwrap();
+            }
+            None => drop(blocks.insert((run, task), block.expect("dispatch had a reason"))),
+        }
+    }
+    blocks
 }
 
 #[test]
@@ -178,7 +202,52 @@ fn what_a_pass_hands_out_holds_back_the_tasks_behind_it() {
 }
 
 #[test]
-fn what_a_pass_would_hold_back_is_what_dispatch_leaves_ready() {
+fn a_task_is_held_back_by_what_was_so_when_the_pass_came_to_it() {
+    let tasks = vec![
+        task("first", uses(&[("x", 2)])),
+        task("heavy", uses(&[("x", 2)])),
+        task("light", uses(&[("x", 1)])),
+        task("small", uses(&[("x", 4)])),
+        task("missing", uses(&[("nobody", 1)])),
+        task("last", json!({})),
+        task("late", json!({})),
+    ];
+    let mut bench = Bench::new();
+    bench.send(Input::PutFlow(flow(tasks, json!({"max_active_tasks": 2}))));
+    bench.limit("x", 3);
+    let run = bench.trigger("k");
+    let state = before_pass(&mut bench, |bench| bench.agent("w", 10));
+    // `last` fills the run, so only the task behind it meets a full one.
+    let expected = [
+        ((run, 1), full("x", 2, 3, 2)),
+        ((run, 2), kept("x")),
+        ((run, 3), Block::LimitTooSmall { limit: "x".into(), capacity: 3, weight: 4 }),
+        ((run, 4), Block::LimitMissing { limit: "nobody".into() }),
+        ((run, 6), Block::RunFull { active: 2, most: 2 }),
+    ];
+    assert_eq!(state.blocks(|_| Some(true)), expected.clone().into());
+    assert_eq!(judged(&state, &bench), expected.into());
+}
+
+#[test]
+fn what_a_walked_pool_hands_out_is_not_counted_for_one_that_is_not_walked() {
+    let mut bench = Bench::new();
+    for (id, pool) in [("f", "p"), ("g", "q")] {
+        bench.send(Input::PutFlow(flow(vec![task("t", uses(&[("x", 1)]))], json!({"id": id, "pool": pool}))));
+    }
+    bench.limit("x", 1);
+    let f = bench.trigger("k");
+    bench.send(Input::Trigger { flow: "g".into(), key: "k".into(), params: json!({}), existing: None });
+    let (state, g) = (bench.leader.state(), f + 1);
+    assert_eq!(left_ready(state), [(f, 0), (g, 0)].into());
+    for room in [None, Some(false)] {
+        assert_eq!(state.blocks(|pool| if pool == "p" { Some(true) } else { room }), [].into(), "the limit is free");
+    }
+    assert_eq!(state.blocks(|_| Some(true)), [((g, 0), full("x", 1, 1, 1))].into());
+}
+
+#[test]
+fn what_a_pass_would_hold_back_is_what_dispatch_leaves_ready_and_why() {
     fn roomy(bench: &mut Bench) {
         for pool in ["p", "q"] {
             let agent = format!("roomy-{pool}");
@@ -201,7 +270,9 @@ fn what_a_pass_would_hold_back_is_what_dispatch_leaves_ready() {
             // Otherwise its pass is still to come.
             if bench.leader.next_wakeup().is_none_or(|at| at > bench.now.max(bench.replica.time())) {
                 let left = left_ready(bench.leader.state());
-                assert_eq!(blocked(&state), left, "after {op:?}");
+                let blocks = state.blocks(|_| Some(true));
+                assert_eq!(blocks, judged(&state, &bench), "after {op:?}");
+                assert_eq!(blocks.into_keys().collect::<BTreeSet<_>>(), left, "after {op:?}");
                 held_back.set(held_back.get() + left.len());
                 handed_out.set(handed_out.get() + left_ready(&state).len() - left.len());
             }
