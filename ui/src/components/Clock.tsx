@@ -62,13 +62,14 @@ export type LaneRow = {
 const percent = (fraction: number) => `${fraction * 100}%`;
 const hourAndMinute = (time: number) => formatTime(time).slice(-8, -3);
 
-// The servers' now, once a second while the tab is visible. With simple animation, the time of the last answer.
-function useNow(head: Head): number {
-  const { motion } = useSettings();
+// The servers' now, once a second while the tab is visible. With simple animation, or when
+// `frozen`, the time of the last answer.
+function useNow(head: Head, frozen = false): number {
+  const simple = useSettings().motion === "simple" || frozen;
   const answered = ms(head.nowMs);
   const [now, setNow] = useState(() => serverNow() ?? answered);
   useEffect(() => {
-    if (motion === "simple") return;
+    if (simple) return;
     const advance = () => {
       if (!document.hidden) setNow((last) => serverNow() ?? last);
     };
@@ -79,8 +80,8 @@ function useNow(head: Head): number {
       clearInterval(timer);
       document.removeEventListener("visibilitychange", advance);
     };
-  }, [motion]);
-  return motion === "simple" ? answered : now;
+  }, [simple]);
+  return simple ? answered : now;
 }
 
 // Read only when it changes. 0 until then.
@@ -299,13 +300,15 @@ type LaneClockProps = {
   flowsLeftOut?: number;
   // When all of it was over: the line stands there instead of at now.
   endedAt?: number;
+  // Later answers have failed: nothing grows past the last one.
+  frozen?: boolean;
 };
 
 export function LaneClock(props: LaneClockProps) {
-  const { title, about, column, head, rows, linked, flows, flowsLeftOut = 0, endedAt } = props;
+  const { title, about, column, head, rows, linked, flows, flowsLeftOut = 0, endedAt, frozen } = props;
   const [minutes, setMinutes] = useState<Minutes>(40);
   const [ref, width] = useWidth();
-  const running = useNow(head);
+  const running = useNow(head, frozen);
   const now = endedAt ?? running;
   const axis = axisAt(now, minutes, endedAt !== undefined);
   const position = at(axis, now);
@@ -319,7 +322,7 @@ export function LaneClock(props: LaneClockProps) {
       </div>
       <p className="sr-only">{about}</p>
       <div
-        className="sheet diagram"
+        className={flows ? "sheet diagram" : "sheet diagram of-tasks"}
         style={{ "--grid": percent(axis.step / (axis.end - axis.start)) } as CSSProperties}
       >
         <div className="axis">

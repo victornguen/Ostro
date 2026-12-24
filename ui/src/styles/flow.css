@@ -1,6 +1,9 @@
 @layer components {
   /* A page's own action, at the right end of its heading */
   .page-head .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
     margin-left: auto;
     align-self: center;
   }

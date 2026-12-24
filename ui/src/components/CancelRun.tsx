@@ -1,38 +1,53 @@
 // "Cancel run": the question, and what the servers said to it.
-import { ConnectError } from "@connectrpc/connect";
 import { useMutation } from "@tanstack/react-query";
 import { useEffect, useId, useRef, useState } from "react";
-import { cancel, isRefusal } from "../api/client";
+import { cancel, queryClient, runQuery } from "../api/client";
+import { isUnfinished } from "../api/run";
 import { type RunRow, RunState } from "../gen/console_pb";
+import { Failure } from "./Failure";
+import { useOpener } from "./PageHead";
 import { Button } from "./ui/button";
 
-export function CancelRun({ row }: { row: RunRow }) {
+type Props = {
+  row: RunRow;
+  // The server no longer knows the run.
+  gone: boolean;
+  // The row is an old answer.
+  stale: boolean;
+};
+
+export function CancelRun({ row, gone, stale }: Props) {
   const [open, setOpen] = useState(false);
-  const opener = useRef<HTMLButtonElement>(null);
+  const [opener, giveBack] = useOpener();
   const { mutate, reset, isPending, isSuccess, error } = useMutation({
     mutationFn: cancel,
     // Also when the dialog was closed meanwhile: that the run goes on must not pass unseen.
     onError: () => setOpen(true),
+    // At once, and also while updates are paused: the page must not go on saying what was before.
+    onSettled: (_reply, _error, run) => void queryClient.invalidateQueries({ queryKey: runQuery(run).queryKey }),
   });
-  const under = isPending || isSuccess;
-  // Once the run says that it is cancelling or ended, that is its state and there is nothing left to ask for. The
-  // dialog stays until it is closed, with what it has to say.
-  const cancellable = row.state === RunState.QUEUED || row.state === RunState.RUNNING;
+  const under = isPending || isSuccess || row.state === RunState.CANCELLING;
+  const over = gone ? "This server no longer knows this run." : isUnfinished(row) ? undefined : "This run has ended.";
   function onClose() {
     setOpen(false);
-    // The browser gives the focus back by itself only if the button had it: in Safari a click does not focus one.
-    opener.current?.focus();
+    giveBack();
   }
   function ask() {
-    if (under) return;
+    if (under || stale) return;
     reset();
     setOpen(true);
   }
   return (
     <>
-      {cancellable && (
-        // Not `disabled`: the focus comes back to it when the dialog closes.
-        <Button ref={opener} variant="danger" aria-disabled={under} className="aria-disabled:opacity-60" onClick={ask}>
+      {!over && (
+        // Not `disabled`: the focus comes back to it when the dialog closes, and stays while the run is cancelling.
+        <Button
+          ref={opener}
+          variant="danger"
+          aria-disabled={under || stale}
+          className="aria-disabled:opacity-60"
+          onClick={ask}
+        >
           <svg viewBox="0 0 14 14" aria-hidden="true">
             <rect
               x="2.75"
@@ -50,7 +65,8 @@ export function CancelRun({ row }: { row: RunRow }) {
       )}
       {open && (
         <Question
-          row={row}
+          name={`${row.key} of ${row.flow}`}
+          over={over}
           pending={isPending}
           done={isSuccess}
           error={error}
@@ -63,17 +79,22 @@ export function CancelRun({ row }: { row: RunRow }) {
 }
 
 function Question(props: {
-  row: RunRow;
+  name: string;
+  // Why there is nothing left to cancel.
+  over?: string;
   pending: boolean;
   done: boolean;
   error: Error | null;
   onConfirm: () => void;
   onClose: () => void;
 }) {
-  const { row, pending, done, error, onConfirm, onClose } = props;
+  const { over, pending, done, error, onConfirm, onClose } = props;
+  // As it was asked: of a run whose tasks are gone the servers send no names.
+  const [name] = useState(props.name);
   const id = useId();
   const dialog = useRef<HTMLDialogElement>(null);
   const message = useRef<HTMLDivElement>(null);
+  const close = useRef<HTMLButtonElement>(null);
   useEffect(() => dialog.current?.showModal(), []);
   // Closed as a person would close it, so that the focus goes back too.
   useEffect(() => {
@@ -82,6 +103,10 @@ function Question(props: {
   useEffect(() => {
     if (error) message.current?.focus();
   }, [error]);
+  // The button that had the focus may just have gone.
+  useEffect(() => {
+    if (over && !dialog.current?.contains(document.activeElement)) close.current?.focus();
+  }, [over]);
   return (
     <dialog
       ref={dialog}
@@ -90,34 +115,29 @@ function Question(props: {
       aria-describedby={`${id}what`}
       onClose={onClose}
     >
-      <h2 id={`${id}title`}>
-        Cancel run {row.key} of {row.flow}?
-      </h2>
-      <p id={`${id}what`} className="fields">
-        Tasks that have not started will not run. Running tasks are told to stop.
+      <h2 id={`${id}title`}>Cancel run {name}?</h2>
+      <p id={`${id}what`} className="fields" aria-live="polite">
+        {over
+          ? `${over} There is nothing left to cancel.`
+          : "Tasks that have not started will not run. Running tasks are told to stop."}
       </p>
-      {error && (
-        <div role="alert" ref={message} tabIndex={-1} className="refusal">
-          {isRefusal(error) ? (
-            ConnectError.from(error).rawMessage
-          ) : (
-            <>
-              <p>No answer from the server. Cancelling again is safe.</p>
-              <p className="raw">{ConnectError.from(error).rawMessage}</p>
-            </>
-          )}
-        </div>
-      )}
+      <div role="alert" ref={message} tabIndex={-1}>
+        {error && !pending && <Failure error={error} noAnswer="No answer from the server. Cancelling again is safe." />}
+      </div>
       <div className="buttons">
-        <Button onClick={() => dialog.current?.close()}>Close</Button>
-        <Button
-          variant="danger"
-          aria-disabled={pending}
-          className="aria-disabled:opacity-60"
-          onClick={() => pending || onConfirm()}
-        >
-          {pending ? "Cancelling" : "Cancel run"}
+        <Button ref={close} onClick={() => dialog.current?.close()}>
+          Close
         </Button>
+        {!over && (
+          <Button
+            variant="danger"
+            aria-disabled={pending}
+            className="aria-disabled:opacity-60"
+            onClick={() => pending || onConfirm()}
+          >
+            {pending ? "Cancelling" : "Cancel run"}
+          </Button>
+        )}
       </div>
     </dialog>
   );

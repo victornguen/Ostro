@@ -57,8 +57,8 @@ function Pick(props: {
 }
 
 function emptied({ flow, state }: RunFilter): string {
+  if (state === undefined) return `No run${flow === undefined ? "" : ` of flow ${flow}`} is listed.`;
   const run = flow === undefined ? "No listed run" : `No listed run of flow ${flow}`;
-  if (state === undefined) return `${run} is there.`;
   if (state === "unfinished") return `${run} is unfinished.`;
   return state === "ended" ? `${run} has ended.` : `${run} is in the state "${state}".`;
 }
@@ -114,8 +114,10 @@ function List({ overview: { runs, runsLeftOut, ended }, node }: { overview: Over
         </p>
       )}
       <p className="note">
+        {/* Only of unfinished runs do the servers say how many there are. */}
         {runsLeftOut > 0 &&
-          `${runsLeftOut} more ${runsLeftOut === 1 ? "run is" : "runs are"} not listed: the servers list only so many. `}
+          filter.state !== "ended" &&
+          `${runsLeftOut} more unfinished ${runsLeftOut === 1 ? "run is" : "runs are"} not listed: the servers list only so many. `}
         Older runs are not kept yet.
       </p>
     </section>

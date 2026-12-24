@@ -208,8 +208,21 @@
     margin-left: auto;
   }
 
-  /* Everything that moves is here, and only when full animation is chosen. */
-  :root[data-motion="full"] {
+  /* Without motion the line into a running task has dashes of its own, so that it is not told by colour alone. One of
+     order only keeps its dots, and they are larger. */
+  :is(:root:not([data-motion="full"]), .is-frozen) .is-flowing {
+    .way {
+      stroke-width: 2.5;
+      stroke-dasharray: 7 4;
+    }
+    &.is-order .way {
+      stroke-width: 3.5;
+      stroke-dasharray: 0 5;
+    }
+  }
+
+  /* Everything that moves is here, only when full animation is chosen and only on states that are being refreshed. */
+  :root[data-motion="full"] .is-live {
     .react-flow__node {
       transition: transform 240ms cubic-bezier(0.16, 1, 0.3, 1);
     }
@@ -254,18 +267,6 @@
     .graph.is-hidden *::before {
       /* biome-ignore lint/complexity/noImportantStyles: each motion's own rule names its elements more closely */
       animation-play-state: paused !important;
-    }
-  }
-  /* Without motion the line into a running task has dashes of its own, so that it is not told by colour alone. One of
-     order only keeps its dots, and they are larger. */
-  :root:not([data-motion="full"]) .is-flowing {
-    .way {
-      stroke-width: 2.5;
-      stroke-dasharray: 7 4;
-    }
-    &.is-order .way {
-      stroke-width: 3.5;
-      stroke-dasharray: 0 5;
     }
   }
   @keyframes hatch-drift {

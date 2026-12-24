@@ -76,7 +76,14 @@ function useSeenSince(): number {
   return since;
 }
 
-function useFresh(run: string | undefined, states: string, shape: string, answeredAt: number, since: number): Fresh {
+function useFresh(
+  run: string | undefined,
+  states: string,
+  shape: string,
+  answeredAt: number,
+  since: number,
+  frozen: boolean,
+): Fresh {
   const before = useRef({ run, states, shape, answeredAt, seen: false });
   const [fresh, setFresh] = useState(SETTLED_ALREADY);
   // Before the browser paints, so that a mark is never seen drawn and then drawn again.
@@ -85,13 +92,13 @@ function useFresh(run: string | undefined, states: string, shape: string, answer
     // An answer kept from before says what was, and one that arrived unseen has nothing to show for it: the next one
     // that is seen to arrive is only what later changes are told from. A run chosen again starts with a kept answer,
     // older than the last one drawn.
-    const seen = answeredAt > since && (run === was.run || answeredAt >= was.answeredAt);
+    const seen = !frozen && answeredAt > since && (run === was.run || answeredAt >= was.answeredAt);
     before.current = { run, states, shape, answeredAt, seen };
     const read = (it: typeof was) => ({ ...it, states: it.seen && seen ? JSON.parse(it.states) : {} });
     const next = whatChanged(read(was), { ...before.current, states: JSON.parse(states) });
     if (next.changed.length > 0 || next.moved) setFresh(next);
     else if (run !== was.run) setFresh(SETTLED_ALREADY);
-  }, [run, states, shape, answeredAt, since]);
+  }, [run, states, shape, answeredAt, since, frozen]);
   useEffect(() => {
     if (fresh === SETTLED_ALREADY) return;
     const timer = setTimeout(() => setFresh(SETTLED_ALREADY), SETTLED);
@@ -191,6 +198,9 @@ type Props = {
   // When the answer with these states arrived (`dataUpdatedAt` of its query): only a change between two answers that
   // were seen to arrive is played. Without it every new state is.
   answeredAt?: number;
+  // The latest answer was an error, and these states are from before it: they stand still, as without motion. What
+  // changed until the next answer is not played.
+  frozen?: boolean;
 };
 
 export const FlowGraph = (props: Props) => (
@@ -199,7 +209,7 @@ export const FlowGraph = (props: Props) => (
   </ReactFlowProvider>
 );
 
-function Drawing({ tasks, edges, run, answeredAt = Infinity }: Props) {
+function Drawing({ tasks, edges, run, answeredAt = Infinity, frozen = false }: Props) {
   // Every answer brings new objects; the texts tell whether anything in them is new, so that a page that only asks
   // again neither lays the graph out nor draws it again.
   const shape = JSON.stringify([
@@ -210,7 +220,7 @@ function Drawing({ tasks, edges, run, answeredAt = Infinity }: Props) {
   const states = JSON.stringify(Object.fromEntries(tasks.map((task) => [task.id, viewOf(task)?.word ?? ""])));
   const plates = JSON.stringify(tasks.map(({ id, kind, attempt }) => [id, kind, attempt]));
   const since = useSeenSince();
-  const { changed, moved } = useFresh(run, states, shape, answeredAt, since);
+  const { changed, moved } = useFresh(run, states, shape, answeredAt, since, frozen);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: `states` and `plates` stand for `tasks`
   const [nodes, ways] = useMemo(() => {
@@ -288,7 +298,7 @@ function Drawing({ tasks, edges, run, answeredAt = Infinity }: Props) {
   };
 
   return (
-    <>
+    <div className={frozen ? "is-frozen" : "is-live"}>
       <div style={{ height: Math.min(560, Math.max(180, placed.height + 72)) }}>
         <ReactFlow
           className={cn("graph", moved && "is-moved", since === Infinity && "is-hidden")}
@@ -335,7 +345,7 @@ function Drawing({ tasks, edges, run, answeredAt = Infinity }: Props) {
           <Tool name="Fit the graph" path="M2 5V2h3M9 2h3v3M12 9v3H9M5 12H2V9" onClick={fitAll} />
         </div>
       </div>
-    </>
+    </div>
   );
 }
 

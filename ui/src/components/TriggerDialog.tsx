@@ -1,11 +1,11 @@
 // "Trigger run": the run's key, a field for each parameter the flow declares, and the servers' own words when they refuse.
-import { ConnectError } from "@connectrpc/connect";
 import { useMutation } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { type FormEvent, useEffect, useId, useRef, useState } from "react";
-import { isRefusal, trigger } from "../api/client";
+import { trigger } from "../api/client";
 import { buildParams, onlySchema, wholeParams } from "../api/params";
 import type { FlowPage, FlowRow } from "../gen/console_pb";
+import { Failure } from "./Failure";
 import { LabelledField, ParamField } from "./ParamField";
 import { Button } from "./ui/button";
 
@@ -98,7 +98,7 @@ export function TriggerDialog({ flow, page, onClose }: { flow: FlowRow; page: Fl
           )}
         </div>
         <div role="alert" tabIndex={-1} ref={failure}>
-          {error && !isPending && <Failure error={error} />}
+          {error && !isPending && <Failure error={error} noAnswer={NO_ANSWER} />}
         </div>
         <div className="buttons">
           <Button onClick={() => dialog.current?.close()}>Close</Button>
@@ -109,17 +109,5 @@ export function TriggerDialog({ flow, page, onClose }: { flow: FlowRow; page: Fl
         </div>
       </form>
     </dialog>
-  );
-}
-
-// A server that says no has said why. After anything else nobody knows whether the run was created.
-function Failure({ error }: { error: Error }) {
-  const { rawMessage } = ConnectError.from(error);
-  if (isRefusal(error)) return <p className="refusal">{rawMessage}</p>;
-  return (
-    <div className="refusal">
-      <p>{NO_ANSWER}</p>
-      <p className="raw">{rawMessage}</p>
-    </div>
   );
 }

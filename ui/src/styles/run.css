@@ -5,14 +5,10 @@
     margin-bottom: 8px;
     overflow-wrap: anywhere;
   }
-  .page-head .actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-  }
   /* The task that the address names */
   .board tbody tr[aria-current] {
     background: var(--select);
+    box-shadow: inset 3px 0 0 var(--ink-2);
   }
   .board tbody tr:focus-visible {
     outline-offset: -2px;
@@ -44,10 +40,6 @@
     border-top: 1px solid var(--rule);
     li {
       padding: 6px 0 6px 16px;
-    }
-    li + li {
-      border-top: 0;
-      padding-top: 0;
     }
     li:not(:last-child) {
       border-bottom: 0;

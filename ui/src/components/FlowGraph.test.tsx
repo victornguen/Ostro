@@ -12,7 +12,7 @@ const edges = [
   { from: "a", to: "b", orderOnly: false },
   { from: "a", to: "c", orderOnly: true },
 ];
-type Props = { tasks: GraphTask[]; edges?: typeof edges; run?: string; answeredAt?: number };
+type Props = { tasks: GraphTask[]; edges?: typeof edges; run?: string; answeredAt?: number; frozen?: boolean };
 const states = (a: TaskState, b: TaskState, c: TaskState, run = "7"): Props => ({
   tasks: [
     { id: "c", state: c, attempt: 0 },
@@ -237,6 +237,29 @@ describe("what happened unseen is not played", () => {
     expect(count(".way-pulse, .is-changed")).toBe(0);
     change(at(shownAt + 3 * MINUTE, SUCCEEDED));
     expect(count(".way-pulse")).toBe(2);
+  });
+
+  test("nor is what changed while the states could not be refreshed, and the view stays where it was moved", async () => {
+    giveSize(300, 200);
+    changeSettings({ motion: "simple" });
+    await show(at(shownAt - 1, RUNNING));
+    change(at(shownAt + 1000, RUNNING));
+    const graph = screen.getByRole("application");
+    fireEvent.keyDown(graph, { key: "ArrowLeft" });
+    fireEvent.keyDown(graph, { key: "+" });
+    const moved = view();
+    const frozen = { ...at(shownAt + 1000, RUNNING), frozen: true };
+    change(frozen);
+    expect(graph.closest(".is-frozen")).not.toBeNull();
+    expect(count(".plate[data-look=run]")).toBe(1);
+    expect(view()).toStrictEqual(moved);
+    change(at(shownAt + 2000, SUCCEEDED));
+    expect(graph.closest(".is-frozen")).toBeNull();
+    expect(count(".plate[data-look=done]")).toBe(1);
+    expect(count(".way-pulse, .is-changed")).toBe(0);
+    expect(view()).toStrictEqual(moved);
+    change(at(shownAt + 3000, FAILED));
+    expect(count(".plate.is-changed")).toBe(1);
   });
 
   test("nor is what was kept of a run that is chosen again", async () => {

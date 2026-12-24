@@ -24,8 +24,8 @@ import { node, resetNode } from "../test/transport";
 vi.mock("@connectrpc/connect-web", () => import("../test/transport"));
 // The picture has tests of its own; here it says what it was given.
 vi.mock("../components/FlowGraph", () => ({
-  FlowGraph: ({ tasks, run }: { tasks: { id: string }[]; run?: string }) => (
-    <p data-testid="graph">
+  FlowGraph: ({ tasks, run, frozen }: { tasks: { id: string }[]; run?: string; frozen?: boolean }) => (
+    <p data-testid="graph" data-frozen={frozen}>
       {run ?? "no run"}: {tasks.map(({ id }) => id).join(" ")}
     </p>
   ),
@@ -261,49 +261,74 @@ test("one run's states are never shown as another's, whether its answer is late 
   isPlain();
 });
 
-test.each([
-  [
-    Code.NotFound,
-    "This server no longer knows this run: it ended before this server started.",
-    "second, no longer known",
-    "second, no longer known",
-  ],
-  [Code.Unavailable, "This run's tasks could not be read.", "second, running", "second, state not known"],
-])(
-  "a run whose later answer is an error (code %i) is not drawn from its last one",
-  async (code, words, listed, gone) => {
-    const runs = [run("1", "first", 1n), run("2", "second", 2n)];
-    giveFlow({ runs: { runs } });
-    giveRun("2", "second", { tasks: [{ id: "double", state: TaskState.RUNNING, attempt: 1 }], edges: [] });
-    await show("/flows/chain", "chain");
-    expect(await screen.findByTestId("graph")).toHaveTextContent("2: double");
-    const ask = () => act(() => queryClient.refetchQueries({ queryKey: runQuery("2").queryKey }));
-    const isPlain = () => {
-      expect(screen.getByText(words)).toBeVisible();
-      expect(screen.getByTestId("graph")).toHaveTextContent("no run: double total");
-      expect(taskRows()[0]).toBe("Task | Kind | Upstream");
-      expect(screen.getByRole("combobox", { name: "As in run" })).toHaveValue("2");
-    };
-    node.fails.getRun = code;
-    await ask();
-    await screen.findByText(words);
-    isPlain();
-    expect(options()).toStrictEqual([listed, "first, running"]);
-    // The same while the page asks again.
-    node.delay = 50;
-    const asked = ask();
-    await waitFor(() => expect(node.calls.filter((call) => call === "getRun 2")).toHaveLength(2));
-    isPlain();
-    await asked;
-    // The flow's page no longer lists it either: nothing says that it still runs.
-    giveFlow({ runs: { runs: runs.slice(0, 1) } });
-    await waitFor(() => expect(options()).toStrictEqual([gone, "first, running"]));
-    // Answered again, it is drawn again.
-    act(() => giveRun("2", "second"));
-    await waitFor(() => expect(screen.getByTestId("graph")).toHaveTextContent("2: double total"));
-    expect(screen.queryByText(words)).toBeNull();
-  },
-);
+const askAgain = (id: string) => act(() => queryClient.refetchQueries({ queryKey: runQuery(id).queryKey }));
+
+test("a run that the server no longer knows is not drawn from its last answer", async () => {
+  const words = "This server no longer knows this run: it ended before this server started.";
+  giveFlow({ runs: { runs: [run("1", "first", 1n), run("2", "second", 2n)] } });
+  giveRun("2", "second", { tasks: [{ id: "double", state: TaskState.RUNNING, attempt: 1 }], edges: [] });
+  await show("/flows/chain", "chain");
+  expect(await screen.findByTestId("graph")).toHaveTextContent("2: double");
+  const isPlain = () => {
+    expect(screen.getByText(words)).toBeVisible();
+    expect(screen.getByTestId("graph")).toHaveTextContent("no run: double total");
+    expect(taskRows()[0]).toBe("Task | Kind | Upstream");
+    expect(screen.getByRole("combobox", { name: "As in run" })).toHaveValue("2");
+    expect(options()).toStrictEqual(["second, no longer known", "first, running"]);
+  };
+  node.fails.getRun = Code.NotFound;
+  await askAgain("2");
+  await screen.findByText(words);
+  isPlain();
+  // The same while the page asks again.
+  node.delay = 50;
+  const asked = askAgain("2");
+  await waitFor(() => expect(node.calls.filter((call) => call === "getRun 2")).toHaveLength(2));
+  isPlain();
+  await asked;
+  // Answered again, it is drawn again.
+  act(() => giveRun("2", "second"));
+  await waitFor(() => expect(screen.getByTestId("graph")).toHaveTextContent("2: double total"));
+  expect(screen.queryByText(words)).toBeNull();
+});
+
+test("after a request that fails the last states stay, frozen and with their time, until the next answer", async () => {
+  const runs = [run("1", "first", 1n), run("2", "second", 2n)];
+  giveFlow({ runs: { runs } });
+  giveRun("2", "second");
+  await show("/flows/chain", "chain");
+  const graph = await screen.findByTestId("graph");
+  const tasks = within(screen.getByRole("region", { name: /^Tasks/ }));
+  const line = tasks.getByRole("status");
+  expect(line).toBeEmptyDOMElement();
+  const states = taskRows();
+  const isFrozen = () => {
+    expect(line).toHaveTextContent(/^These states could not be refreshed since 03:12:30\.$/);
+    expect(graph).toHaveTextContent("2: double total");
+    expect(graph).toHaveAttribute("data-frozen", "true");
+    expect(taskRows()).toStrictEqual(states);
+  };
+  node.fails.getRun = Code.Unavailable;
+  await askAgain("2");
+  await waitFor(() => expect(line).not.toBeEmptyDOMElement());
+  isFrozen();
+  expect(options()).toStrictEqual(["second, running", "first, running"]);
+  // The same while the page asks again.
+  node.delay = 50;
+  const asked = askAgain("2");
+  await waitFor(() => expect(node.calls.filter((call) => call === "getRun 2")).toHaveLength(2));
+  isFrozen();
+  await asked;
+  // The flow's page no longer lists it either: nothing says that it still runs.
+  giveFlow({ runs: { runs: runs.slice(0, 1) } });
+  await waitFor(() => expect(options()).toStrictEqual(["second, state not known", "first, running"]));
+  act(() => giveRun("2", "second"));
+  await waitFor(() => expect(line).toBeEmptyDOMElement());
+  // The line and the graph are the same elements all along.
+  expect(tasks.getByRole("status")).toBe(line);
+  expect(screen.getByTestId("graph")).toBe(graph);
+  expect(graph).toHaveAttribute("data-frozen", "false");
+});
 
 test("a run that is not known from the first answer on says so", async () => {
   giveFlow({ runs: { runs: [run("1", "first", 1n)] } });
@@ -313,7 +338,7 @@ test("a run that is not known from the first answer on says so", async () => {
   expect(options()).toStrictEqual(["first, no longer known"]);
   // Asked again, the words stay while the request is out.
   node.delay = 50;
-  const asked = act(() => queryClient.refetchQueries({ queryKey: runQuery("1").queryKey }));
+  const asked = askAgain("1");
   await waitFor(() => expect(node.calls.filter((call) => call === "getRun 1")).toHaveLength(2));
   expect(screen.getByText(/no longer knows this run/)).toBeVisible();
   await asked;

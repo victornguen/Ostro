@@ -1,17 +1,21 @@
 // One flow: its graph with the states of a run, what it declares, its runs, and "Trigger run".
 import { create } from "@bufbuild/protobuf";
-import { Code, ConnectError } from "@connectrpc/connect";
+import { Code } from "@connectrpc/connect";
 import { useQuery } from "@tanstack/react-query";
-import { CatchBoundary, useParams } from "@tanstack/react-router";
-import { lazy, type ReactNode, Suspense, useId, useRef, useState } from "react";
+import { useParams } from "@tanstack/react-router";
+import { useId, useRef, useState } from "react";
 import { flowQuery, runQuery } from "../api/client";
+import { formatTime, ms } from "../api/clock";
+import { useFailure } from "../api/failure";
 import { scheduleWords, shortVersion } from "../api/flow";
 import { onlySchema, paramField, typeWords } from "../api/params";
 import { ordered, runState } from "../api/run";
 import { useSettings } from "../api/settings";
 import { Board } from "../components/Board";
 import { EndedTable } from "../components/EndedTable";
+import { Fact, Facts } from "../components/Facts";
 import type { GraphTask } from "../components/FlowGraph";
+import { LazyGraph } from "../components/LazyGraph";
 import { useLinked } from "../components/linked";
 import { NextDue } from "../components/NextDue";
 import { PageHead } from "../components/PageHead";
@@ -22,23 +26,10 @@ import { Button } from "../components/ui/button";
 import { type FlowPage, type FlowRow, type Head, OverviewSchema, type RunPage, type RunRow } from "../gen/console_pb";
 import { Active } from "./flows";
 
-// Only pages that draw a graph pay for its library.
-const FlowGraph = lazy(() => import("../components/FlowGraph").then((module) => ({ default: module.FlowGraph })));
-
 export function Flow() {
   const { flow } = useParams({ from: "/flows/$flow" });
   // What was chosen on one flow's page says nothing on another's.
   return <OneFlow key={flow} id={flow} />;
-}
-
-// The code of a query's latest answer, if that was an error. Kept, since a query without data forgets its error each
-// time it asks again.
-function useFailure({ error, isSuccess }: { error: Error | null; isSuccess: boolean }, of: string): Code | undefined {
-  const [kept, setKept] = useState<{ of: string; code?: Code }>({ of });
-  let code = kept.of === of && !isSuccess ? kept.code : undefined;
-  if (error) code = ConnectError.from(error).code;
-  if (kept.of !== of || kept.code !== code) setKept({ of, code });
-  return code;
 }
 
 function OneFlow({ id }: { id: string }) {
@@ -57,13 +48,15 @@ function OneFlow({ id }: { id: string }) {
     return (
       <>
         <PageHead title={id} />
-        {unknown ? (
-          <p className="sheet empty">
-            <strong>No flow is named {id}.</strong> None was published under this name.
-          </p>
-        ) : (
-          <Unanswered />
-        )}
+        <Unanswered
+          unknown={
+            unknown && (
+              <>
+                <strong>No flow is named {id}.</strong> None was published under this name.
+              </>
+            )
+          }
+        />
       </>
     );
   }
@@ -79,7 +72,7 @@ function OneFlow({ id }: { id: string }) {
         </div>
       </PageHead>
       {triggering && <TriggerDialog flow={flow} page={data} onClose={onClose} />}
-      <Facts page={data} flow={flow} />
+      <FlowFacts page={data} flow={flow} />
       <Tasks page={data} flow={flow} />
       <div className="columns">
         <Runs page={data} head={head} />
@@ -92,28 +85,19 @@ function OneFlow({ id }: { id: string }) {
   );
 }
 
-const Fact = ({ name, children, title }: { name: string; children: ReactNode; title?: string }) => (
-  <div>
-    <dt>{name}</dt>
-    <dd title={title}>{children}</dd>
-  </div>
-);
-
-const Facts = ({ page, flow }: { page: FlowPage; flow: FlowRow }) => (
-  <section aria-label="Flow">
-    <dl className="sheet facts">
-      <Fact name="Schedule">{scheduleWords(flow.schedule) || "none"}</Fact>
-      <Fact name="Next due">
-        <NextDue flow={flow} />
-      </Fact>
-      <Fact name="Pool">{flow.pool || "none"}</Fact>
-      <Fact name="Runs at a time">{flow.maxActiveRuns}</Fact>
-      <Fact name="Tasks at a time in a run">{page.maxActiveTasks}</Fact>
-      <Fact name="Version" title={flow.version || undefined}>
-        {shortVersion(flow.version) || "none activated"}
-      </Fact>
-    </dl>
-  </section>
+const FlowFacts = ({ page, flow }: { page: FlowPage; flow: FlowRow }) => (
+  <Facts label="Flow">
+    <Fact name="Schedule">{scheduleWords(flow.schedule) || "none"}</Fact>
+    <Fact name="Next due">
+      <NextDue flow={flow} />
+    </Fact>
+    <Fact name="Pool">{flow.pool || "none"}</Fact>
+    <Fact name="Runs at a time">{flow.maxActiveRuns}</Fact>
+    <Fact name="Tasks at a time in a run">{page.maxActiveTasks}</Fact>
+    <Fact name="Version" title={flow.version || undefined}>
+      {shortVersion(flow.version) || "none activated"}
+    </Fact>
+  </Facts>
 );
 
 function Tasks({ page, flow }: { page: FlowPage; flow: FlowRow }) {
@@ -126,25 +110,27 @@ function Tasks({ page, flow }: { page: FlowPage; flow: FlowRow }) {
   if (shown && !chosen) setShown(shown);
   const answer = useQuery({ ...runQuery(shown?.run ?? ""), enabled: shown !== undefined });
   const failure = useFailure(answer, shown?.run ?? "");
-  // The query keeps its last data when a later answer is an error. Drawn, that would be old states that look live.
-  const run = failure === undefined ? answer.data : undefined;
+  // The query keeps its last data when a later answer is an error. A run that the server does not know is not drawn from
+  // it; after any other failure it is, standing still and with the time it is from.
+  const run = failure === Code.NotFound ? undefined : answer.data;
+  const frozen = failure !== undefined && run?.tasksKept === true;
   const listed = unfinished.some((each) => each.run === shown?.run);
   const choices = shown && !listed ? [shown, ...unfinished] : unfinished;
   const words = (each: RunRow) => {
     const isShown = each.run === shown?.run;
     if (isShown && failure === Code.NotFound) return `${each.key}, no longer known`;
-    const last = isShown ? answer.data?.run : undefined;
+    const last = isShown ? run?.run : undefined;
     const over = last?.endedMs !== undefined || ended.some((other) => other.run === each.run);
     if (over) return `${each.key}, ended`;
     // Neither the flow's page nor the run's own answer says how it is now.
-    if (isShown && !listed && !run) return `${each.key}, state not known`;
-    return `${each.key}, ${runState(run && last ? last : each).word.toLowerCase()}`;
+    if (isShown && !listed && (failure !== undefined || !run)) return `${each.key}, state not known`;
+    return `${each.key}, ${runState(failure === undefined && last ? last : each).word.toLowerCase()}`;
   };
   const select = useId();
   let note: string | undefined;
   if (failure === Code.NotFound) note = "This server no longer knows this run: it ended before this server started.";
-  else if (failure !== undefined) note = "This run's tasks could not be read.";
-  else if (shown && !run) note = "Waiting for this run's tasks.";
+  else if (shown && !run)
+    note = failure === undefined ? "Waiting for this run's tasks." : "This run's tasks could not be read.";
   return (
     <section aria-labelledby="tasks">
       <div className="section-head">
@@ -168,14 +154,25 @@ function Tasks({ page, flow }: { page: FlowPage; flow: FlowRow }) {
           </div>
         )}
       </div>
-      <Picture page={page} flow={flow} run={run} answeredAt={answer.dataUpdatedAt} note={note} />
+      {/* Always there: a status that comes with its text is not read out everywhere. */}
+      <p className="note mt-0 mb-2.5 empty:m-0" role="status">
+        {frozen && `These states could not be refreshed since ${formatTime(ms(run?.head?.nowMs))}.`}
+      </p>
+      <Picture page={page} flow={flow} run={run} answeredAt={answer.dataUpdatedAt} frozen={frozen} note={note} />
     </section>
   );
 }
 
 // A run is drawn from its own answer: it may be of an older version, with other tasks.
-type PictureProps = { page: FlowPage; flow: FlowRow; run?: RunPage; answeredAt: number; note?: string };
-function Picture({ page, flow, run, answeredAt, note }: PictureProps) {
+type PictureProps = {
+  page: FlowPage;
+  flow: FlowRow;
+  run?: RunPage;
+  answeredAt: number;
+  frozen: boolean;
+  note?: string;
+};
+function Picture({ page, flow, run, answeredAt, frozen, note }: PictureProps) {
   const ofRun = run?.tasksKept ? run : undefined;
   const id = ofRun?.run?.run;
   const other = ofRun !== undefined && ofRun.version !== flow.version;
@@ -187,16 +184,14 @@ function Picture({ page, flow, run, answeredAt, note }: PictureProps) {
   if (tasks.length === 0) return <p className="sheet empty">This version has no tasks.</p>;
   return (
     <>
-      <div className="sheet">
-        <CatchBoundary
-          getResetKey={() => "graph"}
-          errorComponent={() => <p className="empty">The graph could not be loaded. The table below says the same.</p>}
-        >
-          <Suspense fallback={<p className="empty graph-wait">Drawing the graph.</p>}>
-            <FlowGraph tasks={tasks} edges={edges} run={id} answeredAt={answeredAt} />
-          </Suspense>
-        </CatchBoundary>
-      </div>
+      <LazyGraph
+        failed="The graph could not be loaded. The table below says the same."
+        tasks={tasks}
+        edges={edges}
+        run={id}
+        answeredAt={answeredAt}
+        frozen={frozen}
+      />
       {note && (
         <p className="note" role="status">
           {note}

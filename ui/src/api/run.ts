@@ -46,6 +46,9 @@ export function runState({ state, remark }: RunRow): StateView {
 export const isUnfinished = ({ state }: RunRow) =>
   state === RunState.QUEUED || state === RunState.RUNNING || state === RunState.CANCELLING;
 
+// Any other text in the address names no run, and cannot even be put into a request.
+export const isRunId = (id: string) => /^\d{1,19}$/.test(id) && BigInt(id) < 2n ** 63n;
+
 // `state` is `unfinished`, `ended`, or a state's word as the list shows it.
 export type RunFilter = { flow?: string; state?: string };
 

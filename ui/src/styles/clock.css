@@ -7,6 +7,10 @@
     font-size: 0.875rem;
     font-variant-numeric: tabular-nums;
   }
+  /* A task has a name and no key. */
+  .diagram.of-tasks {
+    --label: 160px;
+  }
   .axis,
   .lane-row {
     display: grid;
@@ -276,7 +280,8 @@
   }
 
   @media (max-width: 720px) {
-    .diagram {
+    .diagram,
+    .diagram.of-tasks {
       --label: 140px;
     }
     /* The key tells two runs of one flow apart, so it keeps a line of its own. */
