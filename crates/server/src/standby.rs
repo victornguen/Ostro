@@ -55,7 +55,8 @@ pub enum Stop {
 
 /// What a node remembers for reads beyond the state. Not journaled state: lost on rebuild.
 pub struct Recent {
-    /// The state's time when the node loaded it: from then on the node has seen every fact.
+    /// The state's time when the node loaded it, or the first fact's if it started with an empty one: from then on
+    /// the node has seen every fact. 0 until it has seen one.
     pub since: Ms,
     /// How and when the latest runs ended, `RECENT` of them.
     ends: HashMap<RunId, (RunEnd, Ms)>,
@@ -138,6 +139,9 @@ impl Recent {
 
     /// The facts alone tell it: a leader's state is ahead of the fact by the rest of its decision.
     pub fn note(&mut self, fact: &Fact) {
+        if self.since == 0 {
+            self.since = fact.at();
+        }
         match fact {
             Fact::TaskAssigned { token, agent, .. } => {
                 let run = self.attempts.entry(token.run).or_default();
@@ -488,14 +492,17 @@ impl Follower {
             timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
         }
         snapshot.reset(); // not at once: a node that just started has nothing new to write
+        // Once before the first answer, or that would be of the state the node loaded. Without the database it goes on
+        // all the same, as it does below.
+        tokio::select! {
+            biased;
+            () = stopped(stop) => return Ok(Next::Stop),
+            kept_up = self.keep_up(store) => kept_up?,
+        }
         loop {
             tokio::select! {
                 biased;
                 () = stopped(stop) => return Ok(Next::Stop),
-                read = reads.recv() => match read {
-                    Some(read) => self.answer(read),
-                    None => return Ok(Next::Stop),
-                },
                 _ = tail.changed() => self.keep_up(store).await?,
                 _ = poll.tick() => self.keep_up(store).await?,
                 _ = ask.tick() => {
@@ -505,6 +512,20 @@ impl Follower {
                     }
                 }
                 _ = snapshot.tick() => self.snapshot(store),
+                // Last: however many ask, the journal and the lease wait for one answer at most. The other way round,
+                // a node would show ever older states as fresh, and never take the lease.
+                read = reads.recv() => match read {
+                    Some(read) => {
+                        self.answer(read);
+                        continue;
+                    }
+                    None => return Ok(Next::Stop),
+                },
+            }
+            // One after each turn of the others: commits that never pause, or a database so slow that the next question
+            // is always due, must not keep readers waiting.
+            if let Ok(read) = reads.try_recv() {
+                self.answer(read);
             }
         }
     }
@@ -611,6 +632,17 @@ mod tests {
             },
         );
         overview.flows_left_out
+    }
+
+    #[test]
+    fn a_node_that_started_with_an_empty_state_follows_since_its_first_fact() {
+        let (mut state, mut recent) = (State::default(), Recent::new(&State::default()));
+        assert_eq!(recent.since, 0);
+        for at in [7, 9] {
+            fold(&mut state, &mut recent, &Fact::LimitSet { at, name: "x".into(), capacity: 1 }).unwrap();
+            assert_eq!(recent.since, 7);
+        }
+        assert_eq!(Recent::new(&state).since, 9, "a node that loads this state has seen nothing before");
     }
 
     #[test]

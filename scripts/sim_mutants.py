@@ -220,6 +220,16 @@ MUTANTS = [
         "                };\n",
     ),
     Mutant(
+        "a task whose pool has room goes to the least loaded agent of any pool",
+        ATTEMPTS,
+        "        with_room.min().map(|(_, name, _)| name.clone())\n",
+        "        with_room.min()?;\n"
+        "        let any = self.agents.iter().filter(|(_, entry)| entry.connected);\n"
+        "        let any = any.map(|(name, entry)| (load(name), name, entry.capacity));\n"
+        "        any.filter(|(load, _, most)| *load < *most as usize).min()"
+        ".map(|(_, name, _)| name.clone())\n",
+    ),
+    Mutant(
         "dispatch ignores the limits that tasks ahead reserved",
         WAIT,
         "let kept = reserved.contains(name);",

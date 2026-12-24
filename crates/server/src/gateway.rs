@@ -63,7 +63,7 @@ impl Gateway {
 
     pub async fn read(&self, read: impl FnOnce(Reply) -> Read) -> Result<Answer, Status> {
         let (reply, answer) = oneshot::channel();
-        let gone = || Status::unavailable("this node does not follow the journal now");
+        let gone = || Status::unavailable("this server does not follow the journal now, so it cannot answer");
         self.hub.reads.send(read(reply)).await.map_err(|_| gone())?;
         answer.await.map_err(|_| gone())?
     }
@@ -176,7 +176,7 @@ impl Control for Gateway {
         // not there yet is in the leader's state, and the leader prefers that.
         let existing = self.store.find_key(&flow, &key).await.map_err(|error| {
             warn!("cannot read the run keys: {error}");
-            Status::unavailable("the journal cannot be read")
+            Status::unavailable("the journal's database did not answer, and nothing was changed")
         })?;
         match self.decide(Input::Trigger { flow, key, params, existing }).await? {
             Answer::Run { run, existed } => Ok(Response::new(proto::TriggerReply { run, existed })),

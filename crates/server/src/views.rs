@@ -406,9 +406,15 @@ impl<'a> View<'a> {
         self.source.state.flows().get(&row.flow)?.versions.get(&row.version)
     }
 
-    /// The task's agent, if the leader has it as not connected.
-    fn silent(&self, task: &Task) -> Option<&'a proto::AgentInfo> {
-        self.agents.get(task.agent.as_deref()?).copied().filter(|agent| !agent.connected)
+    /// Since when the task's agent has not been connected. `None`: it is, or the leader could not be asked.
+    /// `Some(None)`: since a time nobody saw. This leader has not heard of the agent since it took over: the agent was
+    /// lost with the last leader or during the takeover, or has yet to come back.
+    fn silent(&self, task: &Task) -> Option<Option<Ms>> {
+        self.source.agents?;
+        match self.agents.get(task.agent.as_deref()?) {
+            Some(agent) if agent.connected => None,
+            known => Some(known.map(|agent| agent.since_ms)),
+        }
     }
 
     fn deadline(&self, run: RunId, position: u16) -> Option<Ms> {
@@ -560,12 +566,9 @@ impl<'a> View<'a> {
             },
             TaskState::Assigned => Why::Sent(console::Sent { agent: agent() }),
             TaskState::Running => {
-                let silent = self.silent(task)?;
-                Why::AgentSilent(console::AgentSilent {
-                    agent: silent.name.clone(),
-                    since_ms: Some(silent.since_ms),
-                    presumed_gone_ms: self.deadline(run, position),
-                })
+                let since_ms = self.silent(task)?;
+                let presumed_gone_ms = self.deadline(run, position);
+                Why::AgentSilent(console::AgentSilent { agent: agent(), since_ms, presumed_gone_ms })
             }
             TaskState::RetryWait => Why::RetryWait(console::RetryWait {
                 attempt: task.attempts,
@@ -638,19 +641,26 @@ impl<'a> View<'a> {
                 TaskState::Assigned => spans.push(Drawn { from: task.assigned_at, ..attempt }),
                 TaskState::Running => match self.silent(task) {
                     None => spans.push(Drawn { kind: SpanKind::Running, from: task.started_at, ..attempt }),
-                    Some(agent) => {
-                        // What the leader said may be older than the attempt.
-                        let cut = task.started_at.map_or(agent.since_ms, |started| started.max(agent.since_ms));
-                        if task.started_at != Some(cut) {
-                            let (from, to) = (task.started_at, Some(cut));
+                    Some(since) => {
+                        // What the leader said may be older than the attempt. Of a break that nobody saw no time is
+                        // made up: the whole attempt is one span, which runs as far as the journal says.
+                        let cut = since.max(task.started_at);
+                        if task.started_at != cut {
+                            let (from, to) = (task.started_at, cut);
                             spans.push(Drawn { kind: SpanKind::Running, from, to, ..attempt });
                         }
                         let (kind, due) = (SpanKind::AgentSilent, self.deadline(run, position));
-                        spans.push(Drawn { kind, from: Some(cut), due, order: order + 1, ..attempt });
+                        spans.push(Drawn { kind, from: cut, due, order: order + 1, ..attempt });
                     }
                 },
                 TaskState::Cancelling => {
-                    spans.push(Drawn { kind: SpanKind::Cancelling, from: row.cancel_at, ..attempt });
+                    // The time it ran before is a span of its own, or it would vanish until the attempt is over.
+                    if task.started_at.is_some() && task.started_at < row.cancel_at {
+                        let (from, to) = (task.started_at, row.cancel_at);
+                        spans.push(Drawn { kind: SpanKind::Running, from, to, ..attempt });
+                    }
+                    let (kind, from) = (SpanKind::Cancelling, row.cancel_at);
+                    spans.push(Drawn { kind, from, order: order + 1, ..attempt });
                 }
                 TaskState::RetryWait => {
                     spans.push(Drawn { kind: SpanKind::Failed, ..over });
@@ -1207,7 +1217,43 @@ pub mod tests {
             (row.rank, row.state(), row.since_ms),
             (Rank::Cancelling as u32, console::RunState::Cancelling, Some(30))
         );
-        assert_eq!(bars(&row.spans), [(SpanKind::Cancelling, 1, Some(30), None, None, "w".into())]);
+        let expected = [
+            (SpanKind::Running, 1, Some(1), Some(30), None, "w".into()),
+            (SpanKind::Cancelling, 1, Some(30), None, None, "w".into()),
+        ];
+        assert_eq!(bars(&row.spans), expected);
+        assert_eq!(bars(&node.page(1).tasks[0].spans), expected);
+    }
+
+    #[test]
+    fn a_task_cancelled_before_it_ran_or_in_that_moment_is_drawn_from_the_cancel_only() {
+        let mut node = Node::new(flow("f", &[task("sent", json!({})), task("just", json!({}))], json!({})));
+        node.start(1);
+        node.ready(1, 0);
+        node.assign(1, 0, "w");
+        node.at = 30;
+        node.run(1, 1, "w");
+        cancelling(&mut node, 1, &[0, 1]);
+        for task in node.page(1).tasks {
+            assert_eq!(bars(&task.spans), [(SpanKind::Cancelling, 1, Some(30), None, None, "w".into())], "{}", task.id);
+        }
+    }
+
+    #[test]
+    fn what_ran_before_a_cancel_gives_way_to_newer_spans() {
+        let count = MOST_OVERVIEW_SPANS - 1;
+        let tasks: Vec<_> = (0..count).map(|n| task(&format!("t{n}"), json!({}))).collect();
+        let mut node = Node::new(flow("f", &tasks, json!({"max_active_tasks": 100})));
+        node.start(1);
+        let all: Vec<_> = (0..u16::try_from(count).unwrap()).collect();
+        for &task in &all {
+            node.run(1, task, "w");
+        }
+        node.at = 30;
+        cancelling(&mut node, 1, &all);
+        let row = &node.overview().runs[0];
+        let of = |kind| row.spans.iter().filter(|span| span.kind() == kind).count();
+        assert_eq!((of(SpanKind::Cancelling), of(SpanKind::Running)), (count, 1));
     }
 
     /// `a`, then `b` after it, then `c` after `b`; `a` fails.
@@ -1418,6 +1464,7 @@ pub mod tests {
         node.ready(1, 1);
         node.recent = Recent::new(&node.state);
         assert_eq!(node.overview().head.unwrap().following_since_ms, 20);
+        node.knows(vec![agent("v", 100, None), agent("w", 100, None)], &[]);
         node.at = 30;
         node.fail(1, 0, Some(30), None);
         node.run(1, 0, "v");
@@ -1591,6 +1638,7 @@ pub mod tests {
             node.start(run);
             node.run(run, 0, if run == 600 { "silent" } else { "w" });
         }
+        node.knows(vec![agent("w", 1000, None), agent("silent", 1, None)], &[]);
         let last = |node: &Node| node.overview().runs.iter().position(|row| row.run == 600);
         assert_eq!(last(&node), None, "it runs for the shortest time");
         node.knows(vec![agent("w", 1000, None), agent("silent", 1, Some(600))], &[(600, 0, 700)]);
@@ -1608,7 +1656,73 @@ pub mod tests {
         let lost = &overview.pools[0].agents[0];
         assert_eq!((lost.name.as_str(), lost.known, lost.connected, lost.since_ms), ("lost", false, false, None));
         assert_eq!((lost.held, lost.presumed_gone_ms), (1, Some(80)));
-        assert_eq!(overview.runs[0].rank, Rank::Running as u32, "the leader does not have it as not connected");
+        assert_eq!(overview.runs[0].rank, Rank::AgentSilent as u32, "an agent the leader lacks is not connected");
+    }
+
+    /// Lost with the last leader: the next one has never seen the agent, and waits for it for a lease from its takeover.
+    #[test]
+    fn after_a_takeover_a_task_on_an_agent_that_did_not_come_back_is_silent_on_every_node() {
+        use crate::hub::{Answer, Leads, Read};
+
+        let node = || {
+            let tasks = [task("a", json!({"lease_ms": 100_000})), task("b", json!({}))];
+            let mut node = Node::new(flow("f", &tasks, json!({})));
+            node.at = 5;
+            node.start(1);
+            node.run(1, 0, "lost");
+            node.run(1, 1, "w");
+            node.start(2);
+            node.run(2, 0, "lost");
+            node.at = 8;
+            cancelling(&mut node, 2, &[0]);
+            node
+        };
+        let (taken, follower) = (node(), node());
+        let mut leader = Leader::take_over(taken.state, 2, 1, 1000);
+        let up = Input::AgentUp { agent: "w".into(), pool: "p".into(), capacity: 5, attempts: vec![] };
+        leader.decide(up, 1001);
+        let gone = 1000 + 100_000 + ostro_core::leader::LEASE_MARGIN_MS;
+        let agents = Some(std::sync::Arc::new(agents(&leader)));
+        let paths = [
+            ((leader.state(), taken.seq), &taken.recent, Some(&leader), Leads { epoch: Some(2), agents: None }),
+            ((&follower.state, follower.seq), &follower.recent, None, Leads { epoch: Some(2), agents }),
+        ];
+        let answers = paths.map(|(state, recent, leader, leads)| {
+            let mut built = standby::Built::default();
+            let mut ask = |read: fn(Leads, crate::hub::Reply) -> Read| {
+                let reply = tokio::sync::oneshot::channel().0;
+                standby::answer(read(leads.clone(), reply), state, recent, leader, &mut built).1.unwrap()
+            };
+            let Answer::Overview(overview) = ask(|leads, reply| Read::Overview { leads, reply }) else { panic!() };
+            let Answer::Flow(Some(flow)) = ask(|leads, reply| Read::Flow { flow: "f".into(), leads, reply }) else {
+                panic!()
+            };
+            let Answer::RunPage(Some(page)) = ask(|leads, reply| Read::RunPage { run: 1, leads, reply }) else {
+                panic!()
+            };
+
+            let silent = console::AgentSilent { agent: "lost".into(), since_ms: None, presumed_gone_ms: Some(gone) };
+            let bar = (SpanKind::AgentSilent, 1, Some(5), None, Some(gone), "lost".to_owned());
+            let runs = [&overview.runs[0], &flow.runs.as_ref().unwrap().runs[0], page.run.as_ref().unwrap()];
+            for row in runs {
+                assert_eq!((row.rank, row.task.as_str()), (Rank::AgentSilent as u32, "a"));
+                assert_eq!(row.remark.as_ref().unwrap().why, Some(Why::AgentSilent(silent.clone())));
+                assert_eq!(bars(&row.spans).iter().filter(|other| **other == bar).count(), 1, "{:?}", row.spans);
+            }
+            assert_eq!(page.tasks[0].remark.as_ref().unwrap().why, Some(Why::AgentSilent(silent)));
+            assert_eq!(bars(&page.tasks[0].spans), [bar]);
+            assert_eq!(page.tasks[1].remark, None, "its agent came back");
+            let row =
+                console::AgentRow { name: "lost".into(), held: 2, presumed_gone_ms: Some(gone), ..Default::default() };
+            let cancelled = [
+                (SpanKind::Running, 1, Some(5), Some(8), None, "lost".to_owned()),
+                (SpanKind::Cancelling, 1, Some(8), None, None, "lost".to_owned()),
+            ];
+            assert_eq!(bars(&overview.runs[1].spans), cancelled);
+            assert_eq!(overview.pools[0].agents[0], row);
+            (overview.runs.clone(), overview.pools.clone(), flow.runs, page.tasks)
+        });
+        assert_eq!(answers[0], answers[1]);
     }
 
     #[test]

@@ -13,7 +13,8 @@ service Console {
   rpc GetOverview(GetOverviewRequest) returns (Overview);
   // NOT_FOUND for a flow that was never published.
   rpc GetFlow(GetFlowRequest) returns (FlowPage);
-  // NOT_FOUND for a run this node knows nothing of: it never existed, or it ended before this node started following.
+  // NOT_FOUND for a run this node knows nothing of: it never existed, it ended before this node started following, or
+  // it ended since but is not among the latest 10,000 that did, whose ends a node remembers.
   rpc GetRun(GetRunRequest) returns (RunPage);
   // As Control.Trigger: the same checks, the same refusals, word for word.
   rpc Trigger(TriggerRequest) returns (TriggerReply);
@@ -54,7 +55,7 @@ message Head {
   optional int64 epoch = 5;
   string leader = 6;
   // This node has seen every fact since then as it was committed. Attempts that ended before it are known only as
-  // far as the state keeps them.
+  // far as the state keeps them. 0: it has seen none yet.
   int64 following_since_ms = 7;
   // False: the leader could not be asked, so agents and what follows from them are missing from this answer.
   bool agents_known = 8;
@@ -70,10 +71,12 @@ message Overview {
   uint32 flows_left_out = 3;
   repeated LimitRow limits = 4;
   repeated PoolRow pools = 5;
-  // Unfinished runs, by `rank` and then the longest in their state first.
+  // Unfinished runs, by `rank` and then the longest in their state first: at most 500.
   repeated RunRow runs = 6;
   uint32 runs_left_out = 7;
-  // Runs that ended since this node started following, the latest first.
+  // The latest runs that ended, the latest first: those this node still remembers with their tasks. That is not every
+  // run that ended since it started following. It keeps at most 200, of all flows together, and fewer if they have
+  // more than 20,000 tasks in all.
   repeated RunRow ended = 8;
 }
 
@@ -219,8 +222,10 @@ enum SpanKind {
   SPAN_KIND_RUNNING = 2;
   SPAN_KIND_SUCCEEDED = 3;
   SPAN_KIND_FAILED = 4;
+  // From the cancel until the agent says that the task stopped. The part of the attempt before it is a RUNNING span.
   SPAN_KIND_CANCELLING = 5;
-  // Running, as far as the journal says, on an agent that is not connected.
+  // Running, as far as the journal says, on an agent that is not connected. If nobody saw since when, this is the whole
+  // attempt, from its start.
   SPAN_KIND_AGENT_SILENT = 6;
   SPAN_KIND_CANCELLED = 7;
 }
@@ -328,6 +333,7 @@ message RetryWait {
 // The task runs, as far as the journal says, on an agent that is not connected.
 message AgentSilent {
   string agent = 1;
+  // Absent: the leader has not heard of the agent since it took over, so nobody saw when it was lost.
   optional int64 since_ms = 2;
   optional int64 presumed_gone_ms = 3;
 }
@@ -350,7 +356,10 @@ message UpstreamFailed { repeated string tasks = 1; }
 message NotTaken {}
 
 message FlowRuns {
+  // Unfinished, in the order of `Overview.runs`: at most 500. The flow's row says how many there are.
   repeated RunRow runs = 1;
+  // Those of the flow among the runs of `Overview.ended`, which are of all flows together. There may be none although
+  // runs of this flow ended: runs of other flows that ended later take their place.
   repeated RunRow ended = 2;
 }
 
@@ -365,7 +374,7 @@ message FlowPage {
   string params_json = 6;
   uint32 max_active_tasks = 7;
   repeated string versions = 8;
-  // The flow's unfinished runs and those that ended recently.
+  // The flow's unfinished runs, and those that ended of which this node still has the tasks.
   FlowRuns runs = 9;
 }
 
@@ -410,7 +419,8 @@ message RunPage {
   string trigger = 4;
   string params_json = 5;
   optional string partition = 6;
-  // False: the run ended and this node no longer has its tasks; `tasks` and `edges` are empty.
+  // False: the run ended and is no longer one that `Overview.ended` could list, so this node does not have its tasks;
+  // `tasks` and `edges` are empty.
   bool tasks_kept = 7;
   // In the order the flow declares them.
   repeated TaskRow tasks = 8;

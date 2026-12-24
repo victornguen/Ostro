@@ -43,11 +43,11 @@ pub struct Command {
 ///
 /// A page is built with the agents of the leader that its reader names in `Leads`, or with none.
 ///
-/// A read is answered in the node's main loop, before an agent's message on a leader and before the next facts on a
-/// follower, so reads that keep coming hold those up. The overview, and what holds ready tasks back, are built once for
-/// many reads. The rest of `Flow` and `RunPage` is built for every read, and grows with the flow's unfinished runs and
-/// the run's tasks. So whoever passes these on for the outside must bound how many are in flight at once, and hand one
-/// page to several readers.
+/// A read is answered in the node's main loop. On a follower one is answered after each turn of the rest, so it holds up
+/// facts and the lease by one answer at most. On a leader it comes before the commands that wait, which wait for every
+/// read there is. The overview, and what holds ready tasks back, are built once for many reads. The rest of `Flow` and
+/// `RunPage` is built for every read, and grows with the flow's unfinished runs and the run's tasks. The console's
+/// listener has two reads in flight at most and keeps no page: other browsers wait there for their turn, not here.
 pub enum Read {
     Run { run: RunId, reply: Reply },
     State { reply: Reply },

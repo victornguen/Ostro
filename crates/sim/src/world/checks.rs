@@ -492,8 +492,11 @@ type Used<'a> = (&'a str, u32, Option<(u32, u32)>);
 /// hands out takes its room at once. So the pass is replayed here, from the counts at its beginning, and each task is
 /// judged by the counts of the moment the pass came to it.
 ///
+/// The counts and the queues are the core's own indexes, read from its state: this judges the pass, not them. An index
+/// that is wrong misleads both. What really runs and holds is judged from the journal and from the agents' processes.
+///
 /// Not judged: a decision that left work for the next one, whose pass was cut short or did not run. The pass that ends
-/// that work is judged. Nor is the choice among a pool's agents.
+/// that work is judged. Nor is the choice among a pool's agents, as long as it is one of them, connected and with room.
 pub(super) fn check_waiting(leader: &Leader, before: &BTreeMap<String, BTreeSet<Place>>, facts: &[Fact], clock: Ms) {
     let state = leader.state();
     // Journaled time never goes back, so a leader whose clock is behind it decides at the journal's time.
@@ -557,6 +560,12 @@ pub(super) fn check_waiting(leader: &Leader, before: &BTreeMap<String, BTreeSet<
                  {limits:?}; tasks ahead kept {kept:?}"
             );
             if let Some(agent) = agent {
+                let chosen = leader.agents().find(|chosen| chosen.name == *agent);
+                assert!(
+                    chosen.as_ref().is_some_and(|agent| agent.connected && agent.pool == pool && has_room(agent)),
+                    "a task was handed to an agent that may not take it: task {task} of run {run}, of pool {pool}, went \
+                     to {agent}, {chosen:?}"
+                );
                 *active.entry(run).or_default() += 1;
                 limits.iter().for_each(|limit| *held.entry(limit.0).or_default() += limit.1);
                 *load.entry(agent).or_default() += 1;

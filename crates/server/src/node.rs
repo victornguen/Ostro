@@ -120,18 +120,19 @@ pub async fn stopped(stop: &mut watch::Receiver<bool>) {
     drop(stop.wait_for(|stop| *stop).await);
 }
 
-/// Three nodes in this process on a real Postgres: nothing outside the process can ask for a page yet.
+/// Nodes in this process on a real Postgres, asked without the listener, which has tests of its own.
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use std::sync::Arc;
 
-    use ostro_core::fact::{Data, Token, Value};
+    use ostro_core::fact::{self, Data, Fact, Token, Value};
     use ostro_core::leader::{Input, Outcome};
     use ostro_core::model::RunId;
     use ostro_core::state::State;
     use ostro_proto::console::{self, SpanKind, remark::Why};
     use ostro_proto::v2::Agents;
+    use ostro_store::NewFact;
     use serde_json::json;
     use sqlx::PgPool;
     use tokio::sync::oneshot;
@@ -140,6 +141,43 @@ mod tests {
     use super::*;
     use crate::hub::{Answer, Command, Leads, Reply};
     use crate::views::tests::{flow, task};
+
+    /// A database of the test's own.
+    struct Scratch {
+        admin: PgPool,
+        name: String,
+        url: String,
+    }
+
+    impl Scratch {
+        async fn new(name: &str) -> Option<Self> {
+            let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
+                assert!(std::env::var_os("CI").is_none(), "SKIPPED: TEST_DATABASE_URL is not set (and CI is set)");
+                eprintln!("SKIPPED: TEST_DATABASE_URL is not set");
+                return None;
+            };
+            let name = format!("ostro_test_server_{name}_{}", std::process::id());
+            let url = format!("{}/{name}", admin_url.rsplit_once('/').unwrap().0);
+            let scratch = Self { admin: PgPool::connect(&admin_url).await.unwrap(), name, url };
+            scratch.drop().await;
+            scratch.sql(format!("create database {}", scratch.name)).await;
+            Some(scratch)
+        }
+
+        async fn sql(&self, sql: String) {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&self.admin).await.unwrap();
+        }
+
+        async fn drop(&self) {
+            self.sql(format!("drop database if exists {} with (force)", self.name)).await;
+        }
+
+        async fn store(&self) -> Store {
+            let store = Store::connect(&self.url, 0, 5).await.unwrap();
+            store.create().await.unwrap();
+            store
+        }
+    }
 
     async fn ask(hub: &Hub, read: impl FnOnce(Reply) -> Read) -> Result<Answer, Status> {
         let (reply, answer) = oneshot::channel();
@@ -220,27 +258,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_standby_with_the_leaders_agents_shows_what_the_leader_shows() {
-        let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
-            assert!(std::env::var_os("CI").is_none(), "SKIPPED: TEST_DATABASE_URL is not set (and CI is set)");
-            eprintln!("SKIPPED: TEST_DATABASE_URL is not set");
-            return;
-        };
-        let admin = PgPool::connect(&admin_url).await.unwrap();
-        let database = format!("ostro_test_server_pages_{}", std::process::id());
-        let sql = |sql: String| sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&admin);
-        sql(format!("drop database if exists {database} with (force)")).await.unwrap();
-        sql(format!("create database {database}")).await.unwrap();
-        let url = format!("{}/{database}", admin_url.rsplit_once('/').unwrap().0);
-
+        let Some(scratch) = Scratch::new("pages").await else { return };
         let (mut hubs, mut nodes) = (Vec::new(), Vec::new());
         let (stop, stopping) = watch::channel(false);
         for number in 0..3 {
-            let plain = Store::connect(&url, 0, 5).await.unwrap();
-            plain.create().await.unwrap();
+            let plain = scratch.store().await;
             let (reads, inbox) = mpsc::channel(10);
             let hub = Arc::new(Hub::new(reads));
             let name = format!("node{number}");
-            let (url, snapshots) = (url.clone(), Duration::from_secs(300));
+            let (url, snapshots) = (scratch.url.clone(), Duration::from_secs(300));
             let node = Node { url, shard: 0, holder: name.clone(), address: name, plain, snapshots };
             hubs.push(hub.clone());
             let stopping = stopping.clone();
@@ -360,6 +386,185 @@ mod tests {
         for node in nodes {
             node.await.unwrap();
         }
-        sql(format!("drop database if exists {database} with (force)")).await.unwrap();
+        scratch.drop().await;
+    }
+
+    #[tokio::test]
+    async fn a_follower_with_reads_waiting_folds_the_journal_first() {
+        let Some(scratch) = Scratch::new("busy").await else { return };
+        let plain = scratch.store().await;
+        plain.keep_fact_partitions().await.unwrap();
+        let own = Store::connect_as(&scratch.url, 0, "holder").await.unwrap();
+        let held = own.take_over("holder", "http://node.test", LEASE).await.unwrap().unwrap();
+        let mut follower = Follower::load(&plain).await.unwrap();
+        let (kind, payload) = fact::encode(&Fact::LimitSet { at: held.now, name: "x".into(), capacity: 1 }).unwrap();
+        let (fact, lasts) = (NewFact { at: held.now, kind, payload: &payload }, Duration::from_millis(1));
+        own.append(held.epoch, 0, &[fact], &[], lasts).await.unwrap();
+
+        let (reads, mut waiting) = mpsc::channel(10);
+        let answers = asks::<10>(&reads);
+        let ((_seen, mut tail), (_stop, mut stopping)) = (watch::channel(0), watch::channel(false));
+        // The journal is held for a moment, so that the lease question is due when the follower first looks around.
+        let other = PgPool::connect(&scratch.url).await.unwrap();
+        let mut lock = other.begin().await.unwrap();
+        sqlx::raw_sql("lock table fact").execute(&mut *lock).await.unwrap();
+        let held = async {
+            sleep(Duration::from_millis(100)).await;
+            lock.commit().await.unwrap();
+        };
+        let (now, long) = (Instant::now(), Duration::from_secs(300));
+        let follow = follower.follow(&plain, &mut tail, &mut waiting, &mut stopping, now, long);
+        let (next, ()) = tokio::join!(timeout(Duration::from_secs(10), follow), held);
+        assert!(matches!(next, Ok(Ok(Next::Ask))), "the lease is free");
+        let answered: Vec<_> = answers.into_iter().filter_map(|mut answer| answer.try_recv().ok()).collect();
+        assert!(answered.len() < 5, "{} reads were answered before the lease was asked for", answered.len());
+        for answer in answered {
+            let Ok(Answer::State { seq, .. }) = answer else { panic!("another answer") };
+            assert_eq!(seq, 1, "it was answered from before the fact");
+        }
+        scratch.drop().await;
+    }
+
+    #[tokio::test]
+    async fn a_follower_that_has_not_read_the_journal_yet_does_so_before_it_answers() {
+        let Some(scratch) = Scratch::new("first").await else { return };
+        let plain = scratch.store().await;
+        plain.keep_fact_partitions().await.unwrap();
+        // A lease that cannot run out under the test, however slow the machine: `follow` would end to ask for it.
+        let lease = Duration::from_secs(300);
+        let own = Store::connect_as(&scratch.url, 0, "holder").await.unwrap();
+        let held = own.take_over("holder", "http://node.test", lease).await.unwrap().unwrap();
+        let mut follower = Follower::load(&plain).await.unwrap();
+        let (kind, payload) = fact::encode(&Fact::LimitSet { at: held.now, name: "x".into(), capacity: 1 }).unwrap();
+        own.append(held.epoch, 0, &[NewFact { at: held.now, kind, payload: &payload }], &[], lease).await.unwrap();
+        for seq in answered::<3>(&mut follower, &plain, Duration::ZERO, Duration::from_secs(30)).await {
+            assert_eq!(seq, 1, "it was answered from the state it had loaded");
+        }
+        scratch.drop().await;
+    }
+
+    /// Every question about the lease outlasts the pause between two, so the next one is always due.
+    #[tokio::test]
+    async fn a_follower_on_a_slow_database_still_answers() {
+        let Some(scratch) = Scratch::new("slow").await else { return };
+        let plain = scratch.store().await;
+        let own = Store::connect_as(&scratch.url, 0, "holder").await.unwrap();
+        own.take_over("holder", "http://node.test", Duration::from_secs(300)).await.unwrap().unwrap();
+        let other = PgPool::connect(&scratch.url).await.unwrap();
+        let slow = "alter table core_lease rename to lease;
+                    create view core_lease as select lease.* from lease, pg_sleep(0.15)";
+        sqlx::raw_sql(slow).execute(&other).await.unwrap();
+        let start = Instant::now();
+        assert!(plain.leader().await.unwrap().is_some() && start.elapsed() >= Duration::from_millis(150));
+        let mut follower = Follower::load(&plain).await.unwrap();
+        // Asked during the first question, and answered one after each: 1.5 s in all.
+        answered::<10>(&mut follower, &plain, Duration::from_millis(50), Duration::from_secs(30)).await;
+        scratch.drop().await;
+    }
+
+    #[tokio::test]
+    async fn a_follower_whose_database_is_gone_goes_on_and_answers() {
+        let Some(scratch) = Scratch::new("gone").await else { return };
+        let plain = scratch.store().await;
+        let mut follower = Follower::load(&plain).await.unwrap();
+        scratch.drop().await;
+        answered::<3>(&mut follower, &plain, Duration::from_millis(50), Duration::from_secs(60)).await;
+    }
+
+    /// Asks `N` times at once.
+    fn asks<const N: usize>(reads: &mpsc::Sender<Read>) -> [oneshot::Receiver<Result<Answer, Status>>; N] {
+        [(); N].map(|()| {
+            let (reply, answer) = oneshot::channel();
+            reads.try_send(Read::State { reply }).ok().unwrap();
+            answer
+        })
+    }
+
+    /// Follows, with the lease question due from the start, until `N` reads are answered: the seq of each. They are
+    /// asked at once after `pause`; without one they are there before the follower first looks.
+    async fn answered<const N: usize>(
+        follower: &mut Follower,
+        store: &Store,
+        pause: Duration,
+        within: Duration,
+    ) -> Vec<i64> {
+        let (reads, mut waiting) = mpsc::channel(N);
+        let ((_seen, mut tail), (stop, mut stopping)) = (watch::channel(0), watch::channel(false));
+        let (now, long) = (Instant::now(), Duration::from_secs(300));
+        let early = pause.is_zero().then(|| asks::<N>(&reads));
+        let follow = follower.follow(store, &mut tail, &mut waiting, &mut stopping, now, long);
+        let asked = async {
+            sleep(pause).await;
+            let mut seqs = vec![];
+            for answer in early.unwrap_or_else(|| asks::<N>(&reads)) {
+                let Ok(Answer::State { seq, .. }) = answer.await.unwrap() else { panic!("another answer") };
+                seqs.push(seq);
+            }
+            stop.send_replace(true);
+            seqs
+        };
+        let both = async { tokio::join!(follow, asked) };
+        let (next, seqs) = timeout(within, both).await.expect("reads were left waiting");
+        assert!(matches!(next, Ok(Next::Stop)));
+        seqs
+    }
+
+    /// On one thread: whenever the follower waits for the journal, another commit is heard of.
+    #[tokio::test]
+    async fn commits_that_never_pause_do_not_keep_a_followers_readers_waiting() {
+        let Some(scratch) = Scratch::new("steady").await else { return };
+        let plain = scratch.store().await;
+        let mut follower = Follower::load(&plain).await.unwrap();
+        let ((seen, mut tail), (stop, mut stopping)) = (watch::channel(0), watch::channel(false));
+        let (reads, mut waiting) = mpsc::channel(1);
+        let (reply, answer) = oneshot::channel();
+        reads.try_send(Read::State { reply }).ok().unwrap();
+        seen.send_replace(1); // or the read could be answered before the first commit is heard of
+        let later = Instant::now() + Duration::from_secs(300);
+        let commits = async {
+            loop {
+                seen.send_modify(|seq| *seq += 1);
+                tokio::task::yield_now().await;
+            }
+        };
+        let asked = async {
+            let answer = timeout(Duration::from_secs(30), answer).await;
+            stop.send_replace(true);
+            assert!(answer.expect("no answer").unwrap().is_ok());
+        };
+        let follow = follower.follow(&plain, &mut tail, &mut waiting, &mut stopping, later, Duration::from_secs(300));
+        tokio::select! {
+            _ = async { tokio::join!(follow, asked) } => {}
+            () = commits => {}
+        }
+        scratch.drop().await;
+    }
+
+    /// Guards the node's own loop: a takeover that fails neither parks nor ends the node. It says nothing of the order
+    /// in which a follower takes what is due.
+    #[tokio::test]
+    async fn a_node_that_cannot_take_the_free_lease_still_answers() {
+        let Some(scratch) = Scratch::new("refused").await else { return };
+        let (reads, inbox) = mpsc::channel(10);
+        let (hub, (stop, stopping)) = (Arc::new(Hub::new(reads)), watch::channel(false));
+        let node = Node {
+            url: format!("{}_missing", scratch.url),
+            shard: 0,
+            holder: "node".into(),
+            address: "http://node.test".into(),
+            plain: scratch.store().await,
+            snapshots: Duration::from_secs(300),
+        };
+        let running = tokio::spawn({
+            let hub = hub.clone();
+            async move { run(node, &hub, inbox, stopping).await }
+        });
+        for _ in 0..3 {
+            timeout(Duration::from_secs(10), state(&hub)).await.expect("no answer");
+        }
+        assert!(hub.leader().is_none());
+        stop.send_replace(true);
+        running.await.unwrap();
+        scratch.drop().await;
     }
 }

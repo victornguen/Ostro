@@ -152,7 +152,7 @@ async fn a_standby_answers_without_the_leader_and_says_so() {
     cluster.servers[leader].kill();
     let refused = browser.trigger(TriggerRequest { flow: "f".into(), key: "k".into(), ..Default::default() }).await;
     let refused = refused.unwrap_err();
-    let message = format!("the leader at {} did not answer", addresses[leader]);
+    let message = format!("the leader at {} did not answer, and nothing was changed", addresses[leader]);
     assert_eq!(said(&refused), (Code::Unavailable, message.as_str()));
     assert!(!refused.metadata().contains_key(ostro_proto::STANDBY), "{refused:?}");
     let alone = overview(&mut browser, "without agents", |overview| !head(overview).agents_known).await;

@@ -52,6 +52,8 @@ const REQUEST: Duration = Duration::from_secs(30);
 const AGENTS: Duration = Duration::from_secs(1);
 /// How long the leader may take over a change passed on to it.
 const CHANGE: Duration = Duration::from_secs(5);
+/// How often the log hears that the lease cannot be read.
+const PACE: Duration = Duration::from_secs(5);
 
 const POLICY: HeaderValue = HeaderValue::from_static(
     "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
@@ -65,8 +67,9 @@ const POLICY: HeaderValue = HeaderValue::from_static(
 ///
 /// Two answers are given outside of this router and lack its headers: tonic's when the time runs out that the client
 /// named in `grpc-timeout`, and hyper's 400 to what is not HTTP. Neither has a body to show or to run, and neither
-/// allows another origin to read it. A page elsewhere cannot even ask for the first: that header needs a preflight,
-/// which is refused.
+/// allows another origin to read it. A page of another origin cannot ask for the first, since that header needs a
+/// preflight, which is refused. One whose name was pointed at this address can send the header, being of the same
+/// origin to the browser, but it is refused by its `Host` first.
 pub fn router(pages: impl Console, dir: PathBuf, hosts: Vec<String>) -> Router {
     let calls = ConsoleServer::new(pages).max_decoding_message_size(MAX_MESSAGE_BYTES);
     let hosts: Arc<[String]> = hosts.iter().map(|host| host.to_ascii_lowercase()).collect();
@@ -76,6 +79,7 @@ pub fn router(pages: impl Console, dir: PathBuf, hosts: Vec<String>) -> Router {
     // Each layer is outside of those before it.
     Routes::new(calls)
         .into_axum_router()
+        .route_layer(middleware::from_fn(in_time))
         .route_layer(GrpcWebLayer::new())
         .route_layer(middleware::from_fn(only_calls))
         .fallback(get(move |uri: Uri| file(dir.clone(), uri)))
@@ -87,10 +91,7 @@ pub fn router(pages: impl Console, dir: PathBuf, hosts: Vec<String>) -> Router {
 async fn guard(State(hosts): State<Arc<[String]>>, request: HttpRequest, next: Next) -> HttpResponse {
     let mut response = match refusal(&hosts, &request) {
         Some(refusal) => refusal,
-        // Around the whole of it, as a limit on each piece of a body would let one trickle in for ever.
-        None => {
-            timeout(REQUEST, next.run(request)).await.unwrap_or_else(|_| StatusCode::REQUEST_TIMEOUT.into_response())
-        }
+        None => next.run(request).await,
     };
     let headers = response.headers_mut();
     headers.insert(CONTENT_SECURITY_POLICY, POLICY);
@@ -139,6 +140,21 @@ async fn only_calls(request: HttpRequest, next: Next) -> HttpResponse {
         Some(b"application/grpc-web+proto" | b"application/grpc-web") => next.run(request).await,
         _ => StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response(),
     }
+}
+
+/// Around the whole call, as a limit on each piece of a body would let one trickle in for ever. The answer carries the
+/// headers of the service's own refusals, so that the app can tell it from a network that failed. Its status is not 408,
+/// as HTTP lets a client send a request again that was answered so.
+async fn in_time(request: HttpRequest, next: Next) -> HttpResponse {
+    timeout(REQUEST, next.run(request)).await.unwrap_or_else(|_| {
+        let seconds = REQUEST.as_secs();
+        let message = format!(
+            "this server gave the request up after {seconds} s; a change it asked for may or may not have been made"
+        );
+        let mut response = Status::unavailable(message).into_http();
+        *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+        response
+    })
 }
 
 /// A file of the app, or its page: the app itself knows what to show at a path that names no file.
@@ -197,11 +213,12 @@ pub struct Pages {
     address: String,
     turns: Arc<Semaphore>,
     told: Arc<Told>,
+    unread: Arc<Paced>,
 }
 
 impl Pages {
     pub fn new(gateway: Gateway, address: String) -> Self {
-        Self { gateway, address, turns: Arc::new(Semaphore::new(TURNS)), told: Arc::default() }
+        Self { gateway, address, turns: Arc::new(Semaphore::new(TURNS)), told: Arc::default(), unread: Arc::default() }
     }
 
     /// The node's answer, and who led when it was asked.
@@ -213,14 +230,16 @@ impl Pages {
         let leader = match timeout(LEASE_READ, self.gateway.store.leader()).await {
             Ok(Ok(leader)) => leader,
             failed => {
-                warn!("cannot read the lease: {failed:?}");
+                if let Some(times) = self.unread.happened() {
+                    warn!(times, "cannot read the lease: {failed:?}");
+                }
                 return Err(Status::unavailable(
                     "the journal's database did not answer, so this server cannot say who leads",
                 ));
             }
         };
         let Ok(Ok(turn)) = timeout(TURN, self.turns.clone().acquire_owned()).await else {
-            return Err(Status::unavailable("this node is busy with other pages"));
+            return Err(Status::unavailable("this server is busy with other pages, so it did not build this one"));
         };
         let pages = self.clone();
         // A task of its own, so that the turn lasts until the node has answered: when a browser gives up, this future
@@ -253,6 +272,24 @@ impl Pages {
             head.epoch = leader.as_ref().map(|leader| leader.epoch);
             head.leader = leader.map(|leader| leader.address).unwrap_or_default();
         }
+    }
+}
+
+/// Something that many requests may meet at once, and the log needs to hear of only now and then.
+#[derive(Default)]
+struct Paced(Mutex<(Option<Instant>, u32)>);
+
+impl Paced {
+    /// How often it happened since it was last logged, if it is time to log it again.
+    fn happened(&self) -> Option<u32> {
+        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (logged, times) = &mut *last;
+        *times = times.saturating_add(1);
+        if logged.is_some_and(|at| at.elapsed() < PACE) {
+            return None;
+        }
+        *logged = Some(Instant::now());
+        Some(std::mem::take(times))
     }
 }
 
@@ -309,13 +346,13 @@ async fn ask<T>(
     let deadline = Instant::now() + within;
     let connect = async { Endpoint::from_shared(address.to_owned())?.connect().await };
     let Ok(Ok(channel)) = timeout_at(deadline, connect).await else {
-        return Err(Status::unavailable(format!("the leader at {address} did not answer")));
+        return Err(Status::unavailable(format!("the leader at {address} did not answer, and nothing was changed")));
     };
     let control = ControlClient::new(channel.map_response(mark as _)).max_decoding_message_size(MAX_MESSAGE_BYTES);
     match timeout_at(deadline, request(control)).await {
         Ok(Ok(answer)) => Ok(answer.into_inner()),
         Ok(Err(refused)) if ostro_proto::is_standby(&refused) => {
-            Err(Status::unavailable(format!("the node at {address} does not lead any more, and nothing was changed")))
+            Err(Status::unavailable(format!("the server at {address} does not lead any more, and nothing was changed")))
         }
         Ok(Err(refused)) if refused.metadata().contains_key(REFUSED) => Err(bare(&refused)),
         _ => Err(Status::unavailable(format!(
@@ -371,7 +408,8 @@ impl Console for Pages {
                 Ok(Response::new(page))
             }
             (Answer::RunPage(None), _) => Err(Status::not_found(
-                "this node knows no such run: it never existed, or it ended before this node started following",
+                "this server knows no such run: it never existed, it ended before this server started following the journal, \
+                 or too many runs have ended since",
             )),
             (other, _) => Err(unexpected(other)),
         }
@@ -809,9 +847,23 @@ mod tests {
         let bytes = tokio_stream::StreamExt::map(bytes, |byte| Ok::<_, std::convert::Infallible>(vec![byte]));
         let start = Instant::now();
         let (parts, _) = app.ask(&pages, call(OVERVIEW).body(Body::from_stream(bytes)).unwrap()).await;
-        assert_eq!(refused(&parts), StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(parts.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(parts.headers["grpc-status"], "14");
+        assert_eq!(parts.headers["content-type"], WEB);
+        assert!(parts.headers["grpc-message"].to_str().unwrap().contains("30%20s"), "{parts:?}");
+        assert_eq!(parts.headers[CONTENT_SECURITY_POLICY], POLICY);
+        assert_eq!(parts.headers[X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(parts.headers[REFERRER_POLICY], "no-referrer");
         assert_eq!(start.elapsed().as_secs(), REQUEST.as_secs());
         assert_eq!(pages.calls(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_happens_all_the_time_is_logged_now_and_then_with_its_count() {
+        let paced = Paced::default();
+        assert_eq!([(); 4].map(|()| paced.happened()), [Some(1), None, None, None]);
+        tokio::time::advance(PACE).await;
+        assert_eq!([(); 2].map(|()| paced.happened()), [Some(4), None]);
     }
 
     fn told(epoch: i64) -> Agents {
@@ -874,7 +926,7 @@ mod tests {
         }
         let address = answers(ostro_proto::standby_of("http://other.test").into_http()).await;
         let heard = cancel(&address).await;
-        let message = format!("the node at {address} does not lead any more, and nothing was changed");
+        let message = format!("the server at {address} does not lead any more, and nothing was changed");
         assert_eq!((heard.code(), heard.message()), (tonic::Code::Unavailable, message.as_str()));
         assert!(heard.metadata().is_empty(), "{heard:?}");
 
@@ -894,9 +946,13 @@ mod tests {
         let cut_off = [("content-type", "application/grpc")].into_response();
         let (between, cut_off) = (answers(StatusCode::BAD_GATEWAY.into_response()).await, answers(cut_off).await);
         let unknown = "; the change may or may not have been made";
-        for (address, rest) in
-            [(nobody, ""), (silence, unknown), (end, unknown), (between, unknown), (cut_off, unknown)]
-        {
+        for (address, rest) in [
+            (nobody, ", and nothing was changed"),
+            (silence, unknown),
+            (end, unknown),
+            (between, unknown),
+            (cut_off, unknown),
+        ] {
             let start = Instant::now();
             let heard = cancel(&address).await;
             let message = format!("the leader at {address} did not answer{rest}");
@@ -939,7 +995,7 @@ mod tests {
         let refused = third.unwrap().unwrap_err();
         assert_eq!(
             (refused.code(), refused.message()),
-            (tonic::Code::Unavailable, "this node is busy with other pages")
+            (tonic::Code::Unavailable, "this server is busy with other pages, so it did not build this one")
         );
         assert!(start.elapsed() >= TURN, "{:?}", start.elapsed());
         assert!(asked.is_empty());
@@ -968,6 +1024,12 @@ mod tests {
         let refused = timeout(TURN / 2, overview()).await.expect("it waited for a turn").unwrap().unwrap_err();
         let message = "the journal's database did not answer, so this server cannot say who leads";
         assert_eq!((refused.code(), refused.message()), (tonic::Code::Unavailable, message));
+        // The browser gets it as the server's own words, in the headers.
+        let app = App::new("unavailable");
+        let router = router(pages.clone(), app.0.join("dist"), vec![HOST.into()]);
+        let answer = router.oneshot(call(OVERVIEW).body(frame(&[])).unwrap()).await.unwrap();
+        assert_eq!(answer.headers()["grpc-status"], "14");
+        assert_eq!(answer.headers()["grpc-message"].to_str().unwrap().replace("%20", " "), message);
         drop(pages);
         sql(format!("drop database if exists {database} with (force)")).await.unwrap();
     }
