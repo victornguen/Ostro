@@ -58,14 +58,14 @@ const status = () => within(banner()).getByRole("status");
 const pass = (milliseconds: number) => act(() => vi.advanceTimersByTimeAsync(milliseconds));
 
 async function open(path = "/") {
+  // Before the page is mounted, so that a screen on the way does not ask for its data.
+  app.router.history.push(path);
   render(
     <QueryClientProvider client={app.queryClient}>
       <RouterProvider router={app.router} />
     </QueryClientProvider>,
   );
   await screen.findByRole("banner");
-  // Only now: `navigate` waits for a view to be mounted.
-  await act(() => app.router.navigate({ to: path }));
 }
 
 const areas = () => within(screen.getByRole("navigation", { name: "Areas" }));

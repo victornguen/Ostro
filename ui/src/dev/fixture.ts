@@ -1,0 +1,274 @@
+// Development only: a node with a made-up overview, so the pages can be looked at without servers. `vite.config.ts`
+// puts this in place of the gRPC-web transport when the dev server is started with `VITE_FIXTURE=1`.
+import type { MessageInitShape } from "@bufbuild/protobuf";
+import { createRouterTransport, type Interceptor } from "@connectrpc/connect";
+import {
+  type AgentRowSchema,
+  Console,
+  type OverviewSchema,
+  Rank,
+  type RunRowSchema,
+  RunState,
+  SpanKind,
+  type SpanSchema,
+} from "../gen/console_pb";
+
+// The times below are those of an imagined 03:12:30 and are moved to when the page was loaded.
+const LOADED = Date.now();
+const NOW = 3 * 3600 + 12 * 60 + 30;
+
+function at(clock: string): bigint {
+  const [hours, minutes, seconds] = clock.split(":").map(Number);
+  return BigInt(LOADED + (hours * 3600 + minutes * 60 + seconds - NOW) * 1000);
+}
+
+type SpanInit = MessageInitShape<typeof SpanSchema>;
+
+function span(task: string, kind: SpanKind, from?: string, to?: string, more: SpanInit = {}): SpanInit {
+  return { task, kind, fromMs: from ? at(from) : undefined, toMs: to ? at(to) : undefined, ...more };
+}
+
+const { WAITING, RUNNING, SUCCEEDED, FAILED, CANCELLING, AGENT_SILENT } = SpanKind;
+const agent = "agent-2";
+const first = { attempt: 1, agent };
+
+const runs: MessageInitShape<typeof RunRowSchema>[] = [
+  {
+    run: "4294967301",
+    flow: "ledger_close",
+    key: "2026-12-23",
+    state: RunState.RUNNING,
+    createdMs: at("02:50:00"),
+    startedMs: at("02:50:01"),
+    tasks: 3,
+    tasksDone: 1,
+    task: "post_entries",
+    agent: "agent-1",
+    sinceMs: at("02:58:12"),
+    rank: Rank.AGENT_SILENT,
+    remark: {
+      why: {
+        case: "agentSilent",
+        value: { agent: "agent-1", sinceMs: at("03:09:12"), presumedGoneMs: at("03:14:12") },
+      },
+    },
+    spans: [
+      span("open_period", SUCCEEDED, undefined, "02:58:10", { attempt: 1, agent: "agent-1" }),
+      span("post_entries", RUNNING, "02:58:12", "03:09:12", { attempt: 1, agent: "agent-1" }),
+      span("post_entries", AGENT_SILENT, "03:09:12", undefined, {
+        attempt: 1,
+        agent: "agent-1",
+        dueMs: at("03:14:12"),
+      }),
+    ],
+  },
+  {
+    run: "4294967302",
+    flow: "refresh_marts",
+    key: "2026-12-24",
+    state: RunState.RUNNING,
+    createdMs: at("03:04:00"),
+    startedMs: at("03:04:01"),
+    tasks: 5,
+    tasksDone: 2,
+    task: "build_facts",
+    sinceMs: at("03:05:10"),
+    rank: Rank.NEVER_FITS,
+    remark: { why: { case: "limitMissing", value: { limit: "crm" } } },
+    spans: [
+      span("load_dims", SUCCEEDED, "03:04:02", "03:04:40", first),
+      span("load_rates", SUCCEEDED, "03:04:41", "03:05:09", first),
+      span("build_facts", WAITING, "03:05:10"),
+    ],
+  },
+  {
+    run: "4294967304",
+    flow: "chain",
+    key: "my-first-run",
+    state: RunState.RUNNING,
+    createdMs: at("03:10:42"),
+    startedMs: at("03:10:43"),
+    tasks: 4,
+    tasksDone: 1,
+    task: "flaky",
+    sinceMs: at("03:11:10"),
+    rank: Rank.RETRY_WAIT,
+    remark: {
+      why: {
+        case: "retryWait",
+        value: { attempt: 1, most: 3, reason: "RuntimeError: flaky fails the first time", retryMs: at("03:13:40") },
+      },
+    },
+    spans: [
+      span("double", SUCCEEDED, "03:10:44", "03:10:50", first),
+      span("flaky", FAILED, "03:10:52", "03:11:10", first),
+      span("flaky", WAITING, "03:11:10", undefined, { dueMs: at("03:13:40") }),
+    ],
+  },
+  {
+    run: "4294967303",
+    flow: "inventory_sync",
+    key: "2026-12-24T03:00",
+    state: RunState.RUNNING,
+    createdMs: at("03:00:00"),
+    startedMs: at("03:00:01"),
+    tasks: 6,
+    task: "load_stock",
+    sinceMs: at("03:00:02"),
+    rank: Rank.READY,
+    remark: { why: { case: "limitFull", value: { limit: "warehouse", held: 4, capacity: 4, weight: 1 } } },
+    spans: [span("load_stock", WAITING, "03:00:02")],
+  },
+  {
+    run: "4294967305",
+    flow: "orders",
+    key: "2026-12-24T03",
+    state: RunState.RUNNING,
+    createdMs: at("03:11:00"),
+    startedMs: at("03:11:01"),
+    tasks: 2,
+    task: "extract_orders",
+    sinceMs: at("03:11:02"),
+    rank: Rank.READY,
+    remark: { why: { case: "poolWait", value: { pool: "default", known: true, connected: 1 } } },
+    spans: [span("extract_orders", WAITING, "03:11:02")],
+  },
+  {
+    run: "4294967306",
+    flow: "ledger_close",
+    key: "2026-12-24",
+    state: RunState.QUEUED,
+    createdMs: at("03:00:00"),
+    tasks: 3,
+    sinceMs: at("03:00:00"),
+    rank: Rank.QUEUED,
+    remark: { why: { case: "flowFull", value: { running: 1, most: 1 } } },
+    spans: [span("", WAITING, "03:00:00")],
+  },
+  {
+    run: "4294967307",
+    flow: "chain",
+    key: "nightly-0300",
+    state: RunState.CANCELLING,
+    createdMs: at("03:00:01"),
+    startedMs: at("03:00:02"),
+    tasks: 4,
+    tasksDone: 2,
+    task: "slow",
+    agent,
+    sinceMs: at("03:01:21"),
+    rank: Rank.CANCELLING,
+    remark: { why: { case: "stopping", value: { agent, task: "slow" } } },
+    spans: [
+      span("double", SUCCEEDED, "03:00:03", "03:00:09", first),
+      span("flaky", FAILED, "03:00:10", "03:00:28", first),
+      span("flaky", WAITING, "03:00:28", "03:00:58"),
+      span("flaky", SUCCEEDED, "03:00:58", "03:01:20", { attempt: 2, agent }),
+      span("slow", CANCELLING, "03:01:21", undefined, first),
+    ],
+  },
+  {
+    run: "4294967308",
+    flow: "orders",
+    key: "2026-12-24",
+    state: RunState.RUNNING,
+    createdMs: at("03:09:18"),
+    startedMs: at("03:09:19"),
+    tasks: 2,
+    tasksDone: 1,
+    task: "order_total",
+    agent,
+    sinceMs: at("03:10:41"),
+    rank: Rank.RUNNING,
+    spans: [
+      span("extract_orders", SUCCEEDED, "03:09:20", "03:10:40", first),
+      span("order_total", RUNNING, "03:10:41", undefined, first),
+    ],
+  },
+];
+
+const ended = (
+  [
+    ["4294967300", "orders", "2026-12-23", RunState.SUCCEEDED, "03:02:20", "03:04:51"],
+    ["4294967299", "chain", "nightly-0245", RunState.SUCCEEDED, "02:45:00", "02:56:02"],
+    ["4294967298", "inventory_sync", "2026-12-24T02:45", RunState.FAILED, "02:45:00", "02:51:40"],
+    ["4294967297", "inventory_sync", "2026-12-24T02:30", RunState.CANCELLED, "02:30:00", "02:44:09"],
+  ] as const
+).map(([run, flow, key, state, from, to]) => ({
+  run,
+  flow,
+  key,
+  state,
+  createdMs: at(from),
+  startedMs: at(from),
+  endedMs: at(to),
+  rank: Rank.ENDED,
+}));
+
+const connected = (name: string, held: number, capacity: number): MessageInitShape<typeof AgentRowSchema> => ({
+  name,
+  known: true,
+  connected: true,
+  sinceMs: at("02:40:00"),
+  held,
+  capacity,
+});
+
+const overview = {
+  flows: [
+    { id: "chain", nextDueMs: at("03:25:00") },
+    { id: "inventory_sync", nextDueMs: at("03:15:00") },
+    { id: "ledger_close" },
+    { id: "orders" },
+    { id: "refresh_marts" },
+  ],
+  limits: [
+    { name: "warehouse", exists: true, capacity: 4, held: 4, waiting: 1, waitingSinceMs: at("03:00:02") },
+    { name: "reports", exists: true, capacity: 2, held: 1 },
+    { name: "crm", waiting: 1, waitingSinceMs: at("03:05:10") },
+  ],
+  pools: [
+    {
+      name: "default",
+      ready: 1,
+      readySinceMs: at("03:11:02"),
+      agents: [
+        {
+          name: "agent-1",
+          known: true,
+          sinceMs: at("03:09:12"),
+          held: 2,
+          capacity: 8,
+          presumedGoneMs: at("03:14:12"),
+        },
+        connected("agent-2", 8, 8),
+      ],
+    },
+    { name: "heavy", agents: [connected("agent-3", 1, 2)] },
+  ],
+  runs,
+  ended,
+} satisfies MessageInitShape<typeof OverviewSchema>;
+
+function head() {
+  const now = BigInt(Date.now());
+  return {
+    node: "server-1",
+    leader: "server-3",
+    epoch: 2n,
+    nowMs: now,
+    asOfMs: now,
+    followingSinceMs: at("02:53:10"),
+    agentsKnown: true,
+    features: ["attempt-times"],
+  };
+}
+
+export function createGrpcWebTransport({ interceptors = [] }: { interceptors?: Interceptor[] }) {
+  return createRouterTransport(
+    ({ service }) => {
+      service(Console, { getOverview: () => ({ ...overview, head: head() }) });
+    },
+    { transport: { interceptors } },
+  );
+}

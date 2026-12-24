@@ -1,0 +1,301 @@
+@layer components {
+  /* What pages are made of: sections with a heading, sheets, notes */
+  .summary {
+    color: var(--ink-2);
+    max-width: 75ch;
+    strong {
+      color: var(--ink);
+      font-weight: 600;
+    }
+  }
+  section + section,
+  .columns {
+    margin-top: 36px;
+  }
+  .section-head {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    margin-bottom: 10px;
+    .count {
+      color: var(--ink-3);
+      font-weight: 400;
+    }
+    .right {
+      margin-left: auto;
+    }
+  }
+  .note {
+    color: var(--ink-3);
+    font-size: 0.875rem;
+    margin-top: 10px;
+    max-width: 110ch;
+  }
+  .columns {
+    display: grid;
+    grid-template-columns: minmax(0, 3fr) minmax(280px, 1fr);
+    gap: 32px;
+    align-items: start;
+  }
+  .stack > * + * {
+    margin-top: 28px;
+  }
+  .sheet {
+    background: var(--sheet);
+    border: 1px solid var(--rule);
+    border-radius: 3px;
+    /* Names too long for the page scroll inside their sheet. */
+    &:has(> .board) {
+      overflow-x: auto;
+    }
+  }
+  .empty {
+    padding: 14px;
+    color: var(--ink-2);
+    strong {
+      color: var(--ink);
+      font-weight: 600;
+    }
+  }
+  .muted {
+    color: var(--ink-3);
+  }
+
+  .seg {
+    display: inline-flex;
+    border: 1px solid var(--rule-2);
+    border-radius: 3px;
+    overflow: hidden;
+    background: var(--sheet);
+    button {
+      height: 30px;
+      padding: 0 12px;
+      font-size: 0.875rem;
+      font-weight: 500;
+      color: var(--ink-2);
+      cursor: pointer;
+      transition:
+        background-color 150ms,
+        color 150ms;
+    }
+    button + button {
+      border-left: 1px solid var(--rule-2);
+    }
+    button:hover {
+      color: var(--ink);
+    }
+    button[aria-pressed="true"] {
+      background: var(--shell);
+      color: #fff;
+      font-weight: 600;
+    }
+    /* Inside, since the frame would cut it. */
+    button:focus-visible {
+      outline-offset: -3px;
+    }
+    button[aria-pressed="true"]:focus-visible {
+      outline-color: #fff;
+    }
+  }
+
+  /* The board */
+  .board {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: var(--font-table);
+    font-size: 0.9375rem;
+    th,
+    td {
+      text-align: left;
+      padding: 0 14px;
+      height: var(--row);
+      vertical-align: middle;
+      white-space: nowrap;
+    }
+    td {
+      font-variant-numeric: tabular-nums;
+    }
+    thead th {
+      height: 32px;
+      font-size: 0.8125rem;
+      font-weight: 600;
+      color: var(--ink-2);
+      border-bottom: 1px solid var(--rule-2);
+    }
+    tbody tr {
+      border-bottom: 1px solid var(--rule);
+      transition: background-color 150ms;
+    }
+    tbody tr:last-child {
+      border-bottom: 0;
+    }
+    tbody tr:hover,
+    tbody tr.is-linked {
+      background: var(--select);
+    }
+    .num {
+      text-align: right;
+    }
+    /* The word on the line of its row's text: a flex box would otherwise sit on the mark. */
+    .state {
+      vertical-align: top;
+    }
+    .remark {
+      white-space: normal;
+      overflow-wrap: anywhere;
+      min-width: 260px;
+      width: 44%;
+      padding-top: 7px;
+      padding-bottom: 7px;
+      line-height: 1.35;
+      font-variant-numeric: normal;
+    }
+    .when {
+      color: var(--ink-2);
+    }
+  }
+  .board.narrow th:first-child {
+    width: 46%;
+  }
+  .run-link {
+    text-decoration: none;
+    font-variant-numeric: normal;
+    .flow {
+      font-weight: 650;
+    }
+    .key {
+      color: var(--ink-2);
+    }
+    &:hover .flow {
+      text-decoration: underline;
+      text-decoration-thickness: 1px;
+      text-underline-offset: 0.18em;
+    }
+  }
+  .board .run-link {
+    display: inline-flex;
+    gap: 8px;
+    .key {
+      max-width: 28ch;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+  }
+
+  /* Limits, pools and agents */
+  .list {
+    font-family: var(--font-table);
+    li {
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--rule);
+    }
+    li:last-child {
+      border-bottom: 0;
+    }
+    li.child {
+      padding-left: 30px;
+    }
+    .line {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0 10px;
+    }
+    .name {
+      font-weight: 650;
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+    .figure {
+      margin-left: auto;
+      color: var(--ink-2);
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+    .figure b {
+      color: var(--ink);
+      font-weight: 650;
+    }
+    .why {
+      margin-top: 3px;
+      font-size: 0.875rem;
+      line-height: 1.35;
+      color: var(--ink-2);
+    }
+  }
+  .measure {
+    display: flex;
+    gap: 2px;
+    margin-top: 7px;
+    i {
+      flex: 1;
+      height: 8px;
+      background: var(--rule);
+      border-radius: 1px;
+    }
+    i.held {
+      display: block;
+      background: var(--run);
+    }
+    &.is-full i.held {
+      background: var(--wait);
+    }
+  }
+
+  @media (max-width: 1100px) {
+    .columns {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .board .optional {
+      display: none;
+    }
+  }
+  @media (max-width: 720px) {
+    .section-head {
+      flex-wrap: wrap;
+    }
+    .board {
+      &,
+      tbody {
+        display: block;
+      }
+      thead {
+        display: none;
+      }
+      tbody tr {
+        display: grid;
+        grid-template-columns: 1fr auto;
+        gap: 2px 12px;
+        padding: 10px 14px;
+      }
+      td {
+        height: auto;
+        padding: 0;
+        white-space: normal;
+      }
+      td.optional,
+      td.num {
+        display: none;
+      }
+      /* The column heads are gone, so a time says itself what it is. */
+      td[data-label]::before {
+        content: attr(data-label) " ";
+        color: var(--ink-2);
+      }
+      .remark {
+        grid-column: 1 / -1;
+        width: auto;
+        min-width: 0;
+        padding: 2px 0 0;
+      }
+      .remark:empty {
+        display: none;
+      }
+      .run-link {
+        flex-wrap: wrap;
+        gap: 0 8px;
+        overflow-wrap: anywhere;
+      }
+    }
+  }
+}

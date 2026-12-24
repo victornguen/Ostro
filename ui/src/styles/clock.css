@@ -1,0 +1,250 @@
+@layer components {
+  /* Time from left to right, one lane per run. `--now` is where now lies, from 0 to 1. */
+  .diagram {
+    --label: 232px;
+    padding-bottom: 6px;
+    font-family: var(--font-table);
+    font-size: 0.875rem;
+    font-variant-numeric: tabular-nums;
+  }
+  .axis,
+  .lane-row {
+    display: grid;
+    grid-template-columns: var(--label) minmax(0, 1fr);
+    .label {
+      padding: 0 14px;
+      display: flex;
+      align-items: center;
+      min-width: 0;
+    }
+  }
+  .axis {
+    height: 32px;
+    border-bottom: 1px solid var(--rule-2);
+    color: var(--ink-2);
+    font-size: 0.8125rem;
+    font-weight: 600;
+  }
+  .ticks,
+  .lane {
+    position: relative;
+  }
+  .ticks span {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    display: flex;
+    align-items: center;
+    transform: translateX(-50%);
+  }
+  .lanes {
+    position: relative;
+    /* What has not come yet is tinted behind the bars, so nothing drawn there loses contrast. */
+    --at: calc(var(--label) + (100% - var(--label)) * var(--now));
+    background: linear-gradient(
+      to right,
+      transparent var(--at),
+      color-mix(in srgb, var(--ground) 80%, var(--sheet)) var(--at)
+    );
+  }
+  .lane-row {
+    min-height: 32px;
+    border-bottom: 1px solid var(--rule);
+    transition: background-color 150ms;
+    &:last-of-type {
+      border-bottom: 0;
+    }
+    .run-link,
+    .aside {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .aside {
+      color: var(--ink-2);
+    }
+    .label {
+      padding-right: 6px;
+    }
+    .run-link {
+      padding: 2px 5px;
+      margin-left: -5px;
+    }
+    /* Inside, since the label's box would cut it. */
+    .run-link:focus-visible {
+      outline-offset: -2px;
+    }
+  }
+  .lane-row[class~="is-linked"],
+  .lane-row:hover {
+    background: color-mix(in srgb, var(--run) 12%, transparent);
+  }
+  .lane {
+    overflow: hidden;
+    background-image: linear-gradient(to right, var(--rule) 1px, transparent 1px);
+    background-size: var(--grid) 100%;
+  }
+
+  .bar {
+    position: absolute;
+    top: calc(50% - 7px);
+    height: 14px;
+    min-width: 3px;
+    border-radius: 2px;
+  }
+  .bar-done {
+    background: var(--done);
+  }
+  .bar-fail {
+    background: var(--fail);
+  }
+  .bar-run,
+  .bar-off,
+  .bar-risk {
+    background: repeating-linear-gradient(
+      135deg,
+      var(--hatch) 0 3px,
+      color-mix(in srgb, var(--hatch) 35%, transparent) 3px 6px
+    );
+    border: 1px solid var(--hatch);
+  }
+  .bar-run {
+    --hatch: var(--run);
+  }
+  .bar-off {
+    --hatch: var(--off);
+  }
+  .bar-risk {
+    --hatch: var(--wait);
+  }
+  /* Struck through, as the mark of a run that ended otherwise. */
+  .bar-end {
+    border: 1px solid var(--off);
+    background: linear-gradient(var(--off), var(--off)) center / 100% 1.5px no-repeat;
+  }
+  .bar-wait {
+    top: calc(50% - 1px);
+    height: 0;
+    border-top: 2px dotted var(--wait);
+    border-radius: 0;
+  }
+  .bar.open-left {
+    border-top-left-radius: 0;
+    border-bottom-left-radius: 0;
+    mask-image: linear-gradient(to right, transparent, #000 22px);
+  }
+
+  .pin {
+    position: absolute;
+    top: 4px;
+    bottom: 4px;
+    border-left: 1px dashed var(--ink-3);
+    &::after {
+      content: attr(data-label);
+      position: absolute;
+      left: 6px;
+      top: 50%;
+      transform: translateY(-50%);
+      white-space: nowrap;
+      color: var(--ink-2);
+      font-size: 0.8125rem;
+    }
+  }
+  .due {
+    position: absolute;
+    top: 50%;
+    &::before {
+      content: "";
+      position: absolute;
+      width: 10px;
+      height: 10px;
+      transform: translate(-50%, -50%) rotate(45deg);
+      border: 1.5px solid var(--ink-2);
+      background: var(--sheet);
+    }
+  }
+  .due-label {
+    position: absolute;
+    left: 12px;
+    transform: translateY(-50%);
+    color: var(--ink-2);
+    font-size: 0.8125rem;
+    white-space: nowrap;
+  }
+
+  .overlay {
+    position: absolute;
+    inset: 0 0 0 var(--label);
+    pointer-events: none;
+  }
+  .now {
+    position: absolute;
+    left: calc(var(--now) * 100%);
+    top: -32px;
+    bottom: 0;
+    border-left: 1.5px solid var(--ink);
+    b {
+      position: absolute;
+      top: 5px;
+      transform: translateX(-50%);
+      background: var(--ink);
+      color: var(--sheet);
+      font-size: 0.75rem;
+      font-weight: 700;
+      line-height: 1;
+      padding: 4px 6px;
+      border-radius: 2px;
+    }
+  }
+
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 18px;
+    padding: 10px 14px 4px;
+    color: var(--ink-2);
+    font-size: 0.8125rem;
+    border-top: 1px solid var(--rule);
+    span {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .swatch {
+      position: static;
+      width: 22px;
+      height: 10px;
+    }
+    .swatch.bar-wait {
+      height: 0;
+    }
+  }
+
+  @media (max-width: 720px) {
+    .diagram {
+      --label: 140px;
+    }
+    .ticks .minor {
+      display: none;
+    }
+    /* The key tells two runs of one flow apart, so it keeps a line of its own. */
+    .lane-row {
+      min-height: 44px;
+      .label {
+        padding: 3px 8px 3px 14px;
+      }
+      .run-link {
+        white-space: normal;
+        overflow-wrap: anywhere;
+        line-height: 1.25;
+      }
+      .run-link span {
+        display: block;
+      }
+    }
+    .pin::after,
+    .due-label {
+      display: none;
+    }
+  }
+}
