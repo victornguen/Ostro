@@ -21,4 +21,4 @@ dev = [
 [tool.mypy]
 python_version = "3.12"
 strict = true
-files = ["analyzer", "compiler", "oracle", "ostro", "tests/flows", "../scripts/check_licenses.py", "../scripts/sim_mutants.py"]
+files = ["analyzer", "compiler", "oracle", "ostro", "tests/flows", "../scripts/check_licenses.py", "../scripts/check_npm_licenses.py", "../scripts/sim_mutants.py"]

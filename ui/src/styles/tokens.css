@@ -1,0 +1,85 @@
+/* The approved look's faces and tokens: keep the names and values. Only the Latin files are shipped. */
+@font-face {
+  font-family: "Sofia Sans";
+  src: url("@fontsource-variable/sofia-sans/files/sofia-sans-latin-wght-normal.woff2") format("woff2");
+  font-weight: 1 1000;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Sofia Sans Semi Condensed";
+  src: url("@fontsource-variable/sofia-sans-semi-condensed/files/sofia-sans-semi-condensed-latin-wght-normal.woff2")
+    format("woff2");
+  font-weight: 1 1000;
+  font-display: swap;
+}
+
+:root {
+  color-scheme: light dark;
+  --font: "Sofia Sans", system-ui, sans-serif;
+  --font-table: "Sofia Sans Semi Condensed", "Sofia Sans", system-ui, sans-serif;
+
+  --ground: light-dark(#f3f5f7, #0a1422);
+  --sheet: light-dark(#ffffff, #0f1c2e);
+  --ink: light-dark(#0f1720, #e7ecf2);
+  --ink-2: light-dark(#47525e, #a9b6c6);
+  --ink-3: light-dark(#626c78, #8794a6);
+  --rule: light-dark(#dde2e8, #1c2b42);
+  --rule-2: light-dark(#b9c1cb, #30425e);
+  --shell: #0b2a4a;
+  --shell-rule: light-dark(#0b2a4a, #1f3a5c);
+  --shell-ink: #ffffff;
+  --shell-ink-2: #b9c9dc;
+  --shell-hover: #153a61;
+  /* The warning on the top bar, which is dark in both themes: the amber of the dark one. */
+  --shell-wait: #f0be55;
+
+  --run: light-dark(#1f6feb, #5b9bff);
+  --run-ink: light-dark(#1557c0, #8db8ff);
+  --wait: light-dark(#b97a00, #e0a526);
+  --wait-ink: light-dark(#7f5300, #f0be55);
+  --fail: light-dark(#c8281e, #ff6a5c);
+  --fail-ink: light-dark(#a51d14, #ff8d82);
+  --done: light-dark(#1b8a4b, #3fbf77);
+  --done-ink: light-dark(#136b39, #6fd79b);
+  --off: light-dark(#7a8491, #7f8c9e);
+  --off-ink: light-dark(#56606c, #a9b6c6);
+
+  --select: light-dark(#e8f0fe, #13294a);
+  --focus: light-dark(#0b57d0, #9cc2ff);
+  --row: 36px;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+/* The same tokens as Tailwind's colours and faces. */
+@theme inline {
+  --color-ground: var(--ground);
+  --color-sheet: var(--sheet);
+  --color-ink: var(--ink);
+  --color-ink-2: var(--ink-2);
+  --color-ink-3: var(--ink-3);
+  --color-rule: var(--rule);
+  --color-rule-2: var(--rule-2);
+  --color-shell: var(--shell);
+  --color-shell-ink: var(--shell-ink);
+  --color-shell-ink-2: var(--shell-ink-2);
+  --color-shell-hover: var(--shell-hover);
+  --color-run: var(--run);
+  --color-run-ink: var(--run-ink);
+  --color-wait: var(--wait);
+  --color-wait-ink: var(--wait-ink);
+  --color-fail: var(--fail);
+  --color-fail-ink: var(--fail-ink);
+  --color-done: var(--done);
+  --color-done-ink: var(--done-ink);
+  --color-off: var(--off);
+  --color-off-ink: var(--off-ink);
+  --color-select: var(--select);
+  --color-focus: var(--focus);
+  --font-sans: var(--font);
+  --font-condensed: var(--font-table);
+}

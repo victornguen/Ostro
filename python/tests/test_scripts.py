@@ -2,6 +2,7 @@
 
 import importlib.util
 import io
+import json
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,7 @@ def load(name: str) -> ModuleType:
 
 
 check_licenses = load("check_licenses")
+check_npm_licenses = load("check_npm_licenses")
 sim_mutants = load("sim_mutants")
 
 
@@ -161,6 +163,75 @@ class CheckLicensesMain(unittest.TestCase):
     def test_a_package_without_licence_metadata_is_said_so(self):
         code, _, err = self.run_main([package("a")])
         self.assertEqual((code, err), (1, "a: no licence metadata\n"))
+
+
+class NpmAllowed(unittest.TestCase):
+    def test_plain(self):
+        self.assertTrue(check_npm_licenses.allowed("MIT"))
+        self.assertTrue(check_npm_licenses.allowed("OFL-1.1"))
+        self.assertFalse(check_npm_licenses.allowed("GPL-3.0-only"))
+        self.assertFalse(check_npm_licenses.allowed(""))
+
+    def test_and_needs_every_side_and_or_one(self):
+        self.assertTrue(check_npm_licenses.allowed("GPL-2.0 OR MIT"))
+        self.assertTrue(check_npm_licenses.allowed("(Apache-2.0 AND BSD-3-Clause)"))
+        self.assertFalse(check_npm_licenses.allowed("MIT AND GPL-2.0"))
+
+    def test_and_binds_tighter_than_or_and_parentheses_group(self):
+        self.assertTrue(check_npm_licenses.allowed("MIT OR GPL-2.0 AND SSPL-1.0"))
+        self.assertTrue(check_npm_licenses.allowed("GPL-2.0 AND SSPL-1.0 OR MIT"))
+        self.assertFalse(check_npm_licenses.allowed("(MIT OR GPL-2.0) AND SSPL-1.0"))
+        self.assertTrue(check_npm_licenses.allowed("((GPL-2.0 OR ISC) AND MIT)"))
+
+    def test_what_cannot_be_read_is_refused(self):
+        for text in [
+            "MIT WITH Classpath-exception-2.0",
+            "(MIT",
+            "MIT)",
+            "MIT OR",
+            "MIT OR AND",
+            "MIT or Apache-2.0",
+            "SEE LICENSE IN LICENSE",
+            "UNLICENSED",
+        ]:
+            with self.subTest(text):
+                self.assertFalse(check_npm_licenses.allowed(text))
+
+
+class CheckNpmLicensesMain(unittest.TestCase):
+    def run_main(self, lock):
+        out, err = io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "package-lock.json")
+            path.write_text(json.dumps(lock))
+            with redirect_stdout(out), redirect_stderr(err):
+                code = check_npm_licenses.main(path)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_all_allowed_and_the_project_itself_is_not_checked(self):
+        lock = {"packages": {"": {"name": "ui"}, "node_modules/a": {"license": "MIT"}}}
+        self.assertEqual(self.run_main(lock), (0, "1 packages checked, 0 rejected\n", ""))
+
+    def test_each_rejected_package_is_named_with_its_version(self):
+        packages = {
+            "node_modules/a": {"version": "1.0.0", "license": "MIT"},
+            "node_modules/a/node_modules/@s/b": {"version": "2.0.0", "license": "GPL-2.0"},
+            "node_modules/c": {"version": "3.0.0"},
+            "node_modules/d": {"version": "4.0.0", "license": {"type": "MIT"}},
+        }
+        code, out, err = self.run_main({"packages": packages})
+        self.assertEqual((code, out), (1, "4 packages checked, 3 rejected\n"))
+        self.assertEqual(
+            err,
+            "@s/b@2.0.0: GPL-2.0\nc@3.0.0: no licence metadata\nd@4.0.0: no licence metadata\n",
+        )
+
+    def test_a_lockfile_that_lists_no_packages_fails(self):
+        for lock in [{"lockfileVersion": 1, "dependencies": {}}, {"packages": {"": {}}}]:
+            with self.subTest(lock):
+                code, out, err = self.run_main(lock)
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("no packages", err)
 
 
 class MutantApply(unittest.TestCase):

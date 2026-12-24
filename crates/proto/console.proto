@@ -1,0 +1,433 @@
+syntax = "proto3";
+
+package ostro.console.v1;
+
+// What the browser console may ask a node, and nothing else: the console's listener offers only this service.
+//
+// Any node answers the three reads from its own fold of the journal. Trigger and Cancel are passed to the leader by
+// the node that was asked, so the browser only ever talks to the node that served its page.
+//
+// Every time is in milliseconds since the Unix epoch. A time that is absent was not recorded: the console says so
+// and never fills one in. A run's id is text in the browser, where a 64-bit number is awkward as a link or a key.
+service Console {
+  rpc GetOverview(GetOverviewRequest) returns (Overview);
+  // NOT_FOUND for a flow that was never published.
+  rpc GetFlow(GetFlowRequest) returns (FlowPage);
+  // NOT_FOUND for a run this node knows nothing of: it never existed, or it ended before this node started following.
+  rpc GetRun(GetRunRequest) returns (RunPage);
+  // As Control.Trigger: the same checks, the same refusals, word for word.
+  rpc Trigger(TriggerRequest) returns (TriggerReply);
+  rpc Cancel(CancelRequest) returns (CancelReply);
+}
+
+message GetOverviewRequest {}
+message GetFlowRequest { string flow = 1; }
+message GetRunRequest { int64 run = 1 [jstype = JS_STRING]; }
+
+message TriggerRequest {
+  string flow = 1;
+  string key = 2;
+  // Empty means no parameters.
+  string params_json = 3;
+}
+
+message TriggerReply {
+  int64 run = 1 [jstype = JS_STRING];
+  // The key already had a run: that run is returned and nothing was created.
+  bool existed = 2;
+}
+
+message CancelRequest { int64 run = 1 [jstype = JS_STRING]; }
+message CancelReply {}
+
+// Where an answer comes from and how fresh it is. Part of every page, so the console can always say both.
+message Head {
+  // The answer is the fold of the journal up to here.
+  int64 seq = 1;
+  // The time of the latest fact.
+  int64 time_ms = 2;
+  // The answering node's clock when it answered.
+  int64 now_ms = 3;
+  // The answering node's address.
+  string node = 4;
+  // Absent: nobody holds the lease.
+  optional int64 epoch = 5;
+  string leader = 6;
+  // This node has seen every fact since then as it was committed. Attempts that ended before it are known only as
+  // far as the state keeps them.
+  int64 following_since_ms = 7;
+  // False: the leader could not be asked, so agents and what follows from them are missing from this answer.
+  bool agents_known = 8;
+  // Names of the enabled features. Without `attempt-times` the state records no times of attempts.
+  repeated string features = 9;
+  // The node's clock when it built this answer. A node may hand out one answer for a short while.
+  int64 as_of_ms = 10;
+}
+
+message Overview {
+  Head head = 1;
+  repeated FlowRow flows = 2;
+  uint32 flows_left_out = 3;
+  repeated LimitRow limits = 4;
+  repeated PoolRow pools = 5;
+  // Unfinished runs, by `rank` and then the longest in their state first.
+  repeated RunRow runs = 6;
+  uint32 runs_left_out = 7;
+  // Runs that ended since this node started following, the latest first.
+  repeated RunRow ended = 8;
+}
+
+message Schedule {
+  oneof kind {
+    Cron cron = 1;
+    // Every so many milliseconds.
+    int64 every_ms = 2;
+    // Times computed in advance; how many are left.
+    uint32 dates = 3;
+  }
+}
+
+message Cron {
+  string expression = 1;
+  string tz = 2;
+}
+
+message FlowRow {
+  string id = 1;
+  bool active = 2;
+  // The version new runs use. Empty: none was activated.
+  string version = 3;
+  string pool = 4;
+  Schedule schedule = 5;
+  // The next time the schedule is due, for an active flow with a schedule.
+  optional int64 next_due_ms = 6;
+  uint32 queued = 7;
+  // Running or cancelling: these count towards `max_active_runs`.
+  uint32 running = 8;
+  uint32 max_active_runs = 9;
+}
+
+message LimitRow {
+  string name = 1;
+  // False: tasks name it, nobody created it. They wait until it is created.
+  bool exists = 2;
+  uint32 capacity = 3;
+  uint32 held = 4;
+  // Ready tasks it holds back.
+  uint32 waiting = 5;
+  // Since when the longest of them has been ready.
+  optional int64 waiting_since_ms = 6;
+  repeated Holder holders = 7;
+  uint32 holders_left_out = 8;
+}
+
+message Holder {
+  int64 run = 1 [jstype = JS_STRING];
+  string flow = 2;
+  string key = 3;
+  string task = 4;
+  uint32 weight = 5;
+}
+
+message PoolRow {
+  string name = 1;
+  // Tasks ready for an agent of this pool.
+  uint32 ready = 2;
+  // Since when the longest of them has been ready.
+  optional int64 ready_since_ms = 3;
+  repeated AgentRow agents = 4;
+}
+
+message AgentRow {
+  string name = 1;
+  // False: the leader does not know the agent, for instance since a change of leader; only what it holds is known.
+  bool known = 2;
+  bool connected = 3;
+  // Since when it has been connected, or not: as the leader of this term saw it.
+  optional int64 since_ms = 4;
+  uint32 capacity = 5;
+  // Tasks it holds a slot for.
+  uint32 held = 6;
+  // The earliest time one of its attempts is presumed gone, while it is not connected.
+  optional int64 presumed_gone_ms = 7;
+}
+
+enum RunState {
+  RUN_STATE_UNSPECIFIED = 0;
+  RUN_STATE_QUEUED = 1;
+  RUN_STATE_RUNNING = 2;
+  RUN_STATE_CANCELLING = 3;
+  RUN_STATE_SUCCEEDED = 4;
+  RUN_STATE_FAILED = 5;
+  RUN_STATE_CANCELLED = 6;
+}
+
+enum TaskState {
+  TASK_STATE_UNSPECIFIED = 0;
+  TASK_STATE_PENDING = 1;
+  TASK_STATE_READY = 2;
+  TASK_STATE_ASSIGNED = 3;
+  TASK_STATE_RUNNING = 4;
+  TASK_STATE_RETRY_WAIT = 5;
+  TASK_STATE_SUCCEEDED = 6;
+  TASK_STATE_FAILED = 7;
+  TASK_STATE_NOT_TAKEN = 8;
+  TASK_STATE_UPSTREAM_FAILED = 9;
+  TASK_STATE_CANCELLING = 10;
+  TASK_STATE_CANCELLED = 11;
+}
+
+message RunRow {
+  int64 run = 1 [jstype = JS_STRING];
+  string flow = 2;
+  string key = 3;
+  RunState state = 4;
+  int64 created_ms = 5;
+  optional int64 started_ms = 6;
+  optional int64 ended_ms = 7;
+  uint32 tasks = 8;
+  // Tasks in a final state.
+  uint32 tasks_done = 9;
+  // The task that explains the run's state: the one `remark`, `agent` and `since_ms` are about. Empty: none.
+  string task = 10;
+  string agent = 11;
+  // Since when the run, or that task, has been as it is.
+  optional int64 since_ms = 12;
+  Remark remark = 13;
+  // Lower needs a person sooner. See `Rank`.
+  uint32 rank = 14;
+  // What to draw against the clock.
+  repeated Span spans = 15;
+}
+
+// The order of "needs attention first". Nothing here is a threshold: no expected duration is recorded anywhere.
+enum Rank {
+  RANK_AGENT_SILENT = 0;
+  RANK_NEVER_FITS = 1;
+  RANK_RETRY_WAIT = 2;
+  RANK_READY = 3;
+  RANK_QUEUED = 4;
+  RANK_CANCELLING = 5;
+  RANK_RUNNING = 6;
+  RANK_ENDED = 7;
+}
+
+enum SpanKind {
+  SPAN_KIND_UNSPECIFIED = 0;
+  // Queued, ready, assigned and not yet started, or waiting to retry.
+  SPAN_KIND_WAITING = 1;
+  SPAN_KIND_RUNNING = 2;
+  SPAN_KIND_SUCCEEDED = 3;
+  SPAN_KIND_FAILED = 4;
+  SPAN_KIND_CANCELLING = 5;
+  // Running, as far as the journal says, on an agent that is not connected.
+  SPAN_KIND_AGENT_SILENT = 6;
+  SPAN_KIND_CANCELLED = 7;
+}
+
+message Span {
+  // Empty: the run itself, while queued.
+  string task = 1;
+  // 0: not an attempt.
+  uint32 attempt = 2;
+  SpanKind kind = 3;
+  // Absent: it began before this node can say.
+  optional int64 from_ms = 4;
+  // Absent: it has not ended.
+  optional int64 to_ms = 5;
+  // When what it waits for falls due: a retry, or the time the attempt is presumed gone.
+  optional int64 due_ms = 6;
+  string agent = 7;
+}
+
+// Why a run or a task is where it is. Computed by the servers, from the same code that decides; the console only
+// puts it into words.
+message Remark {
+  oneof why {
+    FlowFull flow_full = 1;
+    Upstream upstream = 2;
+    RunFull run_full = 3;
+    LimitMissing limit_missing = 4;
+    LimitFull limit_full = 5;
+    LimitKept limit_kept = 6;
+    LimitTooSmall limit_too_small = 7;
+    PoolWait pool_wait = 8;
+    Sent sent = 9;
+    RetryWait retry_wait = 10;
+    AgentSilent agent_silent = 11;
+    Stopping stopping = 12;
+    Failed failed = 13;
+    UpstreamFailed upstream_failed = 14;
+    NotTaken not_taken = 15;
+  }
+}
+
+// A queued run: the flow already runs as many as it may.
+message FlowFull {
+  uint32 running = 1;
+  uint32 most = 2;
+}
+
+// A pending task: these tasks before it are not done.
+message Upstream { repeated string tasks = 1; }
+
+// A ready task: its run already works on as many tasks as it may.
+message RunFull {
+  uint32 active = 1;
+  uint32 most = 2;
+}
+
+// A ready task names a limit nobody created.
+message LimitMissing { string limit = 1; }
+
+// A ready task needs `weight` of a limit that has less free.
+message LimitFull {
+  string limit = 1;
+  uint32 held = 2;
+  uint32 capacity = 3;
+  uint32 weight = 4;
+}
+
+// A ready task would fit, but a task ahead of it in the pass needs more of the limit than is free, and the limit
+// is kept for that one.
+message LimitKept { string limit = 1; }
+
+// A ready task needs more of a limit than its whole capacity: it never fits.
+message LimitTooSmall {
+  string limit = 1;
+  uint32 capacity = 2;
+  uint32 weight = 3;
+}
+
+// A ready task that nothing in the state holds back: it waits for an agent of its pool.
+message PoolWait {
+  string pool = 1;
+  // False: the leader could not be asked; the two counts say nothing then.
+  bool known = 2;
+  // Agents of the pool that are connected, and those of them with room for one more task.
+  uint32 connected = 3;
+  uint32 with_room = 4;
+}
+
+// Sent to an agent that has not accepted it yet.
+message Sent { string agent = 1; }
+
+// The latest attempt failed and another one follows.
+message RetryWait {
+  uint32 attempt = 1;
+  // Attempts that may fail in the task's own code, the first included.
+  uint32 most = 2;
+  // Empty: not recorded.
+  string reason = 3;
+  int64 retry_ms = 4;
+  // Failures in the task's own code so far, and those the platform caused, which spend a budget of their own.
+  uint32 user_failures = 5;
+  uint32 platform_failures = 6;
+}
+
+// The task runs, as far as the journal says, on an agent that is not connected.
+message AgentSilent {
+  string agent = 1;
+  optional int64 since_ms = 2;
+  optional int64 presumed_gone_ms = 3;
+}
+
+// A cancelled run waits for an agent to stop a task.
+message Stopping {
+  string agent = 1;
+  string task = 2;
+}
+
+message Failed {
+  // Empty: not recorded.
+  string reason = 1;
+  uint32 attempts = 2;
+}
+
+message UpstreamFailed { repeated string tasks = 1; }
+
+// A branch that was not taken.
+message NotTaken {}
+
+message FlowRuns {
+  repeated RunRow runs = 1;
+  repeated RunRow ended = 2;
+}
+
+message FlowPage {
+  Head head = 1;
+  FlowRow flow = 2;
+  // Of the current version, in the order the flow declares them.
+  repeated TaskSpec tasks = 3;
+  repeated Edge edges = 4;
+  repeated Param params = 5;
+  // The parameter schema as published, for when `params` cannot say enough.
+  string params_json = 6;
+  uint32 max_active_tasks = 7;
+  repeated string versions = 8;
+  // The flow's unfinished runs and those that ended recently.
+  FlowRuns runs = 9;
+}
+
+message TaskSpec {
+  string id = 1;
+  // `python` or `container`.
+  string kind = 2;
+  string entrypoint = 3;
+  // Attempts that may fail in the task's own code, the first included.
+  uint32 attempts = 4;
+  repeated LimitUse limits = 5;
+  optional int64 timeout_ms = 6;
+  // `all_success`, `all_done` or `any_failed`.
+  string rule = 7;
+}
+
+message LimitUse {
+  string name = 1;
+  uint32 weight = 2;
+}
+
+message Edge {
+  string from = 1;
+  string to = 2;
+  // Order only: no value passes along it.
+  bool order_only = 3;
+}
+
+message Param {
+  string name = 1;
+  // The declared type, as the compiler wrote it.
+  string type_json = 2;
+  // Absent: the parameter has no default, so a trigger must give it.
+  optional string default_json = 3;
+}
+
+message RunPage {
+  Head head = 1;
+  RunRow run = 2;
+  string version = 3;
+  // `manual` or `schedule`.
+  string trigger = 4;
+  string params_json = 5;
+  optional string partition = 6;
+  // False: the run ended and this node no longer has its tasks; `tasks` and `edges` are empty.
+  bool tasks_kept = 7;
+  // In the order the flow declares them.
+  repeated TaskRow tasks = 8;
+  repeated Edge edges = 9;
+}
+
+message TaskRow {
+  string id = 1;
+  TaskState state = 2;
+  // The number of the latest attempt. 0: none yet.
+  uint32 attempt = 3;
+  // Attempts that may fail in the task's own code, the first included.
+  uint32 most = 4;
+  string agent = 5;
+  optional int64 since_ms = 6;
+  Remark remark = 7;
+  uint32 user_failures = 8;
+  uint32 platform_failures = 9;
+  repeated Span spans = 10;
+}

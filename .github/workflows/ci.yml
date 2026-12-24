@@ -99,6 +99,27 @@ jobs:
         with:
           command: check licenses bans sources advisories
 
+  # The browser console: the licences of all its lockfile installs, its types, lint and tests, and the built page.
+  ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - run: python3 ../scripts/check_npm_licenses.py
+      - run: npm ci
+      - run: npm run check
+      - run: npm run build
+
   python:
     runs-on: ubuntu-latest
     timeout-minutes: 20

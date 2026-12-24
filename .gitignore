@@ -6,3 +6,11 @@ __pycache__/
 .env
 .env.*
 .idea/
+# The console: what npm installs, what the build and buf write, and what Playwright leaves behind.
+ui/node_modules/
+ui/dist/
+ui/src/gen/
+ui/test-results/
+ui/playwright-report/
+ui/blob-report/
+ui/playwright/.cache/

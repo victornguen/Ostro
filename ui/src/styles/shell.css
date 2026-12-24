@@ -1,0 +1,148 @@
+@layer components {
+  /* The top bar */
+  .shell {
+    display: flex;
+    align-items: stretch;
+    gap: 28px;
+    height: 48px;
+    padding: 0 24px;
+    background: var(--shell);
+    color: var(--shell-ink);
+    border-bottom: 1px solid var(--shell-rule);
+  }
+  .shell :focus-visible {
+    outline-color: #fff;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    font-weight: 800;
+    font-size: 1.125rem;
+    letter-spacing: -0.02em;
+    text-decoration: none;
+  }
+  .areas {
+    display: flex;
+    align-items: stretch;
+    gap: 2px;
+  }
+  .areas a {
+    display: flex;
+    align-items: center;
+    padding: 0 12px;
+    color: var(--shell-ink-2);
+    text-decoration: none;
+    font-weight: 500;
+    border-bottom: 2px solid transparent;
+    border-top: 2px solid transparent;
+  }
+  .areas a:hover {
+    color: var(--shell-ink);
+    background: var(--shell-hover);
+  }
+  .areas a[aria-current="page"] {
+    color: var(--shell-ink);
+    border-bottom-color: var(--shell-ink);
+    font-weight: 600;
+  }
+  .cluster {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 20px;
+    color: var(--shell-ink-2);
+    font-size: 0.875rem;
+    font-variant-numeric: tabular-nums;
+  }
+  .cluster b {
+    color: var(--shell-ink);
+    font-weight: 600;
+  }
+  .cluster .age {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .cluster .is-warn {
+    color: var(--shell-wait);
+    font-weight: 600;
+  }
+  .pulse {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #6fd79b;
+  }
+  .is-warn .pulse {
+    background: none;
+    border: 2px solid currentColor;
+  }
+
+  /* A state: its mark and, always, its word */
+  .state {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 600;
+  }
+  .mark {
+    width: 12px;
+    height: 12px;
+    flex: none;
+  }
+  .is-run {
+    color: var(--run-ink);
+    .mark {
+      color: var(--run);
+    }
+  }
+  .is-wait {
+    color: var(--wait-ink);
+    .mark {
+      color: var(--wait);
+    }
+  }
+  .is-fail {
+    color: var(--fail-ink);
+    .mark {
+      color: var(--fail);
+    }
+  }
+  .is-done {
+    color: var(--done-ink);
+    .mark {
+      color: var(--done);
+    }
+  }
+  .is-off {
+    color: var(--off-ink);
+    .mark {
+      color: var(--off);
+    }
+  }
+
+  @media (max-width: 720px) {
+    .shell {
+      height: auto;
+      flex-wrap: wrap;
+      gap: 0 16px;
+      padding: 0 14px;
+    }
+    .brand {
+      height: 44px;
+    }
+    .cluster {
+      gap: 12px;
+    }
+    .cluster .leader:not(.is-warn) {
+      display: none;
+    }
+    .areas {
+      order: 3;
+      width: 100%;
+      overflow-x: auto;
+      height: 40px;
+    }
+  }
+}

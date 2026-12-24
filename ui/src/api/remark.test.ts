@@ -1,0 +1,111 @@
+import { create, type MessageInitShape } from "@bufbuild/protobuf";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { RemarkSchema, RunRowSchema } from "../gen/console_pb";
+import { remarkText } from "./remark";
+import { changeSettings } from "./settings";
+
+const at = (hour: number, minute: number, second: number) => BigInt(Date.UTC(2026, 11, 24, hour, minute, second));
+
+beforeEach(() => {
+  localStorage.clear();
+  vi.useFakeTimers();
+  vi.setSystemTime(Date.UTC(2026, 11, 24, 3, 12, 30));
+  changeSettings({ times: "utc" });
+});
+afterEach(() => vi.useRealTimers());
+
+type Why = MessageInitShape<typeof RemarkSchema>["why"];
+
+const rows: [string, Why, string, string?][] = [
+  ["flow_full", { case: "flowFull", value: { running: 2, most: 2 } }, "The flow runs 2 at a time and 2 are running."],
+  ["upstream", { case: "upstream", value: { tasks: ["a", "b"] } }, "Waiting for a, b."],
+  [
+    "run_full",
+    { case: "runFull", value: { active: 3, most: 3 } },
+    "The run works on 3 tasks at a time and 3 are active.",
+  ],
+  [
+    "limit_missing",
+    { case: "limitMissing", value: { limit: "crm" } },
+    "Limit crm does not exist.",
+    "Nothing takes this task until the limit is created.",
+  ],
+  ["limit_full", { case: "limitFull", value: { limit: "w", held: 4, capacity: 4 } }, "Limit w is full: 4 of 4 held."],
+  [
+    "limit_kept",
+    { case: "limitKept", value: { limit: "w" } },
+    "Limit w is kept for a task ahead of this one that needs more than is free.",
+  ],
+  [
+    "limit_too_small",
+    { case: "limitTooSmall", value: { limit: "w", weight: 8, capacity: 4 } },
+    "Needs 8 of limit w, which holds only 4.",
+    "It never fits.",
+  ],
+  ["pool_wait, not known", { case: "poolWait", value: { pool: "p" } }, "Waiting for an agent of pool p."],
+  [
+    "pool_wait, none connected",
+    { case: "poolWait", value: { pool: "p", known: true } },
+    "No agent of pool p is connected.",
+  ],
+  [
+    "pool_wait, none with room",
+    { case: "poolWait", value: { pool: "p", known: true, connected: 2 } },
+    "No agent of pool p has room.",
+  ],
+  [
+    "pool_wait, otherwise",
+    { case: "poolWait", value: { pool: "p", known: true, connected: 2, withRoom: 1 } },
+    "An agent of pool p has room.",
+    "Waiting for the next pass.",
+  ],
+  ["sent", { case: "sent", value: { agent: "agent-1" } }, "Sent to agent-1, which has not accepted it yet."],
+  [
+    "retry_wait",
+    { case: "retryWait", value: { attempt: 1, reason: "RuntimeError: no", retryMs: at(3, 13, 40) } },
+    "Attempt 1 failed: RuntimeError: no.",
+    "Retries at 03:13:40.",
+  ],
+  [
+    "retry_wait, a reason that ends its own sentence",
+    { case: "retryWait", value: { attempt: 2, reason: "It timed out.", retryMs: at(3, 13, 40) } },
+    "Attempt 2 failed: It timed out.",
+    "Retries at 03:13:40.",
+  ],
+  [
+    "retry_wait, reason not recorded",
+    { case: "retryWait", value: { attempt: 1, retryMs: at(3, 13, 40) } },
+    "Attempt 1 failed; the reason was not recorded.",
+    "Retries at 03:13:40.",
+  ],
+  [
+    "agent_silent",
+    { case: "agentSilent", value: { agent: "agent-1", sinceMs: at(3, 9, 12), presumedGoneMs: at(3, 14, 12) } },
+    "agent-1 has not been connected since 03:09:12.",
+    "Presumed gone at 03:14:12 unless it reports.",
+  ],
+  ["agent_silent, no times", { case: "agentSilent", value: { agent: "agent-1" } }, "agent-1 is not connected."],
+  ["stopping", { case: "stopping", value: { agent: "agent-2", task: "slow" } }, "Waiting for agent-2 to stop slow."],
+  ["failed", { case: "failed", value: { reason: "exit code 1" } }, "exit code 1"],
+  ["failed, reason not recorded", { case: "failed", value: {} }, "Failed; the reason was not recorded."],
+  ["upstream_failed", { case: "upstreamFailed", value: { tasks: ["a", "b"] } }, "a, b failed, so this was not run."],
+  ["not_taken", { case: "notTaken", value: {} }, "On a branch that was not taken."],
+];
+
+const row = create(RunRowSchema, {});
+
+test.each(rows)("%s", (_name, why, text, when) => {
+  expect(remarkText(create(RemarkSchema, { why }), row)).toStrictEqual(when ? { text, when } : { text });
+});
+
+test("no remark says nothing", () => {
+  expect(remarkText(undefined, row)).toStrictEqual({ text: "" });
+  expect(remarkText(create(RemarkSchema, {}), row)).toStrictEqual({ text: "" });
+});
+
+test("a time of another day carries its date", () => {
+  const why: Why = { case: "agentSilent", value: { agent: "a", sinceMs: BigInt(Date.UTC(2026, 11, 23, 23, 59, 1)) } };
+  expect(remarkText(create(RemarkSchema, { why }), row).text).toBe(
+    "a has not been connected since 2026-12-23 23:59:01.",
+  );
+});

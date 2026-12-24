@@ -1,0 +1,7 @@
+# TypeScript of the console's service, written by `npm run gen` and not tracked.
+version: v2
+clean: true
+plugins:
+  - local: protoc-gen-es
+    out: src/gen
+    opt: target=ts

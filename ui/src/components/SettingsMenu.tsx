@@ -1,0 +1,74 @@
+import { DropdownMenu } from "radix-ui";
+import { useId } from "react";
+import { CHOICES, changeSettings, type Settings, useSettings } from "../api/settings";
+import { Button } from "./ui/button";
+
+const WORDS: { [K in keyof Settings]: [string, Record<Settings[K], string>] } = {
+  theme: ["Theme", { system: "System", light: "Light", dark: "Dark" }],
+  motion: ["Animation", { full: "Full", simple: "Simple" }],
+  updates: ["Updates", { 1000: "Every 1 s", 2000: "Every 2 s", 5000: "Every 5 s", 0: "Paused" }],
+  times: ["Times", { local: "Local", utc: "UTC" }],
+};
+
+export function SettingsMenu() {
+  const current = useSettings();
+  const id = useId();
+  return (
+    // Not modal: a modal menu hides the page from assistive tools while its links can still take focus.
+    <DropdownMenu.Root modal={false}>
+      <DropdownMenu.Trigger asChild>
+        <Button variant="shell" aria-label="Settings" title="Settings">
+          <svg viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.5">
+            <path d="M2 5h5.5M11.5 5H14M2 11h2.5M8.5 11H14" strokeLinecap="round" />
+            <circle cx="9.5" cy="5" r="2" />
+            <circle cx="6.5" cy="11" r="2" />
+          </svg>
+        </Button>
+      </DropdownMenu.Trigger>
+      <DropdownMenu.Portal>
+        <DropdownMenu.Content
+          align="end"
+          sideOffset={4}
+          className="z-10 max-h-(--radix-dropdown-menu-content-available-height) min-w-44 overflow-y-auto rounded-[3px] border border-rule-2 bg-sheet p-1 text-ink"
+        >
+          {(Object.keys(CHOICES) as (keyof Settings)[]).map((name) => {
+            const [title, words] = WORDS[name] as [string, Record<string, string>];
+            return (
+              <DropdownMenu.RadioGroup
+                key={name}
+                aria-labelledby={`${id}${name}`}
+                value={String(current[name])}
+                onValueChange={(picked) =>
+                  changeSettings({ [name]: CHOICES[name].find((choice) => String(choice) === picked) })
+                }
+              >
+                <DropdownMenu.Label id={`${id}${name}`} className="px-2 pt-2 pb-1 font-semibold text-ink-3 text-xs">
+                  {title}
+                </DropdownMenu.Label>
+                {CHOICES[name].map((choice) => (
+                  <DropdownMenu.RadioItem
+                    key={choice}
+                    value={String(choice)}
+                    className="relative flex cursor-pointer select-none items-center rounded-[3px] py-1 pr-3 pl-7 text-sm -outline-offset-2 data-highlighted:bg-select"
+                  >
+                    <DropdownMenu.ItemIndicator className="absolute left-2">
+                      <svg viewBox="0 0 12 12" className="size-3" aria-hidden="true" fill="none" stroke="currentColor">
+                        <path
+                          d="M2 6.5l2.5 2.5L10 3.5"
+                          strokeWidth="1.6"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      </svg>
+                    </DropdownMenu.ItemIndicator>
+                    {words[String(choice)]}
+                  </DropdownMenu.RadioItem>
+                ))}
+              </DropdownMenu.RadioGroup>
+            );
+          })}
+        </DropdownMenu.Content>
+      </DropdownMenu.Portal>
+    </DropdownMenu.Root>
+  );
+}
