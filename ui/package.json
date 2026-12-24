@@ -7,7 +7,8 @@
     "gen": "buf generate ../crates/proto --path ../crates/proto/console.proto",
     "dev": "npm run gen && vite",
     "build": "npm run gen && vite build",
-    "check": "npm run gen && tsc --noEmit && biome check && vitest run"
+    "check": "npm run gen && tsc --noEmit && tsc -p e2e && biome check && vitest run",
+    "e2e": "playwright test"
   },
   "dependencies": {
     "@bufbuild/protobuf": "^2",
@@ -27,15 +28,16 @@
     "tailwind-merge": "^3"
   },
   "devDependencies": {
-    "@axe-core/playwright": "^4",
+    "@axe-core/playwright": "4.14.1",
     "@biomejs/biome": "^2",
     "@bufbuild/buf": "^1",
     "@bufbuild/protoc-gen-es": "^2",
-    "@playwright/test": "^1",
+    "@playwright/test": "1.66.1",
     "@tailwindcss/vite": "^4",
     "@testing-library/jest-dom": "^6",
     "@testing-library/react": "^16",
     "@testing-library/user-event": "^14",
+    "@types/node": "24.19.5",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "@vitejs/plugin-react": "^5",

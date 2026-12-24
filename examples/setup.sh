@@ -1,6 +1,6 @@
 #!/bin/sh
 # Prepares a local stack (`compose.yaml`): the bucket for values by reference, then the flows of the modules named
-# as arguments. Safe to run again, which is how a changed flow is published.
+# as arguments, and the features. Safe to run again, which is how a changed flow is published.
 set -eu
 
 # How many seconds a service may take to come up.
@@ -55,5 +55,7 @@ for name, capacity in json.load(open(sys.argv[1])).items():
         echo "published ${file##*/} of $module"
     done
 done
-# Failures say whether the task or the platform caused them. Every node here runs the same binary, so it is safe.
+# Failures say whether the task or the platform caused them, and the state keeps the times of attempts, which the console
+# draws. Every node here runs the same binary, so it is safe.
 ostro-server enable-feature failure-cause
+ostro-server enable-feature attempt-times

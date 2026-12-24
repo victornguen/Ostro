@@ -1,0 +1,77 @@
+import { expect } from "@playwright/test";
+import {
+  ANY,
+  fillTrigger,
+  leaderOf,
+  listedRun,
+  newKey,
+  nodeOf,
+  runState,
+  SERVERS,
+  taskRow,
+  test,
+  trigger,
+} from "./stack";
+
+test("the overview loads from each server, and all name the same leader", async ({ page }) => {
+  const leaders = new Set<string>();
+  const nodes = new Set<string>();
+  for (const server of SERVERS) {
+    await page.goto(server);
+    await expect(page.getByRole("heading", { level: 1, name: "Overview" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: /^Unfinished runs \d+$/ })).toBeVisible();
+    leaders.add(JSON.stringify(await leaderOf(page)));
+    nodes.add(await nodeOf(page));
+  }
+  expect([...leaders]).toHaveLength(1);
+  expect(nodes.size, "each address is another server's").toBe(SERVERS.length);
+});
+
+test("a run of orders succeeds, on the board and on its own page", async ({ page, context }) => {
+  const key = newKey("orders");
+  const board = await context.newPage();
+  await board.goto(ANY);
+  await expect(board.getByRole("heading", { name: /^Ended recently \d+$/ })).toBeVisible();
+  // `n` is left empty, so that its default applies.
+  await trigger(page, ANY, "orders", key, { day: "2026-12-24" });
+  await expect(page.getByRole("region", { name: "Run", exact: true })).toContainText("n = 1000");
+  await expect(runState(page, "Succeeded")).toBeVisible({ timeout: 30_000 });
+  for (const task of ["extract_orders", "order_total"]) await expect(taskRow(page, task)).toContainText("Succeeded");
+  await expect(listedRun(board, /^Ended recently/, key)).toContainText("Succeeded");
+});
+
+test("a trigger without a required parameter is refused, and no run is made", async ({ page }) => {
+  const key = newKey("refused");
+  const dialog = await fillTrigger(page, ANY, "chain", key);
+  await dialog.getByRole("button", { name: "Trigger run" }).click();
+  // The page itself says so, at the field.
+  const field = dialog.getByLabel(/^n\b/);
+  await expect(field).toHaveAccessibleDescription(/Needs a value: this parameter has no default\.$/);
+  await expect(field).toBeFocused();
+  await dialog.getByRole("button", { name: "Close" }).click();
+  await expect(dialog).toBeHidden();
+  await page.goto(`${ANY}/runs`);
+  await expect(page.getByRole("heading", { name: /^Unfinished and recently ended \d+$/ })).toBeVisible();
+  await expect(page.getByText(key)).toHaveCount(0);
+});
+
+test("what only the server refuses is said in the server's words", async ({ page }) => {
+  const dialog = await fillTrigger(page, ANY, "chain", newKey("long").padEnd(251, "-"), { n: 3 });
+  await dialog.getByRole("button", { name: "Trigger run" }).click();
+  await expect(dialog.getByRole("alert")).toHaveText("key: must have 1 to 250 bytes and no zero character");
+});
+
+test("a run that is cancelled reads Cancelled", async ({ page }) => {
+  const key = newKey("cancel");
+  await trigger(page, ANY, "chain", key, { n: 3, seconds: 300 });
+  await expect(taskRow(page, "slow")).toContainText("Running", { timeout: 30_000 });
+  await page.getByRole("button", { name: "Cancel run" }).click();
+  const dialog = page.getByRole("dialog", { name: `Cancel run ${key} of chain?` });
+  await dialog.getByRole("button", { name: "Cancel run" }).click();
+  await expect(dialog).toBeHidden();
+  // An agent gives a task ten seconds to stop.
+  await expect(runState(page, "Cancelled")).toBeVisible({ timeout: 30_000 });
+  await expect(taskRow(page, "slow")).toContainText("Cancelled");
+  await page.goto(ANY);
+  await expect(listedRun(page, /^Ended recently/, key)).toContainText("Cancelled");
+});

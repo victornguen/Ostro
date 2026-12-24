@@ -1,0 +1,94 @@
+# 0015. The browser console: a service of its own, served by every node
+
+Status: accepted, 2026-12-24.
+
+A page in the browser that shows what is unfinished and why, starts a run and cancels one. Each server serves the
+page and answers it. What it costs is measured in
+[console-overview-cost.md](../evidence/console-overview-cost.md).
+
+## Decision
+
+**A service for the browser, not `Control`.** `ostro.console.v1.Console` (`crates/proto/console.proto`) has five calls:
+`GetOverview`, `GetFlow`, `GetRun`, `Trigger` and `Cancel`. `Control` stays with agents and the command line: whoever
+can call it can attach as an agent, publish a flow, declare an agent gone or enable a feature, and a page needs none of
+that. So the console has a port of its own, which offers this one service and the app's files, and a path of `Control`
+on it is refused. The two contracts also change apart: the console's messages are pages made for reading.
+
+**Any node answers reads.** A node builds pages from its own fold of the journal, so the console works on a standby and
+through a change of leader. Every page says which node answered, how far in the journal it is and when it was built, and
+who holds the lease. Only the leader knows which agents are connected: a standby asks it (`Control.GetAgents`, 1 s
+deadline, the answer or its absence kept for 1 s), and without an answer the page says that agents are not known.
+
+**Changes go to the leader.** The browser talks only to the node its page came from. A standby passes `Trigger` and
+`Cancel` on to the leader, once, with a deadline of 5 s, and a refusal comes back with its code and in its words. If no
+answer came, the page says so: triggering again with the same key returns the run that exists, and cancelling again is
+safe.
+
+**No sign-in, so loopback.** The console asks nobody who they are: whoever reaches it may read, trigger and cancel.
+A server serves one only when `OSTRO_CONSOLE_LISTEN` is set, and an address that is not loopback also needs
+`OSTRO_NO_AUTH=yes`, as for the other port. The local stack (`compose.yaml`) publishes the three consoles on
+`127.0.0.1` for this reason.
+
+**Loopback does not keep other web pages out**, since a page from anywhere can make this machine's browser send
+requests to it. So the listener holds every request to these rules, before it reads a file or calls the service:
+
+- `Host` must be one of `OSTRO_CONSOLE_HOSTS`, port included. This stops a foreign name that resolves to this machine.
+- Only GET, HEAD and POST. A POST must carry one `Origin`, that of the host it names. A service call must be a POST of
+  gRPC-web in its binary framing. No answer carries a header that would open it to another origin.
+- Every answer carries a content policy (`default-src 'self'`, with inline styles and `data:` images allowed, no
+  framing, no form target), `nosniff` and `no-referrer`. The page loads its fonts, scripts and styles from its node. Two
+  answers are given outside these rules and lack the headers, with no body: to a call whose own time ran out, and to
+  what is not HTTP.
+
+**Reasons are typed, and are dispatch's own.** Why a ready task is held back (the run is full; a limit is missing,
+full, too small, or kept for a task ahead) comes from `State::block`, which is what dispatch itself decides by. The
+servers send the reason as a type with its numbers, and the app only puts it into words. The simulator replays each
+dispatch pass and fails when a task was left waiting without a reason or was handed out against one. A ready task that
+became ready after the reasons were worked out gets no reason, not a guessed one. A time that was not recorded is shown
+as not recorded; the times of attempts are in the state only with the feature `attempt-times` (0012).
+
+**What a node remembers beyond the state is in memory, and bounded.** How and when the latest 10,000 runs ended; of
+the latest 200 of them also their tasks, 20,000 tasks in all; and the earlier attempts of those runs and of unfinished
+ones, 200 a run. It is filled from the facts the node folds and is lost when the node restarts. So two nodes may list
+different ended runs, and a node may know nothing of a run that another still shows. The page says since when its node
+has followed the journal.
+
+**Pages are capped, and say what they leave out.** An overview has at most 500 unfinished runs and 2,000 flows, 50
+holders of a limit, 24 spans a run, 200 bytes of a reason, and no span that ended more than 2 hours ago. A run's page
+has its latest 200 spans.
+
+**JavaScript licences.** What the console installs, tools included, must be under MIT, ISC, Apache-2.0, BSD-2-Clause,
+BSD-3-Clause, MPL-2.0, MIT-0, Unlicense, PSF-2.0, OFL-1.1 (the typeface), 0BSD, CC-BY-4.0, BlueOak-1.0.0, Zlib or
+Unicode-3.0. `scripts/check_npm_licenses.py` reads the lockfile and fails on anything else, on a package without a
+licence, and on an expression it cannot read; of `A OR B` one side must be on the list, of `A AND B` both. Adding a
+licence needs the owner.
+
+**Tested in a browser.** `ui/e2e` runs against the local stack: the three nodes agree on the leader, runs are
+triggered, refused and cancelled, the leader's container is stopped under a run, no page asks another origin for
+anything, and axe finds no serious or critical violation in light or dark.
+
+## Limits known
+
+- **Size.** An overview of 5,000 unfinished runs of 20 tasks is 990,700 bytes (0.99 MB) before compression and took
+  12.0 ms to build at the slowest; with every task ready and held back, 804,873 bytes and 31.8 ms. Spans repeat the
+  names of their task and agent, and a task's id has no length limit of its own: with ids of 250 bytes the overview is
+  8.5 MB.
+  Two ways out if that is met: a length limit on task ids where a flow is registered, or a budget of bytes for the
+  spans of an overview.
+- **The main loop.** A node answers page reads in the loop that also folds the journal and, on the leader, decides. The
+  listener has at most two of them in flight; the others wait up to 5 s and are then told that the node is busy.
+- **Age.** The app asks every second unless set otherwise. An overview is handed out again for 250 ms, or for 20 times
+  what it took to build if that is longer (about 240 ms at 12 ms, 640 ms at 32 ms). What holds tasks back is kept under
+  the same rule and may be older than the page it is on by as much. Agents, on a standby, are up to 1 s older. A
+  standby is also behind by the time the journal takes to reach it. The top bar gives the age of the data once it
+  passes three times the interval.
+- Behind a proxy, or on port 80 or 443, a browser leaves the port out of `Host`, so `OSTRO_CONSOLE_HOSTS` must name the
+  host as the browser sends it.
+
+## Not built
+
+- Sign-in, roles, and a record of who triggered or cancelled.
+- History: runs older than a node remembers.
+- The output of tasks, which stays on the agent that ran them.
+- Live streams: the page polls.
+- Publishing flows, setting limits, or anything else of `Control`.

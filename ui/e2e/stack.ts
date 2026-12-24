@@ -1,0 +1,84 @@
+// What the tests share: where the servers are, the rule every page is held to, and the steps a person takes.
+import { test as base, expect, type Page } from "@playwright/test";
+
+// The console of each server.
+export const SERVERS = (
+  process.env.CONSOLE_URLS ?? "http://localhost:7481,http://localhost:7482,http://localhost:7483"
+).split(",");
+export const [ANY = ""] = SERVERS;
+
+export const test = base.extend<{ ownOrigin: undefined }>({
+  // For every test: the page asks nobody but the server it came from, and does not try to.
+  ownOrigin: [
+    async ({ context }, use) => {
+      const wrong: string[] = [];
+      let seen = 0;
+      const origins = SERVERS.map((server) => new URL(server).origin);
+      context.on("request", (request) => {
+        const { protocol, origin } = new URL(request.url());
+        if (["data:", "blob:", "about:"].includes(protocol)) return;
+        seen += 1;
+        // A page being opened has no address yet: it is one of the servers that the test named.
+        const allowed = request.isNavigationRequest() ? origins : [new URL(request.frame().url()).origin];
+        if (!allowed.includes(origin)) wrong.push(request.url());
+      });
+      // The servers' content policy stops some requests before they are made. The browser says so here.
+      context.on("console", (message) => {
+        if (message.text().includes("Content Security Policy")) wrong.push(message.text());
+      });
+      await use(undefined);
+      expect(wrong, "requests to another origin").toEqual([]);
+      expect(seen, "requests that were looked at").toBeGreaterThan(0);
+    },
+    { auto: true },
+  ],
+});
+
+// A key no other run has, so that the tests can run again on the same stack.
+export const newKey = (what: string) => `${what}-${Date.now().toString(36)}`;
+
+// The top bar's words: "Leader ADDRESS, epoch N".
+export async function leaderOf(page: Page): Promise<{ address: string; epoch: number }> {
+  const words = page.getByRole("banner").getByText(/^Leader \S+, epoch \d+$/);
+  const [, address = "", epoch] = /^Leader (\S+), epoch (\d+)$/.exec((await words.textContent()) ?? "") ?? [];
+  return { address, epoch: Number(epoch) };
+}
+
+// The address of the server that answers this page.
+export async function nodeOf(page: Page): Promise<string> {
+  const words = await page
+    .getByRole("banner")
+    .getByText(/^Live from \S+$/)
+    .textContent();
+  return (words ?? "").replace("Live from ", "");
+}
+
+// Opens the dialog on a flow's page and fills it in. `fields` are by the names of the flow's parameters.
+export async function fillTrigger(page: Page, server: string, flow: string, key: string, fields: object = {}) {
+  await page.goto(`${server}/flows/${flow}`);
+  await page.getByRole("button", { name: "Trigger run" }).click();
+  const dialog = page.getByRole("dialog", { name: `Trigger a run of ${flow}` });
+  await dialog.getByLabel(/^Key/).fill(key);
+  for (const [name, value] of Object.entries(fields))
+    await dialog.getByLabel(new RegExp(`^${name}\\b`)).fill(String(value));
+  return dialog;
+}
+
+export async function trigger(page: Page, server: string, flow: string, key: string, fields: object) {
+  const dialog = await fillTrigger(page, server, flow, key, fields);
+  await dialog.getByRole("button", { name: "Trigger run" }).click();
+  await expect(page.getByRole("heading", { level: 1, name: `${flow}, run ${key}` })).toBeVisible();
+}
+
+// The state that stands beside the run's name.
+export const runState = (page: Page, word: string) =>
+  page.getByRole("heading", { level: 1 }).locator("..").getByText(word, { exact: true });
+
+export const taskRow = (page: Page, task: string) =>
+  page
+    .getByRole("region", { name: /^Tasks \d/ })
+    .getByRole("row")
+    .filter({ has: page.getByRole("cell", { name: task, exact: true }) });
+
+export const listedRun = (page: Page, list: RegExp, key: string) =>
+  page.getByRole("region", { name: list }).getByRole("row").filter({ hasText: key });

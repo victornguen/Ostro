@@ -5,4 +5,15 @@
 !rust-toolchain.toml
 !crates
 !python/ostro
+!ui
+ui/node_modules
+ui/dist
+ui/src/gen
+ui/e2e
+ui/playwright.config.ts
+ui/test-results
+ui/playwright-report
+ui/blob-report
+**/.env
+**/.env.*
 **/__pycache__

@@ -1,6 +1,7 @@
 # A local stack to try the system with: Postgres, an object store, three servers and two agents that run the flows
 # of `examples/demo.py`. Not a deployment: the servers ask nobody who they are, and the passwords below are written
-# here. Nothing is published to the host.
+# here. Only the browser console is published, and only to this machine, because it asks nobody either: one address for
+# each server, http://localhost:7481, http://localhost:7482 and http://localhost:7483.
 #
 #   docker compose up -d --build
 #   docker compose run --rm cli trigger chain my-first-run '{"n": 3}'      # prints the run's id
@@ -70,20 +71,29 @@ services:
       OSTRO_NO_AUTH: "yes"
       OSTRO_LISTEN: 0.0.0.0:7401
       OSTRO_ADDRESS: http://server-1:7401
+      OSTRO_CONSOLE_LISTEN: 0.0.0.0:7480
+      OSTRO_CONSOLE_DIR: /usr/share/ostro/console
+      # What a browser on this machine has in its address bar, which is the published port and not the one above.
+      OSTRO_CONSOLE_HOSTS: localhost:7481,127.0.0.1:7481
+    ports: ["127.0.0.1:7481:7480"]
   server-2:
     <<: *server
     environment:
       <<: *server-1
       OSTRO_LISTEN: 0.0.0.0:7402
       OSTRO_ADDRESS: http://server-2:7402
+      OSTRO_CONSOLE_HOSTS: localhost:7482,127.0.0.1:7482
+    ports: ["127.0.0.1:7482:7480"]
   server-3:
     <<: *server
     environment:
       <<: *server-1
       OSTRO_LISTEN: 0.0.0.0:7403
       OSTRO_ADDRESS: http://server-3:7403
+      OSTRO_CONSOLE_HOSTS: localhost:7483,127.0.0.1:7483
+    ports: ["127.0.0.1:7483:7480"]
 
-  # Runs once: creates the bucket and publishes the flows.
+  # Runs once: creates the bucket, publishes the flows and enables the features.
   setup:
     image: ostro-play:local
     command: [sh, /flows/setup.sh, demo]

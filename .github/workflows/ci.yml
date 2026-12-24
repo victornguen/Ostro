@@ -120,6 +120,39 @@ jobs:
       - run: npm run check
       - run: npm run build
 
+  # The console in a real browser against the local stack: three servers, two agents, Postgres and an object store.
+  console:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - run: docker compose build
+      # The agents wait for `setup` to end well, so this fails when it does not.
+      - run: timeout 300 docker compose up -d
+      - name: setup exited with 0
+        run: test "$(timeout 60 docker wait "$(docker compose ps -a -q setup)")" = 0
+      - run: npm ci
+        working-directory: ui
+      - run: npx playwright install --with-deps --only-shell chromium
+        working-directory: ui
+      - run: npm run e2e
+        working-directory: ui
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: console-report
+          path: ui/playwright-report
+      - name: what the stack said
+        if: failure()
+        run: docker compose ps -a && docker compose logs --no-color setup server-1 server-2 server-3 agent-1 agent-2
+
   python:
     runs-on: ubuntu-latest
     timeout-minutes: 20
