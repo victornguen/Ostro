@@ -149,6 +149,7 @@ test("a lane reads its run and its current span; a bar without a start fades in 
   const [first, open] = chain.querySelectorAll<HTMLElement>(".bar");
   expect(first).toHaveClass("bar-done", "open-left");
   expect(first.style.left).toBe("0%");
+  expect(chain.querySelectorAll(".pin")).toHaveLength(1);
   expect(open.style.right).toContain("var(--now)");
   expect(chain.querySelector(".pin")).toHaveAttribute("data-label", "retries 03:13:40");
   expect(lane(/^orders new/)).toHaveAccessibleName("orders new: Queued");
@@ -262,4 +263,66 @@ test("claims nothing before the first answer", async () => {
   );
   expect(await screen.findByText(/No server has answered yet/)).toBeVisible();
   expect(screen.queryByText(/Nothing is running/)).toBeNull();
+});
+
+const parallel: Init["runs"] = [
+  {
+    run: "5",
+    flow: "fan",
+    key: "out",
+    state: RunState.RUNNING,
+    task: "b",
+    remark: { why: { case: "agentSilent", value: { agent: "a1" } } },
+    spans: [
+      { task: "b", attempt: 1, agent: "a1", kind: SpanKind.AGENT_SILENT, fromMs: at(3, 9), dueMs: at(3, 14) },
+      { task: "c", attempt: 1, agent: "a2", kind: SpanKind.RUNNING, fromMs: at(3, 10) },
+      { task: "d", attempt: 1, agent: "a2", kind: SpanKind.CANCELLING, fromMs: at(3, 11), dueMs: at(3, 15) },
+      { task: "e", kind: 99 as SpanKind, fromMs: at(3, 1), toMs: at(3, 2) },
+    ],
+  },
+];
+
+test("a lane reads the span of the run's named task, and tasks at the same time have rows of their own", async () => {
+  await show({ runs: parallel });
+  const fan = lane(/^fan out/);
+  expect(fan).toHaveAccessibleName(
+    "fan out: Running, agent not connected. " +
+      "b, attempt 1 on a1: running, agent not connected since 03:09:00, presumed gone 03:14:00",
+  );
+  expect(fan.style.getPropertyValue("--subrows")).toBe("3");
+  const bar = (kind: string) => fan.querySelector<HTMLElement>(`.bar-${kind}`)?.style.getPropertyValue("--subrow");
+  expect([bar("risk"), bar("run"), bar("off")]).toStrictEqual(["0", "1", "2"]);
+  // A kind this page does not know claims nothing, and only a retry and a silent agent have a time to come.
+  expect(fan.querySelector(".bar-unknown")).toHaveAttribute("title", expect.stringContaining("state not known"));
+  expect(fan.querySelectorAll(".pin")).toHaveLength(1);
+});
+
+test("a pin whose time has passed keeps its mark and loses its label", async () => {
+  await show({ runs });
+  const pin = () => lane(/^chain old/).querySelector(".pin");
+  expect(pin()).toHaveAttribute("data-label", "retries 03:13:40");
+  await pass(71_000);
+  expect(pin()).toBeInTheDocument();
+  expect(pin()).not.toHaveAttribute("data-label");
+});
+
+test("the time shown is chosen", async () => {
+  await show({ runs, flows: [{ id: "chain", nextDueMs: at(3, 25) }] });
+  const hours = () => [...clock().querySelectorAll(".ticks span")].map((tick) => tick.textContent);
+  expect(lane(/^Due/)).toHaveAccessibleName(/chain 03:25:00/);
+  await userEvent.click(screen.getByRole("button", { name: "10 min" }));
+  expect(hours()).toStrictEqual(["03:08", "03:09", "03:10", "03:11", "03:12", "03:13", "03:14", "03:15", "03:16"]);
+  expect(lane(/^Due/)).toHaveAccessibleName("Due by schedule: nothing in the time shown");
+  await userEvent.click(screen.getByRole("button", { name: "2 h" }));
+  expect(screen.getByRole("button", { name: "2 h" })).toHaveAttribute("aria-pressed", "true");
+  expect(hours()).toStrictEqual(["02:15", "02:30", "02:45", "03:00", "03:15", "03:30", "03:45"]);
+  expect(lane(/^Due/)).toHaveAccessibleName(/chain 03:25:00/);
+});
+
+test("says when flows are left out, and when no run has ended", async () => {
+  await show({ flowsLeftOut: 2 });
+  expect(clock()).toHaveTextContent("2 flows are left out, so what is due by schedule may be incomplete.");
+  const ended = screen.getByRole("region", { name: /^Ended recently/ });
+  expect(ended).toHaveTextContent("No run has ended since server-1 began to follow the journal.");
+  expect(within(ended).queryByRole("table")).toBeNull();
 });

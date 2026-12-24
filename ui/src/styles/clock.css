@@ -51,7 +51,7 @@
     min-height: 32px;
     border-bottom: 1px solid var(--rule);
     transition: background-color 150ms;
-    &:last-of-type {
+    &:has(+ .overlay) {
       border-bottom: 0;
     }
     .run-link,
@@ -80,58 +80,109 @@
     background: color-mix(in srgb, var(--run) 12%, transparent);
   }
   .lane {
+    /* Bars that share the lane are thinner; their rows are centred in it. */
+    --bar: 14px;
+    --cross: 10px;
+    --rise: 4px;
+    isolation: isolate;
     overflow: hidden;
     background-image: linear-gradient(to right, var(--rule) 1px, transparent 1px);
     background-size: var(--grid) 100%;
   }
 
-  .bar {
-    position: absolute;
-    top: calc(50% - 7px);
-    height: 14px;
-    min-width: 3px;
-    border-radius: 2px;
+  .lane.of-2 {
+    --bar: 10px;
+    --rise: 3px;
   }
-  .bar-done {
+  .lane.of-3 {
+    --bar: 7px;
+    --cross: 9px;
+    --rise: 1px;
+  }
+
+  /* Every kind has a shape of its own, so that colour is never the only cue. The shape is drawn by `::before`: a fade
+     at the start then leaves the cross of a failed attempt whole. */
+  .bar {
+    --pitch: calc(var(--bar) + 3px);
+    position: absolute;
+    top: calc(50% + (var(--subrow) - var(--subrows) / 2) * var(--pitch) + 1.5px);
+    height: var(--bar);
+    min-width: 3px;
+    &::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-radius: 2px;
+    }
+  }
+  .bar-done::before {
     background: var(--done);
   }
   .bar-fail {
-    background: var(--fail);
+    &::before {
+      background: var(--fail);
+    }
+    /* A cross on the bar's end, higher than the bar, so that it also marks an attempt a few pixels wide. */
+    &::after {
+      content: "";
+      position: absolute;
+      right: calc(var(--cross) / -2);
+      top: calc(var(--rise) * -1);
+      width: var(--cross);
+      height: var(--cross);
+      border-radius: 2px;
+      background:
+        linear-gradient(45deg, transparent calc(50% - 1px), var(--fail) 0 calc(50% + 1px), transparent 0),
+        linear-gradient(-45deg, transparent calc(50% - 1px), var(--fail) 0 calc(50% + 1px), transparent 0), var(--sheet);
+    }
   }
   .bar-run,
   .bar-off,
   .bar-risk {
-    background: repeating-linear-gradient(
-      135deg,
-      var(--hatch) 0 3px,
-      color-mix(in srgb, var(--hatch) 35%, transparent) 3px 6px
-    );
-    border: 1px solid var(--hatch);
+    &::before {
+      background: repeating-linear-gradient(
+        var(--slant),
+        var(--hatch) 0 3px,
+        color-mix(in srgb, var(--hatch) 35%, var(--sheet)) 3px 6px
+      );
+      border: 1px solid var(--hatch);
+    }
   }
   .bar-run {
     --hatch: var(--run);
+    --slant: 135deg;
   }
   .bar-off {
     --hatch: var(--off);
+    --slant: 45deg;
   }
   .bar-risk {
     --hatch: var(--wait);
+    --slant: 90deg;
   }
-  /* Struck through, as the mark of a run that ended otherwise. */
-  .bar-end {
-    border: 1px solid var(--off);
-    background: linear-gradient(var(--off), var(--off)) center / 100% 1.5px no-repeat;
+  .bar-end::before {
+    border: 1.5px solid var(--off);
+    background: var(--sheet);
   }
-  .bar-wait {
-    top: calc(50% - 1px);
-    height: 0;
+  .bar-wait::before {
+    inset: calc(50% - 1px) 0 auto;
     border-top: 2px dotted var(--wait);
     border-radius: 0;
   }
+  /* A kind this page does not know: that something was there, and no more. */
+  .bar-unknown::before {
+    inset: calc(50% - 1px) 0 auto;
+    border-top: 2px solid var(--rule-2);
+    border-radius: 0;
+  }
   .bar.open-left {
-    border-top-left-radius: 0;
-    border-bottom-left-radius: 0;
-    mask-image: linear-gradient(to right, transparent, #000 22px);
+    /* Wide enough to be seen behind its fade. */
+    min-width: 16px;
+    &::before {
+      border-top-left-radius: 0;
+      border-bottom-left-radius: 0;
+      mask-image: linear-gradient(to right, transparent, #000 min(22px, 60%));
+    }
   }
 
   .pin {
@@ -211,21 +262,22 @@
       gap: 7px;
     }
     .swatch {
-      position: static;
+      --bar: 10px;
+      --cross: 10px;
+      --rise: 4px;
+      position: relative;
+      top: 0;
       width: 22px;
-      height: 10px;
     }
-    .swatch.bar-wait {
-      height: 0;
+    /* Room for the cross. */
+    .swatch.bar-fail {
+      margin-right: 5px;
     }
   }
 
   @media (max-width: 720px) {
     .diagram {
       --label: 140px;
-    }
-    .ticks .minor {
-      display: none;
     }
     /* The key tells two runs of one flow apart, so it keeps a line of its own. */
     .lane-row {

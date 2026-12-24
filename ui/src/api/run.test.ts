@@ -122,10 +122,10 @@ test.each<[MessageInitShape<typeof SpanSchema>, string]>([
     { task: "t", kind: SpanKind.WAITING, fromMs: at(3, 11, 10), dueMs: at(3, 13, 40) },
     "t: waiting since 03:11:10, retries 03:13:40",
   ],
-  // Only what holds a place on an agent can be presumed gone; a retry waits for none.
+  // The servers send a due time for a retry and for an agent that is silent, and for nothing else.
   [
     { task: "t", attempt: 1, agent: "a", kind: SpanKind.CANCELLING, fromMs: at(3, 9, 12), dueMs: at(3, 14, 12) },
-    "t, attempt 1 on a: cancelling since 03:09:12, presumed gone 03:14:12",
+    "t, attempt 1 on a: cancelling since 03:09:12",
   ],
   [
     { task: "t", agent: "a", kind: SpanKind.AGENT_SILENT, fromMs: at(3, 9, 12), dueMs: at(3, 14, 12) },

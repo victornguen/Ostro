@@ -34,22 +34,33 @@ export function place(axis: Range, from: number | undefined, to: number | undefi
   };
 }
 
-// Half the label of now, half a tick's label and a gap, in pixels.
+// On a lane narrower than this the label of now leaves out its seconds, so that times fit beside it.
+export const NARROW = 215;
+// From the middle of now's label to the middle of a tick's, and between two ticks' labels, in pixels.
 const CLEAR = 52;
+const CLEAR_NARROW = 36;
+const APART = 36;
+// With less than this between two ticks, every other one has a label.
+const ROOMY = 72;
 
 // `width` in pixels; 0 while it is not measured.
 export function ticks(axis: Axis, now: number, width: number) {
-  const marks = [];
+  const marks: { time: number; left: number; hidden: boolean }[] = [];
   for (let time = axis.start + axis.step; time < axis.end; time += axis.step) {
-    marks.push({
-      time,
-      left: at(axis, time),
-      hidden: Math.abs(at(axis, time) - at(axis, now)) * width < CLEAR && width > 0,
-      // By the time and not by the place in the row: a tick keeps its label when the axis moves on.
-      minor: (time / axis.step) % 2 !== 0,
-    });
+    marks.push({ time, left: at(axis, time), hidden: false });
   }
-  return marks;
+  if (width === 0) return marks;
+  const clear = width < NARROW ? CLEAR_NARROW : CLEAR;
+  const free = marks.filter(({ left }) => Math.abs(left - at(axis, now)) * width >= clear);
+  const apart = at(axis, axis.start + axis.step) * width;
+  // By the time and not by the place in the row: a tick keeps its label when the axis moves on.
+  const shown = free.filter(({ time }) => apart >= ROOMY || (2 * apart >= APART && (time / axis.step) % 2 === 0));
+  // One time alone does not say how long the axis is.
+  for (const mark of free) {
+    if (shown.length >= 2) break;
+    if (shown.every(({ left }) => Math.abs(left - mark.left) * width >= APART)) shown.push(mark);
+  }
+  return marks.map((mark) => ({ ...mark, hidden: !shown.includes(mark) }));
 }
 
 // Whether a label has room to the right of its mark, up to `end`; without room it is left out, and the mark's title

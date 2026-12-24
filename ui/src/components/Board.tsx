@@ -2,10 +2,11 @@
 import { remarkText } from "../api/remark";
 import { emptyBoard, runState } from "../api/run";
 import type { Overview, RunRow } from "../gen/console_pb";
-import type { Linked } from "./linked";
+import { type Linked, useLinkedRow } from "./linked";
 import { RunLink } from "./RunLink";
 import { StateMark } from "./StateMark";
 import { Time } from "./Time";
+import { Body, Cell, ColumnHead, Head, Row, Table } from "./ui/table";
 
 const None = () => <span className="muted">none</span>;
 
@@ -16,6 +17,31 @@ function Remark({ row }: { row: RunRow }) {
     <>
       {text} {when && <span className="when">{when}</span>}
     </>
+  );
+}
+
+function BoardRow({ row, linked }: { row: RunRow; linked: Linked }) {
+  const { lit, handlers } = useLinkedRow(linked, row.run);
+  return (
+    <Row className={lit ? "is-linked" : undefined} {...handlers}>
+      <Cell>
+        <RunLink row={row} />
+      </Cell>
+      <Cell>
+        <StateMark {...runState(row)} />
+      </Cell>
+      <Cell data-label="Since">
+        <Time at={row.sinceMs} />
+      </Cell>
+      <Cell className="num">
+        {row.tasksDone} of {row.tasks}
+      </Cell>
+      <Cell className="optional">{row.task || <None />}</Cell>
+      <Cell className="optional">{row.agent || <None />}</Cell>
+      <Cell className="remark">
+        <Remark row={row} />
+      </Cell>
+    </Row>
   );
 }
 
@@ -32,48 +58,24 @@ export function Board({ overview, rows, linked }: { overview: Overview; rows: Ru
   return (
     <>
       <div className="sheet">
-        <table className="board">
-          <thead>
-            <tr>
-              <th scope="col">Run</th>
-              <th scope="col">State</th>
-              <th scope="col">Since</th>
-              <th scope="col" className="num">
-                Tasks done
-              </th>
-              <th scope="col" className="optional">
-                On task
-              </th>
-              <th scope="col" className="optional">
-                Agent
-              </th>
-              <th scope="col">Remark</th>
-            </tr>
-          </thead>
-          <tbody>
+        <Table className="board">
+          <Head>
+            <Row>
+              <ColumnHead>Run</ColumnHead>
+              <ColumnHead>State</ColumnHead>
+              <ColumnHead>Since</ColumnHead>
+              <ColumnHead className="num">Tasks done</ColumnHead>
+              <ColumnHead className="optional">On task</ColumnHead>
+              <ColumnHead className="optional">Agent</ColumnHead>
+              <ColumnHead>Remark</ColumnHead>
+            </Row>
+          </Head>
+          <Body>
             {rows.map((row) => (
-              <tr key={row.run} className={linked.lit === row.run ? "is-linked" : undefined} {...linked.link(row.run)}>
-                <td>
-                  <RunLink row={row} />
-                </td>
-                <td>
-                  <StateMark {...runState(row)} />
-                </td>
-                <td data-label="Since">
-                  <Time at={row.sinceMs} />
-                </td>
-                <td className="num">
-                  {row.tasksDone} of {row.tasks}
-                </td>
-                <td className="optional">{row.task || <None />}</td>
-                <td className="optional">{row.agent || <None />}</td>
-                <td className="remark">
-                  <Remark row={row} />
-                </td>
-              </tr>
+              <BoardRow key={row.run} row={row} linked={linked} />
             ))}
-          </tbody>
-        </table>
+          </Body>
+        </Table>
       </div>
       {runsLeftOut > 0 && (
         <p className="note">

@@ -259,8 +259,13 @@
       tbody {
         display: block;
       }
+      /* Out of sight, but still the names of the columns for who does not see the page. */
       thead {
-        display: none;
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
       }
       tbody tr {
         display: grid;
@@ -273,8 +278,8 @@
         padding: 0;
         white-space: normal;
       }
-      td.optional,
-      td.num {
+      .optional,
+      .num {
         display: none;
       }
       /* The column heads are gone, so a time says itself what it is. */

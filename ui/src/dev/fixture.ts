@@ -28,7 +28,7 @@ function span(task: string, kind: SpanKind, from?: string, to?: string, more: Sp
   return { task, kind, fromMs: from ? at(from) : undefined, toMs: to ? at(to) : undefined, ...more };
 }
 
-const { WAITING, RUNNING, SUCCEEDED, FAILED, CANCELLING, AGENT_SILENT } = SpanKind;
+const { WAITING, RUNNING, SUCCEEDED, FAILED, CANCELLING, CANCELLED, AGENT_SILENT } = SpanKind;
 const agent = "agent-2";
 const first = { attempt: 1, agent };
 
@@ -103,6 +103,35 @@ const runs: MessageInitShape<typeof RunRowSchema>[] = [
       span("double", SUCCEEDED, "03:10:44", "03:10:50", first),
       span("flaky", FAILED, "03:10:52", "03:11:10", first),
       span("flaky", WAITING, "03:11:10", undefined, { dueMs: at("03:13:40") }),
+    ],
+  },
+  // A fan-out: more tasks at the same time than a lane has rows.
+  {
+    run: "4294967309",
+    flow: "region_reports",
+    key: "2026-12-24",
+    state: RunState.RUNNING,
+    createdMs: at("02:58:00"),
+    startedMs: at("02:58:01"),
+    tasks: 8,
+    tasksDone: 4,
+    task: "north",
+    sinceMs: at("03:10:20"),
+    rank: Rank.RETRY_WAIT,
+    remark: {
+      why: { case: "retryWait", value: { attempt: 2, most: 3, reason: "exit code 1", retryMs: at("03:16:20") } },
+    },
+    spans: [
+      span("collect", SUCCEEDED, "02:58:02", "03:01:00", first),
+      span("north", FAILED, "03:01:01", "03:03:30", first),
+      span("north", WAITING, "03:03:30", "03:05:30"),
+      span("north", FAILED, "03:05:30", "03:10:20", { attempt: 2, agent }),
+      span("north", WAITING, "03:10:20", undefined, { dueMs: at("03:16:20") }),
+      span("south", RUNNING, "03:01:01", undefined, first),
+      span("east", SUCCEEDED, "03:01:02", "03:04:00", first),
+      span("west", SUCCEEDED, "03:01:02", "03:06:40", first),
+      span("centre", FAILED, "03:01:03", "03:05:10", first),
+      span("islands", CANCELLED, "03:07:00", "03:08:30", first),
     ],
   },
   {

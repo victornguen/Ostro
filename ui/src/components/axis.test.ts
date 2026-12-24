@@ -33,18 +33,36 @@ test("ticks that would touch the label of now are hidden", () => {
       .map(({ time }) => clock(time));
   expect(ticks(axis, NOW, 786)).toHaveLength(7);
   expect(shown(786)).toStrictEqual(["02:55", "03:00", "03:05", "03:20", "03:25"]);
-  expect(shown(230)).toStrictEqual(["02:55", "03:00", "03:25"]);
+  expect(shown(230)).toStrictEqual(["03:00", "03:25"]);
   // Not measured yet.
   expect(shown(0)).toHaveLength(7);
 });
 
-test("every other tick is minor, and stays so when the axis moves on", () => {
-  const minor = (now: number) =>
-    ticks(axisAt(now, 40), now, 0)
-      .filter((tick) => tick.minor)
+test("where ticks are close together every other one has a label, the same ones when the axis moves on", () => {
+  const shown = (now: number) =>
+    ticks(axisAt(now, 40), now, 540)
+      .filter(({ hidden }) => !hidden)
       .map(({ time }) => clock(time));
-  expect(minor(NOW)).toStrictEqual(["02:55", "03:05", "03:15", "03:25"]);
-  expect(minor(NOW + 5 * MINUTE)).toStrictEqual(["03:05", "03:15", "03:25"]);
+  expect(shown(NOW)).toStrictEqual(["03:00", "03:20"]);
+  expect(shown(NOW + 10 * MINUTE)).toStrictEqual(["03:10", "03:30"]);
+});
+
+test("at every width and time two ticks have a label, and no two labels touch", () => {
+  for (const minutes of [10, 40, 120] as const) {
+    for (let width = 146; width <= 700; width += 3) {
+      for (let now = NOW; now < NOW + 30 * MINUTE; now += 35_000) {
+        const axis = axisAt(now, minutes);
+        const places = ticks(axis, now, width)
+          .filter(({ hidden }) => !hidden)
+          .map(({ left }) => left * width);
+        const said = `${minutes} min, ${width} px, ${clock(now)}`;
+        expect(places.length, said).toBeGreaterThanOrEqual(2);
+        for (const [index, place] of places.entries()) {
+          if (index > 0) expect(place - places[index - 1], said).toBeGreaterThanOrEqual(36);
+        }
+      }
+    }
+  }
 });
 
 test("due times: one mark for one time, and a label only where it has room", () => {

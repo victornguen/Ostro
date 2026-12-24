@@ -6,8 +6,9 @@ import { remarkText } from "../api/remark";
 import { dueText, runState, spanText } from "../api/run";
 import { useSettings } from "../api/settings";
 import { type FlowRow, type Head, type Overview, type RunRow, type Span, SpanKind } from "../gen/console_pb";
-import { at, axisAt, dueMarks, fits, type Minutes, place, type Range, ticks } from "./axis";
-import type { Linked } from "./linked";
+import { at, axisAt, dueMarks, fits, type Minutes, NARROW, place, type Range, ticks } from "./axis";
+import { type Linked, useLinkedRow } from "./linked";
+import { pack } from "./pack";
 import { RunLink } from "./RunLink";
 import { Segmented } from "./ui/segmented";
 
@@ -28,7 +29,7 @@ const LEGEND = [
 ] as const;
 
 const BARS: Record<SpanKind, string> = {
-  [SpanKind.UNSPECIFIED]: "end",
+  [SpanKind.UNSPECIFIED]: "unknown",
   [SpanKind.WAITING]: "wait",
   [SpanKind.RUNNING]: "run",
   [SpanKind.SUCCEEDED]: "done",
@@ -75,48 +76,105 @@ function useWidth() {
   return [ref, width] as const;
 }
 
-function Bar({ span, axis, row }: { span: Span; axis: Range; row: RunRow }) {
+function Bar({ span, subrow, axis, row }: { span: Span; subrow: number; axis: Range; row: RunRow }) {
   const where = place(axis, ms(span.fromMs), ms(span.toMs));
   if (!where) return null;
   const why = span.kind === SpanKind.WAITING && span.toMs === undefined && span.task === row.task;
   const reason = why ? remarkText(row.remark, row).text : "";
   return (
     <span
-      className={`bar bar-${BARS[span.kind] ?? "end"}${span.fromMs === undefined ? " open-left" : ""}`}
+      className={`bar bar-${BARS[span.kind] ?? "unknown"}${span.fromMs === undefined ? " open-left" : ""}`}
       // An open bar's end is written in terms of now, so it grows without being drawn anew.
-      style={{
-        left: percent(where.from),
-        right: where.to === undefined ? "calc((1 - var(--now)) * 100%)" : percent(1 - where.to),
-      }}
+      style={
+        {
+          left: percent(where.from),
+          right: where.to === undefined ? "calc((1 - var(--now)) * 100%)" : percent(1 - where.to),
+          "--subrow": subrow,
+        } as CSSProperties
+      }
       title={reason ? `${spanText(span)}. ${reason}` : spanText(span)}
     />
   );
 }
 
-function Pin({ span, axis, width }: { span: Span; axis: Range; width: number }) {
+type PinProps = { span: Span; axis: Range; width: number; passed: number };
+
+function Pin({ span, axis, width, passed }: PinProps) {
   const due = ms(span.dueMs);
-  if (due === undefined || span.toMs !== undefined || due < axis.start || due >= axis.end) return null;
   const label = dueText(span);
+  if (due === undefined || !label || span.toMs !== undefined || due < axis.start || due >= axis.end) return null;
   const left = at(axis, due);
   return (
     <span
       className="pin"
       style={{ left: percent(left) }}
-      data-label={fits(label, left, 1, width) ? label : undefined}
+      // Once its time has passed, the bar that still grows would run under the label.
+      data-label={due > passed && fits(label, left, 1, width) ? label : undefined}
       title={label}
     />
   );
 }
 
 function laneText(row: RunRow): string {
-  const current = row.spans.filter(({ toMs }) => toMs === undefined).at(-1) ?? row.spans.at(-1);
+  const open = row.spans.filter(({ toMs }) => toMs === undefined);
+  // The state is that of the run's named task, so its span goes with it.
+  const current = open.find(({ task }) => task === row.task) ?? open.at(-1) ?? row.spans.at(-1);
   return `${row.flow} ${row.key}: ${runState(row).word}${current ? `. ${spanText(current)}` : ""}`;
 }
 
-type LanesProps = { rows: RunRow[]; flows: FlowRow[]; linked: Linked; start: number; end: number; width: number };
+type LaneProps = { row: RunRow; linked: Linked; axis: Range; width: number; passed: number };
+
+function Lane({ row, linked, axis, width, passed }: LaneProps) {
+  const { lit, handlers } = useLinkedRow(linked, row.run);
+  const { bars, count } = pack(row.spans);
+  return (
+    <div className={lit ? "lane-row is-linked" : "lane-row"} {...handlers}>
+      <div className="label">
+        <RunLink row={row} />
+      </div>
+      <div
+        className={`lane of-${count}`}
+        role="img"
+        aria-label={laneText(row)}
+        style={{ "--subrows": count } as CSSProperties}
+      >
+        {bars.map(({ span, row: subrow }, index) => (
+          // biome-ignore lint/suspicious/noArrayIndexKey: a span has no id, and nothing is kept per bar
+          <Bar key={index} span={span} subrow={subrow} axis={axis} row={row} />
+        ))}
+        {row.spans.map((span, index) => (
+          // biome-ignore lint/suspicious/noArrayIndexKey: as above
+          <Pin key={index} span={span} axis={axis} width={width} passed={passed} />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// The latest due time that has passed. It changes only when a pin's time comes, unlike now.
+function lastPassed(rows: RunRow[], now: number): number {
+  let last = 0;
+  for (const { spans } of rows) {
+    for (const { dueMs } of spans) {
+      const due = ms(dueMs);
+      if (due !== undefined && due <= now && due > last) last = due;
+    }
+  }
+  return last;
+}
+
+type LanesProps = {
+  rows: RunRow[];
+  flows: FlowRow[];
+  linked: Linked;
+  start: number;
+  end: number;
+  width: number;
+  passed: number;
+};
 
 // Apart from the clock and remembered, so that a second that passes moves the line of now and draws no lane.
-const Lanes = memo(function Lanes({ rows, flows, linked, start, end, width }: LanesProps) {
+const Lanes = memo(function Lanes({ rows, flows, linked, start, end, width, passed }: LanesProps) {
   useSettings(); // How times are written.
   const axis = { start, end };
   const due = dueMarks(axis, flows, width);
@@ -144,25 +202,7 @@ const Lanes = memo(function Lanes({ rows, flows, linked, start, end, width }: La
         </div>
       </div>
       {rows.map((row) => (
-        <div
-          key={row.run}
-          className={linked.lit === row.run ? "lane-row is-linked" : "lane-row"}
-          {...linked.link(row.run)}
-        >
-          <div className="label">
-            <RunLink row={row} />
-          </div>
-          <div className="lane" role="img" aria-label={laneText(row)}>
-            {row.spans.map((span, index) => (
-              // biome-ignore lint/suspicious/noArrayIndexKey: a span has no id, and nothing is kept per bar
-              <Bar key={index} span={span} axis={axis} row={row} />
-            ))}
-            {row.spans.map((span, index) => (
-              // biome-ignore lint/suspicious/noArrayIndexKey: as above
-              <Pin key={index} span={span} axis={axis} width={width} />
-            ))}
-          </div>
-        </div>
+        <Lane key={row.run} row={row} linked={linked} axis={axis} width={width} passed={passed} />
       ))}
     </>
   );
@@ -218,9 +258,9 @@ export function Clock(props: { overview: Overview; head: Head; rows: RunRow[]; l
           <div className="label">Run</div>
           <div className="ticks" ref={ref} aria-hidden="true">
             {ticks(axis, now, width).map(
-              ({ time, left, hidden, minor }) =>
+              ({ time, left, hidden }) =>
                 !hidden && (
-                  <span key={time} className={minor ? "minor" : undefined} style={{ left: percent(left) }}>
+                  <span key={time} style={{ left: percent(left) }}>
                     {hourAndMinute(time)}
                   </span>
                 ),
@@ -228,10 +268,18 @@ export function Clock(props: { overview: Overview; head: Head; rows: RunRow[]; l
           </div>
         </div>
         <div className="lanes" style={{ "--now": position } as CSSProperties}>
-          <Lanes rows={rows} flows={overview.flows} linked={linked} start={axis.start} end={axis.end} width={width} />
+          <Lanes
+            rows={rows}
+            flows={overview.flows}
+            linked={linked}
+            start={axis.start}
+            end={axis.end}
+            width={width}
+            passed={lastPassed(rows, now)}
+          />
           <div className="overlay" aria-hidden="true">
             <div className="now">
-              <b>{formatTime(now).slice(-8)}</b>
+              <b>{width > 0 && width < NARROW ? hourAndMinute(now) : formatTime(now).slice(-8)}</b>
             </div>
           </div>
         </div>

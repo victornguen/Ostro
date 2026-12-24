@@ -100,9 +100,12 @@ const SPAN_WORDS: Record<SpanKind, string> = {
 };
 const ENDINGS = new Set([SpanKind.SUCCEEDED, SpanKind.FAILED, SpanKind.CANCELLED]);
 
-// What a span's `due_ms` is the time of: an attempt on an agent is presumed gone, and a wait to retry has no agent.
-export const dueText = ({ kind, agent, dueMs }: Span) =>
-  `${agent || kind === SpanKind.AGENT_SILENT ? "presumed gone" : "retries"} ${formatTime(ms(dueMs))}`;
+// What a span's `due_ms` is the time of. The servers send it for these two kinds only.
+export function dueText({ kind, dueMs }: Span): string | undefined {
+  if (dueMs === undefined) return undefined;
+  if (kind === SpanKind.AGENT_SILENT) return `presumed gone ${formatTime(ms(dueMs))}`;
+  return kind === SpanKind.WAITING ? `retries ${formatTime(ms(dueMs))}` : undefined;
+}
 
 export function spanText(span: Span): string {
   const { task, attempt, agent, kind } = span;
@@ -117,6 +120,6 @@ export function spanText(span: Span): string {
     if (from !== undefined) text += `, ${ended ? "after" : "for"} ${formatDuration(to - from)}`;
   } else if (from !== undefined) text += ` since ${formatTime(from)}`;
   if (from === undefined) text += ", start not recorded";
-  if (span.dueMs !== undefined) text += `, ${dueText(span)}`;
-  return text;
+  const due = dueText(span);
+  return due ? `${text}, ${due}` : text;
 }
