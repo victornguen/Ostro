@@ -49,11 +49,11 @@ pub fn flow(ir_json: &str) -> Result<Flow, Status> {
     check_name("flow id", &ir.id)?;
     check_name("version", &ir.version)?;
     check_name("pool", &ir.pool)?;
-    // Every run gets a copy, and every task one more for each input bound to a parameter: bounded like the params
-    // a trigger gives.
-    let defaults: usize =
-        ir.declared().filter_map(|(_, default)| default).map(|default| default.to_string().len()).sum();
-    if defaults > MOST_PARAMS_BYTES {
+    // Every run gets a copy, and every task one more for each input bound to a parameter: what a run is given when
+    // a trigger names none of them, names included, is bounded like the params a trigger gives.
+    let defaults: serde_json::Map<String, Json> =
+        ir.declared().filter_map(|(name, default)| Some((name.clone(), default?.clone()))).collect();
+    if Json::Object(defaults).to_string().len() > MOST_PARAMS_BYTES {
         return Err(invalid(format!("the parameters' defaults are larger than {MOST_PARAMS_BYTES} bytes")));
     }
     let flow = Flow::new(ir).map_err(|error| invalid(error.to_string()))?;
@@ -332,13 +332,19 @@ mod tests {
         // Every run and every task that reads a parameter gets a copy of its default: together they are bounded
         // like the params of a trigger.
         ir["tasks"][0]["outputs"] = serde_json::json!([]);
-        // Each is counted as JSON text, with its two quotes.
-        let half = "x".repeat(MOST_PARAMS_BYTES / 2 - 2);
-        ir["params"] = serde_json::json!({"a": {"type": {}, "default": half}, "b": {"type": {}, "default": half}});
-        assert!(flow(&ir.to_string()).is_ok(), "two defaults of {MOST_PARAMS_BYTES} bytes together");
+        // Counted as the JSON text of what a run gets: `{"a":"…","b":"…"}` is 15 bytes around the two strings.
+        let (a, b) = ("x".repeat(MOST_PARAMS_BYTES / 2), "x".repeat(MOST_PARAMS_BYTES / 2 - 15));
+        ir["params"] = serde_json::json!({"a": {"type": {}, "default": a}, "b": {"type": {}, "default": b}});
+        assert!(flow(&ir.to_string()).is_ok(), "defaults of {MOST_PARAMS_BYTES} bytes together");
+        let refused = "invalid IR: the parameters' defaults are larger than 65536 bytes";
         ir["params"]["c"] = serde_json::json!({"type": {}, "default": 1});
         let large = flow(&ir.to_string()).err().map(|refused| refused.message().to_owned());
-        assert_eq!(large.as_deref(), Some("invalid IR: the parameters' defaults are larger than 65536 bytes"));
+        assert_eq!(large.as_deref(), Some(refused));
+        // Names count: many long names with small defaults are as large for a run.
+        let names = (0..700).map(|n| (format!("{n:0>100}"), serde_json::json!({"type": {}, "default": 1})));
+        ir["params"] = Json::Object(names.collect());
+        let long_names = flow(&ir.to_string()).err().map(|refused| refused.message().to_owned());
+        assert_eq!(long_names.as_deref(), Some(refused));
     }
 
     #[test]

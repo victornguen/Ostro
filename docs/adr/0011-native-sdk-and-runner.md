@@ -60,8 +60,8 @@ Airflow compatibility, if it comes, is a later layer on top of this core, not pa
   - The leader reads `{name: {"type": {...}, "default": value}}` from the flow's `params` (`Ir::declared`). An entry
     that is not an object whose `type` is an object declares nothing. The core calls no form an error: it took any
     `params` before, and it checks a flow again whenever it folds one from the journal.
-  - Sizes. `PutFlow` refuses default values of more than 64 KiB of JSON together (their names are not counted), the
-    size a trigger's params may have: every run gets a copy, and every assignment carries the run's params and one
+  - Sizes. `PutFlow` refuses defaults of more than 64 KiB together, counted as the JSON a run given no parameter would
+    hold, the size a trigger's params may have: every run gets a copy, and every assignment carries the run's params and one
     more copy for each input bound to a parameter. A version already in a journal may hold more: it keeps running,
     but it cannot be put again, so it cannot be made current again once another version is. A late schedule
     creates hundreds of runs in one decision, so a decision stops creating runs by schedule once those it created
