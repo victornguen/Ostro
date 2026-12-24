@@ -1,5 +1,6 @@
 import { DropdownMenu } from "radix-ui";
 import { useId } from "react";
+import { nodeName, useHeard } from "../api/clock";
 import { CHOICES, changeSettings, type Settings, useSettings } from "../api/settings";
 import { Button } from "./ui/button";
 
@@ -12,6 +13,7 @@ const WORDS: { [K in keyof Settings]: [string, Record<Settings[K], string>] } = 
 
 export function SettingsMenu() {
   const current = useSettings();
+  const { head } = useHeard();
   const id = useId();
   return (
     // Not modal: a modal menu hides the page from assistive tools while its links can still take focus.
@@ -31,6 +33,12 @@ export function SettingsMenu() {
           sideOffset={4}
           className="z-10 max-h-(--radix-dropdown-menu-content-available-height) min-w-44 overflow-y-auto rounded-[3px] border border-rule-2 bg-sheet p-1 text-ink"
         >
+          {/* Where the top bar has no room for it. */}
+          {head?.epoch !== undefined && (
+            <DropdownMenu.Label className="max-w-64 px-2 pt-2 pb-1 text-ink-2 text-sm min-[721px]:hidden">
+              Leader <b>{nodeName(head.leader)}</b>, epoch {String(head.epoch)}
+            </DropdownMenu.Label>
+          )}
           {(Object.keys(CHOICES) as (keyof Settings)[]).map((name) => {
             const [title, words] = WORDS[name] as [string, Record<string, string>];
             return (

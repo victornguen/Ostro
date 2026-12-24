@@ -11,6 +11,15 @@ import { settings, subscribe } from "./settings";
 const REFUSALS = new Set([Code.NotFound, Code.InvalidArgument, Code.FailedPrecondition, Code.AlreadyExists]);
 export const isRefusal = (error: unknown) => REFUSALS.has(ConnectError.from(error).code);
 
+// What a server itself said was wrong. An error of the browser's own, or of something between, has no `grpc-status`.
+export function serverWords(error: unknown): string | undefined {
+  const { metadata, rawMessage } = ConnectError.from(error);
+  return metadata.has("grpc-status") ? rawMessage || undefined : undefined;
+}
+
+// Those that change something. Whether they succeed says nothing of the pages.
+const CHANGES: readonly unknown[] = [Console.method.trigger, Console.method.cancel];
+
 // Every call passes here, so what the console says of the servers has one source.
 const observe: Interceptor = (next) => async (request) => {
   try {
@@ -18,9 +27,11 @@ const observe: Interceptor = (next) => async (request) => {
     noteAnswer((response.message as { head?: Head }).head);
     return response;
   } catch (error) {
-    if (isRefusal(error)) noteAnswer();
+    // Neither does a change that a server could not make and said why: the dialog has its words.
+    const spoken = CHANGES.includes(request.method) && serverWords(error) !== undefined;
+    if (isRefusal(error) || spoken) noteAnswer();
     // A call the console gave up itself says nothing of the server. The signal tells it from a deadline that passed.
-    else if (request.signal.reason?.name !== "AbortError") noteFailure();
+    else if (request.signal.reason?.name !== "AbortError") noteFailure(serverWords(error));
     throw error;
   }
 };
@@ -54,6 +65,9 @@ subscribe(() => {
 
 // The interval stops by itself while the tab is hidden, and a failed request leaves the last answer in place.
 const polled = {
+  // A page left behind is asked for anew and not shown again as it was. Pages that share an answer still do: the next
+  // one takes it over before the last one lets go.
+  gcTime: 0,
   refetchInterval: () => settings().updates || (false as const),
   refetchOnWindowFocus: () => settings().updates !== 0,
   refetchOnReconnect: () => settings().updates !== 0,

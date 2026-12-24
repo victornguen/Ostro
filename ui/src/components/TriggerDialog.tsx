@@ -1,8 +1,9 @@
 // "Trigger run": the run's key, a field for each parameter the flow declares, and the servers' own words when they refuse.
+import { ConnectError } from "@connectrpc/connect";
 import { useMutation } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { type FormEvent, useEffect, useId, useRef, useState } from "react";
-import { trigger } from "../api/client";
+import { isRefusal, trigger } from "../api/client";
 import { buildParams, onlySchema, wholeParams } from "../api/params";
 import type { FlowPage, FlowRow } from "../gen/console_pb";
 import { Failure } from "./Failure";
@@ -11,18 +12,26 @@ import { Button } from "./ui/button";
 
 const KEY_ERROR = "Needs a key.";
 const DATE_ERROR = "This is not a complete date.";
-const NO_ANSWER =
-  "No answer from the server. Triggering again with the same key is safe: it returns the run if it was created.";
-export const EXISTED = "This key already had a run.";
+const SAFE = "Triggering again with the same key is safe: it returns the run if it was created.";
+
+type Errors = { key?: string; whole?: string; params: Map<string, string> };
+
+// A refusal that begins with a field's name, "key: ...", belongs at that field. Undefined: to none, or no refusal.
+function atField(error: Error | null, page: FlowPage, whole: boolean): Errors | undefined {
+  if (!error || !isRefusal(error)) return undefined;
+  const { rawMessage } = ConnectError.from(error);
+  const name = rawMessage.slice(0, Math.max(0, rawMessage.indexOf(":")));
+  if (name === "key") return { key: rawMessage, params: new Map() };
+  if (name === "params" && whole) return { whole: rawMessage, params: new Map() };
+  return page.params.some((param) => param.name === name) ? { params: new Map([[name, rawMessage]]) } : undefined;
+}
 
 export function TriggerDialog({ flow, page, onClose }: { flow: FlowRow; page: FlowPage; onClose: () => void }) {
   const title = useId();
   const dialog = useRef<HTMLDialogElement>(null);
   const failure = useRef<HTMLDivElement>(null);
   const navigate = useNavigate();
-  const [errors, setErrors] = useState<{ key?: string; whole?: string; params: Map<string, string> }>({
-    params: new Map(),
-  });
+  const [errors, setErrors] = useState<Errors>({ params: new Map() });
   const { mutate, isPending, error } = useMutation({ mutationFn: trigger });
   const whole = onlySchema(page.params, page.paramsJson);
 
@@ -30,8 +39,13 @@ export function TriggerDialog({ flow, page, onClose }: { flow: FlowRow; page: Fl
     dialog.current?.showModal();
     dialog.current?.querySelector<HTMLElement>("[name=key]")?.focus();
   }, []);
+  // With the flow's page as it is when the refusal comes: a later answer moves no focus.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: see above
   useEffect(() => {
-    if (error) failure.current?.focus();
+    if (!error) return;
+    const placed = atField(error, page, whole);
+    if (placed) setErrors(placed);
+    else failure.current?.focus();
   }, [error]);
   // The first wrong field takes the focus, once it says what is wrong.
   useEffect(() => {
@@ -64,7 +78,7 @@ export function TriggerDialog({ flow, page, onClose }: { flow: FlowRow; page: Fl
         // Not called once the dialog is closed: a person who left it is not taken to the run.
         onSuccess: ({ run, existed }) => {
           onClose();
-          void navigate({ to: "/runs/$run", params: { run }, state: { note: existed ? EXISTED : undefined } });
+          void navigate({ to: "/runs/$run", params: { run }, state: { triggered: existed ? "existed" : "new" } });
         },
       },
     );
@@ -98,7 +112,7 @@ export function TriggerDialog({ flow, page, onClose }: { flow: FlowRow; page: Fl
           )}
         </div>
         <div role="alert" tabIndex={-1} ref={failure}>
-          {error && !isPending && <Failure error={error} noAnswer={NO_ANSWER} />}
+          {error && !isPending && !atField(error, page, whole) && <Failure error={error} safe={SAFE} />}
         </div>
         <div className="buttons">
           <Button onClick={() => dialog.current?.close()}>Close</Button>

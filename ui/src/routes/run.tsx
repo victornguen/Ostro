@@ -1,12 +1,14 @@
 // One run: what it is, its tasks against the clock, in a table and as a graph, and "Cancel run".
-import { Code } from "@connectrpc/connect";
+import { Code, ConnectError } from "@connectrpc/connect";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Link, useLocation, useNavigate, useParams, useRouter } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
 import { flowQuery, queryClient, runQuery } from "../api/client";
-import { formatTime, ms } from "../api/clock";
+import { formatDuration, ms } from "../api/clock";
 import { useFailure } from "../api/failure";
 import { shortVersion, taskState } from "../api/flow";
+import { useLive } from "../api/live";
+import { retriedText } from "../api/remark";
 import { isRunId, isUnfinished, paramWords, runState } from "../api/run";
 import { useSettings } from "../api/settings";
 import { Remark } from "../components/Board";
@@ -19,12 +21,20 @@ import { PageHead, useOpener } from "../components/PageHead";
 import { Said } from "../components/Said";
 import { StateMark } from "../components/StateMark";
 import { upstreamWords } from "../components/TaskTable";
-import { Time } from "../components/Time";
+import { Since, Time } from "../components/Time";
 import { TriggerDialog } from "../components/TriggerDialog";
 import { Unanswered } from "../components/Unanswered";
 import { Button } from "../components/ui/button";
 import { Body, Cell, ColumnHead, Head, Row, Table } from "../components/ui/table";
-import { type FlowPage, type RunPage, type RunRow, RunState, type TaskRow, TaskState } from "../gen/console_pb";
+import {
+  type FlowPage,
+  type RunPage,
+  type RunRow,
+  RunState,
+  SpanKind,
+  type TaskRow,
+  TaskState,
+} from "../gen/console_pb";
 
 export function Run() {
   const { run } = useParams({ from: "/runs/$run" });
@@ -32,9 +42,28 @@ export function Run() {
   return <OneRun key={run} id={run} />;
 }
 
+// A standby may not yet have read the fact that made the run, so a run just triggered is asked for again before it is
+// called unknown. Only in the first round: from then on at the ordinary interval.
+const TRIES = 5;
+const AGAIN = 200;
+
 function OneRun({ id }: { id: string }) {
   const named = isRunId(id);
-  const answer = useQuery({ ...runQuery(id), enabled: named });
+  // As the page was reached; the history forgets it soon after.
+  const { state } = useLocation();
+  const [triggered] = useState(state.triggered !== undefined);
+  const query = runQuery(id);
+  const answer = useQuery({
+    ...query,
+    enabled: named,
+    retry: (count, error) => {
+      const before = queryClient.getQueryState(query.queryKey);
+      const first = before?.data === undefined && before?.errorUpdateCount === 0;
+      return triggered && first && count < TRIES && ConnectError.from(error).code === Code.NotFound;
+    },
+    retryDelay: AGAIN,
+  });
+  const live = useLive(answer);
   const failure = useFailure(answer, id);
   useSettings(); // How times are written.
   const { data } = answer;
@@ -42,7 +71,7 @@ function OneRun({ id }: { id: string }) {
   const unknown = !named || failure === Code.NotFound;
   // The query keeps its last data when a later answer is an error. That is shown as old, or not at all.
   const shown = row && !unknown;
-  const stale = failure !== undefined;
+  const { stale } = live;
   // Of a run whose tasks are gone the servers keep its id, how it ended and when, and nothing else.
   const whole = shown && data.tasksKept;
   return (
@@ -59,7 +88,7 @@ function OneRun({ id }: { id: string }) {
           </Link>
         </nav>
       )}
-      <PageHead title={whole ? `${row.flow}, run ${row.key}` : `Run ${id}`}>
+      <PageHead title={whole ? `${row.flow}, run ${row.key}` : `Run ${id}`} live={shown ? live : undefined}>
         {shown && <StateMark {...runState(row)} />}
         {/* Also there when the run no longer is: a dialog that is open stays until the person closes it. */}
         {row && (
@@ -69,8 +98,7 @@ function OneRun({ id }: { id: string }) {
           </div>
         )}
       </PageHead>
-      <Note run={id} />
-      <Said>{shown && stale && `This run could not be refreshed since ${formatTime(ms(data.head?.nowMs))}.`}</Said>
+      <Note run={id} whole={whole === true} />
       {whole ? (
         <>
           {/* A remark about a task stands in the task's row. */}
@@ -80,7 +108,7 @@ function OneRun({ id }: { id: string }) {
             </p>
           )}
           <RunFacts page={data} row={row} />
-          <Tasks page={data} row={row} answeredAt={answer.dataUpdatedAt} stale={stale} />
+          <Tasks page={data} row={row} answeredAt={answer.dataUpdatedAt} frozen={live.still} />
         </>
       ) : shown ? (
         <>
@@ -97,7 +125,8 @@ function OneRun({ id }: { id: string }) {
       ) : (
         <Unanswered
           unknown={
-            unknown && `This server knows no run ${id}: it never existed, or it ended before this server started.`
+            unknown &&
+            `This server knows no run ${id}: it never existed, it ended before this server started, or this server no longer remembers it.`
           }
         />
       )}
@@ -108,22 +137,26 @@ function OneRun({ id }: { id: string }) {
 // Long enough for a screen reader to have seen the empty line, which comes with the page.
 const HEARD = 100;
 
-// What the page before had to say, such as that the key already had a run. Taken out of the history, so that a reload
-// or a way back does not say it again.
-function Note({ run }: { run: string }) {
+// That the key already had this run. Taken out of the history, so that a reload or a way back does not say it again.
+// `whole`: the page shows the run's parameters.
+function Note({ run, whole }: { run: string; whole: boolean }) {
   const { state, hash } = useLocation();
+  const { triggered } = state;
   const navigate = useNavigate();
-  const [note, setNote] = useState("");
+  const [existed, setExisted] = useState(false);
   useEffect(() => {
-    const said = state.note;
-    if (!said) return;
+    if (!triggered) return;
     const timer = setTimeout(() => {
-      setNote(said);
+      if (triggered === "existed") setExisted(true);
       void navigate({ to: "/runs/$run", params: { run }, hash, state: {}, replace: true, resetScroll: false });
     }, HEARD);
     return () => clearTimeout(timer);
-  }, [state.note, run, hash, navigate]);
-  return <Said>{note}</Said>;
+  }, [triggered, run, hash, navigate]);
+  return (
+    <Said warn>
+      {existed && `This key already had a run. Nothing was started${whole ? "; these are its parameters" : ""}.`}
+    </Said>
+  );
 }
 
 function TriggerAnother({ flow, gone, stale }: { flow: string; gone: boolean; stale: boolean }) {
@@ -187,8 +220,8 @@ const RunFacts = ({ page, row }: { page: RunPage; row: RunRow }) => (
 const lost = ({ state, spans }: TaskRow) =>
   spans.length === 0 && (state === TaskState.SUCCEEDED || state === TaskState.FAILED);
 
-type TasksProps = { page: RunPage; row: RunRow; answeredAt: number; stale: boolean };
-function Tasks({ page, row, answeredAt, stale }: TasksProps) {
+type TasksProps = { page: RunPage; row: RunRow; answeredAt: number; frozen: boolean };
+function Tasks({ page, row, answeredAt, frozen }: TasksProps) {
   const { head, tasks, edges } = page;
   const linked = useLinked();
   const { run } = row;
@@ -224,8 +257,9 @@ function Tasks({ page, row, answeredAt, stale }: TasksProps) {
         head={head}
         rows={lanes}
         linked={linked}
+        startedAt={ms(row.startedMs ?? row.createdMs)}
         endedAt={isUnfinished(row) ? undefined : ms(row.endedMs)}
-        frozen={stale}
+        frozen={frozen}
       />
       <section aria-labelledby="tasks">
         <div className="section-head">
@@ -233,20 +267,13 @@ function Tasks({ page, row, answeredAt, stale }: TasksProps) {
             Tasks <span className="count">{tasks.length}</span>
           </h2>
         </div>
-        <TaskRows tasks={tasks} linked={linked} />
+        <TaskRows tasks={tasks} now={head.nowMs} linked={linked} />
       </section>
       <section aria-labelledby="graph">
         <div className="section-head">
           <h2 id="graph">Graph</h2>
         </div>
-        <LazyGraph
-          failed="The graph could not be loaded."
-          tasks={tasks}
-          edges={edges}
-          run={run}
-          answeredAt={answeredAt}
-          frozen={stale}
-        />
+        <LazyGraph tasks={tasks} edges={edges} run={run} answeredAt={answeredAt} frozen={frozen} />
         {/* The lines of the picture, for who does not see it. */}
         <ul className="sr-only" aria-label="What each task waits for">
           {tasks.map(({ id }) => (
@@ -261,7 +288,7 @@ function Tasks({ page, row, answeredAt, stale }: TasksProps) {
   );
 }
 
-function TaskRows({ tasks, linked }: { tasks: TaskRow[]; linked: Linked }) {
+function TaskRows({ tasks, now, linked }: { tasks: TaskRow[]; now: bigint; linked: Linked }) {
   const { hash } = useLocation();
   const router = useRouter();
   useEffect(() => {
@@ -278,20 +305,20 @@ function TaskRows({ tasks, linked }: { tasks: TaskRow[]; linked: Linked }) {
   }, [hash, router]);
   return (
     <div className="sheet">
-      <Table className="board">
+      <Table className="board steady">
         <Head>
           <Row>
             <ColumnHead>Task</ColumnHead>
-            <ColumnHead>State</ColumnHead>
-            <ColumnHead>Attempt</ColumnHead>
-            <ColumnHead>Agent</ColumnHead>
-            <ColumnHead>Since</ColumnHead>
+            <ColumnHead className="of-state">State</ColumnHead>
+            <ColumnHead className="of-count">Attempt</ColumnHead>
+            <ColumnHead className="of-agent">Agent</ColumnHead>
+            <ColumnHead className="of-since">Since</ColumnHead>
             <ColumnHead>Remark</ColumnHead>
           </Row>
         </Head>
         <Body>
           {tasks.map((task) => (
-            <OneTask key={task.id} task={task} linked={linked} marked={hash === `task-${task.id}`} />
+            <OneTask key={task.id} task={task} now={now} linked={linked} marked={hash === `task-${task.id}`} />
           ))}
         </Body>
       </Table>
@@ -299,20 +326,25 @@ function TaskRows({ tasks, linked }: { tasks: TaskRow[]; linked: Linked }) {
   );
 }
 
-const times = (count: number) => (count === 1 ? "1 time" : `${count} times`);
+const ENDINGS: Partial<Record<TaskState, SpanKind>> = {
+  [TaskState.SUCCEEDED]: SpanKind.SUCCEEDED,
+  [TaskState.FAILED]: SpanKind.FAILED,
+  [TaskState.CANCELLED]: SpanKind.CANCELLED,
+};
 
-function failures({ userFailures, platformFailures }: TaskRow): string {
-  const parts = [
-    userFailures > 0 && `${times(userFailures)} in its own code`,
-    platformFailures > 0 && `${times(platformFailures)} through the platform`,
-  ].filter(Boolean);
-  return parts.length > 0 ? `Failed ${parts.join(" and ")}.` : "";
+// How long the last attempt of a finished task took, from its two recorded times.
+function tookText({ state, attempt, spans }: TaskRow): string {
+  const last = spans.find((span) => span.attempt === attempt && span.kind === ENDINGS[state]);
+  if (last?.fromMs === undefined || last.toMs === undefined) return "";
+  return `Took ${formatDuration(ms(last.toMs) - ms(last.fromMs))}.`;
 }
 
-function OneTask({ task, linked, marked }: { task: TaskRow; linked: Linked; marked: boolean }) {
+type OneTaskProps = { task: TaskRow; now: bigint; linked: Linked; marked: boolean };
+function OneTask({ task, now, linked, marked }: OneTaskProps) {
   const { id, attempt, most, agent, sinceMs } = task;
   const { lit, handlers } = useLinkedRow(linked, id);
-  const failed = failures(task);
+  const state = taskState(task);
+  const more = [retriedText(task), tookText(task)].filter(Boolean).join(" ");
   const none = <span className="muted">none</span>;
   return (
     <Row
@@ -325,19 +357,17 @@ function OneTask({ task, linked, marked }: { task: TaskRow; linked: Linked; mark
     >
       <Cell className="task-name">{id}</Cell>
       <Cell>
-        <StateMark {...taskState(task)} />
+        <StateMark {...state} />
       </Cell>
       <Cell data-label="Attempt">
         {/* Failures of the platform do not count towards `most`, so there may be more attempts than that. */}
         {attempt === 0 ? none : attempt > most ? attempt : `${attempt} of ${most}`}
       </Cell>
       <Cell data-label="Agent">{agent || none}</Cell>
-      <Cell data-label="Since">
-        <Time at={sinceMs} />
-      </Cell>
+      <Cell data-label="Since">{state.mark === "run" ? <Since at={sinceMs} now={now} /> : <Time at={sinceMs} />}</Cell>
       <Cell className="remark">
         <Remark row={task} />
-        {failed && <span className="when failures"> {failed}</span>}
+        {more && <span className="when more"> {more}</span>}
       </Cell>
     </Row>
   );

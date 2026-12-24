@@ -14,7 +14,7 @@
     outline-offset: -2px;
   }
   /* A line of its own: the reason before it is as recorded and may end without a stop. */
-  .board .failures {
+  .board .more {
     display: block;
   }
   .filters {

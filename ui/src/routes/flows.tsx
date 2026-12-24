@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { overviewQuery } from "../api/client";
 import { scheduleWords, shortVersion } from "../api/flow";
+import { useLive } from "../api/live";
 import { useSettings } from "../api/settings";
 import { NextDue } from "../components/NextDue";
 import { PageHead } from "../components/PageHead";
@@ -17,11 +18,12 @@ export const Active = ({ flow }: { flow: FlowRow }) =>
   flow.active ? <StateMark mark="done" word="Active" /> : <StateMark mark="end" word="Not active" />;
 
 export function Flows() {
-  const { data } = useQuery(overviewQuery());
+  const answer = useQuery(overviewQuery());
+  const { data } = answer;
   useSettings(); // How times are written.
   return (
     <>
-      <PageHead title="Flows" />
+      <PageHead title="Flows" live={useLive(answer)} />
       {data?.head ? <FlowTable overview={data} /> : <Unanswered />}
     </>
   );

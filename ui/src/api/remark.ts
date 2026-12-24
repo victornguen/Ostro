@@ -1,17 +1,16 @@
 // The only place a `Remark` becomes words. The servers decide why something waits; this only says it.
-import type { Remark, RunRow, TaskRow } from "../gen/console_pb";
+import { type Remark, type TaskRow, TaskState } from "../gen/console_pb";
 import { formatTime, ms } from "./clock";
 
 export type RemarkText = { text: string; when?: string };
 
 // A recorded reason is shown as it was recorded; it gets a full stop only if it ends no sentence itself
 // and was not cut short.
-const sentence = (text: string) => (/[.!?…]$/.test(text) ? text : `${text}.`);
+export const sentence = (text: string) => (/[.!?…]$/.test(text) ? text : `${text}.`);
 
 const is = (count: number) => (count === 1 ? "is" : "are");
 
-// `_row` is the row the remark belongs to. Every wording so far is said from the remark alone.
-export function remarkText(remark: Remark | undefined, _row: RunRow | TaskRow): RemarkText {
+export function remarkText(remark: Remark | undefined): RemarkText {
   const why = remark?.why ?? { case: undefined };
   switch (why.case) {
     case undefined:
@@ -66,7 +65,7 @@ export function remarkText(remark: Remark | undefined, _row: RunRow | TaskRow): 
       return {
         text:
           since === undefined
-            ? `${agent} is not connected.`
+            ? `${agent} is not connected to the leader.`
             : `${agent} has not been connected since ${formatTime(since)}.`,
         ...(gone !== undefined && { when: `Presumed gone at ${formatTime(gone)} unless it reports.` }),
       };
@@ -80,4 +79,21 @@ export function remarkText(remark: Remark | undefined, _row: RunRow | TaskRow): 
     case "notTaken":
       return { text: "On a branch that was not taken." };
   }
+}
+
+// A task that failed before and went on. The servers count its failures and do not say which attempt each was, so
+// neither does this. Where the task still stands failed, its remark says so.
+export function retriedText({ state, attempt, userFailures, platformFailures }: TaskRow): string {
+  const count = userFailures + platformFailures;
+  if (count === 0 || state === TaskState.RETRY_WAIT || state === TaskState.FAILED) return "";
+  const later = attempt > count;
+  const failed = (failures: number, how: string) =>
+    failures > 0 && `${failures} ${later ? "earlier " : ""}${failures === 1 ? "attempt" : "attempts"} failed ${how}.`;
+  return [
+    later && `Attempt ${attempt}.`,
+    failed(userFailures, "in the task's own code"),
+    failed(platformFailures, "through the platform"),
+  ]
+    .filter(Boolean)
+    .join(" ");
 }

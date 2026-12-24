@@ -46,6 +46,7 @@ for (const colorScheme of ["light", "dark"] as const) {
       // The page has everything then: a task done, one that failed once, one that runs and one that waits.
       await expect(taskRow(page, "slow")).toContainText("Running", { timeout: 30_000 });
       await expect(page.getByLabel("Graph of the tasks")).toBeVisible();
+      await checkTheme(page, colorScheme);
       await check(page, testInfo, "run");
       await page.goto(ANY);
       await expect(listedRun(page, /^Unfinished runs/, key)).toContainText("Running");

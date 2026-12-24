@@ -1,7 +1,7 @@
 // Runs, or the tasks of one, drawn against the clock. A picture of what the table beside it says in text, so a screen reader gets one
 // sentence per lane and not the bars.
 import { type CSSProperties, memo, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
-import { formatTime, ms, serverNow } from "../api/clock";
+import { formatTime, ms, nodeName, serverNow } from "../api/clock";
 import { remarkText } from "../api/remark";
 import { dueText, runState, spanText } from "../api/run";
 import { useSettings } from "../api/settings";
@@ -14,10 +14,11 @@ import {
   SpanKind,
   type TaskRow,
 } from "../gen/console_pb";
-import { at, axisAt, dueMarks, fits, type Minutes, NARROW, place, type Range, ticks } from "./axis";
+import { at, axisAt, dueMarks, fits, MINUTE, type Minutes, NARROW, place, type Range, ticks, wholeAxis } from "./axis";
 import { type Linked, useLinkedRow } from "./linked";
 import { pack } from "./pack";
 import { RunLink } from "./RunLink";
+import { cn } from "./ui/cn";
 import { Segmented } from "./ui/segmented";
 
 const SPANS = [
@@ -25,6 +26,7 @@ const SPANS = [
   [40, "40 min"],
   [120, "2 h"],
 ] as const;
+const WHOLE = ["whole", "Whole run"] as const;
 
 const LEGEND = [
   ["run", "Running"],
@@ -60,11 +62,12 @@ export type LaneRow = {
 };
 
 const percent = (fraction: number) => `${fraction * 100}%`;
+const seconds = (time: number) => formatTime(time).slice(-8);
 const hourAndMinute = (time: number) => formatTime(time).slice(-8, -3);
 
 // The servers' now, once a second while the tab is visible. With simple animation, or when
-// `frozen`, the time of the last answer.
-function useNow(head: Head, frozen = false): number {
+// `frozen`, the time of the answer on screen.
+function useNow(head: Head, frozen: boolean): number {
   const simple = useSettings().motion === "simple" || frozen;
   const answered = ms(head.nowMs);
   const [now, setNow] = useState(() => serverNow() ?? answered);
@@ -97,19 +100,38 @@ function useWidth() {
   return [ref, width] as const;
 }
 
+const isShown = (axis: Range, { fromMs, toMs }: Span) => place(axis, ms(fromMs), ms(toMs)) !== undefined;
+
+function barClass(span: Span, spans: Span[]): string {
+  const sameTask = spans.filter(({ task }) => task === span.task);
+  // One attempt in two pieces, such as running and then told to stop: drawn as one bar whose hatch changes.
+  const meets = (one: Span, next: Span) =>
+    one.attempt === next.attempt && one.toMs === next.fromMs && one.toMs !== undefined;
+  return cn(
+    `bar bar-${BARS[span.kind] ?? "unknown"}`,
+    span.fromMs === undefined && "open-left",
+    // The failure still stands: no later attempt followed.
+    span.kind === SpanKind.FAILED && !sameTask.some(({ attempt }) => attempt > span.attempt) && "is-last-word",
+    sameTask.some((other) => meets(other, span)) && "goes-on-from",
+    sameTask.some((other) => meets(span, other)) && "goes-on",
+  );
+}
+
 function Bar({ span, subrow, axis, row }: { span: Span; subrow: number; axis: Range; row: LaneRow }) {
   const where = place(axis, ms(span.fromMs), ms(span.toMs));
   if (!where) return null;
   const why = span.kind === SpanKind.WAITING && span.toMs === undefined && span.task === row.task;
-  const reason = why ? remarkText(row.row.remark, row.row).text : "";
+  const reason = why ? remarkText(row.row.remark).text : "";
+  const open = where.to === undefined;
   return (
     <span
-      className={`bar bar-${BARS[span.kind] ?? "unknown"}${span.fromMs === undefined ? " open-left" : ""}`}
-      // An open bar's end is written in terms of now, so it grows without being drawn anew.
+      className={barClass(span, row.row.spans)}
+      // Placed by its end: one drawn at the least width then reaches back and never past now. An open bar's end is
+      // written in terms of now, so it grows without being drawn anew.
       style={
         {
-          left: percent(where.from),
-          right: where.to === undefined ? "calc((1 - var(--now)) * 100%)" : percent(1 - where.to),
+          right: open ? "calc((1 - var(--now)) * 100%)" : percent(1 - (where.to ?? 0)),
+          width: open ? `calc((var(--now) - ${where.from}) * 100%)` : percent((where.to ?? 0) - where.from),
           "--subrow": subrow,
         } as CSSProperties
       }
@@ -148,7 +170,8 @@ type LaneProps = { row: LaneRow; linked: Linked; axis: Range; width: number; pas
 
 function Lane({ row, linked, axis, width, passed }: LaneProps) {
   const { lit, handlers } = useLinkedRow(linked, row.id);
-  const { bars, count } = pack(row.row.spans);
+  // Only what is shown: a bar off the axis takes no row from the others.
+  const { bars, count } = pack(row.row.spans.filter((span) => isShown(axis, span)));
   return (
     <div className={lit ? "lane-row is-linked" : "lane-row"} {...handlers}>
       <div className="label">{row.label}</div>
@@ -236,31 +259,39 @@ const Lanes = memo(function Lanes({ rows, flows, linked, start, end, width, pass
   );
 });
 
-function Notes({ head, flowsLeftOut }: { head: Head; flowsLeftOut: number }) {
+type NotesProps = { head: Head; axis: Range; flowsLeftOut: number; ended: boolean };
+function Notes({ head, axis, flowsLeftOut, ended }: NotesProps) {
+  const node = nodeName(head.node);
+  const following = ms(head.followingSinceMs);
   return (
-    <>
-      <p className="note">
-        {head.node} has followed the journal since {formatTime(ms(head.followingSinceMs))}. Attempts that ended before
-        that may be missing, and a bar with a faded start began earlier than {head.node} can say.
-      </p>
+    <p className="note">
+      {ended && "The line stands where the run ended. "}
+      Only the latest attempts of a run are drawn.{" "}
+      {following > axis.start &&
+        following < axis.end &&
+        `${node} has followed the journal since ${formatTime(following)}: attempts that ended before that may be missing, and a bar with a faded start began earlier than ${node} can say. `}
       {!head.features.includes("attempt-times") && (
-        <p className="note">
-          Attempt times are not recorded: the feature <code>attempt-times</code> is not enabled.
-        </p>
+        <>
+          Attempt times are not recorded: the feature <code>attempt-times</code> is not enabled.{" "}
+        </>
       )}
-      {flowsLeftOut > 0 && (
-        <p className="note">
-          {flowsLeftOut} {flowsLeftOut === 1 ? "flow is" : "flows are"} left out, so what is due by schedule may be
-          incomplete.
-        </p>
-      )}
-    </>
+      {flowsLeftOut > 0 &&
+        `${flowsLeftOut} ${flowsLeftOut === 1 ? "flow is" : "flows are"} left out, so what is due by schedule may be incomplete.`}
+    </p>
   );
 }
 
+// The kinds that are drawn, in the order of the legend.
+function drawnKinds(rows: LaneRow[], axis: Range) {
+  const drawn = new Set(
+    rows.flatMap(({ row }) => row.spans.filter((span) => isShown(axis, span))).map(({ kind }) => BARS[kind]),
+  );
+  return LEGEND.filter(([kind]) => drawn.has(kind));
+}
+
 // `rows` are the overview's runs in the board's order.
-export function Clock(props: { overview: Overview; head: Head; rows: RunRow[]; linked: Linked }) {
-  const { overview, head, rows, linked } = props;
+export function Clock(props: { overview: Overview; head: Head; rows: RunRow[]; linked: Linked; frozen: boolean }) {
+  const { overview, head, rows, linked, frozen } = props;
   const lanes = useMemo(
     () =>
       rows.map((row) => ({
@@ -283,6 +314,7 @@ export function Clock(props: { overview: Overview; head: Head; rows: RunRow[]; l
       linked={linked}
       flows={overview.flows}
       flowsLeftOut={overview.flowsLeftOut}
+      frozen={frozen}
     />
   );
 }
@@ -298,41 +330,54 @@ type LaneClockProps = {
   linked: Linked;
   flows?: FlowRow[];
   flowsLeftOut?: number;
+  // Of one run: when it started. The clock then opens on the whole of it.
+  startedAt?: number;
   // When all of it was over: the line stands there instead of at now.
   endedAt?: number;
-  // Later answers have failed: nothing grows past the last one.
-  frozen?: boolean;
+  // Nothing grows past the answer on screen: later ones have failed, or none is asked for.
+  frozen: boolean;
 };
 
 export function LaneClock(props: LaneClockProps) {
-  const { title, about, column, head, rows, linked, flows, flowsLeftOut = 0, endedAt, frozen } = props;
-  const [minutes, setMinutes] = useState<Minutes>(40);
+  const { title, about, column, head, rows, linked, flows, flowsLeftOut = 0, startedAt, endedAt, frozen } = props;
+  const ofRun = startedAt !== undefined;
+  const [shown, setShown] = useState<Minutes | "whole">(ofRun ? "whole" : 40);
   const [ref, width] = useWidth();
   const running = useNow(head, frozen);
   const now = endedAt ?? running;
-  const axis = axisAt(now, minutes, endedAt !== undefined);
+  const axis = shown === "whole" ? wholeAxis(startedAt ?? now, now) : axisAt(now, shown, ofRun);
   const position = at(axis, now);
+  const marks = ticks(axis, now, width);
+  const bare = marks.filter((mark) => mark.bare).map(({ left }) => percent(left));
+  const { start, end } = axis;
+  const kinds = useMemo(() => drawnKinds(rows, { start, end }), [rows, start, end]);
+  const scheduled = flows?.some(({ schedule, nextDueMs }) => schedule?.kind.case || nextDueMs !== undefined);
   return (
     <section aria-labelledby="clock">
       <div className="section-head">
         <h2 id="clock">{title}</h2>
         <div className="right">
-          <Segmented label="Time shown" choices={SPANS} value={minutes} onChange={setMinutes} />
+          <Segmented label="Time shown" choices={ofRun ? [...SPANS, WHOLE] : SPANS} value={shown} onChange={setShown} />
         </div>
       </div>
       <p className="sr-only">{about}</p>
       <div
         className={flows ? "sheet diagram" : "sheet diagram of-tasks"}
-        style={{ "--grid": percent(axis.step / (axis.end - axis.start)) } as CSSProperties}
+        style={
+          {
+            "--grid": percent(axis.step / (end - start)),
+            ...(bare.length > 0 && { "--bare-from": bare[0], "--bare-to": bare.at(-1) }),
+          } as CSSProperties
+        }
       >
         <div className="axis">
           <div className="label">{column}</div>
           <div className="ticks" ref={ref} aria-hidden="true">
-            {ticks(axis, now, width).map(
+            {marks.map(
               ({ time, left, hidden }) =>
                 !hidden && (
                   <span key={time} style={{ left: percent(left) }}>
-                    {hourAndMinute(time)}
+                    {axis.step < MINUTE ? seconds(time) : hourAndMinute(time)}
                   </span>
                 ),
             )}
@@ -341,30 +386,31 @@ export function LaneClock(props: LaneClockProps) {
         <div className="lanes" style={{ "--now": position } as CSSProperties}>
           <Lanes
             rows={rows}
-            flows={flows}
+            flows={scheduled ? flows : undefined}
             linked={linked}
-            start={axis.start}
-            end={axis.end}
+            start={start}
+            end={end}
             width={width}
             passed={lastPassed(rows, now)}
           />
           <div className="overlay" aria-hidden="true">
             <div className="now">
-              <b>{width > 0 && width < NARROW ? hourAndMinute(now) : formatTime(now).slice(-8)}</b>
+              <b>{width > 0 && width < NARROW ? hourAndMinute(now) : seconds(now)}</b>
             </div>
           </div>
         </div>
-        <div className="legend">
-          {LEGEND.map(([kind, word]) => (
-            <span key={kind}>
-              <i className={`swatch bar bar-${kind}`} />
-              {word}
-            </span>
-          ))}
-        </div>
+        {kinds.length > 0 && (
+          <div className="legend">
+            {kinds.map(([kind, word]) => (
+              <span key={kind}>
+                <i className={`swatch bar bar-${kind}${kind === "fail" ? " is-last-word" : ""}`} />
+                {word}
+              </span>
+            ))}
+          </div>
+        )}
       </div>
-      {endedAt !== undefined && <p className="note">The line stands where the run ended.</p>}
-      <Notes head={head} flowsLeftOut={flowsLeftOut} />
+      <Notes head={head} axis={axis} flowsLeftOut={flowsLeftOut} ended={endedAt !== undefined} />
     </section>
   );
 }

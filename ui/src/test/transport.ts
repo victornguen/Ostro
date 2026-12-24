@@ -1,6 +1,7 @@
 // Stands in for the gRPC-web transport: a node that answers the generated service from memory.
 import { Code, ConnectError, createRouterTransport, type Interceptor } from "@connectrpc/connect";
 import { Console } from "../gen/console_pb";
+import { SAYS, says } from "./says";
 
 type Method = keyof typeof Console.method;
 
@@ -10,6 +11,8 @@ export const node = {
   delay: 0,
   // Calls of one kind that fail with this code.
   fails: {} as Partial<Record<Method, Code>>,
+  // What a call that fails says, as a server's own words. Absent: nobody that could speak was reached.
+  says: undefined as string | undefined,
   epoch: 2n as bigint | undefined,
   // Every call, as "method argument".
   calls: [] as string[],
@@ -30,7 +33,7 @@ async function hear(method: Method, call: string) {
   node.calls.push(call);
   if (node.delay) await new Promise((resolve) => setTimeout(resolve, node.delay));
   const code = node.down ? Code.Unavailable : node.fails[method];
-  if (code) throw new ConnectError("refused", code);
+  if (code) throw new ConnectError(node.says ?? "refused", code, node.says ? SAYS : undefined);
 }
 
 // The console's own options are passed on, so that its interceptors and its time limit apply here too.
@@ -60,6 +63,8 @@ export function createGrpcWebTransport(options: { interceptors?: Interceptor[]; 
         },
       });
     },
-    { transport: { interceptors: options.interceptors ?? [], defaultTimeoutMs: options.defaultTimeoutMs } },
+    {
+      transport: { interceptors: [...(options.interceptors ?? []), says], defaultTimeoutMs: options.defaultTimeoutMs },
+    },
   );
 }

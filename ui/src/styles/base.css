@@ -69,6 +69,27 @@
     align-items: baseline;
     gap: 20px;
     flex-wrap: wrap;
-    margin-bottom: 22px;
+  }
+  /* The line under a page's heading, or a section's, which keeps its place while it is empty. */
+  .said {
+    min-height: 28px;
+    padding: 4px 0 6px;
+    line-height: 18px;
+    color: var(--ink-2);
+    font-size: 0.875rem;
+  }
+  /* What is old, or not as it should be: the amber and the ring of the top bar's warning. */
+  .is-warned {
+    color: var(--wait-ink);
+    font-weight: 600;
+    &::before {
+      content: "";
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      margin-right: 7px;
+      border: 2px solid var(--wait);
+      border-radius: 50%;
+    }
   }
 }

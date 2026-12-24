@@ -1,7 +1,10 @@
 // Development only: a node with a made-up overview, so the pages can be looked at without servers. `vite.config.ts`
 // puts this in place of the gRPC-web transport when the dev server is started with `VITE_FIXTURE=1`.
+//
+// `?runs=500` in the first address repeats the unfinished runs up to that many. `localStorage.down = "words"` makes
+// every read fail as a server that says these words; `localStorage.down = ""` as one that is silent.
 import type { MessageInitShape } from "@bufbuild/protobuf";
-import { createRouterTransport, type Interceptor } from "@connectrpc/connect";
+import { Code, ConnectError, createRouterTransport, type Interceptor } from "@connectrpc/connect";
 import {
   type AgentRowSchema,
   Console,
@@ -12,6 +15,7 @@ import {
   SpanKind,
   type SpanSchema,
 } from "../gen/console_pb";
+import { SAYS, says } from "../test/says";
 import { flowPage, flowRows, trigger } from "./flows";
 import { canceller, onePage } from "./runs";
 
@@ -187,7 +191,7 @@ const runs: MessageInitShape<typeof RunRowSchema>[] = [
     tasksDone: 2,
     task: "slow",
     agent,
-    sinceMs: at("03:01:21"),
+    sinceMs: at("03:12:10"),
     rank: Rank.CANCELLING,
     remark: { why: { case: "stopping", value: { agent, task: "slow" } } },
     spans: [
@@ -195,7 +199,8 @@ const runs: MessageInitShape<typeof RunRowSchema>[] = [
       span("flaky", FAILED, "03:00:10", "03:00:28", first),
       span("flaky", WAITING, "03:00:28", "03:00:58"),
       span("flaky", SUCCEEDED, "03:00:58", "03:01:20", { attempt: 2, agent }),
-      span("slow", CANCELLING, "03:01:21", undefined, first),
+      span("slow", RUNNING, "03:01:21", "03:12:10", first),
+      span("slow", CANCELLING, "03:12:10", undefined, first),
     ],
   },
   {
@@ -217,6 +222,12 @@ const runs: MessageInitShape<typeof RunRowSchema>[] = [
     ],
   },
 ];
+
+const own = runs.length;
+for (let index = own; index < Number(new URLSearchParams(location.search).get("runs")); index += 1) {
+  const row = runs[index % own];
+  runs.push({ ...row, run: `${BigInt(row.run ?? 0) + BigInt(1000 * index)}`, key: `${row.key}-${index}` });
+}
 
 const lost = { attempt: 1, agent: "agent-1" };
 const failure = "ValueError: 14 products of the stock file have no price; see match_products for the list";
@@ -324,10 +335,12 @@ const overview = {
 } satisfies MessageInitShape<typeof OverviewSchema>;
 
 function head() {
+  const down = localStorage.getItem("down");
+  if (down !== null) throw new ConnectError(down, Code.Unavailable, down ? SAYS : {});
   const now = BigInt(Date.now());
   return {
-    node: "server-1",
-    leader: "server-3",
+    node: "http://server-1:7401",
+    leader: "http://server-3:7403",
     epoch: 2n,
     nowMs: now,
     asOfMs: now,
@@ -348,6 +361,6 @@ export function createGrpcWebTransport({ interceptors = [] }: { interceptors?: I
         cancel: canceller(runs, ended),
       });
     },
-    { transport: { interceptors } },
+    { transport: { interceptors: [...interceptors, says] } },
   );
 }

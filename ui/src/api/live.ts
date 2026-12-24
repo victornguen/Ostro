@@ -1,0 +1,59 @@
+// Whether what a page shows is live: the one rule, for the pages and for the top bar.
+import { type QueryState, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useSyncExternalStore } from "react";
+import type { Head } from "../gen/console_pb";
+import { isRefusal } from "./client";
+import { age, isStale, ms } from "./clock";
+import { useSettings } from "./settings";
+
+type Answer = { data?: { head?: Head }; error: Error | null };
+
+export type Live = {
+  // The latest answer failed, or the one on screen is too old. While updates are paused only the first counts: nobody
+  // expects a newer one.
+  stale: boolean;
+  // Stale or paused: nothing moves and nothing grows.
+  still: boolean;
+  // The servers' time in the answer on screen.
+  since?: number;
+};
+
+function everySecond(listener: () => void) {
+  const timer = setInterval(listener, 1000);
+  return () => clearInterval(timer);
+}
+
+export function useLive({ data, error }: Answer): Live {
+  const { updates } = useSettings();
+  const head = data?.head;
+  // Drawn again only when it turns old, and not each second.
+  const old = useSyncExternalStore(everySecond, () => updates !== 0 && isStale(age(head) ?? 0, updates));
+  const stale = head !== undefined && (old || (error !== null && !isRefusal(error)));
+  return { stale, still: stale || updates === 0, since: ms(head?.nowMs) };
+}
+
+// The latest error of a query that was never answered: it forgets its own each time it asks again.
+const lastErrors = new WeakMap<object, Error>();
+
+// Of all that the page on screen shows: when its oldest answer was built, and why a part of it could not be refreshed or
+// read. A page may ask for several things, and one call may fail while the others are answered. Both are absent while
+// nothing is shown.
+export function useOnScreen(): { asOf?: number; error?: Error } {
+  const cache = useQueryClient().getQueryCache();
+  const subscribe = useCallback((listener: () => void) => cache.subscribe(listener), [cache]);
+  const parts = () =>
+    cache
+      .findAll({ type: "active" })
+      .map((query) => {
+        const { data, error } = query.state as QueryState<Answer["data"]>;
+        if (error) lastErrors.set(query, error);
+        return { head: data?.head, error: error ?? (data ? undefined : lastErrors.get(query)) };
+      })
+      // What a server refused, such as a run it no longer knows, is not on the screen.
+      .filter(({ error }) => !(error && isRefusal(error)));
+  const asOf = useSyncExternalStore(subscribe, () =>
+    parts().reduce((first, { head }) => Math.min(first, ms(head?.asOfMs) ?? first), Infinity),
+  );
+  const error = useSyncExternalStore(subscribe, () => parts().find((part) => part.error)?.error);
+  return asOf === Infinity ? {} : { asOf, error };
+}

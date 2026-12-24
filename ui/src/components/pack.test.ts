@@ -45,6 +45,12 @@ test("attempts of one task stay in one row beside a parallel task", () => {
   });
 });
 
+test("an attempt that runs and is then told to stop stays in one row beside a parallel task", () => {
+  const pair = [span("a", RUNNING, 0, 5), span("a", CANCELLING, 5)];
+  expect(rows([pair[0], span("b", RUNNING, 1), pair[1]])).toStrictEqual({ count: 2, rows: [0, 1, 0] });
+  expect(rows(pair)).toStrictEqual({ count: 1, rows: [0, 0] });
+});
+
 test("of five at once the last three share a row, and trouble is painted last", () => {
   const spans = [
     span("a", RUNNING, 0),

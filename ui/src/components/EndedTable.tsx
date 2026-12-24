@@ -1,15 +1,22 @@
+import { nodeName } from "../api/clock";
 import { runState } from "../api/run";
-import type { Head as Answer, RunRow } from "../gen/console_pb";
+import type { RunRow } from "../gen/console_pb";
 import { RunLink } from "./RunLink";
 import { StateMark } from "./StateMark";
 import { Time, Took } from "./Time";
 import { Body, Cell, ColumnHead, Head, Row, Table } from "./ui/table";
 
-export function EndedTable({ rows, head }: { rows: RunRow[]; head: Answer }) {
+// A server remembers only so many ended runs, of all flows together: nothing here says that no other run ended.
+export function EndedTable({ rows, node, none }: { rows: RunRow[]; node: string; none: string }) {
   return (
-    <>
+    <section aria-labelledby="ended">
+      <div className="section-head">
+        <h2 id="ended">
+          Latest ended runs that {nodeName(node)} remembers <span className="count">{rows.length}</span>
+        </h2>
+      </div>
       {rows.length === 0 ? (
-        <p className="sheet empty">No run has ended since {head.node} began to follow the journal.</p>
+        <p className="sheet empty">{none}</p>
       ) : (
         <div className="sheet">
           <Table className="board narrow">
@@ -42,10 +49,7 @@ export function EndedTable({ rows, head }: { rows: RunRow[]; head: Answer }) {
           </Table>
         </div>
       )}
-      <p className="note">
-        {rows.length > 0 && `Runs that ended since ${head.node} began to follow the journal. `}Older runs are not kept
-        yet.
-      </p>
-    </>
+      <p className="note">Older runs are not kept yet.</p>
+    </section>
   );
 }

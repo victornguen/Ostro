@@ -4,6 +4,7 @@
     display: flex;
     align-items: stretch;
     gap: 28px;
+    white-space: nowrap;
     height: 48px;
     padding: 0 24px;
     background: var(--shell);
@@ -60,6 +61,7 @@
     font-weight: 600;
   }
   .cluster .age {
+    white-space: normal;
     display: inline-flex;
     align-items: center;
     gap: 7px;
@@ -68,7 +70,17 @@
     color: var(--shell-wait);
     font-weight: 600;
   }
+  /* A server's own words may be long: two lines, and the title has them whole. */
+  .cluster .age.is-warn span:last-child {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+    max-width: 60ch;
+    line-height: 1.25;
+  }
   .pulse {
+    flex: none;
     width: 8px;
     height: 8px;
     border-radius: 50%;
@@ -132,7 +144,11 @@
     .brand {
       height: 44px;
     }
+    /* Beside the name whatever it says, so that the bar keeps its height. */
     .cluster {
+      flex: 1;
+      justify-content: flex-end;
+      min-width: 0;
       gap: 12px;
     }
     .cluster .leader:not(.is-warn) {

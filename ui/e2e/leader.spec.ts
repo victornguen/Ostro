@@ -7,6 +7,9 @@ import { leaderOf, newKey, nodeOf, runState, SERVERS, taskRow, test, trigger } f
 const compose = (...what: string[]) =>
   promisify(execFile)("docker", ["compose", ...what], { cwd: `${import.meta.dirname}/..`, timeout: 60_000 });
 
+// An address as the page shows it, "server-1:7401", begins with the name of its service.
+const hostOf = (address: string) => address.split(":")[0];
+
 // The service whose container this file stopped.
 let stopped: string | undefined;
 
@@ -23,7 +26,7 @@ test.afterAll(async ({ browser }) => {
     await expect(async () => {
       await page.goto(server, { timeout: 5_000 });
       await expect(page.getByRole("banner").getByText(/^Leader \S+, epoch \d+$/)).toBeVisible({ timeout: 5_000 });
-      nodes.push(new URL(await nodeOf(page)).hostname);
+      nodes.push(hostOf(await nodeOf(page)));
     }).toPass({ timeout: 30_000 });
   await page.close();
   expect(nodes).toContain(stopped);
@@ -46,7 +49,7 @@ test("another server leads when the leader stops, and the run goes on to its end
   expect(agent).toMatch(/^agent-/);
 
   const before = await leaderOf(page);
-  stopped = new URL(before.address).hostname;
+  stopped = hostOf(before.address);
   await compose("stop", stopped);
   await expect(async () => {
     const after = await leaderOf(page);

@@ -1,13 +1,21 @@
 // One field of the "Trigger run" dialog. The form reads the fields by name when it is sent, so they keep no state here.
 import { type ReactNode, useId } from "react";
-import { type ParamField as Field, paramField, typeWords } from "../api/params";
+import { DATETIME_FORM, type ParamField as Field, paramField, typeWords } from "../api/params";
 import type { Param } from "../gen/console_pb";
 
-const EXAMPLES: Partial<Record<Field["input"], string>> = {
-  datetime: "such as 2026-12-24T03:00:00 or 2026-12-24T03:00:00+00:00",
-  decimal: "such as 12.50",
-  json: "as JSON",
+// What the type alone does not say of how a value is written.
+const FORMS: Partial<Record<Field["input"], string>> = {
+  datetime: `, written ${DATETIME_FORM}`,
+  json: ", as JSON",
 };
+
+const capital = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
+
+function whenEmpty({ input, fallback, required }: Field): string {
+  if (input === "bool") return fallback === "true" ? " Ticked by default." : "";
+  if (fallback !== undefined) return ` ${fallback === "" ? "Empty text" : fallback} if left empty.`;
+  return required ? "" : " None if left empty.";
+}
 
 type Described = { id: string; "aria-describedby": string; "aria-invalid": boolean; "aria-required": boolean };
 
@@ -50,14 +58,9 @@ export function LabelledField({
 }
 
 export function ParamField({ param, error }: { param: Param; error?: string }) {
-  const { name, input, fallback, required, choices } = paramField(param);
-  const example = EXAMPLES[input];
-  const hint = [
-    typeWords(param.typeJson),
-    example && `, ${example}`,
-    ". ",
-    fallback !== undefined ? `Default ${fallback === "" ? "empty text" : fallback}.` : !required && "Empty sends none.",
-  ];
+  const field = paramField(param);
+  const { name, input, fallback, required, choices } = field;
+  const hint = `${capital(typeWords(param.typeJson))}${FORMS[input] ?? ""}.${whenEmpty(field)}`;
   return (
     <LabelledField label={name} hint={hint} required={required && input !== "bool"} error={error}>
       {(described) => {

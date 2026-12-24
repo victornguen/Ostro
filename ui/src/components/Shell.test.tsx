@@ -14,12 +14,16 @@ async function load() {
   vi.resetModules();
   return {
     ...(await import("../api/client")),
+    ...(await import("../api/clock")),
     ...(await import("../api/settings")),
     ...(await import("../router")),
     // The fake node the client talks to: a reset does not renew a mocked module, so ask for it as the client does.
     ...((await import("@connectrpc/connect-web")) as unknown as typeof import("../test/transport")),
   };
 }
+
+// Each test imports the whole app again, and a starved machine has taken more than the usual 10 s for that.
+vi.setConfig({ hookTimeout: 30_000 });
 
 let app: Awaited<ReturnType<typeof load>>;
 const stops: (() => void)[] = [];
@@ -104,14 +108,16 @@ test("the areas are in order, and the first thing in the page skips to its conte
   expect(screen.getByRole("main")).toHaveAttribute("id", "content");
 });
 
-test("the bar asks nothing of its own: it says what the screens' calls told", async () => {
-  vi.useFakeTimers({ shouldAdvanceTime: true });
-  // The one page that asks nothing: every other runs a polled query.
+test("an unknown address asks for the overview, so that the bar says what it says everywhere, and leads on", async () => {
   await open("/nowhere");
-  await pass(3000);
-  expect(app.node.calls).toStrictEqual([]);
-  expect(banner()).toHaveTextContent("Connecting");
+  await vi.waitFor(() => expect(banner()).toHaveTextContent("Live from server-1"));
+  expect(banner()).toHaveTextContent("Leader server-3, epoch 2");
   expect(banner()).toHaveTextContent(PROJECT);
+  expect(new Set(app.node.calls)).toStrictEqual(new Set(["getOverview"]));
+  const main = within(screen.getByRole("main"));
+  expect(main.getByRole("heading", { level: 1, name: "Not found" })).toBeVisible();
+  expect(main.getByRole("link", { name: "Overview" })).toHaveAttribute("href", "/");
+  expect(main.getByRole("link", { name: "Runs" })).toHaveAttribute("href", "/runs");
 });
 
 test("the bar names the leader and the answering node, then how old the data is", async () => {
@@ -160,7 +166,8 @@ test("a page's answer after the overview failed shows the node as answering", as
 });
 
 test("a refusal before any page shows that the server answers, and claims no leader and no age", async () => {
-  app.node.fails = { getRun: Code.NotFound };
+  // The page of an unknown run asks for the overview too, which here never comes.
+  app.node.fails = { getRun: Code.NotFound, getOverview: Code.NotFound };
   await open("/runs/99");
   await vi.waitFor(() => expect(banner()).toHaveTextContent("Answering"));
   expect(banner()).not.toHaveTextContent(/Connecting|Leader|Live|old/);
@@ -174,6 +181,105 @@ test("paused data is not called live", async () => {
   showOverview();
   await vi.waitFor(() => expect(banner()).toHaveTextContent("Paused, 0 s old"));
   expect(banner()).not.toHaveTextContent("Live from");
+});
+
+test("a server that says why it cannot answer is quoted, and not called silent", async () => {
+  const words = "the journal's database did not answer";
+  Object.assign(app.node, { fails: { getOverview: Code.Unavailable }, says: words });
+  await open();
+  await vi.waitFor(() => expect(status()).toHaveTextContent(`The server cannot answer: ${words}`));
+  expect(screen.getByRole("main")).toHaveTextContent(`The server cannot answer: ${words}. The page keeps asking.`);
+  Object.assign(app.node, { fails: {} });
+  await vi.waitFor(() => expect(banner()).toHaveTextContent("Live from server-1"), { timeout: 3000 });
+  Object.assign(app.node, { fails: { getOverview: Code.Unavailable } });
+  await vi.waitFor(() => expect(status()).toHaveTextContent(`server-1 cannot answer: ${words}`), { timeout: 3000 });
+  expect(banner()).not.toHaveTextContent(/not answering|Live/);
+});
+
+test("the bar is not live while a part of the page could not be refreshed, though another call was answered", async () => {
+  await open();
+  const query = app.runQuery("7") as unknown as QueryObserverOptions<unknown, Error>;
+  stops.push(new QueryObserver(app.queryClient, query).subscribe(() => {}));
+  await vi.waitFor(() => expect(app.queryClient.getQueryData(app.runQuery("7").queryKey)).toBeDefined());
+  expect(banner()).toHaveTextContent("Live from server-1");
+  app.node.fails = { getRun: Code.Unavailable };
+  await act(() => app.queryClient.refetchQueries({ queryKey: app.runQuery("7").queryKey }));
+  await act(() => app.queryClient.refetchQueries({ queryKey: app.overviewQuery().queryKey }));
+  expect(banner()).not.toHaveTextContent("Live");
+  expect(banner()).toHaveTextContent(/\d s old/);
+});
+
+test.each([
+  ["was answered before", true],
+  ["was never answered", false],
+])("the bar gives the reason of the part that fails and says it once, when that part %s", async (_which, before) => {
+  const words = "the journal's database did not answer";
+  const fail = () => Object.assign(app.node, { fails: { getRun: Code.Unavailable }, says: words });
+  if (!before) fail();
+  await open();
+  const query = app.runQuery("7") as unknown as QueryObserverOptions<unknown, Error>;
+  stops.push(new QueryObserver(app.queryClient, query).subscribe(() => {}));
+  await vi.waitFor(() => expect(app.node.calls).toContain("getRun 7"));
+  await vi.waitFor(() => expect(banner()).toHaveTextContent("server-1"));
+  if (before) fail();
+  const line = `server-1 cannot answer: ${words}`;
+  await vi.waitFor(() => expect(status()).toHaveTextContent(line), { timeout: 3000 });
+  const said: string[] = [];
+  const observer = new MutationObserver(() => said.push(status().textContent ?? ""));
+  observer.observe(status(), { childList: true, characterData: true, subtree: true });
+  const asked = app.node.calls.length;
+  // Calls of both kinds go out and come back meanwhile.
+  await vi.waitFor(() => expect(app.node.calls.length).toBeGreaterThanOrEqual(asked + 4), { timeout: 4000 });
+  observer.disconnect();
+  expect(said).toStrictEqual([]);
+  expect(banner()).toHaveTextContent(line);
+});
+
+test("a change that a server could not make, and said why, is no failure of the page", async () => {
+  app.changeSettings({ updates: 0 });
+  Object.assign(app.node, { fails: { trigger: Code.Unavailable, cancel: Code.Unavailable }, says: "no leader" });
+  await open("/nowhere");
+  await vi.waitFor(() => expect(app.heard().head).toBeDefined());
+  await expect(app.cancel("7")).rejects.toThrow("no leader");
+  expect(app.heard().failed).toBe(false);
+  await expect(app.trigger({ flow: "chain", key: "k" })).rejects.toThrow("no leader");
+  expect(app.heard()).toMatchObject({ failed: false, words: undefined });
+  expect(banner()).not.toHaveTextContent("cannot answer");
+  // Without a server's words nobody knows that one was reached.
+  app.node.says = undefined;
+  await expect(app.cancel("7")).rejects.toThrow();
+  expect(app.heard().failed).toBe(true);
+});
+
+test("a page left behind is not shown again as it was", async () => {
+  await open("/runs");
+  await screen.findByText(/No run is unfinished/);
+  // The next page takes the same answer over, and asks for nothing first.
+  app.node.delay = 60_000;
+  await userEvent.click(screen.getByRole("link", { name: "Pools" }));
+  expect(await screen.findByText("There are no pools.")).toBeVisible();
+  await userEvent.click(screen.getByRole("link", { name: "Runs" }));
+  await screen.findByText(/No run is unfinished/);
+  // A page that shares nothing with it lets it go.
+  act(() => app.router.history.push("/runs/7"));
+  await screen.findByRole("heading", { level: 1, name: "Run 7" });
+  await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+  await userEvent.click(screen.getByRole("link", { name: "Runs" }));
+  expect(await screen.findByText("Waiting for the first answer.")).toBeVisible();
+  expect(screen.queryByText(/No run is unfinished/)).toBeNull();
+});
+
+test("a link to another page gives the focus to its heading; the first page and a filter do not", async () => {
+  await open("/runs");
+  await screen.findByRole("heading", { level: 1, name: "Runs" });
+  expect(document.body).toHaveFocus();
+  await userEvent.selectOptions(await screen.findByRole("combobox", { name: "State" }), "Ended");
+  expect(screen.getByRole("heading", { level: 1 })).not.toHaveFocus();
+  const user = userEvent.setup();
+  screen.getByRole("link", { name: "Flows" }).focus();
+  await user.keyboard("{Enter}");
+  const heading = await screen.findByRole("heading", { level: 1, name: "Flows" });
+  await vi.waitFor(() => expect(heading).toHaveFocus());
 });
 
 test("says when nobody leads", async () => {

@@ -102,6 +102,10 @@ export function summary({ runs, runsLeftOut }: Overview): [string, string] {
   return detail ? [`${unfinished}:`, detail] : [`${unfinished}.`, ""];
 }
 
+// How many of the ended runs that the server lists have failed. The list is what it remembers, so this is no count of a
+// period.
+export const failedListed = ({ ended }: Overview) => ended.filter(({ state }) => state === RunState.FAILED).length;
+
 export type Order = "attention" | "newest";
 
 export function ordered(runs: RunRow[], order: Order): RunRow[] {

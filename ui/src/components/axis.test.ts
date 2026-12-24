@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { axisAt, dueMarks, MINUTE, place, ticks } from "./axis";
+import { axisAt, dueMarks, MINUTE, place, ticks, wholeAxis } from "./axis";
 
 const NOW = Date.UTC(2026, 11, 24, 3, 12, 30);
 const at = (hour: number, minute: number, second = 0) => Date.UTC(2026, 11, 24, hour, minute, second);
@@ -12,7 +12,7 @@ test("the axis starts on a tick and stands still until now passes the next one",
   expect(axisAt(NOW + 5 * MINUTE, 40).start).toBe(at(2, 55));
 });
 
-test("the end of what is over lies near the right edge, with a step or two after it", () => {
+test("now lies near the right edge on the axis of a run, with a step or two after it", () => {
   for (const minutes of [10, 40, 120] as const) {
     for (let now = NOW; now < NOW + 30 * MINUTE; now += 35_000) {
       const { end, step } = axisAt(now, minutes, true);
@@ -20,6 +20,23 @@ test("the end of what is over lies near the right edge, with a step or two after
       expect(end - now).toBeLessThanOrEqual(2 * step);
     }
   }
+});
+
+test("the whole of a run: from its start to a step or two after now, and never less than two minutes", () => {
+  const started = at(3, 12, 31);
+  for (const lasted of [0, 6_000, 90_000, 4 * MINUTE, 40 * MINUTE, 500 * MINUTE, 9000 * MINUTE]) {
+    const now = started + lasted;
+    const { start, end, step } = wholeAxis(started, now);
+    const said = `${lasted} ms`;
+    expect(start, said).toBeLessThanOrEqual(started);
+    expect(started - start, said).toBeLessThan(step);
+    expect(end - now, said).toBeGreaterThan(step);
+    expect(end - start, said).toBeGreaterThanOrEqual(2 * MINUTE);
+    // Whole ticks, and not so many that they crowd.
+    expect((end - start) % step, said).toBe(0);
+    expect((end - start) / step, said).toBeLessThanOrEqual(11);
+  }
+  expect(wholeAxis(started, started + 6000)).toStrictEqual({ start: at(3, 12, 30), end: at(3, 14, 30), step: 15_000 });
 });
 
 test("a span on the axis", () => {
@@ -44,6 +61,19 @@ test("ticks that would touch the label of now are hidden", () => {
   expect(ticks(axis, NOW, 786)).toHaveLength(7);
   expect(shown(786)).toStrictEqual(["02:55", "03:00", "03:05", "03:20", "03:25"]);
   expect(shown(230)).toStrictEqual(["03:00", "03:25"]);
+  // The lines of the ticks under the label of now go too, and no others.
+  const bare = (width: number) => ticks(axis, NOW, width).filter((tick) => tick.bare);
+  expect(
+    ticks(axis, at(3, 11), 786)
+      .filter((tick) => tick.bare)
+      .map(({ time }) => clock(time)),
+  ).toStrictEqual(["03:10"]);
+  for (const { time, hidden } of bare(786)) {
+    expect(hidden).toBe(true);
+    expect(Math.abs(time - NOW)).toBeLessThanOrEqual(axis.step);
+  }
+  expect(bare(786).length).toBeGreaterThan(0);
+  expect(bare(4000)).toHaveLength(0);
   // Not measured yet.
   expect(shown(0)).toHaveLength(7);
 });

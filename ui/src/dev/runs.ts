@@ -11,6 +11,7 @@ import {
   type TaskRowSchema,
   TaskState,
 } from "../gen/console_pb";
+import { SAYS } from "../test/says";
 import { runPage } from "./flows";
 
 type RunInit = MessageInitShape<typeof RunRowSchema>;
@@ -102,15 +103,26 @@ export const canceller =
     if (!run || id === REFUSING) throw new ConnectError("no unfinished run with this id", Code.NotFound);
     if (id === SILENT) {
       const words = "the leader stepped down; the change may or may not have been made";
-      throw new ConnectError(words, Code.Unavailable);
+      throw new ConnectError(words, Code.Unavailable, SAYS);
     }
     const now = BigInt(Date.now());
-    Object.assign(run, { state: RunState.CANCELLING, rank: Rank.CANCELLING, sinceMs: now, remark: undefined });
+    const before = run.spans ?? [];
+    const works = (span: (typeof before)[number]) => span.toMs === undefined && span.kind !== SpanKind.WAITING;
+    // As the servers send it: what ran until now, and the same attempt from now on.
+    const spans = before.flatMap((span) =>
+      works(span)
+        ? [
+            { ...span, toMs: now },
+            { ...span, kind: SpanKind.CANCELLING, fromMs: now },
+          ]
+        : [span],
+    );
+    Object.assign(run, { state: RunState.CANCELLING, rank: Rank.CANCELLING, sinceMs: now, remark: undefined, spans });
     setTimeout(() => {
       const endedMs = BigInt(Date.now());
       runs.splice(runs.indexOf(run), 1);
-      const spans = (run.spans ?? []).map((span) =>
-        span.toMs === undefined && span.kind !== SpanKind.WAITING
+      const spans = before.map((span) =>
+        works(span)
           ? { ...span, kind: SpanKind.CANCELLED, toMs: endedMs, dueMs: undefined }
           : { ...span, toMs: span.toMs ?? now, dueMs: undefined },
       );

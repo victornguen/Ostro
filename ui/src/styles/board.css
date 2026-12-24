@@ -154,6 +154,38 @@
       color: var(--ink-2);
     }
   }
+  /* A table whose rows change while it is watched: its columns are as wide whatever stands in them. */
+  .board.steady {
+    table-layout: fixed;
+    th:first-child {
+      width: 20%;
+    }
+    .of-state {
+      width: 162px;
+    }
+    .of-since {
+      width: 206px;
+    }
+    .of-count {
+      width: 98px;
+    }
+    .of-task {
+      width: 132px;
+    }
+    .of-agent {
+      width: 100px;
+    }
+    td {
+      padding-block: 6px;
+      line-height: 1.35;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+    .remark {
+      width: auto;
+      min-width: 0;
+    }
+  }
   .board.narrow th:first-child {
     width: 46%;
   }
@@ -174,7 +206,9 @@
   }
   .board .run-link {
     display: inline-flex;
-    gap: 8px;
+    flex-wrap: wrap;
+    max-width: 100%;
+    gap: 0 8px;
     .key {
       max-width: 28ch;
       overflow: hidden;
@@ -250,6 +284,35 @@
       display: none;
     }
   }
+  /* Narrower than this the reasons would have no room: the sheet scrolls. */
+  @media (min-width: 721px) {
+    .board.steady {
+      min-width: 800px;
+    }
+  }
+  /* Beside a column of other things, as on a flow's page: the times break into two lines, for the reasons' sake. */
+  @media (min-width: 1101px) {
+    .columns .board.steady {
+      th:first-child {
+        width: 17%;
+      }
+      .of-state {
+        width: 150px;
+      }
+      .of-since {
+        width: 130px;
+      }
+      .of-count {
+        width: 104px;
+      }
+      .of-task {
+        width: 110px;
+      }
+      .of-agent {
+        width: 88px;
+      }
+    }
+  }
   @media (max-width: 720px) {
     .section-head {
       flex-wrap: wrap;
@@ -273,10 +336,13 @@
         gap: 2px 12px;
         padding: 10px 14px;
       }
-      td {
-        height: auto;
-        padding: 0;
-        white-space: normal;
+      &,
+      &.steady {
+        td {
+          height: auto;
+          padding: 0;
+          white-space: normal;
+        }
       }
       .optional,
       .num {
@@ -286,6 +352,19 @@
       td[data-label]::before {
         content: attr(data-label) " ";
         color: var(--ink-2);
+      }
+      /* The task and its agent, which have no column here, in one line with how far the run is. */
+      .ended {
+        display: block;
+        grid-column: 1 / -1;
+        color: var(--ink-2);
+        text-align: left;
+        &::before {
+          content: attr(data-on);
+        }
+        &::after {
+          content: " ended";
+        }
       }
       .remark {
         grid-column: 1 / -1;

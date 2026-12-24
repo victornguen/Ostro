@@ -1,4 +1,5 @@
 // "Cancel run": the question, and what the servers said to it.
+import { Code, ConnectError } from "@connectrpc/connect";
 import { useMutation } from "@tanstack/react-query";
 import { useEffect, useId, useRef, useState } from "react";
 import { cancel, queryClient, runQuery } from "../api/client";
@@ -122,11 +123,22 @@ function Question(props: {
           : "Tasks that have not started will not run. Running tasks are told to stop."}
       </p>
       <div role="alert" ref={message} tabIndex={-1}>
-        {error && !pending && <Failure error={error} noAnswer="No answer from the server. Cancelling again is safe." />}
+        {error && !pending && (
+          <Failure
+            error={error}
+            safe="Cancelling again is safe."
+            next={
+              ConnectError.from(error).code === Code.NotFound
+                ? "This run has already ended, or this server no longer knows it."
+                : undefined
+            }
+          />
+        )}
       </div>
       <div className="buttons">
         <Button ref={close} onClick={() => dialog.current?.close()}>
-          Close
+          {/* Once the call has been sent nobody can promise that. */}
+          {over || pending || error ? "Close" : "Keep running"}
         </Button>
         {!over && (
           <Button

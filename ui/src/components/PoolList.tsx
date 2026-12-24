@@ -1,5 +1,5 @@
 import { Fragment } from "react";
-import { formatTime, ms } from "../api/clock";
+import { formatTime, ms, nodeName } from "../api/clock";
 import type { AgentRow, Head, PoolRow } from "../gen/console_pb";
 import { StateMark } from "./StateMark";
 
@@ -103,7 +103,7 @@ export function PoolList({ pools, head: { agentsKnown, leader }, detailed = fals
       )}
       <p className="note">
         {agentsKnown
-          ? `Agents as the leader${leader && `, ${leader},`} knows them.`
+          ? `Agents as the leader${leader && `, ${nodeName(leader)},`} knows them.`
           : "Only the leader knows the agents, and it could not be asked."}
       </p>
     </>

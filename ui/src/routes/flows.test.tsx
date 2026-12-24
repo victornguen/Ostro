@@ -173,8 +173,8 @@ test("without an unfinished run the graph and its table have no states", async (
   expect(taskRows()).toStrictEqual(["Task | Kind | Upstream", "double | python | none", "total | container | double"]);
   expect(screen.queryByRole("combobox")).toBeNull();
   const params = screen.getByRole("region", { name: /^Parameters/ });
-  expect(params).toHaveTextContent("nrequiredint");
-  expect(params).toHaveTextContent("secondsdefault 20int");
+  expect(params).toHaveTextContent("nrequiredwhole number");
+  expect(params).toHaveTextContent("secondsdefault 20whole number");
 });
 
 const options = () => screen.getAllByRole("option").map((option) => option.textContent);
@@ -264,7 +264,8 @@ test("one run's states are never shown as another's, whether its answer is late 
 const askAgain = (id: string) => act(() => queryClient.refetchQueries({ queryKey: runQuery(id).queryKey }));
 
 test("a run that the server no longer knows is not drawn from its last answer", async () => {
-  const words = "This server no longer knows this run: it ended before this server started.";
+  const words =
+    "This server no longer knows this run: it ended before this server started, or this server no longer remembers it.";
   giveFlow({ runs: { runs: [run("1", "first", 1n), run("2", "second", 2n)] } });
   giveRun("2", "second", { tasks: [{ id: "double", state: TaskState.RUNNING, attempt: 1 }], edges: [] });
   await show("/flows/chain", "chain");
@@ -293,6 +294,7 @@ test("a run that the server no longer knows is not drawn from its last answer", 
 });
 
 test("after a request that fails the last states stay, frozen and with their time, until the next answer", async () => {
+  changeSettings({ updates: 5000 });
   const runs = [run("1", "first", 1n), run("2", "second", 2n)];
   giveFlow({ runs: { runs } });
   giveRun("2", "second");
@@ -303,7 +305,7 @@ test("after a request that fails the last states stay, frozen and with their tim
   expect(line).toBeEmptyDOMElement();
   const states = taskRows();
   const isFrozen = () => {
-    expect(line).toHaveTextContent(/^These states could not be refreshed since 03:12:30\.$/);
+    expect(line).toHaveTextContent(/^These states have not been refreshed since 03:12:30\.$/);
     expect(graph).toHaveTextContent("2: double total");
     expect(graph).toHaveAttribute("data-frozen", "true");
     expect(taskRows()).toStrictEqual(states);
@@ -342,6 +344,27 @@ test("a run that is not known from the first answer on says so", async () => {
   await waitFor(() => expect(node.calls.filter((call) => call === "getRun 1")).toHaveLength(2));
   expect(screen.getByText(/no longer knows this run/)).toBeVisible();
   await asked;
+});
+
+test("while updates are paused the graph of a run stands still, and nothing says that it is old", async () => {
+  giveFlow({ runs: { runs: [run("1", "first", 1n)] } });
+  giveRun("1", "first");
+  await show("/flows/chain", "chain");
+  const graph = await screen.findByTestId("graph");
+  expect(graph).toHaveTextContent("1: double total");
+  expect(graph).toHaveAttribute("data-frozen", "true");
+  expect(screen.queryByText(/not been refreshed/)).toBeNull();
+});
+
+test("a flow that the server knows no more is not shown as it was", async () => {
+  giveFlow();
+  await show("/flows/chain", "chain");
+  expect(screen.getByRole("button", { name: "Trigger run" })).toBeVisible();
+  node.fails.getFlow = Code.NotFound;
+  await act(() => queryClient.refetchQueries({ queryKey: flowQuery("chain").queryKey }));
+  expect(await screen.findByText("No flow is named chain.")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Trigger run" })).toBeNull();
+  expect(screen.queryByRole("table")).toBeNull();
 });
 
 test("a run whose tasks are not kept says so", async () => {
@@ -421,8 +444,16 @@ test("a run is triggered once, and its page opens", async () => {
   await userEvent.click(button);
   await waitFor(() => expect(router.state.location.pathname).toBe("/runs/4294967297"));
   expect(node.calls.filter((call) => call.startsWith("trigger"))).toStrictEqual(['trigger chain today {"n":3}']);
-  expect(router.state.location.state.note).toBeUndefined();
+  // The run's page forgets how it was reached, once it has read it.
+  await waitFor(() => expect(router.state.location.state.triggered).toBeUndefined());
   expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+test("the new run's page has the focus on its heading", async () => {
+  const dialog = await openDialog({ params: [] });
+  await userEvent.type(dialog.getByLabelText(/^Key/), "today{Enter}");
+  const heading = await screen.findByRole("heading", { level: 1, name: "Run 4294967297" });
+  await waitFor(() => expect(heading).toHaveFocus());
 });
 
 test("a key that had a run leads to that run, and says so", async () => {
@@ -430,7 +461,7 @@ test("a key that had a run leads to that run, and says so", async () => {
   const dialog = await openDialog({ params: [] });
   await userEvent.type(dialog.getByLabelText(/^Key/), "today{Enter}");
   await waitFor(() => expect(router.state.location.pathname).toBe("/runs/5"));
-  expect(router.state.location.state.note).toBe("This key already had a run.");
+  expect(router.state.location.state.triggered).toBe("existed");
 });
 
 test("a refusal is shown as the server worded it and stays, with what was typed, while the page goes on", async () => {
@@ -450,6 +481,35 @@ test("a refusal is shown as the server worded it and stays, with what was typed,
   await userEvent.click(dialog.getByRole("button", { name: "Close" }));
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(screen.getByRole("button", { name: "Trigger run" })).toHaveFocus();
+});
+
+test.each([
+  ["key: this form is reserved for scheduled runs", /^Key/],
+  ["n: needs a whole number", /^n/],
+])("a refusal that names a field is shown at it, with the focus there: %s", async (words, label) => {
+  vi.spyOn(client, "trigger").mockRejectedValue(new ConnectError(words, Code.InvalidArgument));
+  const dialog = await openDialog();
+  await userEvent.type(dialog.getByLabelText(/^Key/), "today");
+  await userEvent.type(dialog.getByLabelText(/^n/), "3{Enter}");
+  const field = dialog.getByLabelText(label);
+  await waitFor(() => expect(field).toHaveFocus());
+  await waitFor(() => expect(field).toBeInvalid());
+  expect(field).toHaveAccessibleDescription(new RegExp(words));
+  expect(dialog.getByRole("alert")).toBeEmptyDOMElement();
+});
+
+test("a flow counts its unfinished runs by its row, and never says that none of its runs ended", async () => {
+  giveFlow({ flow: { ...chain.flow, queued: 2, running: 3 } as never, runs: { runs: [run("1", "first", 1n)] } });
+  await show("/flows/chain", "chain");
+  const unfinished = screen.getByRole("region", { name: "Unfinished runs 5" });
+  expect(unfinished).toHaveTextContent("4 more unfinished runs are not listed here.");
+  expect(screen.getByRole("region", { name: /^Latest ended runs that server-1 remembers/ })).toHaveTextContent(
+    "None of the ended runs that server-1 still remembers is of this flow.",
+  );
+  expect(within(screen.getByRole("navigation", { name: "Breadcrumb" })).getByRole("link")).toHaveAttribute(
+    "href",
+    "/flows",
+  );
 });
 
 test.each([Code.Unavailable, Code.DeadlineExceeded, Code.Internal, Code.Unknown])(

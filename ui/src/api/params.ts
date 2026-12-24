@@ -77,6 +77,17 @@ export function plain(json: string): string {
   return typeof value === "string" ? value : json;
 }
 
+const KINDS: Record<string, string> = {
+  str: "text",
+  int: "whole number",
+  float: "number",
+  decimal: "decimal number",
+  bool: "yes or no",
+  datetime: "date and time",
+};
+// How a date and time is typed; the offset may be left out.
+export const DATETIME_FORM = "YYYY-MM-DDThh:mm:ss, with an offset such as +00:00 or without";
+
 export function typeWords(typeJson: string): string {
   return words(parsedType(typeJson));
 }
@@ -89,7 +100,7 @@ function words(type: unknown): string {
     case "optional":
       return `${words(of)}, or none`;
     case "list":
-      return `list of ${words(item)}`;
+      return `list (${words(item)})`;
     case "enum":
       return Array.isArray(values) ? `one of ${values.map(written).join(", ")}` : kind;
     case "record":
@@ -98,7 +109,7 @@ function words(type: unknown): string {
       return `${kind} (${inside.join(", ")})`;
     }
     default:
-      return String(kind);
+      return KINDS[String(kind)] ?? String(kind);
   }
 }
 
@@ -138,28 +149,30 @@ function decimal(text: string): string | undefined {
 }
 
 // The JSON of what was typed into a field that is not empty, or what is wrong with it. Numbers and JSON stay the text
-// they were typed as: a number read by JavaScript would lose digits past 2^53.
-function jsonOf(input: Input, text: string): { json: string } | { error: string } {
+// they were typed as: a number read by JavaScript would lose digits past 2^53. The one example an error has is the
+// field's own default.
+function jsonOf(input: Input, text: string, fallback?: string): { json: string } | { error: string } {
   const trimmed = text.trim();
+  const needs = (what: string) => ({ error: `Needs ${what}${fallback ? `, such as ${fallback}` : ""}.` });
   switch (input) {
     case "int": {
-      if (!/^-?\d+$/.test(trimmed)) return { error: "Needs a whole number, such as 20." };
+      if (!/^-?\d+$/.test(trimmed)) return needs("a whole number");
       const value = BigInt(trimmed);
       if (value >= MOST || value < -MOST) return { error: "Does not fit a 64-bit whole number." };
       return { json: String(value) };
     }
     case "float":
-      return Number.isFinite(parsed(trimmed)) ? { json: trimmed } : { error: "Needs a number, such as 0.5." };
+      return Number.isFinite(parsed(trimmed)) ? { json: trimmed } : needs("a number");
     case "decimal": {
       const number = decimal(trimmed);
-      return number ? { json: `"${number}"` } : { error: "Needs a decimal number, such as 12.50." };
+      return number ? { json: `"${number}"` } : needs("a decimal number");
     }
     case "date":
-      return isDate(trimmed) ? { json: `"${trimmed}"` } : { error: "Needs a date such as 2026-12-24." };
+      return isDate(trimmed) ? { json: `"${trimmed}"` } : needs("a date written YYYY-MM-DD");
     case "datetime":
       return isDate(DATETIME.exec(trimmed)?.[1] ?? "")
         ? { json: `"${trimmed}"` }
-        : { error: "Needs a date and time such as 2026-12-24T03:00:00 or 2026-12-24T03:00:00+00:00." };
+        : needs(`a date and time written ${DATETIME_FORM}`);
     case "json":
       return parsed(trimmed) === undefined ? { error: "This is not valid JSON." } : { json: trimmed };
     case "choice":
@@ -185,7 +198,7 @@ export function buildParams(params: Param[], read: (name: string) => string | nu
       // The servers fill in defaults only, and refuse a run that names no value where there is none.
       else if (fallback === undefined) add("null");
     } else {
-      const value = jsonOf(input, text ?? "");
+      const value = jsonOf(input, text ?? "", fallback);
       if ("error" in value) errors.set(name, value.error);
       else add(value.json);
     }

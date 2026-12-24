@@ -90,8 +90,20 @@
     --rise: 4px;
     isolation: isolate;
     overflow: hidden;
-    background-image: linear-gradient(to right, var(--rule) 1px, transparent 1px);
-    background-size: var(--grid) 100%;
+    /* The lines of the ticks, without those of the ticks whose place on the axis the label of now has taken. */
+    &::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background-image: linear-gradient(to right, var(--rule) 1px, transparent 1px);
+      background-size: var(--grid) 100%;
+      mask-image: linear-gradient(
+        to right,
+        #000 calc(var(--bare-from, -9px) - 2px),
+        transparent 0 calc(var(--bare-to, -9px) + 3px),
+        #000 0
+      );
+    }
   }
 
   .lane.of-2 {
@@ -126,8 +138,9 @@
     &::before {
       background: var(--fail);
     }
-    /* A cross on the bar's end, higher than the bar, so that it also marks an attempt a few pixels wide. */
-    &::after {
+    /* A cross on the bar's end, higher than the bar, so that it also marks an attempt a few pixels wide. Only where the
+       failure still stands: one that a later attempt followed is a short piece of red. */
+    &.is-last-word::after {
       content: "";
       position: absolute;
       right: calc(var(--cross) / -2);
@@ -178,6 +191,17 @@
     inset: calc(50% - 1px) 0 auto;
     border-top: 2px solid var(--rule-2);
     border-radius: 0;
+  }
+  /* One attempt in two pieces is one bar: they meet without a corner or a border between them. */
+  .bar.goes-on-from::before {
+    border-left: 0;
+    border-top-left-radius: 0;
+    border-bottom-left-radius: 0;
+  }
+  .bar.goes-on::before {
+    border-right: 0;
+    border-top-right-radius: 0;
+    border-bottom-right-radius: 0;
   }
   .bar.open-left {
     /* Wide enough to be seen behind its fade. */

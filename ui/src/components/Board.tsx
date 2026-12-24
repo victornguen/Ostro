@@ -1,17 +1,17 @@
 // The board: every unfinished run with the reason it is where it is.
 import { remarkText } from "../api/remark";
-import { emptyBoard, runState } from "../api/run";
+import { emptyBoard, isUnfinished, runState } from "../api/run";
 import type { Overview, RunRow, TaskRow } from "../gen/console_pb";
 import { type Linked, useLinkedRow } from "./linked";
 import { RunLink } from "./RunLink";
 import { StateMark } from "./StateMark";
-import { Time } from "./Time";
+import { Since, Time } from "./Time";
 import { Body, Cell, ColumnHead, Head, Row, Table } from "./ui/table";
 
 const None = () => <span className="muted">none</span>;
 
 export function Remark({ row }: { row: RunRow | TaskRow }) {
-  const { text, when } = remarkText(row.remark, row);
+  const { text, when } = remarkText(row.remark);
   if (!text) return null;
   return (
     <>
@@ -20,25 +20,36 @@ export function Remark({ row }: { row: RunRow | TaskRow }) {
   );
 }
 
-function BoardRow({ row, linked }: { row: RunRow; linked: Linked }) {
+// `now` is the time of the answer.
+function BoardRow({ row, now, linked }: { row: RunRow; now: bigint; linked: Linked }) {
   const { lit, handlers } = useLinkedRow(linked, row.run);
+  const state = runState(row);
+  const over = !isUnfinished(row);
+  const none = over ? null : <None />;
   return (
     <Row className={lit ? "is-linked" : undefined} {...handlers}>
       <Cell>
         <RunLink row={row} />
       </Cell>
       <Cell>
-        <StateMark {...runState(row)} />
+        <StateMark {...state} />
       </Cell>
-      <Cell data-label="Since">
-        {/* `since_ms` of a run that ended may be that of the task that failed. */}
-        <Time at={row.endedMs ?? row.sinceMs} />
-      </Cell>
-      <Cell className="num">
+      {/* `since_ms` of a run that ended may be that of the task that failed. */}
+      {over ? (
+        <Cell>
+          Ended <Time at={row.endedMs} />
+        </Cell>
+      ) : (
+        <Cell data-label="Since">
+          {state.mark === "run" ? <Since at={row.sinceMs} now={now} /> : <Time at={row.sinceMs} />}
+        </Cell>
+      )}
+      {/* On a narrow page this cell stands for the two after it as well. */}
+      <Cell className="num ended" data-on={row.task && `${row.task}${row.agent && ` on ${row.agent}`}, `}>
         {row.tasksDone} of {row.tasks}
       </Cell>
-      <Cell className="optional">{row.task || <None />}</Cell>
-      <Cell className="optional">{row.agent || <None />}</Cell>
+      <Cell className="optional">{row.task || none}</Cell>
+      <Cell className="optional">{row.agent || none}</Cell>
       <Cell className="remark">
         <Remark row={row} />
       </Cell>
@@ -46,31 +57,40 @@ function BoardRow({ row, linked }: { row: RunRow; linked: Linked }) {
   );
 }
 
-export const RunTable = ({ rows, linked }: { rows: RunRow[]; linked: Linked }) => (
+export const RunTable = ({ rows, now, linked }: { rows: RunRow[]; now: bigint; linked: Linked }) => (
   <div className="sheet">
-    <Table className="board">
+    <Table className="board steady">
       <Head>
         <Row>
           <ColumnHead>Run</ColumnHead>
-          <ColumnHead>State</ColumnHead>
-          <ColumnHead>Since</ColumnHead>
-          <ColumnHead className="num">Tasks done</ColumnHead>
-          <ColumnHead className="optional">On task</ColumnHead>
-          <ColumnHead className="optional">Agent</ColumnHead>
+          <ColumnHead className="of-state">State</ColumnHead>
+          <ColumnHead className="of-since">Since</ColumnHead>
+          <ColumnHead className="of-count num">Tasks ended</ColumnHead>
+          <ColumnHead className="of-task optional">On task</ColumnHead>
+          <ColumnHead className="of-agent optional">Agent</ColumnHead>
           <ColumnHead>Remark</ColumnHead>
         </Row>
       </Head>
       <Body>
         {rows.map((row) => (
-          <BoardRow key={row.run} row={row} linked={linked} />
+          <BoardRow key={row.run} row={row} now={now} linked={linked} />
         ))}
       </Body>
     </Table>
   </div>
 );
 
-// `rows` are the overview's runs in the order to show.
-export function Board({ overview, rows, linked }: { overview: Overview; rows: RunRow[]; linked: Linked }) {
+type BoardProps = {
+  overview: Overview;
+  now: bigint;
+  // The overview's runs in the order to show.
+  rows: RunRow[];
+  linked: Linked;
+  // Where the page would show a run that the servers left out.
+  where?: string;
+};
+
+export function Board({ overview, now, rows, linked, where = "here or on the clock" }: BoardProps) {
   const { runsLeftOut } = overview;
   if (rows.length === 0 && runsLeftOut === 0) {
     return (
@@ -81,10 +101,10 @@ export function Board({ overview, rows, linked }: { overview: Overview; rows: Ru
   }
   return (
     <>
-      <RunTable rows={rows} linked={linked} />
+      <RunTable rows={rows} now={now} linked={linked} />
       {runsLeftOut > 0 && (
         <p className="note">
-          {runsLeftOut} more unfinished {runsLeftOut === 1 ? "run is" : "runs are"} not listed here or on the clock.
+          {runsLeftOut} more unfinished {runsLeftOut === 1 ? "run is" : "runs are"} not listed {where}.
         </p>
       )}
     </>

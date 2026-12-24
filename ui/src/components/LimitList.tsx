@@ -46,7 +46,14 @@ const Holders = ({ limit: { holders, holdersLeftOut } }: { limit: LimitRow }) =>
 
 // `detailed`: with who holds each limit.
 export function LimitList({ limits, detailed = false }: { limits: LimitRow[]; detailed?: boolean }) {
-  if (limits.length === 0) return <p className="sheet empty">There are no limits.</p>;
+  if (limits.length === 0) {
+    return (
+      <p className="sheet empty">
+        <strong>There are no limits.</strong> A limit has a capacity, and the tasks that name it, of any flow, run at
+        the same time only as far as that goes.
+      </p>
+    );
+  }
   return (
     <ul className="sheet list">
       {limits.map((limit) => {

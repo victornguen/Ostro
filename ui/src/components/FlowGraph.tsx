@@ -198,7 +198,7 @@ type Props = {
   // When the answer with these states arrived (`dataUpdatedAt` of its query): only a change between two answers that
   // were seen to arrive is played. Without it every new state is.
   answeredAt?: number;
-  // The latest answer was an error, and these states are from before it: they stand still, as without motion. What
+  // These states are old, or updates are paused: they stand still, as without motion, and the frame says so. What
   // changed until the next answer is not played.
   frozen?: boolean;
 };
@@ -299,6 +299,7 @@ function Drawing({ tasks, edges, run, answeredAt = Infinity, frozen = false }: P
 
   return (
     <div className={frozen ? "is-frozen" : "is-live"}>
+      {frozen && <p className="graph-old is-warned">Not live</p>}
       <div style={{ height: Math.min(560, Math.max(180, placed.height + 72)) }}>
         <ReactFlow
           className={cn("graph", moved && "is-moved", since === Infinity && "is-hidden")}

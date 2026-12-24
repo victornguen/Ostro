@@ -3,6 +3,8 @@ import { useQuery } from "@tanstack/react-query";
 import { useNavigate, useSearch } from "@tanstack/react-router";
 import { useId } from "react";
 import { overviewQuery } from "../api/client";
+import { nodeName } from "../api/clock";
+import { useLive } from "../api/live";
 import { filtered, type RunFilter, runState } from "../api/run";
 import { useSettings } from "../api/settings";
 import { RunTable } from "../components/Board";
@@ -10,7 +12,7 @@ import { useLinked } from "../components/linked";
 import { PageHead } from "../components/PageHead";
 import { Unanswered } from "../components/Unanswered";
 import { Button } from "../components/ui/button";
-import type { Overview } from "../gen/console_pb";
+import type { Head, Overview } from "../gen/console_pb";
 
 const GROUPS = [
   ["unfinished", "Unfinished"],
@@ -18,12 +20,13 @@ const GROUPS = [
 ] as const;
 
 export function Runs() {
-  const { data } = useQuery(overviewQuery());
+  const answer = useQuery(overviewQuery());
+  const { data } = answer;
   useSettings(); // How times are written.
   return (
     <>
-      <PageHead title="Runs" />
-      {data?.head ? <List overview={data} node={data.head.node} /> : <Unanswered />}
+      <PageHead title="Runs" live={useLive(answer)} />
+      {data?.head ? <List overview={data} head={data.head} /> : <Unanswered />}
     </>
   );
 }
@@ -63,7 +66,7 @@ function emptied({ flow, state }: RunFilter): string {
   return state === "ended" ? `${run} has ended.` : `${run} is in the state "${state}".`;
 }
 
-function List({ overview: { runs, runsLeftOut, ended }, node }: { overview: Overview; node: string }) {
+function List({ overview: { runs, runsLeftOut, ended }, head }: { overview: Overview; head: Head }) {
   const filter = useSearch({ from: "/runs" });
   const navigate = useNavigate();
   const linked = useLinked();
@@ -80,7 +83,7 @@ function List({ overview: { runs, runsLeftOut, ended }, node }: { overview: Over
     <section aria-labelledby="runs">
       <div className="section-head">
         <h2 id="runs">
-          Unfinished and recently ended <span className="count">{rows.length}</span>
+          Unfinished and latest ended <span className="count">{rows.length}</span>
         </h2>
         <div className="right filters">
           <Pick
@@ -98,7 +101,7 @@ function List({ overview: { runs, runsLeftOut, ended }, node }: { overview: Over
         </div>
       </div>
       {rows.length > 0 ? (
-        <RunTable rows={rows} linked={linked} />
+        <RunTable rows={rows} now={head.nowMs} linked={linked} />
       ) : all.length > 0 || runsLeftOut > 0 ? (
         <div className="sheet empty">
           <p>
@@ -109,9 +112,7 @@ function List({ overview: { runs, runsLeftOut, ended }, node }: { overview: Over
           </Button>
         </div>
       ) : (
-        <p className="sheet empty">
-          No run is unfinished, and none has ended since {node} began to follow the journal.
-        </p>
+        <p className="sheet empty">No run is unfinished, and {nodeName(head.node)} remembers none that ended.</p>
       )}
       <p className="note">
         {/* Only of unfinished runs do the servers say how many there are. */}

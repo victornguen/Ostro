@@ -208,5 +208,6 @@ export async function trigger({ flow, key }: { flow: string; key: string }, runs
   await new Promise((resolve) => setTimeout(resolve, 700));
   if (flow === REFUSING) throw new ConnectError("key: this form is reserved for scheduled runs", Code.InvalidArgument);
   const existing = runs.find((run) => run.flow === flow && run.key === key);
-  return { run: existing?.run ?? runs[0].run, existed: existing !== undefined };
+  // A new one is stood in for by a run that moves.
+  return { run: existing?.run ?? "4294967304", existed: existing !== undefined };
 }

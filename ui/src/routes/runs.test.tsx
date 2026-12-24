@@ -156,11 +156,19 @@ test("unfinished runs come first, then those that ended, and what is left out is
   expect(names()).toStrictEqual(["orders c", "chain a", "chain b", "orders z"]);
   // A run that ended has been as it is since it ended.
   expect(cells(screen.getByRole("table")).map((row) => row.slice(1, 3))).toStrictEqual([
-    ["Running", "03:01:00"],
+    ["Running", "03:01:00, for 11 min 30 s"],
     ["Queued", "03:00:00"],
-    ["Failed", "03:05:00"],
-    ["Succeeded", "03:04:00"],
+    ["Failed", "Ended 03:05:00"],
+    ["Succeeded", "Ended 03:04:00"],
   ]);
+  // The task and the agent: what an unfinished run has none of is said; a run that ended has them no more.
+  expect(cells(screen.getByRole("table")).map((row) => row.slice(4, 6))).toStrictEqual([
+    ["none", "none"],
+    ["none", "none"],
+    ["", ""],
+    ["", ""],
+  ]);
+  expect(screen.getByRole("columnheader", { name: "Tasks ended" })).toBeInTheDocument();
   expect(screen.getByText(/2 more unfinished runs are not listed/)).toBeVisible();
   // That says nothing of the runs that ended.
   await userEvent.selectOptions(screen.getByRole("combobox", { name: "State" }), "Ended");
@@ -207,7 +215,7 @@ test("a flow without a listed run", async () => {
 test("with no runs at all no filter is blamed", async () => {
   giveOverview({});
   await show("/runs", "Runs");
-  expect(screen.getByText(/No run is unfinished, and none has ended since server-1/)).toBeVisible();
+  expect(screen.getByText("No run is unfinished, and server-1 remembers none that ended.")).toBeVisible();
   expect(screen.queryByRole("button", { name: "Show all runs" })).toBeNull();
 });
 
@@ -243,15 +251,8 @@ test("a run says what it is, and its tasks what they do", async () => {
   expect(facts).toHaveTextContent("Parametersn = 3, mode = fast");
   expect(facts).not.toHaveTextContent("Ended");
   expect(cells(within(region(/^Tasks \d/)).getByRole("table"))).toStrictEqual([
-    ["double", "Succeeded", "1 of 3", "agent-2", "03:10:50", ""],
-    [
-      "flaky",
-      "Waiting to retry",
-      "2 of 3",
-      "none",
-      "03:11:10",
-      "Attempt 2 failed: no. Retries at 03:13:40. Failed 1 time in its own code and 1 time through the platform.",
-    ],
+    ["double", "Succeeded", "1 of 3", "agent-2", "03:10:50", "Took 6 s."],
+    ["flaky", "Waiting to retry", "2 of 3", "none", "03:11:10", "Attempt 2 failed: no. Retries at 03:13:40."],
   ]);
   const clock = region("Tasks against the clock");
   expect(within(clock).getByRole("img", { name: /^flaky: Waiting to retry\. flaky: waiting since/ })).toBeVisible();
@@ -283,7 +284,7 @@ test("a finished task without spans has lost them; one that never ran has not", 
   expect(lane("c: Cancelled")).toBeEmptyDOMElement();
   // The line stands at the end of the run and not at now.
   expect(document.querySelector(".now b")).toHaveTextContent("03:05:00");
-  expect(screen.getByText("The line stands where the run ended.")).toBeVisible();
+  expect(region("Tasks against the clock")).toHaveTextContent("The line stands where the run ended.");
 });
 
 test.each([
@@ -347,42 +348,84 @@ test("a run that this server does not know", async () => {
   node.fails.getRun = Code.NotFound;
   await show("/runs/99", "Run 99");
   expect(
-    await screen.findByText("This server knows no run 99: it never existed, or it ended before this server started."),
+    await screen.findByText(
+      "This server knows no run 99: it never existed, it ended before this server started, or this server no longer remembers it.",
+    ),
   ).toBeVisible();
+  // The overview tells the bar who leads; the page itself offers a way on.
+  expect(node.calls).toContain("getOverview");
+  expect(within(screen.getByRole("main")).getByRole("link", { name: "Runs" })).toHaveAttribute("href", "/runs");
+  // What a server did not know stays unknown when a later call fails in another way.
+  node.fails.getRun = Code.Unavailable;
+  await act(() => queryClient.refetchQueries({ queryKey: runQuery("99").queryKey }));
+  await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+  expect(queryClient.getQueryState(runQuery("99").queryKey)?.error).toMatchObject({ code: Code.Unavailable });
+  expect(screen.getByText(/This server knows no run 99:/)).toBeVisible();
 });
 
-test.each(["abc", "-1", "9223372036854775808"])("%s names no run, and no server is asked", async (id) => {
+test("a number written in another way leads to the one address of its run", async () => {
+  giveRun();
+  await show("/runs/007#task-flaky", "chain, run first");
+  expect(router.state.location.href).toBe("/runs/7#task-flaky");
+});
+
+test("a run just triggered is asked for again before it is called unknown", async () => {
+  await show("/pools", "Pools");
+  node.calls.length = 0;
+  node.fails.getRun = Code.NotFound;
+  act(() => router.history.push("/runs/7", { triggered: "new" }));
+  await waitFor(() => expect(node.calls.filter((call) => call === "getRun 7").length).toBeGreaterThan(1));
+  expect(screen.queryByText(/This server knows no run/)).toBeNull();
+  expect(await screen.findByText(/This server knows no run 7:/, {}, { timeout: 3000 })).toBeVisible();
+  expect(node.calls.filter((call) => call === "getRun 7")).toHaveLength(6);
+});
+
+test("a run just triggered that stays unknown is then asked for at the ordinary interval", async () => {
+  changeSettings({ updates: 1000 });
+  await show("/pools", "Pools");
+  node.fails.getRun = Code.NotFound;
+  act(() => router.history.push("/runs/7", { triggered: "new" }));
+  await screen.findByText(/This server knows no run 7:/, {}, { timeout: 3000 });
+  node.calls.length = 0;
+  await act(() => new Promise((resolve) => setTimeout(resolve, 2300)));
+  const asked = node.calls.filter((call) => call === "getRun 7").length;
+  expect(asked).toBeGreaterThan(0);
+  expect(asked).toBeLessThanOrEqual(3);
+});
+
+test.each(["abc", "-1", "9223372036854775808"])("%s names no run, and no server is asked for it", async (id) => {
   await show(`/runs/${id}`, `Run ${id}`);
   expect(screen.getByText(new RegExp(`This server knows no run ${id}:`))).toBeVisible();
   // The router still shows the page of the test before when this one begins.
   expect(node.calls).not.toContain(`getRun ${id}`);
 });
 
-const EXISTED = "This key already had a run.";
-const note = () => within(screen.getByRole("main")).queryByText(EXISTED);
+const note = () => within(screen.getByRole("main")).queryByText(/^This key already had a run\. Nothing was started/);
 
 test.each([
-  ["with its tasks", () => giveRun(), "chain, run first"],
-  ["without its tasks", giveEnded, "Run 7"],
+  ["with its tasks", () => giveRun(), "chain, run first", "; these are its parameters."],
+  ["without its tasks", giveEnded, "Run 7", "."],
   [
     "that the server does not know",
     () => {
       node.fails.getRun = Code.NotFound;
     },
     "Run 7",
+    ".",
   ],
-])("the note of the page before is shown once, on a run %s", async (_which, give, heading) => {
+])("the note of the page before is shown once, on a run %s", async (_which, give, heading, end) => {
   give();
   await show("/pools", "Pools");
-  act(() => router.history.push("/runs/7", { note: EXISTED }));
+  act(() => router.history.push("/runs/7", { triggered: "existed" }));
   await screen.findByRole("heading", { level: 1, name: heading });
   // The line is there before its text, so that it is read out.
   expect(note()).toBeNull();
   const line = within(screen.getByRole("main")).getAllByRole("status");
   await waitFor(() => expect(note()).toBeVisible());
   expect(line).toContain(note());
+  expect(note()).toHaveTextContent(new RegExp(`Nothing was started${end}$`));
   // Not in the history any more, so that a reload does not say it again.
-  await waitFor(() => expect(router.history.location.state.note).toBeUndefined());
+  await waitFor(() => expect(router.history.location.state.triggered).toBeUndefined());
   expect(note()).toBeVisible();
 });
 
@@ -400,13 +443,20 @@ test("a run that the server knows no more is not shown as it was", async () => {
 });
 
 test("a page that could not be refreshed says since when, stands still and offers nothing until an answer", async () => {
+  changeSettings({ updates: 5000 });
   giveRun();
   await show("/runs/7", "chain, run first");
+  // The servers' clock is ahead of the answer on screen, as it is while the page is live.
+  const later = NOW + 7000n;
+  act(() => noteAnswer(create(HeadSchema, { ...HEAD, nowMs: later, asOfMs: later })));
   expect((await screen.findByTestId("graph")).dataset.frozen).toBe("false");
+  await waitFor(() => expect(document.querySelector(".now b")?.textContent).toMatch(/^03:12:3[789]$/), {
+    timeout: 2000,
+  });
   const lines = within(screen.getByRole("main")).getAllByRole("status");
   node.fails.getRun = Code.Unavailable;
   await again();
-  const line = await screen.findByText("This run could not be refreshed since 03:12:30.");
+  const line = await screen.findByText("This page has not been refreshed since 03:12:30.");
   expect(lines).toContain(line);
   expect(screen.getByTestId("graph").dataset.frozen).toBe("true");
   expect(document.querySelector(".now b")).toHaveTextContent("03:12:30");
@@ -419,6 +469,18 @@ test("a page that could not be refreshed says since when, stands still and offer
   giveRun();
   await waitFor(() => expect(line).toBeEmptyDOMElement());
   expect(button("Cancel run")).toHaveAttribute("aria-disabled", "false");
+});
+
+test("while updates are paused the run's clock and its graph stand still, and nothing says that they are old", async () => {
+  giveRun();
+  await show("/runs/7", "chain, run first");
+  const later = NOW + 7000n;
+  act(() => noteAnswer(create(HeadSchema, { ...HEAD, nowMs: later, asOfMs: later })));
+  expect(await screen.findByTestId("graph")).toHaveAttribute("data-frozen", "true");
+  // Longer than the second in which the line would move.
+  await act(() => new Promise((resolve) => setTimeout(resolve, 1200)));
+  expect(document.querySelector(".now b")).toHaveTextContent("03:12:30");
+  expect(screen.queryByText(/has not been refreshed/)).toBeNull();
 });
 
 test("another run is triggered with the flow's parameters, asked for once per click", async () => {
@@ -494,7 +556,7 @@ test("cancelling names the run, is sent once, and holds until the run says so", 
 
 test("closing the question gives the focus back", async () => {
   const dialog = await openCancel();
-  await userEvent.click(dialog.getByRole("button", { name: "Close" }));
+  await userEvent.click(dialog.getByRole("button", { name: "Keep running" }));
   expect(button("Cancel run")).toHaveFocus();
 });
 
@@ -526,7 +588,12 @@ test("a refused cancel is shown as worded, and no answer as no answer", async ()
   const dialog = await openCancel();
   await userEvent.click(dialog.getByRole("button", { name: "Cancel run" }));
   const alert = dialog.getByRole("alert");
-  await waitFor(() => expect(alert.textContent).toBe("no unfinished run with this id"));
+  await waitFor(() =>
+    expect([...alert.querySelectorAll("p")].map((line) => line.textContent)).toStrictEqual([
+      "no unfinished run with this id",
+      "This run has already ended, or this server no longer knows it.",
+    ]),
+  );
   expect(alert).toHaveFocus();
   expect(node.calls).toStrictEqual(["getRun 7"]);
   cancel.mockRejectedValueOnce(new ConnectError("the leader stepped down", Code.Unavailable));
@@ -540,6 +607,41 @@ test("a refused cancel is shown as worded, and no answer as no answer", async ()
   giveRun({}, { state: RunState.SUCCEEDED } as never);
   expect(await within(header()).findByText("Succeeded")).toBeVisible();
   expect(dialog.getByRole("alert")).toHaveTextContent("No answer from the server.");
+});
+
+test("a server that could not say whether it cancelled is quoted, and the advice follows", async () => {
+  const words = "the leader stepped down; the change may or may not have been made";
+  vi.spyOn(client, "cancel").mockRejectedValueOnce(new ConnectError(words, Code.Unavailable, { "grpc-status": "14" }));
+  const dialog = await openCancel();
+  await userEvent.click(dialog.getByRole("button", { name: "Cancel run" }));
+  await waitFor(() =>
+    expect([...dialog.getByRole("alert").querySelectorAll("p")].map((line) => line.textContent)).toStrictEqual([
+      words,
+      "Cancelling again is safe.",
+    ]),
+  );
+});
+
+test("a run's clock opens on the whole run, and now stands where the end will", async () => {
+  const place = () => document.querySelector<HTMLElement>(".lanes")?.style.getPropertyValue("--now");
+  const started = { startedMs: at(3, 10, 42) };
+  giveRun({}, started as never);
+  await show("/runs/7", "chain, run first");
+  expect(screen.getByRole("button", { name: "Whole run" })).toHaveAttribute("aria-pressed", "true");
+  const clock = region("Tasks against the clock");
+  const [ran] = within(clock)
+    .getByRole("img", { name: /^double/ })
+    .querySelectorAll<HTMLElement>(".bar");
+  expect(Number.parseFloat(ran.style.width)).toBeGreaterThan(0);
+  const where = place();
+  giveRun({}, { ...started, state: RunState.SUCCEEDED, endedMs: NOW } as never);
+  await waitFor(() => expect(clock).toHaveTextContent("The line stands where the run ended."));
+  expect(place()).toBe(where);
+  await userEvent.click(screen.getByRole("button", { name: "10 min" }));
+  const inTen = place();
+  giveRun({}, started as never);
+  await waitFor(() => expect(clock).not.toHaveTextContent("The line stands"));
+  expect(place()).toBe(inTen);
 });
 
 test("a refusal that comes after the dialog was closed opens it again", async () => {

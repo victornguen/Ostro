@@ -34,10 +34,10 @@ test("a parameter without a default is required, unless it is optional", () => {
 });
 
 test("a type reads in words", () => {
-  expect(typeWords(JSON.stringify(optional({ kind: "list", item: kind("int") })))).toBe("list of int, or none");
+  expect(typeWords(JSON.stringify(optional({ kind: "list", item: kind("int") })))).toBe("list (whole number), or none");
   expect(typeWords(JSON.stringify({ kind: "enum", values: ["a", 1] }))).toBe('one of "a", 1');
   expect(typeWords(JSON.stringify({ kind: "record", fields: { a: kind("int"), b: kind("date") } }))).toBe(
-    "record (a: int, b: date)",
+    "record (a: whole number, b: date)",
   );
   expect(typeWords("{")).toBe("type not readable");
 });
@@ -73,7 +73,10 @@ test("a value is sent as its type, a number never as text", () => {
   // Past what a JavaScript number holds exactly.
   expect(sent(kind("int"), "9007199254740993")).toBe('{"p":9007199254740993}');
   expect(sent(kind("int"), "9223372036854775808")).toMatch(/64-bit/);
-  expect(sent(kind("int"), "1.5")).toMatch(/whole number/);
+  expect(sent(kind("int"), "1.5")).toBe("Needs a whole number.");
+  // The only example is the field's own default.
+  expect(sent(kind("int"), "1.5", 7)).toBe("Needs a whole number, such as 7.");
+  expect(sent(kind("date"), "soon")).toBe("Needs a date written YYYY-MM-DD.");
   expect(sent(kind("float"), "1.5")).toBe('{"p":1.5}');
   expect(sent(kind("float"), "1e999")).toMatch(/number/);
   expect(sent(kind("float"), "true")).toMatch(/number/);
@@ -81,14 +84,14 @@ test("a value is sent as its type, a number never as text", () => {
   expect(sent(kind("str"), ' a "b"')).toBe('{"p":" a \\"b\\""}');
   expect(sent(kind("date"), "2026-12-24")).toBe('{"p":"2026-12-24"}');
   expect(sent(kind("decimal"), "12.50")).toBe('{"p":"12.50"}');
-  expect(sent(kind("decimal"), "1,5")).toMatch(/12\.50/);
+  expect(sent(kind("decimal"), "1,5")).toBe("Needs a decimal number.");
 });
 
 test("a date and time has the one form a task accepts", () => {
   expect(sent(kind("datetime"), "2026-12-24T03:00:00")).toBe('{"p":"2026-12-24T03:00:00"}');
   expect(sent(kind("datetime"), "2026-12-24T03:00:00+03:00")).toBe('{"p":"2026-12-24T03:00:00+03:00"}');
   for (const wrong of ["2026-12-24", "2026-12-24T03:00", "2026-12-24 03:00:00", "2026-12-24T03:00:00Z"])
-    expect(sent(kind("datetime"), wrong)).toMatch(/2026-12-24T03:00:00/);
+    expect(sent(kind("datetime"), wrong)).toMatch(/YYYY-MM-DDThh:mm:ss/);
 });
 
 // Each pair is what the runner's own reader (`_scalar` in `python/ostro/runner.py`) says of the text.
@@ -120,7 +123,7 @@ test("a decimal number is sent in the one form a task accepts", () => {
   const small = { "0.000001": "0.000001", "0.0000001": "1E-7", "0.00": "0.00", "12.5e-9": "1.25E-8" };
   for (const [text, form] of Object.entries({ ...forms, ...small }))
     expect(sent(kind("decimal"), text)).toBe(`{"p":"${form}"}`);
-  for (const wrong of [".", "1_0", "1 0", "e5", "NaN"]) expect(sent(kind("decimal"), wrong)).toMatch(/12\.50/);
+  for (const wrong of [".", "1_0", "1 0", "e5", "NaN"]) expect(sent(kind("decimal"), wrong)).toMatch(/decimal number/);
 });
 
 test("a checkbox is sent when it differs from its default, and always when there is none", () => {

@@ -1,5 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { create, type MessageInitShape } from "@bufbuild/protobuf";
+import { Code } from "@connectrpc/connect";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { RouterProvider } from "@tanstack/react-router";
 import { act, cleanup, render, screen, within } from "@testing-library/react";
@@ -148,7 +149,9 @@ test("a lane reads its run and its current span; a bar without a start fades in 
   expect(chain).toHaveAccessibleName("chain old: Waiting to retry. flaky: waiting since 03:11:10, retries 03:13:40");
   const [first, open] = chain.querySelectorAll<HTMLElement>(".bar");
   expect(first).toHaveClass("bar-done", "open-left");
-  expect(first.style.left).toBe("0%");
+  // Placed by its end, so that one drawn at the least width reaches back and never past now.
+  expect(first.style.left).toBe("");
+  expect(Number.parseFloat(first.style.right) + Number.parseFloat(first.style.width)).toBeCloseTo(100);
   expect(chain.querySelectorAll(".pin")).toHaveLength(1);
   expect(open.style.right).toContain("var(--now)");
   expect(chain.querySelector(".pin")).toHaveAttribute("data-label", "retries 03:13:40");
@@ -156,7 +159,14 @@ test("a lane reads its run and its current span; a bar without a start fades in 
   expect(lane(/^Due/)).toHaveAccessibleName("Due by schedule: chain 03:25:00");
 });
 
+// Updates that are on, of which none is answered while the test looks.
+function live() {
+  changeSettings({ updates: 5000 });
+  node.delay = 60_000;
+}
+
 test("the line of now moves with the servers' clock, not while the tab is hidden", async () => {
+  live();
   await show({ runs });
   const lanes = () => clock().querySelector<HTMLElement>(".lanes")?.style.getPropertyValue("--now");
   const before = lanes();
@@ -169,6 +179,120 @@ test("the line of now moves with the servers' clock, not while the tab is hidden
   hidden.mockReturnValue(false);
   act(() => void document.dispatchEvent(new Event("visibilitychange")));
   expect(nowLabel()).toBe("03:12:38");
+});
+
+test("while updates are paused the line of now stands at the answer, and nothing says that it is old", async () => {
+  await show({ runs });
+  await pass(9000);
+  expect(nowLabel()).toBe("03:12:30");
+  expect(screen.queryByText(/has not been refreshed/)).toBeNull();
+});
+
+test("an answer that is too old makes the page say so and stand still", async () => {
+  live();
+  changeSettings({ updates: 1000 });
+  await show({ runs });
+  const line = within(screen.getByRole("main")).getAllByRole("status")[0];
+  await pass(2000);
+  expect(line).toBeEmptyDOMElement();
+  expect(nowLabel()).toBe("03:12:32");
+  // The call is still out and has not failed, and the answer on screen is older than three intervals.
+  await pass(3000);
+  expect(screen.getByRole("banner")).not.toHaveTextContent("not answering");
+  expect(line).toHaveTextContent("This page has not been refreshed since 03:12:30.");
+  expect(nowLabel()).toBe("03:12:30");
+  expect(screen.getByRole("banner")).not.toHaveTextContent("Live");
+});
+
+test("a call that fails makes the page say so at once, and the top bar with it", async () => {
+  node.fails = { getOverview: Code.Unavailable };
+  await show({ runs });
+  await act(() => queryClient.refetchQueries({ queryKey: overviewQuery().queryKey }));
+  expect(await screen.findByText("This page has not been refreshed since 03:12:30.")).toBeVisible();
+  expect(screen.getByRole("banner")).not.toHaveTextContent("Live");
+});
+
+test("a running row says for how long, by the answer's time, and nothing where the clocks disagree", async () => {
+  const running = { flow: "f", state: RunState.RUNNING, tasks: 1 };
+  await show({
+    runs: [
+      { ...running, run: "1", key: "a", sinceMs: at(3, 10, 56) },
+      { ...running, run: "2", key: "b", sinceMs: at(3, 12, 31) },
+      { ...running, run: "3", key: "c" },
+    ],
+  });
+  const since = () => rows().map((row) => within(row).getAllByRole("cell")[2].textContent);
+  const words = ["03:10:56, for 1 min 34 s", "03:12:31", "not recorded"];
+  expect(since()).toStrictEqual(words);
+  await pass(3000);
+  expect(since()).toStrictEqual(words);
+});
+
+test("the first line counts the failed runs among those that the server remembers, and leads to them", async () => {
+  const row = { flow: "f", endedMs: at(1, 0) };
+  await show({
+    ended: [
+      { ...row, run: "1", key: "a", state: RunState.FAILED },
+      { ...row, run: "2", key: "b", state: RunState.SUCCEEDED },
+      { ...row, run: "3", key: "c", state: RunState.FAILED },
+    ],
+  });
+  const link = screen.getByRole("link", { name: "2 failed among the ended runs server-1 remembers" });
+  expect(link).toHaveAttribute("href", "/runs?state=Failed");
+  cleanup();
+  await show({ runs });
+  expect(screen.queryByText(/failed among/)).toBeNull();
+});
+
+const bars = (name: RegExp) => [...lane(name).querySelectorAll<HTMLElement>(".bar")];
+
+test("only a failure that no later attempt followed has the cross", async () => {
+  const span = (task: string, attempt: number, kind: SpanKind, from: bigint, to?: bigint) => ({
+    ...{ task, attempt, kind, fromMs: from, toMs: to },
+  });
+  const spans = [
+    span("a", 1, SpanKind.FAILED, at(3, 1), at(3, 2)),
+    span("a", 2, SpanKind.SUCCEEDED, at(3, 3), at(3, 4)),
+    // Failed for good, and one that waits to try again: the wait has no attempt of its own.
+    span("b", 1, SpanKind.FAILED, at(3, 5), at(3, 6)),
+    span("c", 1, SpanKind.FAILED, at(3, 7), at(3, 8)),
+    span("c", 0, SpanKind.WAITING, at(3, 8)),
+  ];
+  await show({ runs: [{ run: "1", flow: "f", key: "k", state: RunState.RUNNING, spans }] });
+  const crossed = bars(/^f k/).filter((bar) => bar.classList.contains("is-last-word"));
+  expect(crossed.map((bar) => bar.title.slice(0, 1)).sort()).toStrictEqual(["b", "c"]);
+  expect(crossed.every((bar) => bar.classList.contains("bar-fail"))).toBe(true);
+  const legend = [...clock().querySelectorAll(".legend span")].map((entry) => entry.textContent);
+  expect(legend).toHaveLength(3);
+  expect(legend).toContain("Failed");
+  // No flow has a schedule.
+  expect(within(clock()).queryByRole("img", { name: /^Due/ })).toBeNull();
+});
+
+test("bars outside the time shown take no row of their own", async () => {
+  const span = (task: string, from: bigint, to: bigint) => ({
+    ...{ task, attempt: 1, kind: SpanKind.SUCCEEDED, fromMs: from, toMs: to },
+  });
+  const spans = [span("a", at(1, 0), at(1, 10)), span("b", at(1, 5), at(1, 15)), span("c", at(3, 0), at(3, 5))];
+  await show({ runs: [{ run: "1", flow: "f", key: "k", state: RunState.RUNNING, spans }] });
+  expect(lane(/^f k/).style.getPropertyValue("--subrows")).toBe("1");
+  expect(bars(/^f k/)).toHaveLength(1);
+});
+
+test("an attempt that was told to stop is one bar whose hatch changes at that time", async () => {
+  const one = { task: "slow", attempt: 1, agent: "a1" };
+  const spans = [
+    { ...one, kind: SpanKind.RUNNING, fromMs: at(3, 1), toMs: at(3, 12) },
+    { ...one, kind: SpanKind.CANCELLING, fromMs: at(3, 12) },
+  ];
+  await show({ runs: [{ run: "1", flow: "f", key: "k", task: "slow", state: RunState.CANCELLING, spans }] });
+  const [ran, stopping] = bars(/^f k/);
+  expect(lane(/^f k/).style.getPropertyValue("--subrows")).toBe("1");
+  expect(ran).toHaveClass("bar-run", "goes-on");
+  expect(stopping).toHaveClass("bar-off", "goes-on-from");
+  // The one ends where the other begins.
+  const start = Number(/ - ([\d.]+)\)/.exec(stopping.style.width)?.[1]);
+  expect(100 - Number.parseFloat(ran.style.right)).toBeCloseTo(100 * start);
 });
 
 test("with simple animation the clock moves only when an answer arrives", async () => {
@@ -187,7 +311,7 @@ test("with nothing unfinished the board says what comes next", async () => {
   expect(board()).toHaveTextContent("Nothing is running. Next by schedule: chain at 03:25:00.");
   expect(within(board()).queryByRole("table")).toBeNull();
   expect(screen.getByText("No run is unfinished.")).toBeVisible();
-  expect(screen.getByText("There are no limits.")).toBeVisible();
+  expect(screen.getByText("There are no limits.").parentElement).toHaveTextContent(/A limit has a capacity/);
   expect(screen.getByText("There are no pools.")).toBeVisible();
 });
 
@@ -247,7 +371,7 @@ test("a run that ended says how, when and how long it took", async () => {
       { ...ended, run: "9", flow: "orders", key: "b" },
     ],
   });
-  const region = screen.getByRole("region", { name: /^Ended recently/ });
+  const region = screen.getByRole("region", { name: "Latest ended runs that server-1 remembers 2" });
   expect(within(region).getByRole("row", { name: "orders a Succeeded 03:04:51 2 min 31 s" })).toBeVisible();
   expect(within(region).getByRole("row", { name: "orders b Succeeded 03:04:51 not recorded" })).toBeVisible();
   expect(region).toHaveTextContent("Older runs are not kept yet.");
@@ -298,10 +422,12 @@ test("a lane reads the span of the run's named task, and tasks at the same time 
 });
 
 test("a pin whose time has passed keeps its mark and loses its label", async () => {
-  await show({ runs });
+  live();
+  const spans = [{ task: "flaky", kind: SpanKind.WAITING, fromMs: at(3, 11, 10), dueMs: at(3, 12, 34) }];
+  await show({ runs: [{ run: "1", flow: "chain", key: "old", state: RunState.RUNNING, spans }] });
   const pin = () => lane(/^chain old/).querySelector(".pin");
-  expect(pin()).toHaveAttribute("data-label", "retries 03:13:40");
-  await pass(71_000);
+  expect(pin()).toHaveAttribute("data-label", "retries 03:12:34");
+  await pass(6000);
   expect(pin()).toBeInTheDocument();
   expect(pin()).not.toHaveAttribute("data-label");
 });
@@ -322,7 +448,12 @@ test("the time shown is chosen", async () => {
 test("says when flows are left out, and when no run has ended", async () => {
   await show({ flowsLeftOut: 2 });
   expect(clock()).toHaveTextContent("2 flows are left out, so what is due by schedule may be incomplete.");
-  const ended = screen.getByRole("region", { name: /^Ended recently/ });
-  expect(ended).toHaveTextContent("No run has ended since server-1 began to follow the journal.");
+  expect(clock()).toHaveTextContent("Only the latest attempts of a run are drawn.");
+  // Said only where that moment lies in the time shown.
+  expect(clock()).toHaveTextContent("server-1 has followed the journal since 02:53:10");
+  await userEvent.click(screen.getByRole("button", { name: "10 min" }));
+  expect(clock()).not.toHaveTextContent("has followed the journal");
+  const ended = screen.getByRole("region", { name: /^Latest ended runs/ });
+  expect(ended).toHaveTextContent("server-1 remembers no run that ended.");
   expect(within(ended).queryByRole("table")).toBeNull();
 });

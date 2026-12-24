@@ -2,12 +2,13 @@
 import { create } from "@bufbuild/protobuf";
 import { Code } from "@connectrpc/connect";
 import { useQuery } from "@tanstack/react-query";
-import { useParams } from "@tanstack/react-router";
+import { Link, useParams } from "@tanstack/react-router";
 import { useId, useRef, useState } from "react";
 import { flowQuery, runQuery } from "../api/client";
-import { formatTime, ms } from "../api/clock";
+import { formatTime, nodeName } from "../api/clock";
 import { useFailure } from "../api/failure";
 import { scheduleWords, shortVersion } from "../api/flow";
+import { useLive } from "../api/live";
 import { onlySchema, paramField, typeWords } from "../api/params";
 import { ordered, runState } from "../api/run";
 import { useSettings } from "../api/settings";
@@ -19,6 +20,7 @@ import { LazyGraph } from "../components/LazyGraph";
 import { useLinked } from "../components/linked";
 import { NextDue } from "../components/NextDue";
 import { PageHead } from "../components/PageHead";
+import { Said } from "../components/Said";
 import { TaskTable } from "../components/TaskTable";
 import { TriggerDialog } from "../components/TriggerDialog";
 import { Unanswered } from "../components/Unanswered";
@@ -34,6 +36,7 @@ export function Flow() {
 
 function OneFlow({ id }: { id: string }) {
   const answer = useQuery(flowQuery(id));
+  const live = useLive(answer);
   const { data } = answer;
   const unknown = useFailure(answer, id) === Code.NotFound;
   useSettings(); // How times are written.
@@ -44,9 +47,16 @@ function OneFlow({ id }: { id: string }) {
     // The browser gives the focus back by itself only if the button had it: in Safari a click does not focus one.
     opener.current?.focus();
   }
-  if (!data?.head || !data.flow) {
+  const crumbs = (
+    <nav className="crumbs" aria-label="Breadcrumb">
+      <Link to="/flows">Flows</Link>
+    </nav>
+  );
+  // Once a server knows no such flow, its last answer is not shown any more.
+  if (unknown || !data?.head || !data.flow) {
     return (
       <>
+        {crumbs}
         <PageHead title={id} />
         <Unanswered
           unknown={
@@ -63,7 +73,8 @@ function OneFlow({ id }: { id: string }) {
   const { flow, head } = data;
   return (
     <>
-      <PageHead title={id}>
+      {crumbs}
+      <PageHead title={id} live={live}>
         <Active flow={flow} />
         <div className="actions">
           <Button ref={opener} variant="primary" onClick={() => setTriggering(true)}>
@@ -73,9 +84,9 @@ function OneFlow({ id }: { id: string }) {
       </PageHead>
       {triggering && <TriggerDialog flow={flow} page={data} onClose={onClose} />}
       <FlowFacts page={data} flow={flow} />
-      <Tasks page={data} flow={flow} />
+      <Tasks page={data} flow={flow} old={live.stale} />
       <div className="columns">
-        <Runs page={data} head={head} />
+        <Runs page={data} flow={flow} head={head} />
         <div className="stack">
           <Params page={data} />
           <Versions page={data} current={flow.version} />
@@ -100,7 +111,8 @@ const FlowFacts = ({ page, flow }: { page: FlowPage; flow: FlowRow }) => (
   </Facts>
 );
 
-function Tasks({ page, flow }: { page: FlowPage; flow: FlowRow }) {
+// `old`: the page itself is, and says so.
+function Tasks({ page, flow, old }: { page: FlowPage; flow: FlowRow; old: boolean }) {
   const { runs = [], ended = [] } = page.runs ?? {};
   const unfinished = ordered(runs, "newest");
   // The newest when the page opens, or the first to start after that. From then on only the person changes it: not a
@@ -110,10 +122,10 @@ function Tasks({ page, flow }: { page: FlowPage; flow: FlowRow }) {
   if (shown && !chosen) setShown(shown);
   const answer = useQuery({ ...runQuery(shown?.run ?? ""), enabled: shown !== undefined });
   const failure = useFailure(answer, shown?.run ?? "");
+  const live = useLive(answer);
   // The query keeps its last data when a later answer is an error. A run that the server does not know is not drawn from
   // it; after any other failure it is, standing still and with the time it is from.
   const run = failure === Code.NotFound ? undefined : answer.data;
-  const frozen = failure !== undefined && run?.tasksKept === true;
   const listed = unfinished.some((each) => each.run === shown?.run);
   const choices = shown && !listed ? [shown, ...unfinished] : unfinished;
   const words = (each: RunRow) => {
@@ -127,13 +139,18 @@ function Tasks({ page, flow }: { page: FlowPage; flow: FlowRow }) {
     return `${each.key}, ${runState(failure === undefined && last ? last : each).word.toLowerCase()}`;
   };
   const select = useId();
-  let note: string | undefined;
-  if (failure === Code.NotFound) note = "This server no longer knows this run: it ended before this server started.";
-  else if (shown && !run)
-    note = failure === undefined ? "Waiting for this run's tasks." : "This run's tasks could not be read.";
+  const waiting = shown && !run && failure === undefined;
+  let line: string | undefined;
+  if (failure === Code.NotFound)
+    line =
+      "This server no longer knows this run: it ended before this server started, or this server no longer remembers it.";
+  else if (waiting) line = "Waiting for this run's tasks.";
+  else if (shown && !run) line = "This run's tasks could not be read.";
+  else if (live.stale && !old && run?.tasksKept)
+    line = `These states have not been refreshed since ${formatTime(live.since)}.`;
   return (
     <section aria-labelledby="tasks">
-      <div className="section-head">
+      <div className="section-head mb-0">
         <h2 id="tasks">
           Tasks <span className="count">{(run?.tasksKept ? run : page).tasks.length}</span>
         </h2>
@@ -154,11 +171,10 @@ function Tasks({ page, flow }: { page: FlowPage; flow: FlowRow }) {
           </div>
         )}
       </div>
-      {/* Always there: a status that comes with its text is not read out everywhere. */}
-      <p className="note mt-0 mb-2.5 empty:m-0" role="status">
-        {frozen && `These states could not be refreshed since ${formatTime(ms(run?.head?.nowMs))}.`}
-      </p>
-      <Picture page={page} flow={flow} run={run} answeredAt={answer.dataUpdatedAt} frozen={frozen} note={note} />
+      <Said reserved warn={!waiting}>
+        {line}
+      </Said>
+      <Picture page={page} flow={flow} run={run} answeredAt={answer.dataUpdatedAt} frozen={live.still || old} />
     </section>
   );
 }
@@ -170,9 +186,8 @@ type PictureProps = {
   run?: RunPage;
   answeredAt: number;
   frozen: boolean;
-  note?: string;
 };
-function Picture({ page, flow, run, answeredAt, frozen, note }: PictureProps) {
+function Picture({ page, flow, run, answeredAt, frozen }: PictureProps) {
   const ofRun = run?.tasksKept ? run : undefined;
   const id = ofRun?.run?.run;
   const other = ofRun !== undefined && ofRun.version !== flow.version;
@@ -185,18 +200,13 @@ function Picture({ page, flow, run, answeredAt, frozen, note }: PictureProps) {
   return (
     <>
       <LazyGraph
-        failed="The graph could not be loaded. The table below says the same."
         tasks={tasks}
         edges={edges}
         run={id}
         answeredAt={answeredAt}
-        frozen={frozen}
+        // Without a run there are no states that could be old.
+        frozen={frozen && ofRun !== undefined}
       />
-      {note && (
-        <p className="note" role="status">
-          {note}
-        </p>
-      )}
       {run && !run.tasksKept && (
         <p className="note">This run ended. Its tasks are not kept yet, so no states are shown.</p>
       )}
@@ -213,38 +223,37 @@ function Picture({ page, flow, run, answeredAt, frozen, note }: PictureProps) {
   );
 }
 
-function Runs({ page, head }: { page: FlowPage; head: Head }) {
+function Runs({ page, flow, head }: { page: FlowPage; flow: FlowRow; head: Head }) {
   const { runs = [], ended = [] } = page.runs ?? {};
+  // The page lists only so many; its flow's row counts them all.
+  const total = Math.max(runs.length, flow.queued + flow.running);
+  const runsLeftOut = total - runs.length;
   const linked = useLinked();
   return (
     <div className="stack">
       <section aria-labelledby="unfinished">
         <div className="section-head">
           <h2 id="unfinished">
-            Unfinished runs <span className="count">{runs.length}</span>
+            Unfinished runs <span className="count">{total}</span>
           </h2>
         </div>
-        {runs.length > 0 ? (
-          <Board overview={create(OverviewSchema, { runs })} rows={ordered(runs, "attention")} linked={linked} />
+        {total > 0 ? (
+          <Board
+            overview={create(OverviewSchema, { runs, runsLeftOut })}
+            now={head.nowMs}
+            rows={ordered(runs, "attention")}
+            linked={linked}
+            where="here"
+          />
         ) : (
           <p className="sheet empty">No run of this flow is unfinished.</p>
         )}
       </section>
-      <section aria-labelledby="ended">
-        <div className="section-head">
-          <h2 id="ended">
-            Ended recently <span className="count">{ended.length}</span>
-          </h2>
-        </div>
-        {ended.length > 0 ? (
-          <EndedTable rows={ended} head={head} />
-        ) : (
-          <>
-            <p className="sheet empty">No run of this flow has ended since {head.node} began to follow the journal.</p>
-            <p className="note">Older runs are not kept yet.</p>
-          </>
-        )}
-      </section>
+      <EndedTable
+        rows={ended}
+        node={head.node}
+        none={`None of the ended runs that ${nodeName(head.node)} still remembers is of this flow.`}
+      />
     </div>
   );
 }

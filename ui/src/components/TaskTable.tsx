@@ -26,13 +26,13 @@ export function TaskTable({ tasks, edges, run }: { tasks: GraphTask[]; edges: Ed
   const upstream = upstreamWords(edges);
   return (
     <div className="sheet">
-      <Table className="board tasks">
+      <Table className={run ? "board steady" : "board"}>
         <Head>
           <Row>
             <ColumnHead>Task</ColumnHead>
-            {run && <ColumnHead>State</ColumnHead>}
-            {run && <ColumnHead>Attempt</ColumnHead>}
-            <ColumnHead>Kind</ColumnHead>
+            {run && <ColumnHead className="of-state">State</ColumnHead>}
+            {run && <ColumnHead className="of-count">Attempt</ColumnHead>}
+            <ColumnHead className="of-agent">Kind</ColumnHead>
             <ColumnHead>Upstream</ColumnHead>
           </Row>
         </Head>

@@ -15,12 +15,27 @@ export type Axis = Range & { step: number };
 // stands still between two ticks and only now moves.
 const BEHIND = 0.5;
 
-// `over`: nothing comes after `now`, so it lies near the right edge, with room for its label.
-export function axisAt(now: number, minutes: Minutes, over = false): Axis {
+// `ofRun`: little comes after `now`, so it lies near the right edge, with room for its label. It lies there while the run
+// goes on too, so that nothing jumps when it ends.
+export function axisAt(now: number, minutes: Minutes, ofRun = false): Axis {
   const step = STEPS[minutes] * MINUTE;
-  const behind = over ? 1 - (2 * STEPS[minutes]) / minutes : BEHIND;
+  const behind = ofRun ? 1 - (2 * STEPS[minutes]) / minutes : BEHIND;
   const start = Math.floor((now - behind * minutes * MINUTE) / step) * step;
   return { start, end: start + minutes * MINUTE, step };
+}
+
+// Seconds between two ticks on an axis as long as a run. Past the last, whole days.
+const RUN_STEPS = [15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 21_600, 43_200, 86_400];
+const DAY = 1440 * MINUTE;
+const LEAST = 2 * MINUTE;
+
+// From the start of a run to now, with a step or two after it.
+export function wholeAxis(from: number, now: number): Axis {
+  const eighth = Math.max(LEAST, now - from) / 8;
+  const seconds = RUN_STEPS.find((each) => each * 1000 >= eighth);
+  const step = seconds ? seconds * 1000 : Math.ceil(eighth / DAY) * DAY;
+  const start = Math.floor(from / step) * step;
+  return { start, end: Math.max((Math.floor(now / step) + 2) * step, start + LEAST), step };
 }
 
 export const at = ({ start, end }: Range, time: number) => (time - start) / (end - start);
@@ -42,27 +57,40 @@ export const NARROW = 215;
 const CLEAR = 52;
 const CLEAR_NARROW = 36;
 const APART = 36;
+// The same with seconds, on an axis whose ticks are closer than a minute.
+const CLEAR_SECONDS = 60;
+const APART_SECONDS = 58;
 // With less than this between two ticks, every other one has a label.
 const ROOMY = 72;
 
-// `width` in pixels; 0 while it is not measured.
+// `width` in pixels; 0 while it is not measured. `hidden`: without a label. `bare`: the label of now stands in its
+// place, so its line is not drawn either.
 export function ticks(axis: Axis, now: number, width: number) {
-  const marks: { time: number; left: number; hidden: boolean }[] = [];
+  const marks: { time: number; left: number; hidden: boolean; bare: boolean }[] = [];
   for (let time = axis.start + axis.step; time < axis.end; time += axis.step) {
-    marks.push({ time, left: at(axis, time), hidden: false });
+    marks.push({ time, left: at(axis, time), hidden: false, bare: false });
   }
   if (width === 0) return marks;
-  const clear = width < NARROW ? CLEAR_NARROW : CLEAR;
-  const free = marks.filter(({ left }) => Math.abs(left - at(axis, now)) * width >= clear);
+  const seconds = axis.step < MINUTE;
+  const clear = seconds ? CLEAR_SECONDS : width < NARROW ? CLEAR_NARROW : CLEAR;
+  const between = seconds ? APART_SECONDS : APART;
+  const away = ({ left }: { left: number }) => Math.abs(left - at(axis, now)) * width;
+  const free = marks.filter((mark) => away(mark) >= clear);
+  const nearest = marks.reduce((near, mark) => (away(mark) < away(near) ? mark : near), marks[0]);
   const apart = at(axis, axis.start + axis.step) * width;
   // By the time and not by the place in the row: a tick keeps its label when the axis moves on.
-  const shown = free.filter(({ time }) => apart >= ROOMY || (2 * apart >= APART && (time / axis.step) % 2 === 0));
+  const shown = free.filter(({ time }) => apart >= ROOMY || (2 * apart >= between && (time / axis.step) % 2 === 0));
   // One time alone does not say how long the axis is.
   for (const mark of free) {
     if (shown.length >= 2) break;
-    if (shown.every(({ left }) => Math.abs(left - mark.left) * width >= APART)) shown.push(mark);
+    if (shown.every(({ left }) => Math.abs(left - mark.left) * width >= between)) shown.push(mark);
   }
-  return marks.map((mark) => ({ ...mark, hidden: !shown.includes(mark) }));
+  return marks.map((mark) => ({
+    ...mark,
+    hidden: !shown.includes(mark),
+    // Where all the others have labels, a line without one would look like a gap: then both beside now go.
+    bare: away(mark) < clear && (mark === nearest || apart >= ROOMY),
+  }));
 }
 
 // Whether a label has room to the right of its mark, up to `end`; without room it is left out, and the mark's title

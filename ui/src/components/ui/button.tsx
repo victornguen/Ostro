@@ -3,7 +3,7 @@ import type { ComponentProps } from "react";
 import { cn } from "./cn";
 
 const variants = cva(
-  "inline-flex cursor-pointer items-center justify-center gap-2 rounded-[3px] border font-semibold text-sm transition-colors duration-150 disabled:cursor-default disabled:opacity-60 [&_svg]:size-3.5",
+  "inline-flex cursor-pointer items-center justify-center gap-2 rounded-[3px] border font-semibold text-sm transition-[color,background-color,border-color] duration-150 disabled:cursor-default disabled:opacity-60 [&_svg]:size-3.5",
   {
     variants: {
       variant: {

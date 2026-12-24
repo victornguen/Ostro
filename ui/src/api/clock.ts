@@ -21,6 +21,8 @@ type Heard = {
   answered: boolean;
   // The latest call failed, and none has been answered since.
   failed: boolean;
+  // Why, when it was a server that said so: it is there, and cannot answer.
+  words?: string;
 };
 
 let record: Heard = { wall: 0, monotonic: 0, answered: false, failed: false };
@@ -45,11 +47,11 @@ export const useHeard = () => useSyncExternalStore(subscribe, heard);
 // A page comes with its head; an accepted change and a refusal are answers without one.
 export function noteAnswer(head?: Head): void {
   const arrived = head && { head, wall: Date.now(), monotonic: performance.now() };
-  keep({ ...record, ...arrived, answered: true, failed: false });
+  keep({ ...record, ...arrived, answered: true, failed: false, words: undefined });
 }
 
-export function noteFailure(): void {
-  keep({ ...record, failed: true });
+export function noteFailure(words?: string): void {
+  keep({ ...record, failed: true, words });
 }
 
 // The larger of the two clocks: the monotonic one may stand still while a laptop sleeps, and the wall clock may be
@@ -62,14 +64,19 @@ export function serverNow(): number | undefined {
   return record.head && ms(record.head.nowMs) + since(record);
 }
 
-// A node may hand out one answer for a while: its age when it left the node counts too.
-export function age(): number | undefined {
-  return record.head && since(record) + ms(record.head.nowMs) - ms(record.head.asOfMs);
+// The age of the answer with this head, or of the latest one. A node may hand out one answer for a while: its age when
+// it left the node counts too. Every answer comes from the page's one server, so its clock compares them.
+export function age(head = record.head): number | undefined {
+  const now = serverNow();
+  return head && now !== undefined ? now - ms(head.asOfMs) : undefined;
 }
 
 export function isStale(ageMs: number, updates: number): boolean {
   return updates === 0 || ageMs > 3 * updates;
 }
+
+// A server's address as a person needs it.
+export const nodeName = (address: string) => address.replace(/^[a-z][a-z\d+.-]*:\/\//i, "");
 
 const two = (value: number) => String(value).padStart(2, "0");
 

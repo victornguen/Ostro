@@ -221,6 +221,28 @@
     }
   }
 
+  /* Old states, or none asked for: amber around the sheet, a word on its edge, and a running task's band without its
+     hatch, which looks like work even when it stands. */
+  .sheet:has(.is-frozen) {
+    position: relative;
+    border-color: var(--wait);
+  }
+  .graph-old {
+    position: absolute;
+    z-index: 5;
+    top: 0;
+    left: 14px;
+    padding: 0 7px;
+    transform: translateY(-50%);
+    border-radius: 3px;
+    background: var(--sheet);
+    font-size: 0.8125rem;
+    line-height: 18px;
+  }
+  .is-frozen [data-look="run"] .plate-band::before {
+    background: none;
+  }
+
   /* Everything that moves is here, only when full animation is chosen and only on states that are being refreshed. */
   :root[data-motion="full"] .is-live {
     .react-flow__node {

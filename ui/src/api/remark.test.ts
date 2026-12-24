@@ -1,7 +1,7 @@
 import { create, type MessageInitShape } from "@bufbuild/protobuf";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { RemarkSchema, RunRowSchema } from "../gen/console_pb";
-import { remarkText } from "./remark";
+import { RemarkSchema, TaskRowSchema, TaskState } from "../gen/console_pb";
+import { remarkText, retriedText } from "./remark";
 import { changeSettings } from "./settings";
 
 const at = (hour: number, minute: number, second: number) => BigInt(Date.UTC(2026, 11, 24, hour, minute, second));
@@ -111,7 +111,17 @@ const rows: [string, Why, string, string?][] = [
     "agent-1 has not been connected since 03:09:12.",
     "Presumed gone at 03:14:12 unless it reports.",
   ],
-  ["agent_silent, no times", { case: "agentSilent", value: { agent: "agent-1" } }, "agent-1 is not connected."],
+  [
+    "agent_silent, no times",
+    { case: "agentSilent", value: { agent: "agent-1" } },
+    "agent-1 is not connected to the leader.",
+  ],
+  [
+    "agent_silent, never seen by the leader, with a deadline",
+    { case: "agentSilent", value: { agent: "agent-2", presumedGoneMs: at(3, 14, 12) } },
+    "agent-2 is not connected to the leader.",
+    "Presumed gone at 03:14:12 unless it reports.",
+  ],
   ["stopping", { case: "stopping", value: { agent: "agent-2", task: "slow" } }, "Waiting for agent-2 to stop slow."],
   ["failed", { case: "failed", value: { reason: "exit code 1" } }, "exit code 1"],
   ["failed, reason not recorded", { case: "failed", value: {} }, "Failed; the reason was not recorded."],
@@ -119,20 +129,37 @@ const rows: [string, Why, string, string?][] = [
   ["not_taken", { case: "notTaken", value: {} }, "On a branch that was not taken."],
 ];
 
-const row = create(RunRowSchema, {});
-
 test.each(rows)("%s", (_name, why, text, when) => {
-  expect(remarkText(create(RemarkSchema, { why }), row)).toStrictEqual(when ? { text, when } : { text });
+  expect(remarkText(create(RemarkSchema, { why }))).toStrictEqual(when ? { text, when } : { text });
 });
 
 test("no remark says nothing", () => {
-  expect(remarkText(undefined, row)).toStrictEqual({ text: "" });
-  expect(remarkText(create(RemarkSchema, {}), row)).toStrictEqual({ text: "" });
+  expect(remarkText(undefined)).toStrictEqual({ text: "" });
+  expect(remarkText(create(RemarkSchema, {}))).toStrictEqual({ text: "" });
 });
 
 test("a time of another day carries its date", () => {
   const why: Why = { case: "agentSilent", value: { agent: "a", sinceMs: BigInt(Date.UTC(2026, 11, 23, 23, 59, 1)) } };
-  expect(remarkText(create(RemarkSchema, { why }), row).text).toBe(
-    "a has not been connected since 2026-12-23 23:59:01.",
-  );
+  expect(remarkText(create(RemarkSchema, { why })).text).toBe("a has not been connected since 2026-12-23 23:59:01.");
+});
+
+test.each<[string, MessageInitShape<typeof TaskRowSchema>, string]>([
+  ["never failed", { state: TaskState.SUCCEEDED, attempt: 1 }, ""],
+  [
+    "failed once and went on",
+    { state: TaskState.SUCCEEDED, attempt: 2, userFailures: 1 },
+    "Attempt 2. 1 earlier attempt failed in the task's own code.",
+  ],
+  [
+    "failed in both ways",
+    { state: TaskState.RUNNING, attempt: 4, userFailures: 1, platformFailures: 2 },
+    "Attempt 4. 1 earlier attempt failed in the task's own code. 2 earlier attempts failed through the platform.",
+  ],
+  // The latest attempt is the one that failed: another has not begun.
+  ["ready again", { state: TaskState.READY, attempt: 1, userFailures: 1 }, "1 attempt failed in the task's own code."],
+  // Their remark says why already.
+  ["waiting to retry", { state: TaskState.RETRY_WAIT, attempt: 1, userFailures: 1 }, ""],
+  ["failed for good", { state: TaskState.FAILED, attempt: 3, userFailures: 3 }, ""],
+])("a task that was tried again says what the counts say: %s", (_name, task, text) => {
+  expect(retriedText(create(TaskRowSchema, task))).toBe(text);
 });

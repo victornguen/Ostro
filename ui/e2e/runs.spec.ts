@@ -32,13 +32,13 @@ test("a run of orders succeeds, on the board and on its own page", async ({ page
   const key = newKey("orders");
   const board = await context.newPage();
   await board.goto(ANY);
-  await expect(board.getByRole("heading", { name: /^Ended recently \d+$/ })).toBeVisible();
+  await expect(board.getByRole("heading", { name: /^Latest ended runs that \S+ remembers \d+$/ })).toBeVisible();
   // `n` is left empty, so that its default applies.
   await trigger(page, ANY, "orders", key, { day: "2026-12-24" });
   await expect(page.getByRole("region", { name: "Run", exact: true })).toContainText("n = 1000");
   await expect(runState(page, "Succeeded")).toBeVisible({ timeout: 30_000 });
   for (const task of ["extract_orders", "order_total"]) await expect(taskRow(page, task)).toContainText("Succeeded");
-  await expect(listedRun(board, /^Ended recently/, key)).toContainText("Succeeded");
+  await expect(listedRun(board, /^Latest ended runs/, key)).toContainText("Succeeded");
 });
 
 test("a trigger without a required parameter is refused, and no run is made", async ({ page }) => {
@@ -54,7 +54,7 @@ test("a trigger without a required parameter is refused, and no run is made", as
   await dialog.getByRole("button", { name: "Close" }).click();
   await expect(dialog).toBeHidden();
   await page.goto(`${ANY}/runs`);
-  await expect(page.getByRole("heading", { name: /^Unfinished and recently ended \d+$/ })).toBeVisible();
+  await expect(page.getByRole("heading", { name: /^Unfinished and latest ended \d+$/ })).toBeVisible();
   await expect(page.getByText(key)).toHaveCount(0);
 });
 
@@ -62,7 +62,11 @@ test("what only the server refuses is said in the server's words", async ({ page
   const calls = countTriggers(page);
   const dialog = await fillTrigger(page, ANY, "chain", newKey("long").padEnd(251, "-"), { n: 3 });
   await dialog.getByRole("button", { name: "Trigger run" }).click();
-  await expect(dialog.getByRole("alert")).toHaveText("key: must have 1 to 250 bytes and no zero character");
+  // It names the field, so it stands there and the focus goes to it.
+  const field = dialog.getByLabel(/^Key/);
+  await expect(field).toHaveAccessibleDescription(/key: must have 1 to 250 bytes and no zero character/);
+  await expect(field).toBeFocused();
+  await expect(dialog.getByRole("alert")).toBeEmpty();
   expect(calls).toHaveLength(1);
 });
 
@@ -78,5 +82,5 @@ test("a run that is cancelled reads Cancelled", async ({ page }) => {
   await expect(runState(page, "Cancelled")).toBeVisible({ timeout: 30_000 });
   await expect(taskRow(page, "slow")).toContainText("Cancelled");
   await page.goto(ANY);
-  await expect(listedRun(page, /^Ended recently/, key)).toContainText("Cancelled");
+  await expect(listedRun(page, /^Latest ended runs/, key)).toContainText("Cancelled");
 });

@@ -1,9 +1,12 @@
 // What every page has: the areas, who leads, how old the data is, and the settings.
-import { Link, Outlet } from "@tanstack/react-router";
+import { Link, Outlet, useRouter } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
-import { age, formatDuration, isStale, useHeard } from "../api/clock";
+import { serverWords } from "../api/client";
+import { age, formatDuration, isStale, nodeName, serverNow, useHeard } from "../api/clock";
+import { useOnScreen } from "../api/live";
 import { PROJECT } from "../api/project";
 import { useSettings } from "../api/settings";
+import { focusHeading } from "./PageHead";
 import { SettingsMenu } from "./SettingsMenu";
 import { cn } from "./ui/cn";
 
@@ -26,12 +29,21 @@ function useEverySecond() {
 
 function Cluster() {
   // The bar asks nothing itself: it says what the screens' calls have told.
-  const { head, answered, failed } = useHeard();
+  const { head, answered, ...heard } = useHeard();
+  const { asOf, error } = useOnScreen();
   const { updates } = useSettings();
   useEverySecond();
-  const old = age();
-  const stale = old !== undefined && isStale(old, updates);
-  const silent = head ? `${head.node} is not answering` : "Not answering";
+  // Of what the page shows, if it shows anything: the latest call may have been for something else.
+  const failed = asOf === undefined ? heard.failed : error !== undefined;
+  const words = asOf === undefined ? heard.words : error && serverWords(error);
+  const old = asOf === undefined ? age() : (serverNow() ?? asOf) - asOf;
+  const stale = old !== undefined && (failed || isStale(old, updates));
+  const node = head && nodeName(head.node);
+  const silent = words
+    ? `${node ?? "The server"} cannot answer: ${words}`
+    : node
+      ? `${node} is not answering`
+      : "Not answering";
   return (
     <div className="cluster">
       {head &&
@@ -39,34 +51,48 @@ function Cluster() {
           <span className="leader is-warn">No leader</span>
         ) : (
           <span className="leader">
-            Leader <b>{head.leader}</b>, epoch {String(head.epoch)}
+            Leader <b>{nodeName(head.leader)}</b>, epoch {String(head.epoch)}
           </span>
         ))}
       <span className={cn("age", (stale || (!head && failed)) && "is-warn")}>
         {head && <span className="pulse" aria-hidden="true" />}
         {!head ? (
-          <span>{failed ? silent : answered ? "Answering" : "Connecting"}</span>
+          <span title={words && silent}>{failed ? silent : answered ? "Answering" : "Connecting"}</span>
         ) : stale ? (
-          <span>
+          <span title={words && silent}>
             {updates === 0 && "Paused, "}
             {formatDuration(old)} old{failed && `, ${silent}`}
           </span>
         ) : (
           <span>
-            Live from <b>{head.node}</b>
+            Live from <b>{node}</b>
           </span>
         )}
       </span>
-      {/* Said once when a server falls silent; the age above changes every second and is not read out. */}
+      {/* Said once when a call fails, and again only in other words; the age above changes every second and is not read out. */}
       <span role="status" className="sr-only">
-        {failed && (!head || stale) ? silent : ""}
+        {failed ? silent : ""}
       </span>
       <SettingsMenu />
     </div>
   );
 }
 
+// A link that led to another page is gone with its own page, and its focus with it. A task that the address names takes
+// the focus itself.
+function useFocusOnPage() {
+  const router = useRouter();
+  useEffect(
+    () =>
+      router.subscribe("onResolved", ({ fromLocation, toLocation, pathChanged }) => {
+        if (fromLocation && pathChanged && !toLocation.hash) focusHeading();
+      }),
+    [router],
+  );
+}
+
 export function Shell() {
+  useFocusOnPage();
   return (
     <>
       <a
