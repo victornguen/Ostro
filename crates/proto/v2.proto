@@ -199,7 +199,8 @@ message TriggerRequest {
   // The client's own, to make a repeat harmless. Not the text of a scheduled run's key (its due instant as RFC 3339
   // in UTC, as the schedule prints it): that form is the schedule's, and such a trigger is refused as invalid.
   string key = 2;
-  // A JSON object, or empty.
+  // A JSON object, or empty. A parameter the flow declares and this does not name gets its default; without a
+  // default the trigger is refused as invalid, unless the key already has a run.
   string params_json = 3;
 }
 

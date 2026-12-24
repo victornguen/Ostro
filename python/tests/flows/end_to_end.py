@@ -31,9 +31,9 @@ def _stamp(what: str) -> None:
 
 
 @task(timeout=LONGEST)
-def double(n: int) -> int:
+def double(n: int, factor: int) -> int:
     _stamp("double")
-    return n * 2
+    return n * factor
 
 
 @task(retry=Retry(max_attempts=2, delay=timedelta(0)), timeout=LONGEST)
@@ -58,9 +58,10 @@ def total(a: int, b: int) -> int:
 
 
 @flow(namespace="test")
-def chain(n: int) -> None:
-    """n -> double -> flaky (fails once) -> slow; total adds double's value and slow's."""
-    doubled = double(n)
+def chain(n: int, factor: int = 2) -> None:
+    """n -> double -> flaky (fails once) -> slow; total adds double's value and slow's. The test
+    gives no `factor`, so the run has it from the default."""
+    doubled = double(n, factor)
     total(doubled, slow(flaky(doubled)))
 
 

@@ -43,6 +43,36 @@ Airflow compatibility, if it comes, is a later layer on top of this core, not pa
   holds `bytes` anywhere inside, except in a `dict`), `async def` and generator tasks, and a task that is not defined
   at the top level of an importable module. `bytes` in `Ref[...]` is not refused by the compiler.
 - `container(image=…, command=[…])` compiles to a task of kind `container`.
+- **A flow parameter's default is applied by the leader when it creates the run**, by trigger or by schedule: every
+  declared parameter that the run was not given gets its default, and `RunCreated` records the result, so a task gets
+  the same value whoever reads the flow later. A value that was given is kept, `null` included, and a default may be
+  `null`. A trigger that names no value for a parameter without a default is refused (`INVALID_ARGUMENT`, naming up to
+  ten of them) before anything is recorded; a repeated trigger of a key that has a run still answers with it.
+  - The check is no more than that. A value's type is checked only by the runner, when a task takes it, so `null`
+    for a parameter without a default creates the run. A name the flow does not declare passes through, so a
+    misspelt name of a parameter with a default runs with the default.
+  - A scheduled run cannot be refused. The compiler refuses a scheduled flow that has a parameter without a default;
+    a flow made otherwise gets its runs, and a task that reads the parameter gets `null`, which fails it unless its
+    type takes `null`.
+  - Until this was built the default was written to the flow and read by nobody: a task got `null` for a parameter
+    the run was not given, by schedule too, which failed it or, where its type takes `null`, ran it with `None` in
+    place of the default. Runs created before stay as they were recorded.
+  - The leader reads `{name: {"type": {...}, "default": value}}` from the flow's `params` (`Ir::declared`). An entry
+    that is not an object whose `type` is an object declares nothing. The core calls no form an error: it took any
+    `params` before, and it checks a flow again whenever it folds one from the journal.
+  - Sizes. `PutFlow` refuses default values of more than 64 KiB of JSON together (their names are not counted), the
+    size a trigger's params may have: every run gets a copy, and every assignment carries the run's params and one
+    more copy for each input bound to a parameter. A version already in a journal may hold more: it keeps running,
+    but it cannot be put again, so it cannot be made current again once another version is. A late schedule
+    creates hundreds of runs in one decision, so a decision stops creating runs by schedule once those it created
+    hold 1 MiB of params (`PARAMS_ROOM`) and goes on at the next one (0007).
+  - It is a change of what a leader decides and adds nothing to the journal's format, so it has no feature (0012):
+    during a rolling upgrade a run gets its defaults or not according to the leader that created it.
+  - Tests: `a_run_gets_the_defaults_of_the_parameters_it_was_not_given` and the five after it in
+    `crates/core/tests/facts.rs`; the refusal as a client sees it in `crates/server/tests/leader.rs`; the bound at
+    `PutFlow` in `what_the_journal_would_refuse_is_kept_out` (`crates/server/src/wire.rs`); a default compiled by the
+    SDK and read by a task in `sdk_flow_passes_values_retries_and_outlives_its_leader`. The simulator's flows declare
+    a default, and its model fails a run created without it.
 
 ## Provisional: order-only dependencies are `after(...)`, and `a >> b` is not offered
 

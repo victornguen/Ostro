@@ -39,10 +39,16 @@ const MAX_TIMERS: usize = 1000;
 /// The most facts one decision records: its output is committed as one journal batch, and the store takes 5,000
 /// rows at most. Work past it waits for the next decision, which [`Leader::next_wakeup`] asks for at once.
 ///
-/// Bytes: a decision records at most one large fact, the one its input carries: a flow's IR, a result's outputs or a
-/// run's params, each bounded where it enters the server. Every other fact holds names, numbers and tokens only,
-/// well under 1 KiB each; scheduled runs have empty params.
+/// Bytes: a decision records one large fact for its input: a flow's IR, a result's outputs or a run's params with
+/// the flow's defaults, each bounded where it enters the server. The runs a schedule creates carry the defaults
+/// too, and are bounded by [`PARAMS_ROOM`]. Every other fact holds names, numbers and tokens only, well under 1 KiB
+/// each.
 pub const MAX_FACTS: usize = 4_500;
+/// Once the runs a decision created hold this many bytes of params, it creates no more by schedule: the timers stay
+/// due, and the next decision, which [`Leader::next_wakeup`] asks for at once, goes on. A late schedule creates
+/// hundreds of runs in one decision, each with a copy of the flow's defaults, and the output must fit one batch.
+/// Checked before a run is created, so a decision passes it by one run's params at most.
+pub const PARAMS_ROOM: usize = 1024 * 1024;
 /// The most facts one step of work records: creating, starting or cancelling one run, or one task ending with
 /// every task after it skipped and its run finished. A step starts only when this much room is left.
 const STEP: usize = MAX_TASKS + 3;
@@ -205,7 +211,7 @@ pub enum Reply {
     Refused(Refusal),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
     /// Unknown, or not active.
     Flow,
@@ -216,6 +222,8 @@ pub enum Refusal {
     Feature,
     /// A key in the form of the schedule's: see [`is_scheduled_key`].
     ReservedKey,
+    /// The trigger gave no value for these parameters, which the flow declares without a default.
+    MissingParams(Vec<String>),
 }
 
 /// The facts to commit, atomically and in order, and the effects to release after them (see [`Effect`]).
@@ -275,6 +283,8 @@ pub struct Leader {
     carry: VecDeque<Carry>,
     /// Dispatch stopped at a full batch.
     more_to_assign: bool,
+    /// Bytes of params in the runs this decision created: see [`PARAMS_ROOM`].
+    params_bytes: usize,
     now: Ms,
     out: Output,
 }
@@ -295,6 +305,7 @@ impl Leader {
             timers: BTreeSet::new(),
             carry: VecDeque::new(),
             more_to_assign: false,
+            params_bytes: 0,
             now,
             out: Output::default(),
         };
@@ -330,6 +341,7 @@ impl Leader {
 
     pub fn decide(&mut self, input: Input, now: Ms) -> Output {
         self.now = now.max(self.state.time());
+        self.params_bytes = 0;
         match input {
             Input::SetLimit { name, capacity } => {
                 if self.state.limits().get(&name).is_none_or(|limit| limit.capacity != capacity) {
@@ -462,7 +474,7 @@ impl Leader {
 
     fn fire_timers(&mut self) {
         for _ in 0..MAX_TIMERS {
-            if !self.timer_due() || !self.room() {
+            if !self.timer_due() || !self.room() || self.params_bytes > PARAMS_ROOM {
                 return;
             }
             let Some((_, timer)) = self.timers.pop_first() else { return };

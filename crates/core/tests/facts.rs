@@ -10,7 +10,8 @@ use ostro_core::fact::Token;
 use ostro_core::fact::{Cause, CodecError, Fact, Feature, RunEnd, Value, decode, encode};
 use ostro_core::ir::{Flow, Ir, IrError};
 use ostro_core::leader::{
-    ACCEPT_MS, Effect, INLINE_MAX, Input, LEASE_MARGIN_MS, Outcome, Phase, Refusal, Reply, SCHEMA_MAX, is_scheduled_key,
+    ACCEPT_MS, Effect, INLINE_MAX, Input, LEASE_MARGIN_MS, Outcome, PARAMS_ROOM, Phase, Refusal, Reply, SCHEMA_MAX,
+    is_scheduled_key,
 };
 use ostro_core::schedule::{Planned, Schedule};
 use ostro_core::state::{State, TaskState};
@@ -46,6 +47,104 @@ fn a_flow_runs_to_success_and_passes_outputs_on() {
     bench.run("b", ok());
     assert_eq!(bench.end(run), Some(RunEnd::Succeeded));
     assert!(bench.leader.state().runs().is_empty(), "a finished run leaves the state");
+}
+
+/// A flow whose `day` must be given, and whose `n` and `label` have defaults: `label`'s is null.
+fn declared(extra: serde_json::Value) -> Flow {
+    let params = json!({"day": {"type": {"kind": "date"}}, "n": {"type": {"kind": "int"}, "default": 1000},
+                        "label": {"type": {"kind": "str"}, "default": null}});
+    flow(vec![task("a", json!({}))], merge(json!({"params": params}), &extra))
+}
+
+fn trigger_with(key: &str, params: serde_json::Value) -> Input {
+    Input::Trigger { flow: "f".into(), key: key.into(), params, existing: None }
+}
+
+#[test]
+fn a_run_gets_the_defaults_of_the_parameters_it_was_not_given() {
+    let mut bench = Bench::with(declared(json!({})));
+    // `other` is not declared: it passes through as it always did.
+    let Reply::Run(run) = bench.send(trigger_with("k", json!({"day": "d", "other": 7}))).reply else { panic!() };
+    let all = json!({"day": "d", "other": 7, "n": 1000, "label": null});
+    let created = bench.out.facts.iter().find_map(|fact| match fact {
+        Fact::RunCreated { params, .. } => Some(params.clone()),
+        _ => None,
+    });
+    assert_eq!(created, Some(all.clone()), "the journal records what the run got");
+    assert_eq!(bench.leader.state().runs()[&run].params, all);
+}
+
+#[test]
+fn a_parameter_that_was_given_keeps_its_value_even_null() {
+    let mut bench = Bench::with(declared(json!({})));
+    let given = json!({"day": "d", "n": null, "label": "x"});
+    let Reply::Run(run) = bench.send(trigger_with("k", given.clone())).reply else { panic!() };
+    assert_eq!(bench.leader.state().runs()[&run].params, given);
+}
+
+#[test]
+fn a_trigger_without_a_parameter_that_has_no_default_is_refused() {
+    let mut bench = Bench::with(declared(json!({})));
+    let refused = Reply::Refused(Refusal::MissingParams(vec!["day".into()]));
+    assert_eq!(bench.send(trigger_with("k", json!({"n": 2}))).reply, refused);
+    assert!(bench.out.facts.is_empty(), "a refused trigger records nothing");
+    assert!(!bench.leader.knows_key("f", "k"));
+    // Only a run that would be created is checked: a repeated trigger still finds its run, whether the leader
+    // remembers the key or the store found it.
+    let Reply::Run(run) = bench.send(trigger_with("k", json!({"day": "d"}))).reply else { panic!() };
+    assert_eq!(bench.send(trigger_with("k", json!({}))).reply, Reply::Run(run));
+    let old = Input::Trigger { flow: "f".into(), key: "old".into(), params: json!({}), existing: Some(77) };
+    assert_eq!(bench.send(old).reply, Reply::Run(77));
+    // Null is a value: a parameter may be declared to take it, and only the runner knows the types.
+    assert!(matches!(bench.send(trigger_with("null", json!({"day": null}))).reply, Reply::Run(_)));
+}
+
+#[test]
+fn a_scheduled_run_gets_the_defaults_and_is_created_whatever_is_missing() {
+    let hourly = json!({"schedule": Schedule::Every { ms: HOUR, anchor: T0, interval: false }});
+    let mut bench = Bench::with(declared(hourly));
+    bench.wait_until(T0 + HOUR);
+    let run = bench.leader.state().flows()["f"].keys["2026-01-01T01:00:00Z"];
+    // The compiler refuses a scheduled flow with a parameter that has no default. A flow made otherwise still gets
+    // its runs, and a task that reads `day` gets null for it, as before.
+    assert_eq!(bench.leader.state().runs()[&run].params, json!({"n": 1000, "label": null}));
+}
+
+#[test]
+fn a_late_schedule_creates_runs_with_large_defaults_over_several_decisions() {
+    // Forty runs are due at once, each with 200 kB of defaults: 8 MB, where one decision is one journal batch.
+    let params = json!({"blob": {"type": {"kind": "str"}, "default": "x".repeat(200_000)}});
+    let extra = json!({"params": params, "max_active_runs": 1, "catch_up": {"all": {"window_ms": HOUR}},
+                       "schedule": Schedule::Every { ms: MINUTE, anchor: T0, interval: false }});
+    let mut bench = Bench::with(flow(vec![task("a", json!({}))], extra));
+    bench.now = T0 + 40 * MINUTE;
+    bench.take_over_from_snapshot();
+    let (mut created, mut decisions) = (0, 0);
+    while bench.leader.next_wakeup().is_some_and(|at| at <= bench.now) {
+        let facts = &bench.send(Input::Tick).facts;
+        let bytes: usize = facts.iter().map(|fact| encode(fact).unwrap().1.len()).sum();
+        let runs = facts.iter().filter(|fact| matches!(fact, Fact::RunCreated { .. })).count();
+        assert!(bytes <= PARAMS_ROOM + 201_000 + 16 * 1024, "one decision recorded {bytes} bytes in {runs} runs");
+        created += runs;
+        decisions += 1;
+        assert!(decisions <= 40, "the schedule does not get on");
+    }
+    assert_eq!(created, 40, "every due run is created, a few at a time");
+    assert!(decisions > 1);
+}
+
+#[test]
+fn a_parameter_schema_the_core_cannot_read_declares_nothing() {
+    // The last is a JSON Schema: neither `properties` nor `additionalProperties`, an object with a `type`, is a
+    // parameter of that name.
+    let schema = json!({"type": "object", "properties": {"day": {"type": "string"}}, "required": ["day"],
+                        "additionalProperties": {"type": "string"}});
+    for params in [json!([1, 2]), json!("text"), json!({"day": 3, "n": [{"default": 1}], "m": {"default": 1}}), schema]
+    {
+        let mut bench = Bench::with(flow(vec![task("a", json!({}))], json!({"params": params})));
+        let Reply::Run(run) = bench.send(trigger_with("k", json!({"x": 1}))).reply else { panic!("{params}") };
+        assert_eq!(bench.leader.state().runs()[&run].params, json!({"x": 1}), "{params}");
+    }
 }
 
 #[test]

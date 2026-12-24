@@ -57,11 +57,14 @@ and holds exactly the bytes `fact::encode` returns, so the schema does not chang
 | `INLINE_MAX` | 4,096 bytes of JSON | `leader.rs` | a larger value goes to storage (0013) |
 | `SCHEMA_MAX` | 16,384 bytes of JSON | `leader.rs` | a reference's schema is the only part a task supplies (0013) |
 | IR, params, one result | 4 MiB, 64 KiB, 1 MiB | `server/wire.rs` | the journal refuses whole batches |
+| A flow's parameter defaults | 64 KiB of JSON, values only | `server/wire.rs` | every run and assignment holds a copy (0011) |
+| `PARAMS_ROOM` | 1 MiB of params | `leader.rs` | the runs one decision creates by schedule must fit a batch (0011) |
 
 A decision never records more than `MAX_FACTS` facts. When a batch is full, dispatch, timers, queued runs and the loss
 of an agent's attempts go on at the next decision, and `Leader::next_wakeup` asks for it at once. The server asserts at
-compile time that one output fits one batch. A decision records at most one large fact, the one its input carries; every
-other fact holds names, numbers and tokens, well under 1 KiB.
+compile time that one output fits one batch. A decision records one large fact for its input. The runs a schedule
+creates carry their flow's parameter defaults, and a decision stops creating them once they hold 1 MiB of params
+(`PARAMS_ROOM`, 0011). Every other fact holds names, numbers and tokens, well under 1 KiB.
 
 ## Removed
 

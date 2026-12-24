@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use ostro_core::fact::{self, Fact};
-use ostro_core::leader::{Effect, Input, Leader, MAX_FACTS, Output, Refusal, Reply as CoreReply};
+use ostro_core::leader::{Effect, Input, Leader, MAX_FACTS, Output, PARAMS_ROOM, Refusal, Reply as CoreReply};
 use ostro_core::model::{Ms, RunId};
 use ostro_store::{Held, MOST_BYTES, MOST_ROWS, NewFact, NewKey, Store, StoreError};
 use tokio::sync::{mpsc, watch};
@@ -41,8 +41,13 @@ const UPKEEP: Duration = Duration::from_secs(3600);
 // One output is one batch. Besides its facts it writes a key row per run it creates, and the core starts another
 // run only while room for a whole one is left: a few hundred at most, within the difference.
 const _: () = assert!(MAX_FACTS + 500 <= MOST_ROWS, "an output must fit one batch");
-// In bytes: its one large fact, of which the IR is the largest, and every other fact under 1 KiB.
-const _: () = assert!(wire::MOST_IR_BYTES + MAX_FACTS * 1024 <= MOST_BYTES, "an output must fit one batch");
+// In bytes: the large fact of its input (an IR at most, or a run's params with its flow's defaults, which are part
+// of an IR), the runs a schedule creates up to `PARAMS_ROOM` and the one that passes it (its defaults, again part
+// of an IR), and every other fact under 1 KiB.
+const _: () = assert!(
+    2 * wire::MOST_IR_BYTES + wire::MOST_PARAMS_BYTES + PARAMS_ROOM + MAX_FACTS * 1024 <= MOST_BYTES,
+    "an output must fit one batch"
+);
 /// Commands the gateway may queue for the leader before it has to wait.
 const INBOX: usize = 10_000;
 
@@ -337,9 +342,9 @@ impl Leading<'_> {
 }
 
 fn answer(output: &Output) -> Result<Answer, Status> {
-    match output.reply {
+    match &output.reply {
         CoreReply::Done => Ok(Answer::Done),
-        CoreReply::Run(run) => {
+        &CoreReply::Run(run) => {
             let created =
                 output.facts.iter().any(|fact| matches!(fact, Fact::RunCreated { run: new, .. } if *new == run));
             Ok(Answer::Run { run, existed: !created })
@@ -351,6 +356,15 @@ fn answer(output: &Output) -> Result<Answer, Status> {
             Err(Status::invalid_argument("key: this form is reserved for scheduled runs"))
         }
         CoreReply::Refused(Refusal::Feature) => Err(Status::invalid_argument("the leader does not know this feature")),
+        CoreReply::Refused(Refusal::MissingParams(names)) => {
+            // The message travels in a header: a flow may declare thousands of parameters.
+            let (named, more) = names.split_at(names.len().min(10));
+            let more = if more.is_empty() { String::new() } else { format!(" and {} more", more.len()) };
+            let named = named.join(", ");
+            Err(Status::invalid_argument(format!(
+                "params: no value for {named}{more}, which the flow declares without a default"
+            )))
+        }
     }
 }
 

@@ -13,7 +13,9 @@ use tokio::time::{Instant, sleep, timeout};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
 
-use crate::cluster::{Cluster, FakeAgent, TestAgent, ask, client, enable_feature, flow, put_flow, trigger};
+use crate::cluster::{
+    Cluster, FakeAgent, TestAgent, ask, client, enable_feature, flow, put_flow, trigger, trigger_with,
+};
 
 const ONE: [(&str, &[&str]); 1] = [("only", &[])];
 
@@ -215,6 +217,15 @@ async fn clients_get_reasons_the_leader_and_the_run_of_a_known_key() {
         proto::TriggerRequest { flow: "f".into(), key: "2026-12-21T18:00:00Z".into(), params_json: String::new() };
     let reserved = leader_client.trigger(reserved).await.unwrap_err();
     assert!(reserved.code() == Code::InvalidArgument && reserved.message().contains("scheduled"), "{reserved}");
+    // A parameter the flow declares without a default must be given, and the refusal names it.
+    let mut declared: serde_json::Value = serde_json::from_str(&flow("p", &ONE, None)).unwrap();
+    declared["params"] = serde_json::json!({"day": {"type": {"kind": "date"}}, "n": {"type": {}, "default": 1}});
+    put_flow(&addresses, declared.to_string()).await;
+    let without = proto::TriggerRequest { flow: "p".into(), key: "k".into(), params_json: r#"{"n": 2}"#.into() };
+    let without = leader_client.trigger(without).await.unwrap_err();
+    assert_eq!(without.code(), Code::InvalidArgument, "{without}");
+    assert_eq!(without.message(), "params: no value for day, which the flow declares without a default");
+    assert!(!trigger_with(&addresses, "p", "k", r#"{"day": "2026-12-24"}"#).await.existed);
 }
 
 /// A batch the journal refuses is tried again until the lease runs out. The log names its facts and keys, never

@@ -134,7 +134,7 @@ async fn sdk_flow_passes_values_retries_and_outlives_its_leader() {
     let directory = cluster.directory.display();
     assert_eq!(end, RunEnd::Succeeded, "see {directory}:\n{}", agent.output());
     let (params, generation) = created(&journal, run);
-    assert_eq!(params, json!({"n": 3}));
+    assert_eq!(params, json!({"n": 3, "factor": 2}), "`factor` was not given: the run has the flow's default");
 
     // n = 3 -> double 6 -> flaky 7 -> slow 7; total = 6 + 7.
     let flow = registered(&journal, "chain");

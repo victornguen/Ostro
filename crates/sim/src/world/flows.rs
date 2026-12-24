@@ -86,7 +86,8 @@ pub fn random(rng: &mut Rng, number: usize, pool: &str, lease: Option<Ms>, longe
         version: "v0".into(),
         image: "sha256:0".into(),
         pool: pool.into(),
-        params: json!({}),
+        // Manual triggers give `x`; a scheduled run has it from here.
+        params: json!({"x": {"type": {}, "default": 7}}),
         schedule,
         catch_up: catch_up(rng),
         max_active_runs: rng.range(1, 3) as u32,

@@ -26,13 +26,27 @@ pub struct Ir {
     pub image: String,
     /// Agents of this pool run the flow's tasks.
     pub pool: String,
-    /// Parameter schema. Only the compiler and the SDK read it.
+    /// Parameter schema, as the compiler writes it: see [`Ir::declared`], the only reader in the core.
     pub params: Json,
     pub schedule: Option<Schedule>,
     pub catch_up: CatchUp,
     pub max_active_runs: u32,
     pub max_active_tasks: u32,
     pub tasks: Vec<TaskIr>,
+}
+
+impl Ir {
+    /// The parameters the flow declares, each with its default if it has one: `{name: {"type": ..., "default":
+    /// value}}`, as the compiler writes it. An entry that is not an object whose `type` is an object declares
+    /// nothing, and neither does a schema that is not an object. No form is an error here: the core took any
+    /// schema before it read one, and a flow in an older journal must still fold.
+    pub fn declared(&self) -> impl Iterator<Item = (&String, Option<&Json>)> {
+        let entries = self.params.as_object().into_iter().flatten();
+        entries.filter_map(|(name, entry)| {
+            let entry = entry.as_object().filter(|entry| entry.get("type").is_some_and(Json::is_object))?;
+            Some((name, entry.get("default")))
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

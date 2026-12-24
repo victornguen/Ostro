@@ -165,7 +165,10 @@ impl Model {
             }
             Fact::FlowActivated { .. } | Fact::FlowDeactivated { .. } | Fact::Fired { .. } => {}
             Fact::RunCreated { run, flow, version, params, .. } => {
-                assert!(self.versions.contains_key(&(flow.clone(), version.clone())), "invariant 4: unknown version");
+                let pinned = self.versions.get(&(flow.clone(), version.clone())).expect("invariant 4: unknown version");
+                for (name, default) in pinned.ir().declared() {
+                    assert!(default.is_none() || params.get(name).is_some(), "run {run} lacks the default of {name}");
+                }
                 let row = RunModel {
                     flow: flow.clone(),
                     version: version.clone(),

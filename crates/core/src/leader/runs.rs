@@ -6,9 +6,30 @@ use serde_json::Value as Json;
 
 use super::{Carry, Effect, Leader, Refusal, Reply, Timer};
 use crate::fact::{Fact, RunEnd, SkipReason, Trigger};
-use crate::ir::{CatchUp, Flow, Rule};
+use crate::ir::{CatchUp, Flow, Ir, Rule};
 use crate::model::{Ms, RunId};
 use crate::state::{RunState, TaskState};
+
+/// `params` with the default of every declared parameter it does not name. A default may be null, and so may a
+/// given value, which is kept.
+fn with_defaults(ir: &Ir, mut params: Json) -> Json {
+    if let Some(given) = params.as_object_mut() {
+        for (name, default) in ir.declared() {
+            if let Some(default) = default
+                && !given.contains_key(name)
+            {
+                given.insert(name.clone(), default.clone());
+            }
+        }
+    }
+    params
+}
+
+/// The declared parameters without a default that `params` does not name. Null is a value: a parameter may take it.
+fn missing(ir: &Ir, params: &Json) -> Vec<String> {
+    let absent = |name: &String| params.get(name.as_str()).is_none();
+    ir.declared().filter(|(name, default)| default.is_none() && absent(name)).map(|(name, _)| name.clone()).collect()
+}
 
 enum Verdict {
     Wait,
@@ -48,12 +69,18 @@ impl Leader {
             self.out.reply = Reply::Refused(Refusal::ReservedKey);
             return;
         }
-        self.out.reply = match entry.keys.get(&key).copied().or(existing) {
-            Some(run) => Reply::Run(run),
-            None => match self.create_run(&flow, key, None, params, Trigger::Manual) {
-                Some(run) => Reply::Run(run),
-                None => Reply::Refused(Refusal::IdsExhausted),
-            },
+        // A repeated trigger finds its run whatever it carries: only a run that would be created is checked.
+        if let Some(run) = entry.keys.get(&key).copied().or(existing) {
+            self.out.reply = Reply::Run(run);
+            return;
+        }
+        let missing = entry.current().map(|current| missing(current.ir(), &params)).unwrap_or_default();
+        self.out.reply = if !missing.is_empty() {
+            Reply::Refused(Refusal::MissingParams(missing))
+        } else if let Some(run) = self.create_run(&flow, key, None, params, Trigger::Manual) {
+            Reply::Run(run)
+        } else {
+            Reply::Refused(Refusal::IdsExhausted)
         };
     }
 
@@ -65,8 +92,13 @@ impl Leader {
         params: Json,
         trigger: Trigger,
     ) -> Option<RunId> {
-        let version = self.state.flows().get(flow)?.current.clone()?;
+        let current = self.state.flows().get(flow)?.current()?;
+        let version = current.version().to_owned();
+        // Recorded with the run, so that what a task gets does not depend on who reads the flow later.
+        let params = with_defaults(current.ir(), params);
         let run = self.issue()?;
+        // As JSON text, which is what the fact holds.
+        self.params_bytes += params.to_string().len();
         let flow = flow.to_owned();
         let at = self.now;
         self.emit(Fact::RunCreated {
