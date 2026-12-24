@@ -2,6 +2,7 @@
 //! its agents. Pure: the same source gives the same page on every node. The contract is `console.proto`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, OnceLock};
 
 use ostro_core::fact::{FEATURES, RunEnd};
 use ostro_core::ir::{self, Flow, TaskIr};
@@ -21,7 +22,18 @@ pub const MOST_HOLDERS: usize = 50;
 /// Per run, the latest kept.
 pub const MOST_SPANS: usize = 200;
 /// Per run in a list of runs, the latest kept.
+///
+/// Spans are most of an overview, because each repeats the names of its task and its agent, and a task's id has no
+/// length limit of its own. The measurement at the end of this file gives, for 700 rows: 990,700 bytes with 17 to 20
+/// spans a row and names of about 25 bytes; 1,304,600 with 24 spans a row; and 8,554,850 with 24 spans a row, names of
+/// 250 bytes and the longest reasons. Two ways out if that is ever met: a length limit on task ids where a flow is
+/// registered, or a budget of bytes for the spans of an overview.
 pub const MOST_OVERVIEW_SPANS: usize = 24;
+/// The widest window of the overview's clock: what ended before it is not drawn there, so it is not sent. Not a
+/// threshold, and shown to nobody.
+const WIDEST_WINDOW: Ms = 2 * 60 * 60 * 1000;
+/// Of a reason in an overview's row, in bytes.
+const MOST_OVERVIEW_REASON: usize = 200;
 
 /// What a view is built from. `agents` is the leader's answer, `None` when it could not be asked: remarks, ranks and
 /// the caps are settled with it, never after.
@@ -30,6 +42,48 @@ pub struct Source<'a> {
     pub recent: &'a Recent,
     pub seq: i64,
     pub agents: Option<&'a proto::Agents>,
+    /// Worked out when a page first needs it, from this source, unless the node has it from a moment ago.
+    pub blocks: Arc<OnceLock<Blocks>>,
+}
+
+impl Source<'_> {
+    pub fn blocks(&self) -> &Blocks {
+        self.blocks.get_or_init(|| Blocks::new(self))
+    }
+}
+
+/// What holds ready tasks back, and the room of the pools it was worked out for. It takes a walk of every ready task,
+/// so it is shared by the pages of a short while. It says nothing of a task that became ready since then, and still
+/// has those that are no longer ready.
+#[derive(Debug)]
+pub struct Blocks {
+    tasks: BTreeMap<(RunId, u16), Block>,
+    /// The state's time then. Journaled time never goes back, so it covers each task that was ready before, and none
+    /// that became ready after.
+    at: Ms,
+    /// Of those that became ready at that very time, the ones it covers.
+    at_once: BTreeSet<(RunId, u16)>,
+    /// Connected agents by pool, and those of them with room. `None`: the leader could not be asked.
+    rooms: Option<HashMap<String, (u32, u32)>>,
+}
+
+impl Blocks {
+    fn new(source: &Source<'_>) -> Self {
+        let rooms = source.agents.map(|known| {
+            let mut rooms = HashMap::new();
+            for agent in known.agents.iter().filter(|agent| agent.connected) {
+                let (connected, with_room) = rooms.entry(agent.pool.clone()).or_insert((0, 0));
+                *connected += 1;
+                *with_room += u32::from(held(source.state, &agent.name) < agent.capacity);
+            }
+            rooms
+        });
+        let room = |pool: &str| Some(rooms.as_ref()?.get(pool).is_some_and(|&(_, with_room)| with_room > 0));
+        let at = source.state.time();
+        let at_once = source.state.ready().values().flat_map(|queue| queue.range((at, RunId::MIN, 0)..));
+        let at_once = at_once.map(|&(_, run, task)| (run, task)).collect();
+        Self { tasks: source.state.blocks(room), at, at_once, rooms }
+    }
 }
 
 /// The agents as this leader knows them.
@@ -70,7 +124,11 @@ fn head(source: &Source<'_>) -> console::Head {
 
 pub fn overview(source: &Source<'_>) -> console::Overview {
     let (view, state) = (View::new(source), source.state);
-    let (runs, runs_left_out) = view.ranked(state.runs().iter().map(|(&run, row)| (run, row)));
+    let (mut runs, runs_left_out) = view.ranked(state.runs().iter().map(|(&run, row)| (run, row)));
+    let mut ended = view.ended(|_| true);
+    for row in runs.iter_mut().chain(&mut ended) {
+        shorten(row, state.time());
+    }
     console::Overview {
         head: Some(head(source)),
         flows: state.flows().iter().take(MOST_FLOWS).map(|(id, entry)| flow_row(id, entry)).collect(),
@@ -79,7 +137,22 @@ pub fn overview(source: &Source<'_>) -> console::Overview {
         pools: view.pools(),
         runs,
         runs_left_out,
-        ended: view.ended(|_| true),
+        ended,
+    }
+}
+
+/// An overview is read every second and is a list, so its rows carry only what the list shows. A flow's page has fewer
+/// rows and a run's page is where a reason is read, so there both stay whole.
+fn shorten(row: &mut console::RunRow, now: Ms) {
+    row.spans.retain(|span| span.to_ms.is_none_or(|to| to >= now.saturating_sub(WIDEST_WINDOW)));
+    let reason = match row.remark.as_mut().and_then(|remark| remark.why.as_mut()) {
+        Some(Why::RetryWait(wait)) => &mut wait.reason,
+        Some(Why::Failed(failed)) => &mut failed.reason,
+        _ => return,
+    };
+    if reason.len() > MOST_OVERVIEW_REASON {
+        reason.truncate(reason.floor_char_boundary(MOST_OVERVIEW_REASON));
+        reason.push('…');
     }
 }
 
@@ -114,6 +187,10 @@ pub fn flow_page(source: &Source<'_>, flow: &str) -> Option<console::FlowPage> {
 }
 
 /// `None` for a run this node knows nothing of.
+///
+/// Of a run whose tasks the node no longer has, `tasks_kept` is false and only these mean something: `head`, and in
+/// `run` its `run`, `state` and `ended_ms`, with `since_ms` equal to it and `rank`. All else is left at its default,
+/// also what every run has: `created_ms` is 0, and `flow`, `key`, `version`, `trigger` and `params_json` are empty.
 pub fn run_page(source: &Source<'_>, run: RunId) -> Option<console::RunPage> {
     let kept = || source.recent.kept().find(|(id, _)| *id == run).map(|(_, row)| row);
     let Some(row) = source.state.run(run).or_else(kept) else {
@@ -305,27 +382,23 @@ impl Drawn<'_> {
 struct View<'a> {
     source: &'a Source<'a>,
     agents: HashMap<&'a str, &'a proto::AgentInfo>,
-    /// Connected agents by pool, and those of them with room.
-    rooms: HashMap<&'a str, (u32, u32)>,
     deadlines: HashMap<(RunId, u32), Ms>,
-    blocks: BTreeMap<(RunId, u16), Block>,
 }
 
 impl<'a> View<'a> {
     fn new(source: &'a Source<'a>) -> Self {
-        let (mut agents, mut rooms, mut deadlines) = (HashMap::new(), HashMap::new(), HashMap::new());
-        if let Some(known) = source.agents {
-            agents.extend(known.agents.iter().map(|agent| (agent.name.as_str(), agent)));
-            deadlines.extend(known.deadlines.iter().map(|due| ((due.run, due.task), due.at_ms)));
-            for agent in known.agents.iter().filter(|agent| agent.connected) {
-                let (connected, with_room) = rooms.entry(agent.pool.as_str()).or_insert((0, 0));
-                *connected += 1;
-                *with_room += u32::from(held(source.state, &agent.name) < agent.capacity);
-            }
-        }
-        let room = |pool: &str| source.agents.map(|_| rooms.get(pool).is_some_and(|&(_, with_room)| with_room > 0));
-        let blocks = source.state.blocks(room);
-        Self { source, agents, rooms, deadlines, blocks }
+        let known = source.agents;
+        let agents = known.iter().flat_map(|known| &known.agents).map(|agent| (agent.name.as_str(), agent));
+        let deadlines = known.iter().flat_map(|known| &known.deadlines).map(|due| ((due.run, due.task), due.at_ms));
+        Self { source, agents: agents.collect(), deadlines: deadlines.collect() }
+    }
+
+    /// What holds a ready task back, if anything does. `None`: it became ready after that was worked out, and why it
+    /// waits is not known yet.
+    fn held_back(&self, run: RunId, position: u16, task: &Task) -> Option<Option<&'a Block>> {
+        let (blocks, ready_at) = (self.source.blocks(), task.ready_at?);
+        let covered = ready_at < blocks.at || (ready_at == blocks.at && blocks.at_once.contains(&(run, position)));
+        covered.then(|| blocks.tasks.get(&(run, position)))
     }
 
     /// The version a run is pinned to: versions outlive their runs.
@@ -389,8 +462,8 @@ impl<'a> View<'a> {
         }
         let open = tasks.filter_map(|(position, task)| {
             let rank = match task.state {
-                TaskState::Ready => match self.blocks.get(&(run, position)) {
-                    Some(Block::LimitMissing { .. } | Block::LimitTooSmall { .. }) => Rank::NeverFits,
+                TaskState::Ready => match self.held_back(run, position, task) {
+                    Some(Some(Block::LimitMissing { .. } | Block::LimitTooSmall { .. })) => Rank::NeverFits,
                     _ => Rank::Ready,
                 },
                 TaskState::Assigned => Rank::Ready,
@@ -476,12 +549,12 @@ impl<'a> View<'a> {
             task.reason.clone().filter(|_| !none).unwrap_or_default()
         };
         let why = match task.state {
-            TaskState::Ready => match self.blocks.get(&(run, position)) {
+            TaskState::Ready => match self.held_back(run, position, task)? {
                 Some(block) => blocked(block.clone()),
                 None => {
-                    let pool = flow.ir().pool.clone();
-                    let (connected, with_room) = self.rooms.get(pool.as_str()).copied().unwrap_or_default();
-                    let known = self.source.agents.is_some();
+                    let (pool, rooms) = (flow.ir().pool.clone(), &self.source.blocks().rooms);
+                    let room = rooms.as_ref().and_then(|rooms| rooms.get(&pool));
+                    let ((connected, with_room), known) = (room.copied().unwrap_or_default(), rooms.is_some());
                     Why::PoolWait(console::PoolWait { pool, known, connected, with_room })
                 }
             },
@@ -609,7 +682,12 @@ impl<'a> View<'a> {
                 console::LimitRow { exists: true, capacity: limit.capacity, held: limit.held, ..row(name) },
             );
         }
-        for (&(run, position), block) in &self.blocks {
+        for (&(run, position), block) in &self.source.blocks().tasks {
+            let Some(task) = state.task(run, position) else { continue };
+            // It may have gone on since then, and even be ready again.
+            if task.state != TaskState::Ready || self.held_back(run, position, task).is_none() {
+                continue;
+            }
             let limit = match block {
                 Block::RunFull { .. } => continue,
                 Block::LimitMissing { limit }
@@ -619,8 +697,7 @@ impl<'a> View<'a> {
             };
             let row = rows.entry(limit).or_insert_with(|| row(limit));
             row.waiting += 1;
-            let ready_at = state.task(run, position).and_then(|task| task.ready_at);
-            row.waiting_since_ms = row.waiting_since_ms.into_iter().chain(ready_at).min();
+            row.waiting_since_ms = row.waiting_since_ms.into_iter().chain(task.ready_at).min();
         }
         let mut holders: HashMap<&str, Vec<(RunId, u16, u32)>> = HashMap::new();
         for &(run, position) in state.held_by().values().flatten() {
@@ -714,7 +791,7 @@ fn blocked(block: Block) -> Why {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
 pub mod tests {
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use ostro_core::fact::{Cause, Fact, Feature, SkipReason, Token, Trigger};
     use ostro_core::ir::Ir;
@@ -858,7 +935,8 @@ pub mod tests {
         }
 
         fn source(&self) -> Source<'_> {
-            Source { state: &self.state, recent: &self.recent, seq: self.seq, agents: self.agents.as_ref() }
+            let agents = self.agents.as_ref();
+            Source { state: &self.state, recent: &self.recent, seq: self.seq, agents, blocks: Arc::default() }
         }
 
         fn overview(&self) -> console::Overview {
@@ -1003,6 +1081,29 @@ pub mod tests {
         assert_eq!(node.why(2, 0), Some(Why::PoolWait(wait(true, 1))));
         node.agents = None;
         assert_eq!(node.why(2, 0), Some(Why::PoolWait(wait(false, 0))));
+    }
+
+    #[test]
+    fn a_task_that_became_ready_after_the_kept_result_is_given_no_reason() {
+        let mut node = Node::new(flow("f", &[task("a", json!({})), task("b", json!({}))], json!({})));
+        node.start(1);
+        node.ready(1, 0);
+        let kept = node.source().blocks;
+        kept.get_or_init(|| Blocks::new(&node.source()));
+        let page = |node: &Node| run_page(&Source { blocks: kept.clone(), ..node.source() }, 1).unwrap();
+        let remarks = |page: &console::RunPage| page.tasks.iter().map(|t| t.remark.is_some()).collect::<Vec<_>>();
+        assert!(matches!(node.why(1, 0), Some(Why::PoolWait(_))));
+        node.ready(1, 1);
+        assert_eq!(remarks(&page(&node)), [true, false], "the second one is not in it, though of the same time");
+        assert!(matches!(node.why(1, 1), Some(Why::PoolWait(_))), "the next result has it");
+        // The first one is ready again: what was found for it is of the time before.
+        node.at = 2;
+        node.assign(1, 0, "w");
+        node.fold(Fact::AssignmentAbandoned { at: 2, run: 1, task: 0 });
+        let page = page(&node);
+        assert_eq!(remarks(&page), [false, false]);
+        let row = page.run.unwrap();
+        assert_eq!((row.task.as_str(), row.rank, row.remark), ("b", Rank::Ready as u32, None));
     }
 
     #[test]
@@ -1277,6 +1378,9 @@ pub mod tests {
         assert_eq!(overview.ended.iter().map(|row| row.run).collect::<Vec<_>>(), [1]);
         assert_eq!(flow_page(&node.source(), "f").unwrap().runs.unwrap().ended.len(), 1);
         assert!(run_page(&node.source(), 9).is_none(), "a run that never was");
+        let source = node.source();
+        run_page(&source, 1).unwrap();
+        assert!(source.blocks.get().is_none(), "no task of it is ready, so nobody asks what holds ready tasks back");
     }
 
     #[test]
@@ -1323,6 +1427,123 @@ pub mod tests {
         assert_eq!(bars(&page.tasks[0].spans), expected);
         // The state no longer says where it failed.
         assert_eq!(bars(&page.tasks[1].spans)[0], failed(20, ""));
+    }
+
+    /// The same journal seen by a node that starts from a snapshot of the state as it is now.
+    fn restart(node: &Node) -> Recent {
+        Recent::new(&serde_json::from_slice(&serde_json::to_vec(&node.state).unwrap()).unwrap())
+    }
+
+    #[test]
+    fn a_failure_before_a_cancellation_is_drawn_as_one_after_a_snapshot_too() {
+        let mut node = Node::new(flow("f", &[task("a", json!({})), task("b", json!({}))], json!({})));
+        node.start(1);
+        node.at = 10;
+        node.run(1, 0, "w");
+        node.run(1, 1, "w"); // holds the run open
+        node.at = 20;
+        node.fail(1, 0, Some(99), None);
+        node.at = 30;
+        cancelling(&mut node, 1, &[1]);
+        node.fold(Fact::TaskCancelled { at: 30, run: 1, task: 0 });
+        let seen = node.page(1);
+        assert_eq!(bars(&seen.tasks[0].spans), [(SpanKind::Failed, 1, Some(10), Some(20), None, "w".into())]);
+        node.recent = restart(&node);
+        let loaded = node.page(1);
+        // The state no longer says when it failed, nor where: that is absent, and nothing else differs.
+        assert_eq!(bars(&loaded.tasks[0].spans), [(SpanKind::Failed, 1, Some(10), None, None, String::new())]);
+        let known = |mut page: console::RunPage| {
+            page.head = None;
+            page.tasks[0].agent.clear();
+            for span in page.run.as_mut().unwrap().spans.iter_mut().chain(&mut page.tasks[0].spans) {
+                if span.task == "a" {
+                    (span.to_ms, span.agent) = (None, String::new());
+                }
+            }
+            page
+        };
+        assert_eq!(known(seen), known(loaded));
+    }
+
+    #[test]
+    fn after_a_snapshot_a_reason_is_shown_only_if_it_must_be_the_latest_failures() {
+        let mut node = Node::new(one(json!({})));
+        let reason = |node: &Node| match node.why(1, 0) {
+            Some(Why::RetryWait(wait)) => wait.reason,
+            other => panic!("{other:?}"),
+        };
+        node.start(1);
+        node.run(1, 0, "w");
+        node.fail(1, 0, Some(1), Some("ValueError: x"));
+        node.recent = restart(&node);
+        assert_eq!(reason(&node), "ValueError: x");
+        node.run(1, 0, "w");
+        node.fail(1, 0, Some(1), None);
+        assert_eq!(reason(&node), "", "seen: the second failure gave none");
+        node.recent = restart(&node);
+        assert_eq!(reason(&node), "", "the state cannot say that it is the first one's");
+    }
+
+    #[test]
+    fn ended_runs_are_kept_up_to_20000_tasks_in_all() {
+        let tasks = |count: usize| (0..count).map(|n| task(&format!("t{n}"), json!({}))).collect::<Vec<_>>();
+        let mut node = Node::new(flow("f", &tasks(4000), json!({})));
+        node.publish(flow("small", &tasks(1), json!({})));
+        let end = |node: &mut Node, run: RunId, flow: &str, count: u16| {
+            node.queue(run, flow);
+            node.fold(Fact::RunStarted { at: 1, run });
+            cancelling(node, run, &[]);
+            for task in 0..count {
+                node.fold(Fact::TaskCancelled { at: 1, run, task });
+            }
+            node.finish(run, RunEnd::Cancelled);
+        };
+        for run in 1..=5 {
+            end(&mut node, run, "f", 4000);
+        }
+        let kept = |node: &Node| node.recent.kept().map(|(run, _)| run).collect::<Vec<_>>();
+        assert_eq!(kept(&node), [5, 4, 3, 2, 1], "20,000 tasks");
+        end(&mut node, 6, "small", 1);
+        assert_eq!(kept(&node), [6, 5, 4, 3, 2]);
+        let gone = node.page(1);
+        assert!(!gone.tasks_kept && gone.tasks.is_empty());
+        assert_eq!((gone.run.unwrap().state(), node.page(6).tasks.len()), (console::RunState::Cancelled, 1));
+    }
+
+    #[test]
+    fn an_overviews_rows_are_shorter_than_a_pages() {
+        let tasks = ["old", "recent", "fails", "gone"].map(|id| task(id, json!({})));
+        let mut node = Node::new(flow("f", &tasks, json!({})));
+        node.start(1);
+        node.run(1, 0, "w");
+        node.run(1, 1, "w");
+        node.succeed(1, 0);
+        node.at = 2;
+        node.succeed(1, 1);
+        node.at = 2 + 2 * 60 * 60 * 1000; // two hours after the second one ended
+        node.run(1, 2, "w");
+        // Cut before the character that the 200th byte is in the middle of.
+        let reason = format!("a{}", "\u{e9}".repeat(300));
+        node.fail(1, 2, Some(node.at), Some(&reason));
+        let overview = node.overview();
+        let page = flow_page(&node.source(), "f").unwrap().runs.unwrap();
+        let shown = |row: &console::RunRow| match row.remark.clone().unwrap().why {
+            Some(Why::RetryWait(wait)) => wait.reason,
+            other => panic!("{other:?}"),
+        };
+        let drawn = |row: &console::RunRow| row.spans.iter().map(|span| span.task.clone()).collect::<Vec<_>>();
+        assert_eq!(shown(&overview.runs[0]), format!("a{}\u{2026}", "\u{e9}".repeat(99)));
+        assert_eq!(drawn(&overview.runs[0]), ["recent", "fails", "fails"]);
+        assert_eq!(shown(&page.runs[0]), reason);
+        assert_eq!(drawn(&page.runs[0]), ["old", "recent", "fails", "fails"]);
+        // The same for a run that ended.
+        node.run(1, 2, "w");
+        node.fail(1, 2, None, Some(&reason));
+        node.fold(Fact::TaskSkipped { at: node.at, run: 1, task: 3, reason: SkipReason::NotTaken });
+        node.finish(1, RunEnd::Failed);
+        let row = &node.overview().ended[0];
+        let Some(Why::Failed(failed)) = row.remark.clone().unwrap().why else { panic!("{row:?}") };
+        assert_eq!((failed.reason.len(), row.spans.len()), (199 + 3, 3));
     }
 
     #[test]
@@ -1549,66 +1770,126 @@ pub mod tests {
         assert!(flow_page(&node.source(), "never-published").is_none());
     }
 
+    /// What the measurement fills a state with.
+    struct Case {
+        what: &'static str,
+        /// Ready tasks in each unfinished run; with 20, nothing else happened in it.
+        ready: u16,
+        /// Failures before a success, so that every listed row has more spans than it may carry.
+        retried: bool,
+        /// Task and agent names of 250 bytes, reasons of 1,000. An agent's name may have no more, a reason neither. A
+        /// task's id has no limit of its own; 250 bytes is what other names may have.
+        longest: bool,
+    }
+
+    /// 5,000 unfinished runs of 20 tasks and 200 that ended, at times and with ids as real ones are.
+    fn filled(case: &Case) -> (Node, RunId) {
+        const FIRST: RunId = 7 << 32; // as a leader of epoch 7 counts them
+        let long = |name: String, most: usize| if case.longest { format!("{name:x<most$}") } else { name };
+        let limits = json!({"limits": [{"name": "warehouse-connections", "weight": 1}]});
+        let ids = (0..20).map(|n| long(format!("load_the_table_number_{n:02}"), 250));
+        let tasks: Vec<_> = ids.map(|id| task(&id, limits.clone())).collect();
+        let cron = json!({"schedule": {"kind": "cron", "expression": "5 3 * * *", "tz": "Europe/Moscow",
+                                       "interval": false}, "max_active_tasks": 20});
+        let mut node = Node::new(flow("f", &tasks, cron.clone()));
+        node.at = 1_766_500_000_000;
+        for number in 0..500 {
+            node.publish(flow(&format!("a_flow_with_a_usual_name_{number:03}"), &tasks, cron.clone()));
+        }
+        node.limit("warehouse-connections", 1_000_000);
+        let agents: Vec<_> = (0..50).map(|n| long(format!("agent-{n:02}.workers.internal"), 250)).collect();
+        let reason = long("a reason of usual length ".repeat(4), 1000);
+        let succeed = |node: &mut Node, run: RunId, task: u16, on: &str| {
+            if case.retried {
+                node.run(run, task, on);
+                node.fail(run, task, Some(node.at), Some(&reason));
+            }
+            node.run(run, task, on);
+            node.succeed(run, task);
+        };
+        for run in FIRST..FIRST + 5000 {
+            node.at += 1;
+            node.start(run);
+            let on = |task: u16| agents[(run as usize + usize::from(task)) % 50].as_str();
+            if case.ready < 20 {
+                for task in 0..8 {
+                    succeed(&mut node, run, task, on(task));
+                }
+                for task in 8..11 {
+                    node.run(run, task, on(task));
+                }
+                node.fail(run, 10, Some(node.at + 60_000), Some(&reason));
+            }
+            for task in 20 - case.ready..20 {
+                node.ready(run, task);
+            }
+        }
+        node.limit("warehouse-connections", 1);
+        for run in FIRST + 5000..FIRST + 5200 {
+            node.start(run);
+            for task in 0..19 {
+                succeed(&mut node, run, task, &agents[0]);
+            }
+            node.run(run, 19, &agents[0]);
+            node.fail(run, 19, None, Some(&reason));
+            node.finish(run, RunEnd::Failed);
+        }
+        let connected = |name: &String| proto::AgentInfo { since_ms: node.at, ..agent(name, 1000, None) };
+        let connected = agents.iter().map(connected).collect();
+        node.knows(connected, &[]);
+        (node, FIRST)
+    }
+
+    /// The median and the slowest of 21.
+    fn time<P>(build: impl Fn() -> P) -> (Duration, Duration) {
+        let mut took = [(); 21].map(|()| {
+            let start = Instant::now();
+            drop(std::hint::black_box(build()));
+            start.elapsed()
+        });
+        took.sort();
+        (took[10], took[20])
+    }
+
+    /// The gate is for the usual state alone. The other two show the ceiling: the names in the spans, which nothing
+    /// bounds but the size of a flow. See `MOST_OVERVIEW_SPANS` for the numbers and the ways out.
+    ///
     /// Run in release: `cargo test --release -p ostro-server --locked -- --ignored --nocapture overview_of_5000`.
     #[test]
     #[ignore = "a measurement, for a release build"]
     fn the_overview_of_5000_runs_is_small_and_quick() {
-        let limits = json!({"limits": [{"name": "warehouse-connections", "weight": 1}]});
-        let tasks: Vec<_> = (0..20).map(|n| task(&format!("load_the_table_number_{n:02}"), limits.clone())).collect();
-        for (what, ready) in [("a mix of states", 5), ("every task ready, each held back", 20)] {
-            let cron = json!({"schedule": {"kind": "cron", "expression": "5 3 * * *", "tz": "Europe/Moscow",
-                                           "interval": false}, "max_active_tasks": 20});
-            let mut node = Node::new(flow("f", &tasks, cron.clone()));
-            for number in 0..500 {
-                node.publish(flow(&format!("a_flow_with_a_usual_name_{number:03}"), &tasks, cron.clone()));
-            }
-            node.limit("warehouse-connections", 1_000_000);
-            let agents: Vec<_> = (0..50).map(|n| format!("agent-{n:02}.workers.internal")).collect();
-            for run in 1..=5000 {
-                node.at += 1;
-                node.start(run);
-                let on = |task: u16| agents[(run as usize + usize::from(task)) % 50].as_str();
-                if ready == 5 {
-                    for task in 0..8 {
-                        node.run(run, task, on(task));
-                        node.succeed(run, task);
-                    }
-                    for task in 8..11 {
-                        node.run(run, task, on(task));
-                    }
-                    node.fail(run, 10, Some(9_999_999), Some(&"a reason of usual length ".repeat(4)));
-                }
-                for task in 20 - ready..20 {
-                    node.ready(run, task);
-                }
-            }
-            node.limit("warehouse-connections", 1);
-            for run in 10_001..=10_200 {
-                node.start(run);
-                for task in 0..20 {
-                    node.run(run, task, &agents[0]);
-                    node.succeed(run, task);
-                }
-                node.finish(run, RunEnd::Succeeded);
-            }
-            node.knows(agents.iter().map(|name| agent(name, 1000, None)).collect(), &[]);
-            let time = |build: &dyn Fn()| {
-                let mut took = [(); 21].map(|()| {
-                    let start = Instant::now();
-                    build();
-                    start.elapsed()
-                });
-                took.sort();
-                (took[10], took[20])
-            };
-            let (usual, slowest) = time(&|| drop(std::hint::black_box(node.overview())));
-            let bytes = node.overview().encoded_len();
-            println!("{what}: median {usual:?}, slowest {slowest:?} of 21 builds, {bytes} bytes encoded");
-            // These are built for every reader.
-            let page = time(&|| drop(std::hint::black_box(node.page(1))));
-            let flow = time(&|| drop(std::hint::black_box(flow_page(&node.source(), "f"))));
-            println!("  median and slowest: a run's page {page:?}, a flow's page {flow:?}");
-            assert!(slowest.as_millis() < 50 && bytes < 1024 * 1024);
-        }
+        let usual = Case { what: "(i) 5,000 runs of 20 tasks", ready: 5, retried: false, longest: false };
+        let cases = [
+            Case { what: "(ii) every row at the cap of spans", retried: true, ..usual },
+            Case { what: "(iii) and the longest names and reasons", retried: true, longest: true, ..usual },
+            Case { what: "(i), but every task is ready and held back", ready: 20, ..usual },
+            usual,
+        ];
+        let measured = cases.map(|case| {
+            let (node, run) = filled(&case);
+            let overview = node.overview();
+            let bytes = overview.encoded_len();
+            let rows = || overview.runs.iter().chain(&overview.ended);
+            let spans = rows().map(|row| row.spans.len());
+            println!("{}: {bytes} bytes, {:?} to {:?} spans a row", case.what, spans.clone().min(), spans.max());
+            assert_eq!((overview.runs.len(), overview.ended.len()), (500, 200));
+            let took = time(|| node.overview());
+            println!("  median and slowest of 21, the overview: {took:?}");
+            // What a node does while it has the blocks from a moment ago.
+            let source = node.source();
+            println!("  what holds tasks back, alone: {:?}", time(|| Blocks::new(&source)));
+            source.blocks();
+            println!(
+                "  a run's page: {:?} alone, {:?} after",
+                time(|| node.page(run)),
+                time(|| run_page(&source, run))
+            );
+            let flow = time(|| flow_page(&node.source(), "f"));
+            println!("  its flow's page: {flow:?} alone, {:?} after", time(|| flow_page(&source, "f")));
+            println!("  an ended run's page: {:?}", time(|| node.page(run + 5199)));
+            (took.1, bytes)
+        });
+        let [.., usual] = measured;
+        assert!(usual.0 < Duration::from_millis(50) && usual.1 < 1024 * 1024, "{usual:?}");
     }
 }

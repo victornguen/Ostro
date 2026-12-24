@@ -226,7 +226,7 @@ impl Leading<'_> {
             self.recent.note(fact);
         }
         for (run, row) in ended {
-            self.recent.keep(run, row);
+            self.recent.keep(run, &row);
         }
         self.queue(facts, Release { effects, reply: answer })
     }

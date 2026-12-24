@@ -2,7 +2,7 @@
 //! writes snapshots, and watches for the lease to come free. It never decides.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use ostro_core::fact::{self, Fact, RunEnd};
@@ -20,7 +20,7 @@ use tracing::{info, warn};
 use crate::clock;
 use crate::hub::{Answer, Read, Reply};
 use crate::node::stopped;
-use crate::views::{self, MOST_SPANS, Source};
+use crate::views::{self, Blocks, MOST_SPANS, Source};
 use crate::wire::state_name;
 
 /// How often a standby asks whether the lease is free. A planned hand-off waits for this.
@@ -32,8 +32,11 @@ const PAGE: i64 = 1000;
 const RECENT: usize = 10_000;
 /// Finished runs whose tasks the node remembers too.
 const KEPT: usize = 200;
-/// How long one overview is handed out at least, and how many times as long as it took to build. Reads are answered in
-/// the node's main loop, so building takes no more than about a twentieth of it, however many ask.
+/// And their tasks in all, so that huge flows cannot fill the memory: 200 runs of 100 tasks, or 5 of the largest.
+const KEPT_TASKS: usize = 20_000;
+/// How long one overview is handed out at least, and how many times as long as it took to build; the same for what
+/// holds ready tasks back. Reads are answered in the node's main loop, so these take no more than about a tenth of it,
+/// however many ask, and twice that while some readers bring agents and others cannot.
 const FRESH: Duration = Duration::from_millis(250);
 const FRESH_BUILDS: u32 = 20;
 
@@ -56,7 +59,7 @@ pub struct Recent {
     /// How and when the latest runs ended, `RECENT` of them.
     ends: HashMap<RunId, (RunEnd, Ms)>,
     order: VecDeque<RunId>,
-    /// The latest `KEPT` ended runs as they were when they ended, the oldest first.
+    /// The latest ended runs as they were when they ended, the oldest first: at most `KEPT`, of `KEPT_TASKS` in all.
     kept: VecDeque<(RunId, Run)>,
     /// Of unfinished runs and those kept.
     attempts: HashMap<RunId, Attempts>,
@@ -80,7 +83,7 @@ pub struct Attempt {
     pub started: Option<Ms>,
     pub failed: bool,
     pub ended: Option<Ms>,
-    /// Its failure gave no reason: the one in the state is of an attempt before it.
+    /// Its failure gave no reason, or that is not known: the one in the state may be of an attempt before it.
     pub no_reason: bool,
 }
 
@@ -96,14 +99,20 @@ impl Attempt {
         let failed = match task.state {
             TaskState::RetryWait | TaskState::Failed => true,
             TaskState::Ready => task.ended_at.is_some() || failures == task.attempts,
+            // Cancelled while it waited for the next attempt: this one had failed by itself.
+            TaskState::Cancelled => failures == task.attempts,
             _ => false,
         };
+        let cancelled = task.state == TaskState::Cancelled;
         Self {
             ran: failed || task.started_at.is_some() || matches!(task.state, TaskState::Running | TaskState::Succeeded),
             started: task.started_at,
             failed,
-            ended: task.ended_at,
-            no_reason: task.suspected,
+            // A cancelled task has the time of its cancellation there: when the attempt failed is gone.
+            ended: task.ended_at.filter(|_| !(failed && cancelled)),
+            // The state keeps the latest reason that was given, but not by which failure. Of one failure it can only
+            // be that one's; of several it may be an older one's, and no reason is better than a wrong one.
+            no_reason: task.suspected || failures > 1,
             ..Self::new(task.attempts, task.agent.clone().unwrap_or_default())
         }
     }
@@ -174,15 +183,47 @@ impl Recent {
         }
     }
 
-    /// Keeps a run that just ended, as it was then.
-    pub fn keep(&mut self, run: RunId, mut row: Run) {
-        for task in &mut row.tasks {
-            task.outputs = Vec::new(); // up to a megabyte each, and no page shows them
-        }
+    /// Keeps a run that ends, as it is then, without its outputs: they take up to a megabyte a task, and no page shows
+    /// them.
+    pub fn keep(&mut self, run: RunId, row: &Run) {
+        let task = |task: &Task| Task {
+            outputs: Vec::new(),
+            state: task.state,
+            attempts: task.attempts,
+            user_failures: task.user_failures,
+            infra_failures: task.infra_failures,
+            token: task.token,
+            agent: task.agent.clone(),
+            suspected: task.suspected,
+            ready_at: task.ready_at,
+            retry_at: task.retry_at,
+            reason: task.reason.clone(),
+            assigned_at: task.assigned_at,
+            started_at: task.started_at,
+            ended_at: task.ended_at,
+        };
+        let row = Run {
+            tasks: row.tasks.iter().map(task).collect(),
+            flow: row.flow.clone(),
+            version: row.version.clone(),
+            key: row.key.clone(),
+            partition: row.partition.clone(),
+            generation: row.generation,
+            params: row.params.clone(),
+            trigger: row.trigger,
+            state: row.state,
+            created_at: row.created_at,
+            started_at: row.started_at,
+            open: row.open,
+            active: row.active,
+            cancel_at: row.cancel_at,
+        };
         self.kept.push_back((run, row));
-        if self.kept.len() > KEPT
-            && let Some((old, _)) = self.kept.pop_front()
-        {
+        let mut tasks: usize = self.kept.iter().map(|(_, row)| row.tasks.len()).sum();
+        // The newest always stays, whole.
+        while self.kept.len() > KEPT || (tasks > KEPT_TASKS && self.kept.len() > 1) {
+            let Some((old, row)) = self.kept.pop_front() else { break };
+            tasks -= row.tasks.len();
             self.attempts.remove(&old);
         }
     }
@@ -203,38 +244,72 @@ impl Recent {
 
 /// Folds a fact and remembers what the state does not keep of it.
 pub fn fold(state: &mut State, recent: &mut Recent, fact: &Fact) -> Result<(), FoldError> {
-    // Folding its end takes the run out of the state.
-    let ended = match fact {
-        Fact::RunFinished { run, .. } => state.run(*run).cloned().map(|row| (*run, row)),
-        _ => None,
-    };
+    // Before the fold, which takes the run out of the state. A fact that does not fold stops the node.
+    if let Fact::RunFinished { run, .. } = fact
+        && let Some(row) = state.run(*run)
+    {
+        recent.keep(*run, row);
+    }
     state.fold(fact)?;
     recent.note(fact);
-    if let Some((run, row)) = ended {
-        recent.keep(run, row);
-    }
     Ok(())
 }
 
-/// The overview a node built last.
+/// Something built from the whole state, handed out for a while.
+struct Fresh<T> {
+    at: Instant,
+    took: Duration,
+    /// It was built with the leader's agents.
+    agents: bool,
+    value: T,
+}
+
+impl<T: Clone> Fresh<T> {
+    /// What was built, unless it is too old, or this reader brought agents and it was built without.
+    fn get(built: &Option<Self>, now: Instant, agents: bool) -> Option<T> {
+        let fresh = built.as_ref().filter(|b| now.duration_since(b.at) < FRESH.max(b.took * FRESH_BUILDS));
+        fresh.filter(|built| built.agents || !agents).map(|built| built.value.clone())
+    }
+}
+
+/// What a node built last.
 #[derive(Default)]
 pub struct Built {
-    /// When it was built, and how long that took.
-    last: Option<(Instant, Duration, Arc<Overview>)>,
+    overview: Option<Fresh<Arc<Overview>>>,
+    blocks: Option<Fresh<Arc<OnceLock<Blocks>>>>,
 }
 
 impl Built {
-    fn get(&mut self, clock: impl Fn() -> Instant, build: impl FnOnce() -> Overview) -> Arc<Overview> {
-        let asked = clock();
-        if let Some((at, took, overview)) = &self.last
-            && asked.duration_since(*at) < FRESH.max(*took * FRESH_BUILDS)
-        {
-            return overview.clone();
+    /// Builds a page from what holds ready tasks back as it was a moment ago. If that is too old and the page asks for
+    /// it, it is worked out anew and kept.
+    fn page<P>(&mut self, clock: impl Fn() -> Instant, source: Source<'_>, build: impl FnOnce(&Source<'_>) -> P) -> P {
+        let (asked, agents) = (clock(), source.agents.is_some());
+        let kept = Fresh::get(&self.blocks, asked, agents);
+        let known = kept.is_some();
+        let source = Source { blocks: kept.unwrap_or_default(), ..source };
+        let page = build(&source);
+        if !known && source.blocks.get().is_some() {
+            let at = clock();
+            // The rest of the page counts too, which only makes it rarer.
+            self.blocks = Some(Fresh { at, took: at.duration_since(asked), agents, value: source.blocks });
         }
-        let overview = Arc::new(build());
-        let done = clock();
-        self.last = Some((done, done.duration_since(asked), overview.clone()));
-        overview
+        page
+    }
+
+    fn overview(
+        &mut self,
+        clock: impl Fn() -> Instant,
+        source: Source<'_>,
+        build: impl FnOnce(&Source<'_>) -> Overview,
+    ) -> Arc<Overview> {
+        let (asked, agents) = (clock(), source.agents.is_some());
+        if let Some(overview) = Fresh::get(&self.overview, asked, agents) {
+            return overview;
+        }
+        let value = Arc::new(self.page(&clock, source, build));
+        let at = clock();
+        self.overview = Some(Fresh { at, took: at.duration_since(asked), agents, value: value.clone() });
+        value
     }
 }
 
@@ -247,7 +322,7 @@ pub fn answer(
     built: &mut Built,
 ) -> (Reply, Result<Answer, tonic::Status>) {
     let known = |given| leader.map(|leader| Arc::new(views::agents(leader))).or(given);
-    let base = Source { state, recent, seq, agents: None };
+    let base = Source { state, recent, seq, agents: None, blocks: Arc::default() };
     let stamp = |head: &mut Option<Head>| {
         if let Some(head) = head {
             head.as_of_ms = clock::wall();
@@ -260,22 +335,27 @@ pub fn answer(
             (reply, json.map(|json| Answer::State { seq, json }))
         }
         Read::Overview { agents, reply } => {
-            let overview = built.get(Instant::now, || {
-                let mut overview = views::overview(&Source { agents: known(agents).as_deref(), ..base });
+            let agents = known(agents);
+            let overview = built.overview(Instant::now, Source { agents: agents.as_deref(), ..base }, |source| {
+                let mut overview = views::overview(source);
                 stamp(&mut overview.head);
                 overview
             });
             (reply, Ok(Answer::Overview(overview)))
         }
         Read::Flow { flow, agents, reply } => {
-            let mut page = views::flow_page(&Source { agents: known(agents).as_deref(), ..base }, &flow);
+            let agents = known(agents);
+            let source = Source { agents: agents.as_deref(), ..base };
+            let mut page = built.page(Instant::now, source, |source| views::flow_page(source, &flow));
             if let Some(page) = &mut page {
                 stamp(&mut page.head);
             }
             (reply, Ok(Answer::Flow(page)))
         }
         Read::RunPage { run, agents, reply } => {
-            let mut page = views::run_page(&Source { agents: known(agents).as_deref(), ..base }, run);
+            let agents = known(agents);
+            let source = Source { agents: agents.as_deref(), ..base };
+            let mut page = built.page(Instant::now, source, |source| views::run_page(source, run));
             if let Some(page) = &mut page {
                 stamp(&mut page.head);
             }
@@ -486,27 +566,73 @@ pub async fn tail(store: Store, seen: watch::Sender<i64>) {
 mod tests {
     use std::cell::Cell;
 
+    use ostro_proto::v2::Agents;
+
     use super::*;
+
+    /// Asks `built` for an overview, a while after the last one was answered; building one takes `took`. Its
+    /// `flows_left_out` is the number of the build.
+    fn ask(built: &mut Built, now: &Cell<Instant>, builds: &mut u32, after: u64, took: u64, agents: bool) -> u32 {
+        now.set(now.get() + Duration::from_millis(after));
+        let (state, recent, agents) = (State::default(), Recent::new(&State::default()), agents.then(Agents::default));
+        let source = Source { state: &state, recent: &recent, seq: 0, agents: agents.as_ref(), blocks: Arc::default() };
+        let overview = built.overview(
+            || now.get(),
+            source,
+            |_| {
+                now.set(now.get() + Duration::from_millis(took));
+                *builds += 1;
+                Overview { flows_left_out: *builds, ..Default::default() }
+            },
+        );
+        overview.flows_left_out
+    }
 
     #[test]
     fn an_overview_is_handed_out_until_it_is_20_builds_old() {
+        let (now, mut built, mut builds) = (Cell::new(Instant::now()), Built::default(), 0);
+        let mut ask = |after, took| ask(&mut built, &now, &mut builds, after, took, true);
+        assert_eq!(ask(0, 1), 1);
+        assert_eq!(ask(249, 1), 1, "a quick build is handed out for a quarter of a second");
+        assert_eq!(ask(1, 30), 2);
+        assert_eq!(ask(599, 1), 2, "a build of 30 ms for 600 ms");
+        assert_eq!(ask(1, 1), 3);
+    }
+
+    #[test]
+    fn an_overview_built_without_agents_is_not_for_a_reader_who_brings_them() {
+        let (now, mut built, mut builds) = (Cell::new(Instant::now()), Built::default(), 0);
+        let mut ask = |agents| ask(&mut built, &now, &mut builds, 1, 1, agents);
+        assert_eq!([ask(false), ask(false), ask(true), ask(true), ask(false)], [1, 1, 2, 2, 2]);
+    }
+
+    #[test]
+    fn what_holds_tasks_back_is_worked_out_once_for_many_pages_and_only_if_one_asks() {
         let now = Cell::new(Instant::now());
-        let (mut built, mut builds) = (Built::default(), 0);
-        let mut ask = |after: u64, took: u64| {
+        let (state, recent, agents) = (State::default(), Recent::new(&State::default()), Agents::default());
+        let mut built = Built::default();
+        // Whether this page found it worked out.
+        let mut page = |after: u64, asks: bool, agents: Option<&Agents>| {
             now.set(now.get() + Duration::from_millis(after));
-            built.get(
+            let source = Source { state: &state, recent: &recent, seq: 0, agents, blocks: Arc::default() };
+            built.page(
                 || now.get(),
-                || {
-                    now.set(now.get() + Duration::from_millis(took));
-                    builds += 1;
-                    Overview { flows_left_out: builds, ..Default::default() }
+                source,
+                |source| {
+                    let found = source.blocks.get().is_some();
+                    if asks {
+                        source.blocks();
+                        now.set(now.get() + Duration::from_millis(20));
+                    }
+                    found
                 },
             )
         };
-        assert_eq!(ask(0, 1).flows_left_out, 1);
-        assert_eq!(ask(249, 1).flows_left_out, 1, "a quick build is handed out for a quarter of a second");
-        assert_eq!(ask(1, 30).flows_left_out, 2);
-        assert_eq!(ask(599, 1).flows_left_out, 2, "a build of 30 ms for 600 ms");
-        assert_eq!(ask(1, 1).flows_left_out, 3);
+        assert!(!page(0, false, None), "nobody asked before");
+        assert!(!page(249, true, None), "the page before did not need it, and its age does not count");
+        assert!(page(0, true, None));
+        assert!(!page(0, true, Some(&agents)), "it was worked out without agents");
+        assert!(page(379, true, Some(&agents)));
+        assert!(!page(1, false, Some(&agents)), "20 times 20 ms after it was worked out");
     }
 }
