@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 
+mod history;
 mod journal;
+pub use history::{History, Projector};
 pub use journal::{Entry, Held, LeaderInfo, MOST_BYTES, MOST_ROWS, NewFact, NewKey, Tail};
 
 /// Sessions that are not a leader's. No holder may take this name: a takeover ends the old holder's sessions by name.
@@ -34,6 +36,9 @@ pub enum StoreError {
     /// A snapshot past the end of the journal would let partitions go that nothing covers.
     #[error("snapshot at seq {0} is past the end of the journal")]
     SnapshotAhead(i64),
+    /// Nothing was written.
+    #[error("history is no longer at seq {0}: another server moved it")]
+    Moved(i64),
 }
 
 #[derive(Debug, Clone)]
@@ -44,7 +49,7 @@ pub struct Store {
 
 impl Store {
     pub async fn connect(url: &str, shard: i16, connections: u32) -> Result<Self, StoreError> {
-        let options: PgConnectOptions = url.parse()?;
+        let options = journal_options(url)?;
         // A commit that hangs would block the core for good. A core that fails steps down and starts over.
         let options =
             options.application_name(PLAIN_NAME).options([("statement_timeout", "30s"), ("lock_timeout", "10s")]);
@@ -75,6 +80,30 @@ impl Store {
     }
 }
 
+/// What every session of the journal starts from. The journal's tables have no schema in their names, and Postgres
+/// looks first in one named like the role. For a role named `history` that is the schema of the read model, which may
+/// share the database: its table of migrations would be taken for the journal's, and no leader could migrate.
+// Only for that role: a journal that an operator keeps in another schema must still be found there. Looked for in
+// `public`, it would seem to be missing, and an empty one would be made.
+fn journal_options(url: &str) -> Result<PgConnectOptions, StoreError> {
+    let options: PgConnectOptions = url.parse()?;
+    let clash = options.get_username() == history::SCHEMA;
+    Ok(if clash { options.options([("search_path", "public")]) } else { options })
+}
+
 fn millis(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Of the role `history`, Postgres itself would look there first.
+    #[test]
+    fn a_role_named_as_the_schema_of_history_does_not_find_it_in_the_journals_sessions() {
+        let journal = |role: &str| journal_options(&format!("postgres://{role}@db.test/d")).unwrap();
+        assert_eq!(journal("history").get_options(), Some("-c search_path=public"));
+        assert_eq!(journal("other").get_options(), None, "an operator's own search path stays");
+    }
 }

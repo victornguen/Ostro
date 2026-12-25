@@ -11,7 +11,7 @@ mod nodes;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
-use ostro_core::fact::Token;
+use ostro_core::fact::{Fact, Token};
 use ostro_core::ir::Flow;
 use ostro_core::leader::{Effect, Input};
 use ostro_core::state::State;
@@ -404,8 +404,19 @@ impl World {
         self
     }
 
-    /// Faults stop after `chaos_for`; then every run has to finish, and the journal has to keep growing until then.
     pub fn run(mut self) -> Stats {
+        self.play();
+        self.stats
+    }
+
+    /// Like [`World::run`], but hands out the journal that came of it.
+    pub fn journal(mut self) -> Vec<Fact> {
+        self.play();
+        self.db.facts().to_vec()
+    }
+
+    /// Faults stop after `chaos_for`; then every run has to finish, and the journal has to keep growing until then.
+    fn play(&mut self) {
         let limit = START + self.plan.chaos_for + SETTLE;
         let mut progress = (0, START + self.plan.chaos_for);
         while let Some(Due { at, act, .. }) = self.queue.pop() {
@@ -451,7 +462,6 @@ impl World {
             let cut = self.model.cut_short(&running);
             assert!(cut.is_empty(), "invariant 10: a {lasts} ms outage cut short {} attempts: {cut:?}", cut.len());
         }
-        self.stats
     }
 
     fn after(&mut self, delay: Ms, act: Act) {

@@ -4,9 +4,9 @@
 use std::time::Duration;
 
 use ostro_core::model::{Ms, RunId};
-use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
+use sqlx::postgres::{PgListener, PgPoolOptions};
 
-use crate::{PLAIN_NAME, Store, StoreError, millis};
+use crate::{PLAIN_NAME, Store, StoreError, journal_options, millis};
 
 /// A batch with more rows than this would take long enough to write to cost the lease.
 pub const MOST_ROWS: usize = 5_000;
@@ -93,7 +93,7 @@ impl Store {
         if holder.is_empty() || holder.len() > 63 || !printable || holder == PLAIN_NAME {
             return Err(StoreError::Holder(holder.to_owned()));
         }
-        let options: PgConnectOptions = url.parse()?;
+        let options = journal_options(url)?;
         // sqlx cannot set keepalives on its side; the server's settings let Postgres drop a leader that vanished.
         let options = options.application_name(holder).options([
             // Overrides a weaker default of the database or role: effects follow a commit only once a synchronous
@@ -217,6 +217,13 @@ impl Store {
         let sql = "update core_lease set expires_at = clock_timestamp() where shard = $1 and epoch = $2";
         let done = sqlx::query(sql).bind(self.shard).bind(epoch).execute(&self.pool).await?;
         if done.rows_affected() == 1 { Ok(()) } else { Err(StoreError::Fenced(epoch)) }
+    }
+
+    /// Where the journal ends, whoever leads; 0 while nobody ever has.
+    pub async fn last_seq(&self) -> Result<i64, StoreError> {
+        let sql = "select last_seq from core_lease where shard = $1";
+        let seq: Option<i64> = sqlx::query_scalar(sql).bind(self.shard).fetch_optional(&self.pool).await?;
+        Ok(seq.unwrap_or(0))
     }
 
     /// Facts after `seq`, in ascending seq, at most `limit`.
