@@ -73,6 +73,7 @@ function usePast(id: string, wanted: boolean) {
 }
 
 const UNREADABLE = "This server cannot read what history holds of this run. A newer server can.";
+const UNBUILT = "This server could not build this run's page from what history holds.";
 
 const WAITING = "Waiting for history.";
 
@@ -80,6 +81,7 @@ const WAITING = "Waiting for history.";
 function unknownWords(id: string, none: NoPast | undefined, gaps: string | undefined): string {
   if (none === "silent") return `This server knows no run ${id}, and history does not answer.`;
   if (none === "unreadable") return UNREADABLE;
+  if (none === "unbuilt") return UNBUILT;
   if (none === "unknown") {
     return [`Neither this server nor history knows a run ${id}.`, gaps].filter(Boolean).join(" ");
   }
@@ -207,6 +209,8 @@ function OneRun({ id }: { id: string }) {
               "This run ended, and history does not answer, so its tasks cannot be shown."
             ) : past.none === "unreadable" ? (
               UNREADABLE
+            ) : past.none === "unbuilt" ? (
+              UNBUILT
             ) : (
               // Also where history has no such run yet.
               <>

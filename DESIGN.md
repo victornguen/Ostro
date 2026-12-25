@@ -379,8 +379,9 @@ Until history has answered, the page says "Waiting for history." in the place of
 a run just triggered is still being asked for. Where history then gives no page, the page is as without it. When
 history does not answer it says "This run ended, and history does not answer, so its tasks cannot be shown.", or of a
 run the node does not know "This server knows no run 7, and history does not answer." A run that a newer server wrote
-reads "This server cannot read what history holds of this run. A newer server can." A run that neither knows reads
-"Neither this server nor history knows a run 7.", followed by history's gaps if it has any.
+reads "This server cannot read what history holds of this run. A newer server can.", and one whose page the server could
+not make "This server could not build this run's page from what history holds." A run that neither knows reads "Neither
+this server nor history knows a run 7.", followed by history's gaps if it has any.
 
 ### Buttons
 
@@ -471,8 +472,9 @@ journal no longer had them.", with "before ..." for a gap without a start. Where
 "Unfinished and latest ended" and says "Older runs are not kept yet." Until history has answered the filter on screen it
 says "Waiting for history.", in the note or, where there is no row, in the empty sheet. When history does not answer it
 says "History does not answer, so older runs are missing." or, over the rows that it gave before for the same filter,
-"History does not answer. Its runs are as of ...". A call that no server answered is not history's silence: the node is
-named, "... is not answering, so older runs are missing." or "... is not answering. The ended runs are as of ...".
+"History does not answer. Its runs are as of ...". A call that no server answered is not history's silence, and is not
+told of the node either, whose other calls may be answered: "The call for ended runs got no answer, so older runs are
+missing." or "The call for ended runs got no answer. The ended runs are as of ...".
 
 Of a filter that asks for unfinished runs only, history is not asked. The page is then headed "Unfinished and latest
 ended" and says nothing of history; "State" and "Flow" still offer what history can tell of, where it has answered

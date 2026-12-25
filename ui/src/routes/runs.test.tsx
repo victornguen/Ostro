@@ -1888,12 +1888,23 @@ test("a node that is gone is not told as a history that does not answer", async 
   // Only history is asked while updates are paused: nobody is reached, and no server has said anything.
   node.down = true;
   await askAgain();
-  await says("server-1 is not answering. The ended runs are as of 03:12:29.");
+  await says("The call for ended runs got no answer. The ended runs are as of 03:12:29.");
   await userEvent.selectOptions(screen.getByRole("combobox", { name: "Flow" }), "chain");
-  await says("server-1 is not answering, so older runs are missing.");
+  await says("The call for ended runs got no answer, so older runs are missing.");
   expect(main()).not.toHaveTextContent("History does not answer");
   // The bar's own rule is as it was: history's calls say nothing of the node.
   expect(screen.getByRole("banner")).toHaveTextContent("Paused");
+});
+
+test("one call to history that gets no answer is not told of a server that answers the others", async () => {
+  changeSettings({ updates: 5000 });
+  // No server's words come with it, as when the call is lost on the way.
+  node.fails = { listEndedRuns: Code.Unavailable };
+  giveOverview(listed);
+  await show("/runs", "Runs");
+  await says("The call for ended runs got no answer, so older runs are missing.");
+  expect(screen.getByRole("banner")).toHaveTextContent("Live from server-1");
+  expect(main()).not.toHaveTextContent(/is not answering|does not answer/);
 });
 
 test("no count is read out before history has first answered", async () => {
@@ -2134,6 +2145,8 @@ test("over a page of history alone the bar names no leader, no age and no live d
 const NOT_KEPT_PAGE = "This run ended. Its tasks are not kept yet.";
 const UNREADABLE = "this server cannot read what history holds of this run";
 const CANNOT_READ = "This server cannot read what history holds of this run. A newer server can.";
+const UNBUILT = "the page could not be built";
+const CANNOT_BUILD = "This server could not build this run's page from what history holds.";
 const NO_RUN =
   "This server knows no run 7: it never existed, it ended before this server started, or this server no longer remembers it.";
 
@@ -2156,6 +2169,9 @@ test.each<[string, "ended" | "unknown", Code, string, string, "again" | "once"]>
   ],
   ["history cannot be read here", "ended", Code.Unavailable, UNREADABLE, CANNOT_READ, "once"],
   ["history cannot be read here", "unknown", Code.Unavailable, UNREADABLE, CANNOT_READ, "once"],
+  // History answered: it is the server that could not make a page of it.
+  ["the page cannot be built", "ended", Code.Internal, UNBUILT, CANNOT_BUILD, "again"],
+  ["the page cannot be built", "unknown", Code.Internal, UNBUILT, CANNOT_BUILD, "again"],
   [
     "neither knows it",
     "unknown",

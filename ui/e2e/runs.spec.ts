@@ -54,7 +54,8 @@ test("a trigger without a required parameter is refused, and no run is made", as
   await dialog.getByRole("button", { name: "Close" }).click();
   await expect(dialog).toBeHidden();
   await page.goto(`${ANY}/runs`);
-  await expect(page.getByRole("heading", { name: /^Unfinished and latest ended \d+$/ })).toBeVisible();
+  // The heading of a list that history has answered.
+  await expect(page.getByRole("heading", { name: /^Unfinished and ended \d+( and older)?$/ })).toBeVisible();
   await expect(page.getByText(key)).toHaveCount(0);
 });
 

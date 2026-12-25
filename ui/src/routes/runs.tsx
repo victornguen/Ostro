@@ -214,9 +214,10 @@ function pastNotes(past: ReturnType<typeof usePast>, head: Head, key?: string) {
   if (pending) return ["Waiting for history."];
   const history = pages[0]?.history;
   if (status === "silent") {
-    // Without a server's words nobody that could answer was reached, so it is not history that is silent.
+    // Without a server's words nobody that could answer was reached, so it is not history that is silent. Nor is it
+    // told of the node, whose other calls may well be answered: the top bar says of it what they tell.
     const gone = serverWords(error) === undefined;
-    const who = gone ? `${nodeName(head.node)} is not answering` : "History does not answer";
+    const who = gone ? "The call for ended runs got no answer" : "History does not answer";
     // The time of its latest fact: its runs are as new as that for certain.
     const as = gone ? "The ended runs are" : "Its runs are";
     return [

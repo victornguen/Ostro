@@ -1,11 +1,5 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { expect } from "@playwright/test";
-import { leaderOf, newKey, nodeOf, runState, SERVERS, taskRow, test, trigger } from "./stack";
-
-// Compose finds the stack's file, and with it the project, in the directory above.
-const compose = (...what: string[]) =>
-  promisify(execFile)("docker", ["compose", ...what], { cwd: `${import.meta.dirname}/..`, timeout: 60_000 });
+import { compose, leaderOf, newKey, nodeOf, runState, SERVERS, taskRow, test, trigger } from "./stack";
 
 // An address as the page shows it, "server-1:7401", begins with the name of its service.
 const hostOf = (address: string) => address.split(":")[0];

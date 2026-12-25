@@ -134,7 +134,7 @@ test.each<[Code, string, ReturnType<typeof noPast>]>([
   [Code.Unavailable, UNREADABLE, "unreadable"],
   [Code.Unavailable, "history did not answer", "silent"],
   [Code.Internal, UNREADABLE, "silent"],
-  [Code.Internal, "the page could not be built", "silent"],
+  [Code.Internal, "the page could not be built", "unbuilt"],
 ])("a page of a run that history did not give, with code %s and %j, is %s", (code, message, expected) => {
   expect(noPast(new ConnectError(message, code))).toBe(expected);
 });

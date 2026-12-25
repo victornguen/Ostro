@@ -60,13 +60,17 @@ export function merged(
 // a history that does not answer, so the status and the words are matched together.
 const UNREADABLE = "this server cannot read what history holds of this run";
 
+// History gave the run, and the server could not make a page of it.
+const UNBUILT = "the page could not be built";
+
 // Why history gave no page of a run. `unknown`: it has no such run that ended, which it may have later.
-export type NoPast = "not kept" | "unknown" | "unreadable" | "silent";
+export type NoPast = "not kept" | "unknown" | "unreadable" | "unbuilt" | "silent";
 
 export function noPast(error: unknown): NoPast {
   const { code, rawMessage } = ConnectError.from(error);
   if (code === Code.FailedPrecondition) return "not kept";
   if (code === Code.NotFound) return "unknown";
+  if (code === Code.Internal && rawMessage === UNBUILT) return "unbuilt";
   return code === Code.Unavailable && rawMessage === UNREADABLE ? "unreadable" : "silent";
 }
 

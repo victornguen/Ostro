@@ -1,6 +1,6 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, type Page, type TestInfo } from "@playwright/test";
-import { ANY, fillTrigger, listedRun, newKey, taskRow, test, trigger } from "./stack";
+import { ANY, fillTrigger, forget, listedRun, newKey, runState, taskRow, test, trigger } from "./stack";
 
 async function check(page: Page, testInfo: TestInfo, what: string) {
   const { violations, passes, incomplete } = await new AxeBuilder({ page }).analyze();
@@ -59,6 +59,28 @@ for (const colorScheme of ["light", "dark"] as const) {
       await expect(page.getByLabel("Graph of the tasks")).toBeVisible();
       await expect(dialog).toBeVisible();
       await check(page, testInfo, "dialog");
+    });
+
+    test("the runs and a past run's page have no serious violation", async ({ page }, testInfo) => {
+      const key = newKey(`past-${colorScheme}`);
+      await trigger(page, ANY, "chain", key, { n: 3, seconds: 0 });
+      await expect(runState(page, "Succeeded")).toBeVisible({ timeout: 60_000 });
+      const run = page.url();
+      await page.goto(`${ANY}/runs?key=${key}`);
+      await expect(page.getByText(/Ended runs are from history, /)).toBeVisible();
+      await expect(listedRun(page, /^Unfinished and ended/, key)).toContainText("Succeeded");
+      await checkTheme(page, colorScheme);
+      await check(page, testInfo, "runs");
+      await forget(page);
+      await page.goto(run);
+      await expect(page.getByText(/^From history, up to /)).toBeVisible({ timeout: 30_000 });
+      await expect(page.getByLabel("Graph of the tasks")).toBeVisible();
+      // Opened, so that the words of the attempts are looked at too.
+      await taskRow(page, "flaky")
+        .getByText(/^2 attempts/)
+        .click();
+      await checkTheme(page, colorScheme);
+      await check(page, testInfo, "past run");
     });
   });
 }

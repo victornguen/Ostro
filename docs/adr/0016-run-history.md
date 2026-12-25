@@ -17,6 +17,8 @@ database that is away, slow or broken leaves scheduling as it is.
 - Provisional: that may be the journal's own database, because history has a schema of its own, `history`, with its own
   table of migrations. In one schema the two sets of migrations would share a table, each refusing the other's
   versions.
+- Provisional: the local stack (`compose.yaml`) keeps it in a second database, `history`, on the journal's Postgres.
+  Postgres makes it with a new volume; an older one needs it made once, by the command written in that file.
 
 **Written inside every server, by one at a time.** Provisional. For each shard one server holds a session advisory lock
 in the history database, and the others ask for it every 5 s. A batch of facts and the cursor, `projected.seq`, are
@@ -61,13 +63,13 @@ cause of a listed run's failed task.
 **Building a past run's page is bounded**, because the process that builds it also schedules. Its spans take at most 8
 MiB, both copies of each counted. No run's page was measured for size; the largest page that was is an overview of
 8,554,852 bytes (0015). Which attempts stay is decided as for those beyond 10,000: the latest of every task before any
-other, then the latest assigned. The answer counts both together as left out, and of those that were read, not one
-that never had a span. When not even one attempt of each task fits, as with thousands of failed tasks and long reasons, the tasks whose latest
-attempts were assigned first have no span; their rows still say how each ended and why. Two such pages are built at a
-time. A place is taken before the rows are read, so the rows of no more than two runs are held either, and a third call
-waits for one within the 3 s it has for the wait and the read, then is told that history did not answer. The page is
-built on a thread for blocking work. A browser that gives up while the rows are read frees its place at once; once
-building has begun, the place is free when it ends.
+other, then the latest assigned. The answer counts both together as left out, and of those that were read, not one that
+never had a span. When not even one attempt of each task fits, as with thousands of failed tasks and long reasons, the
+tasks whose latest attempts were assigned first have no span; their rows still say how each ended and why. Two such
+pages are built at a time. A place is taken before the rows are read, so the rows of no more than two runs are held
+either, and a third call waits for one within the 3 s it has for the wait and the read, then is told that history did
+not answer. The page is built on a thread for blocking work. A browser that gives up while the rows are read frees its
+place at once; once building has begun, the place is free when it ends.
 
 ## What is not recorded
 
@@ -129,4 +131,3 @@ console:
 ## Not built
 
 - Deletion, lineage, audit, metrics, search in parameters, and rebuilding history from an archive.
-- Pages of the app that show history.

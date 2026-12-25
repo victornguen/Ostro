@@ -15,12 +15,13 @@ can call it can attach as an agent, publish a flow, declare an agent gone or ena
 that. So the console has a port of its own, which offers this one service and the app's files, and a path of `Control`
 on it is refused. The two contracts also change apart: the console's messages are pages made for reading.
 
-**Any node answers reads.** A node builds pages from its own fold of the journal, so the console works on a standby and
-through a change of leader. Every page of `GetOverview`, `GetFlow` and `GetRun` says which node answered, how far in the
-journal it is and when it was built, and who holds the lease. That is read from the lease row for each page, so such a
-page needs the journal's database too: when it does not answer within 1 s the call is answered UNAVAILABLE, with a
-message that says so, and the app goes on showing its last answer and how old it is. The two calls of history say in its
-place how far history has got, which node answered, its clock and history's gaps, with no lease and no leader.
+**Any node answers reads.** A node builds the pages of `GetOverview`, `GetFlow` and `GetRun` from its own fold of the
+journal, so they work on a standby and through a change of leader. Each says which node answered, how far in the journal
+it is and when it was built, and who holds the lease. That is read from the lease row for each page, so such a page
+needs the journal's database too: when it does not answer within 1 s the call is answered UNAVAILABLE, with a message
+that says so, and the app goes on showing its last answer and how old it is. The two calls of history are answered from
+the history database (0016). In place of the lease they say how far history has got, which node answered, its clock and
+history's gaps, and name no leader.
 
 **A page shows agents only of the leader it names.** Only the leader knows which agents are connected: any other node
 asks the one the lease names (`Control.GetAgents`, 1 s deadline, the answer or its absence kept for 1 s). Agents of
@@ -89,9 +90,40 @@ has followed the journal.
 
 **Pages are capped.** An overview has at most 500 unfinished runs and 2,000 flows, and 50 holders of a limit; the page
 counts the ones left out of each. It has at most 200 bytes of a reason, and one that was cut ends in "…". It has at most
-24 spans a run and none that ended more than 2 hours ago, and a run's page has the run's latest 200 spans: spans left
-out are not counted. The page says under each clock that only the latest attempts are drawn, and not whether there were
-more.
+24 spans a run and none that ended more than 2 hours ago, and a run's page from `GetRun` has the run's latest 200 spans:
+spans left out of these are not counted. Under the clocks of these pages the app says that only the latest attempts are
+drawn, and not whether there were more. A past run's page from history has limits of its own and counts what it leaves
+out (0016).
+
+**History in the app.** Two pages read it: Runs, and the page of a run that ended. The calls of history do not count
+towards the rule of old data, and the top bar says nothing of them. Over a page that is history's alone it names no
+leader and no age, and reads "Answering", "Paused" while updates are paused, or that the server is not answering when
+the page's calls fail.
+
+Runs shows one of four things of the runs that ended:
+
+- History is kept and has answered. The list is headed "Unfinished and ended", with the count shown and "and older"
+  while there are more. The ended runs are history's, 50 at a time with "Older" for the next, and the node's ended runs
+  from the time of history's latest fact on. The foot says how far history has got and lists its gaps.
+- None is kept. The page is the node's own, "Unfinished and latest ended", and says "Older runs are not kept yet."
+- History does not answer. The page says so, and that older runs are missing, or, over the rows it gave before for the
+  same filter, the time they are as of. A call that no server answered is said to have got no answer. It is not told of
+  the node, whose other calls may well be answered.
+- History has not answered the filter on screen yet: "Waiting for history."
+
+The first page of history is asked for every 5 s, or at the chosen interval if that is longer, and not while updates are
+paused. Once a second page is shown it is not asked again, so that rows do not move under the reader. A typed key is
+sent to history 300 ms after its last letter. An ended run is found by the start of its key (0016); an unfinished run,
+which is the node's, by any part of it. Of a filter that asks for unfinished runs only, history is not asked.
+
+The page of a run asks history when the node does not know the run, or knows it ended and no longer has its tasks. Until
+history has answered it says "Waiting for history." With the run from history it is a run's page, with "From history, up
+to" and the time of history's latest fact under the heading. Nothing on it changes, so history is not asked again. The
+clock's note says that every attempt that ran is drawn, or that the latest are and how many more are not, and a task
+with more than one attempt lists in words those that are drawn. Where history gives no page, the page says so when
+history does not answer, or this server cannot read the run or could not make a page of it, and of a run that the node
+does not know it says when history does not know it either, with history's gaps. Where none is kept, or history holds no
+such run that the node knows ended, the page is the node's alone.
 
 **JavaScript licences.** What the console installs, tools included, must be under MIT, ISC, Apache-2.0, BSD-2-Clause,
 BSD-3-Clause, MPL-2.0, MIT-0, Unlicense, PSF-2.0, OFL-1.1 (the typeface), 0BSD, CC-BY-4.0, BlueOak-1.0.0, Zlib or
@@ -103,7 +135,9 @@ licence needs the owner.
 triggered, refused and cancelled, the leader's container is stopped under a run, a page whose calls fail says since
 when and stands still, as does one whose updates are paused, a link gives the focus to the heading of its page, the
 overview fits 390 pixels, no page asks another origin for anything, and axe finds no serious or critical violation in
-light or dark among what it can decide (see "Limits known").
+light or dark among what it can decide (see "Limits known"). Of history: a run that ended is listed from it by its state
+and key and stays so after a reload, 51 runs come page by page, and a run opens from history when the test answers
+`GetRun` as a node that does not know it.
 
 ## Limits known
 
@@ -127,28 +161,38 @@ light or dark among what it can decide (see "Limits known").
 - **A task id is limited in bytes,** and Airflow limits it in characters, at 250 too. So an id in a script that takes
   more than a byte a character can be refused below 250 characters. Counting characters where a flow is registered would
   close it.
-- **The main loop.** A node answers page reads in the loop that also folds the journal and, on the leader, decides. The
-  listener has at most two of them in flight; the others wait up to 5 s and are then told that the node is busy. A
-  standby answers one read after each turn of the rest, so reads never hold up the journal or the lease by more than one
-  answer; while its database takes long to refuse a connection, that is one read every 10 to 20 s. On the leader reads
-  come before the commands that wait.
+- **The main loop.** A node answers reads of its own pages in the loop that also folds the journal and, on the leader,
+  decides. The listener has at most two of them in flight; the others wait up to 5 s and are then told that the node is
+  busy. A standby answers one read after each turn of the rest, so reads never hold up the journal or the lease by more
+  than one answer; while its database takes long to refuse a connection, that is one read every 10 to 20 s. On the
+  leader reads come before the commands that wait.
 - **Compression.** The listener packs each answer but the fonts anew, at gzip's fastest level: for an overview of 788 KB
   1.3 ms instead of 10.9 ms, and 188 KB instead of 152 KB. The app's scripts and styles are larger on the wire for it
   too, by about 60 KB for the script every page loads.
-- **Age.** The app asks every second unless set otherwise. An overview is handed out again for 250 ms, or for 20 times
-  what it took to build if that is longer (so 250 ms when it took 12 ms, 640 ms when it took 32 ms). What holds tasks
-  back is kept under the same rule and may be older than the page it is on by as much. Agents, on a standby, are up to 1
-  s older. Who leads is read before a page waits for its turn, so it may be up to 5 s old on a busy node. A standby is
-  also behind by the time the journal takes to reach it. The top bar gives the age of the data once it passes three
-  times the interval, or as soon as a call fails.
+- **Age.** The app asks for a node's pages every second unless set otherwise. An overview is handed out again for 250
+  ms, or for 20 times what it took to build if that is longer (so 250 ms when it took 12 ms, 640 ms when it took 32 ms).
+  What holds tasks back is kept under the same rule and may be older than the page it is on by as much. Agents, on a
+  standby, are up to 1 s older. Who leads is read before a page waits for its turn, so it may be up to 5 s old on a busy
+  node. A standby is also behind by the time the journal takes to reach it. The top bar gives the age of the data once
+  it passes three times the interval, or as soon as a call fails.
 - **A tab in the background.** A browser may hold back the timers of a tab that has been hidden for long; its title
   then falls behind until the tab is shown. How far was not measured.
-- **A run by its key.** A run is found by key or number among the runs the node lists, which is every unfinished run up
-  to the cap and the latest 200 that ended. A run the node remembers and does not list opens by its number. The app
-  shows no older run.
+- **A run by its key.** The node lists every unfinished run up to the cap and the latest 200 that ended, and a run is
+  found by key or number among those. A run the node remembers and does not list opens by its number. An older one is
+  found only where history is kept: by the start of its key on Runs, or by its number.
+- **A run under way at a gap of history** is not in history (0016). Once history has got past its end, the list of Runs
+  leaves it out, though the node that answers may still remember it. On Runs the words about the gap are all that tell
+  of it.
+- **The page of a run that history lost at a gap** says "This run ended. Its tasks are not kept yet." when the node
+  knows that the run ended and no longer has its tasks. It does not say the words about the gap, and history will never
+  have those tasks.
+- **Paused updates and a lost call.** When a past run's page asks history while updates are paused and the call reaches
+  no server, the page stays at "Waiting for history." and nothing asks again until updates are resumed or the page is
+  loaded again.
 - **The graph's first load.** The graph's code is fetched when first needed. Until then its place is held by an
   estimate, so what is below may move once.
-- **Spans left out.** What a cap or the 2 hours takes from the clock is missing there without a count (above).
+- **Spans left out.** What a cap or the 2 hours takes from the clock of a node's page is missing there without a count
+  (above).
 - **Clocks that differ.** A page's time of answering is the wall clock of the node that answered, while the journal's
   times and the times since when an agent is connected or not follow the database's clock. A row's "for 1 min 34 s" is
   the one minus the other, so every such duration is off by what the two clocks differ, and nodes whose clocks differ
@@ -162,15 +206,16 @@ light or dark among what it can decide (see "Limits known").
   of small parameter values. This was reasoned from the sizes of the types, not measured.
 - **Contrast.** The contrast of the graph's plates and legend and of the clock's labels is not checked by machine: axe
   cannot tell what is behind them. Each test attaches the list of what axe left undecided, and fails if that is
-  anything but contrast. The tests check the overview, a run's page and a flow's page with the dialog open, of which axe
-  judges the dialog's contrast and not that of the page behind it. The other pages are not checked.
+  anything but contrast. The tests check the overview, a run's page, Runs with history, a past run's page, and a flow's
+  page with the dialog open, of which axe judges the dialog's contrast and not that of the page behind it. The other
+  pages are not checked.
 - Behind a proxy, or on port 80 or 443, a browser leaves the port out of `Host`, so `OSTRO_CONSOLE_HOSTS` must name the
   host as the browser sends it.
 
 ## Not built
 
 - Sign-in, roles, and a record of who triggered or cancelled.
-- History in the app: the service answers for runs that ended (0016), the pages do not show them yet.
+- History on the other pages: the Overview, a flow's page, Pools and Limits show what the node knows.
 - The output of tasks, which stays on the agent that ran them.
 - Live streams: the page polls.
 - Publishing flows, setting limits, or anything else of `Control`.

@@ -31,8 +31,13 @@ address other than loopback also needs `OSTRO_NO_AUTH=yes` (`docs/adr/0015-conso
 <http://localhost:7483>.
 
 With `OSTRO_HISTORY_URL` set to a Postgres database, which may be the journal's own, the servers keep every run that
-ended there, and the console's service answers for them; the app does not show them yet
-(`docs/adr/0016-run-history.md`).
+ended there. The console's Runs page then lists them, and a run whose tasks a server no longer has opens from them
+(`docs/adr/0016-run-history.md`). The local stack keeps them in a second database, `history`, on its Postgres. A stack
+whose volume is older than that needs it made once, and until then its console says that history does not answer:
+
+```sh
+docker compose exec postgres createdb -U postgres history
+```
 
 The app is in `ui`. Its checks need Node:
 
@@ -81,7 +86,7 @@ checks that the simulator notices.
 
 ## Where things are written down
 
-Decisions are in `docs/adr`: 0007 to 0015 describe the current design. Measurements are in `docs/evidence`, with
+Decisions are in `docs/adr`: 0007 to 0016 describe the current design. Measurements are in `docs/evidence`, with
 their raw output in `docs/evidence/raw`:
 
 | Gate | Result | Document |

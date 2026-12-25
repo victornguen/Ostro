@@ -1,4 +1,6 @@
 // What the tests share: where the servers are, the rule every page is held to, and the steps a person takes.
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { test as base, expect, type Page, type Request } from "@playwright/test";
 
 // The console of each server.
@@ -6,6 +8,17 @@ export const SERVERS = (
   process.env.CONSOLE_URLS ?? "http://localhost:7481,http://localhost:7482,http://localhost:7483"
 ).split(",");
 export const [ANY = ""] = SERVERS;
+
+// Compose finds the stack's file, and with it the project, in the directory above.
+export const compose = (...what: string[]) =>
+  promisify(execFile)("docker", ["compose", ...what], { cwd: `${import.meta.dirname}/..`, timeout: 60_000 });
+
+// From now on this page hears of any run that its server knows none, as of one it has forgotten. History is asked as
+// ever.
+export const forget = (page: Page) =>
+  page.route(/\.Console\/GetRun$/, (route) =>
+    route.fulfill({ status: 200, contentType: "application/grpc-web+proto", headers: { "grpc-status": "5" } }),
+  );
 
 export const test = base.extend<{ ownOrigin: undefined }>({
   // For every test: the page asks nobody but the server it came from, and goes to no other. Only a test does, by `goto`.
