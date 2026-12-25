@@ -212,9 +212,14 @@ impl History {
     pub fn new(url: &str, shard: i16) -> Result<Self, StoreError> {
         let options: PgConnectOptions = url.parse()?;
         // Custom plans: a filter that was not asked for is null, and only a plan that knows it can use an index.
-        let options = options
-            .application_name(PLAIN_NAME)
-            .options([("search_path", SCHEMA), ("plan_cache_mode", "force_custom_plan")]);
+        // The time limit is for a server that froze in a transaction and is still there: Postgres cleans up nothing
+        // that is newer than the transaction, in the whole database, which may be the journal's.
+        // Nor does sqlx log the statements, or it would warn of each slow one with its whole text.
+        let options = options.application_name(PLAIN_NAME).disable_statement_logging().options([
+            ("search_path", SCHEMA),
+            ("plan_cache_mode", "force_custom_plan"),
+            ("idle_in_transaction_session_timeout", "60s"),
+        ]);
         let pool = PgPoolOptions::new()
             .max_connections(READERS)
             .acquire_timeout(Duration::from_secs(2))
@@ -353,8 +358,8 @@ impl History {
             // Rows and cursor are lost together, and the journal still has the facts.
             ("synchronous_commit", "off"),
             // As a leader's: Postgres drops the session of a node that vanished, and with it the lock.
-            // ponytail: a node that froze but is still there keeps the lock until it wakes, and history waits. Give
-            // the lock a lease, as the core's, if that ever takes too long.
+            // ponytail: a node that froze between two batches but is still there keeps the lock until it wakes, and
+            // history waits. Give the lock a lease, as the core's, if that ever takes too long.
             ("tcp_keepalives_idle", "5"),
             ("tcp_keepalives_interval", "1"),
             ("tcp_keepalives_count", "3"),
@@ -378,9 +383,9 @@ impl History {
             .bind(self.shard)
             .execute(&mut connection)
             .await?;
-        let sql = "select seq from projected where shard = $1";
-        let cursor = sqlx::query_scalar(sql).bind(self.shard).fetch_one(&mut connection).await?;
-        Ok(Some(Projector { connection, shard: self.shard, cursor }))
+        let sql = "select seq, time_ms from projected where shard = $1";
+        let (cursor, time) = sqlx::query_as(sql).bind(self.shard).fetch_one(&mut connection).await?;
+        Ok(Some(Projector { connection, shard: self.shard, cursor, time }))
     }
 }
 
@@ -394,11 +399,19 @@ pub struct Projector {
     shard: i16,
     /// The seq of the last fact that history has read.
     cursor: i64,
+    /// Its time; after a gap, that of the last fact before the gap.
+    time: Ms,
 }
 
 impl Projector {
     pub fn cursor(&self) -> i64 {
         self.cursor
+    }
+
+    /// The time of the fact at the cursor. Right after a gap that fact is gone, and this is the time of the last one
+    /// that was read before it. 0: none yet.
+    pub fn time(&self) -> Ms {
+        self.time
     }
 
     /// The facts right after the cursor, whose seqs follow from it: no caller can leave one out.
@@ -424,6 +437,13 @@ impl Projector {
                 put_version(&mut batch, self.shard, flow, Some(*at)).await?;
             }
         }
+        // Known already, and enabled only now: a gap's snapshot was later than the gap's end, and told of this fact
+        // before it came. A feature is enabled once, so whatever has been blamed until now was not told apart.
+        if known && facts.iter().any(enables_causes) {
+            known = false;
+            let sql = "update attempt set failed_by = null where shard = $1 and failed_by in ('task', 'platform')";
+            sqlx::query(sql).bind(self.shard).execute(&mut *batch).await?;
+        }
         let mut rows = Rows::load(&mut batch, self.shard, facts).await?;
         for fact in facts {
             known |= tells_causes(fact);
@@ -431,26 +451,29 @@ impl Projector {
         }
         rows.store(&mut batch, self.shard).await?;
         batch.commit().await?;
-        self.cursor = cursor;
+        (self.cursor, self.time) = (cursor, last.at());
         Ok(())
     }
 
     /// The journal's first kept fact is `next`, of time `at`: the ones between it and the cursor are gone. `flows`:
-    /// every version known by then. History holds only runs it saw whole, so those that had not ended are deleted,
-    /// and later facts of a run it does not hold are passed over.
-    pub async fn skip_to(&mut self, next: i64, at: Ms, flows: &[&Flow]) -> Result<(), StoreError> {
+    /// every version known by then. `causes`: the journal tells who caused a failure, as far as the caller knows. Both
+    /// may be of a later moment than `next`. History holds only runs it saw whole, so those that had not ended are
+    /// deleted, and later facts of a run it does not hold are passed over.
+    pub async fn skip_to(&mut self, next: i64, at: Ms, flows: &[&Flow], causes: bool) -> Result<(), StoreError> {
         if next <= self.cursor + 1 {
             return Ok(()); // nothing is gone
         }
         let mut batch = self.connection.begin().await?;
         // `time_ms` stays: it is the time up to which history has read.
         let sql = "with moved as (
-                       update projected set seq = $3 - 1, moved_at = now() where shard = $1 and seq = $2
+                       update projected set seq = $3 - 1, tells_causes = tells_causes or $5, moved_at = now()
+                       where shard = $1 and seq = $2
                        returning shard, time_ms
                    )
                    insert into gap (shard, from_seq, to_seq, from_ms, to_ms)
                    select shard, $2 + 1, $3 - 1, nullif(time_ms, 0), $4 from moved";
-        let done = sqlx::query(sql).bind(self.shard).bind(self.cursor).bind(next).bind(at).execute(&mut *batch).await?;
+        let skip = sqlx::query(sql).bind(self.shard).bind(self.cursor).bind(next).bind(at).bind(causes);
+        let done = skip.execute(&mut *batch).await?;
         if done.rows_affected() == 0 {
             return Err(StoreError::Moved(self.cursor));
         }
@@ -470,13 +493,14 @@ impl Projector {
     }
 }
 
-/// From this fact on the journal tells who caused a failure. A reason is written only with the feature, and it is
-/// all that shows it when a gap swallowed the fact that enabled it.
+/// From this fact on the journal tells who caused a failure. A reason is written only with the feature, so it shows it
+/// too where a gap swallowed the fact that enabled it.
 fn tells_causes(fact: &Fact) -> bool {
-    matches!(
-        fact,
-        Fact::FeatureEnabled { feature: Feature::FailureCause, .. } | Fact::TaskFailed { reason: Some(_), .. }
-    )
+    enables_causes(fact) || matches!(fact, Fact::TaskFailed { reason: Some(_), .. })
+}
+
+fn enables_causes(fact: &Fact) -> bool {
+    matches!(fact, Fact::FeatureEnabled { feature: Feature::FailureCause, .. })
 }
 
 /// As the journal writes it, and as history keeps it.
@@ -1012,5 +1036,45 @@ fn touched(fact: &Fact) -> Option<(RunId, Option<u16>)> {
         | Fact::TaskSkipped { run, task, .. }
         | Fact::TaskCancelling { run, task, .. }
         | Fact::TaskCancelled { run, task, .. } => Some((*run, Some(*task))),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// A server that froze in the middle of a transaction must not hold it open: where the journal has the same
+    /// database, Postgres could clean up nothing there, the row of the lease with it.
+    #[tokio::test]
+    async fn postgres_ends_an_idle_transaction_of_a_read_and_of_the_projector() {
+        let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
+            assert!(std::env::var_os("CI").is_none(), "SKIPPED: TEST_DATABASE_URL is not set (and CI is set)");
+            return eprintln!("SKIPPED: TEST_DATABASE_URL is not set");
+        };
+        let admin = PgPool::connect(&admin_url).await.unwrap();
+        let name = "ostro_test_history_idle";
+        let sql = [format!("drop database if exists {name} with (force)"), format!("create database {name}")];
+        for sql in sql {
+            sqlx::raw_sql(AssertSqlSafe(sql)).execute(&admin).await.unwrap();
+        }
+        let history = History::new(&format!("{}/{name}", admin_url.rsplit_once('/').unwrap().0), 0).unwrap();
+        let mut projector = history.projector().await.unwrap().unwrap();
+        let show = "show idle_in_transaction_session_timeout";
+        let read: String = sqlx::query_scalar(show).fetch_one(&history.pool).await.unwrap();
+        let write: String = sqlx::query_scalar(show).fetch_one(&mut projector.connection).await.unwrap();
+        assert_eq!([read, write], ["1min", "1min"]);
+        drop(projector);
+        let sql = format!("drop database {name} with (force)");
+        sqlx::raw_sql(AssertSqlSafe(sql)).execute(&admin).await.unwrap();
+    }
+
+    /// Each would be a warning with the whole text of the statement: several for one batch of a slow database, for as
+    /// long as it is slow. The projector's session starts from the same options.
+    #[tokio::test]
+    async fn a_slow_statement_of_history_is_not_logged() {
+        let history = History::new("postgres://someone@db.test/d", 0).unwrap();
+        let options = format!("{:?}", history.pool.connect_options());
+        assert!(options.contains("slow_statements_level: Off"), "{options}");
     }
 }

@@ -4,7 +4,7 @@ package ostro.console.v1;
 
 // What the browser console may ask a node, and nothing else: the console's listener offers only this service.
 //
-// Any node answers the first three reads from its own fold of the journal, and the two of runs that ended from the
+// Any node answers the first three reads from its own fold of the journal, and the three of runs that ended from the
 // history database, which follows the journal. Trigger and Cancel are passed to the leader by the node that was asked,
 // so the browser only ever talks to the node that served its page.
 //
@@ -17,8 +17,9 @@ service Console {
   // NOT_FOUND for a run this node knows nothing of: it never existed, it ended before this node started following, or
   // it ended since but is not among the latest 10,000 that did, whose ends a node remembers.
   rpc GetRun(GetRunRequest) returns (RunPage);
-  // Runs that ended, the latest end first, from the history database: 50 at most. This and the next call answer
-  // FAILED_PRECONDITION on a node that keeps no history, and UNAVAILABLE when history does not answer within 3 s.
+  // Runs that ended, the latest end first, from the history database: 50 at most. This and the next two calls
+  // answer FAILED_PRECONDITION on a node that keeps no history, and UNAVAILABLE when history does not answer within
+  // 3 s.
   rpc ListEndedRuns(ListEndedRunsRequest) returns (EndedRuns);
   // NOT_FOUND: history has no such run that ended.
   rpc GetPastRun(GetPastRunRequest) returns (PastRun);
@@ -473,7 +474,8 @@ message TaskRow {
 // Where history stands. It follows the journal, so it may be behind the node that answers.
 message HistoryHead {
   int64 seq = 1;      // it holds the journal's facts up to here
-  int64 time_ms = 2;  // the time of that fact; 0: it holds none yet
+  // The time of that fact, or right after a gap that of the last fact before the gap. 0: it has read none yet.
+  int64 time_ms = 2;
   int64 now_ms = 3;   // the answering node's clock
   string node = 4;
   repeated Gap gaps = 5;  // runs unfinished before, created in, or ended in one of these are missing

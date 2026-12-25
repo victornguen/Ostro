@@ -545,7 +545,7 @@ async fn after_a_gap_only_whole_runs_are_held() {
     let before_third = script.facts.len();
     script.registered(flow("3", &[]));
     let known = [flow("1", &["a", "b"]), flow("2", &["c"]), flow("3", &[])];
-    projector.skip_to(50, script.facts[49].at(), &known.each_ref()).await.unwrap();
+    projector.skip_to(50, script.facts[49].at(), &known.each_ref(), false).await.unwrap();
     assert_eq!(projector.cursor(), 49);
 
     let versions = async || -> Vec<(String, Option<i64>, Vec<String>)> {
@@ -587,13 +587,60 @@ async fn after_a_gap_a_reason_shows_that_causes_are_told() {
     script.begun(1, 0, 2).failed(1, 0, Cause::Infra, true, Some("no memory"));
     script.begun(1, 0, 3).failed(1, 0, Cause::User, false, None).finished(1, RunEnd::Failed);
     let mut projector = scratch.projector(0).await;
-    projector.skip_to(gone as i64 + 1, script.facts[gone].at(), &[&flow("1", &["a"])]).await.unwrap();
+    projector.skip_to(gone as i64 + 1, script.facts[gone].at(), &[&flow("1", &["a"])], false).await.unwrap();
     projector.apply(&script.facts[gone..]).await.unwrap();
     assert_eq!(blamed(&scratch).await, [None, Some("platform".to_owned()), Some("task".to_owned())]);
     let from: Option<i64> =
         sqlx::query_scalar("select from_ms from history.gap").fetch_one(&scratch.pool).await.unwrap();
     assert_eq!(from, None, "history held nothing before it");
     scratch.drop().await;
+}
+
+/// The state that knows of the feature is the one of a snapshot, which may be later than the gap's end: then the fact
+/// that enabled the feature is still to come, and what failed before it was not told apart.
+#[tokio::test]
+async fn after_a_gap_causes_are_told_from_the_feature_on() {
+    let task = || Some("task".to_owned());
+    let platform = || Some("platform".to_owned());
+    // Enabled in the gap, and after it.
+    for (name, in_gap, by) in [
+        ("told_in_gap", true, [platform(), task(), Some("lost".to_owned()), platform(), task()]),
+        ("told_after_gap", false, [None, None, Some("lost".to_owned()), platform(), task()]),
+    ] {
+        // In one batch, one by one, and with the feature at a batch's beginning.
+        for batch in [1000, 1, 7] {
+            let Some(scratch) = Scratch::new(name).await else { return };
+            let mut script = Script::default();
+            script.registered(flow("1", &["a"]));
+            if in_gap {
+                script.enabled(Feature::FailureCause);
+            }
+            let gone = script.facts.len();
+            script.created(1, "1").started(1);
+            script.begun(1, 0, 1).failed(1, 0, Cause::Infra, true, None);
+            script.begun(1, 0, 2).failed(1, 0, Cause::User, true, None);
+            script.begun(1, 0, 3).suspected(1, 0, true);
+            if !in_gap {
+                script.enabled(Feature::FailureCause);
+            }
+            script.begun(1, 0, 4).failed(1, 0, Cause::Infra, true, None);
+            script.begun(1, 0, 5).failed(1, 0, Cause::User, false, None).finished(1, RunEnd::Failed);
+            let mut projector = scratch.projector(0).await;
+            let (next, known) = (gone as i64 + 1, flow("1", &["a"]));
+            projector.skip_to(next, script.facts[gone].at(), &[&known], true).await.unwrap();
+            // Another shard's attempts are of another journal.
+            let mut other = scratch.projector(1).await;
+            other.skip_to(next, script.facts[gone].at(), &[&known], true).await.unwrap();
+            other.apply(&script.facts[gone..gone + 6]).await.unwrap();
+            let others = scratch.dump(1).await;
+            for facts in script.facts[gone..].chunks(batch) {
+                projector.apply(facts).await.unwrap();
+            }
+            assert_eq!(blamed(&scratch).await, by, "{name}, batches of {batch}");
+            assert_eq!(scratch.dump(1).await, others);
+            scratch.drop().await;
+        }
+    }
 }
 
 /// Postgres refuses one in a text column: unhandled, it would stop the projector for good.
@@ -626,7 +673,7 @@ async fn a_batch_after_the_cursor_moved_writes_nothing() {
     let before = scratch.dump(0).await;
     let moved = projector.apply(&facts[10..]).await;
     assert!(matches!(moved, Err(StoreError::Moved(10))), "{moved:?}");
-    let moved = projector.skip_to(50, 500, &[&flow("9", &[])]).await;
+    let moved = projector.skip_to(50, 500, &[&flow("9", &[])], false).await;
     assert!(matches!(moved, Err(StoreError::Moved(10))), "{moved:?}");
     assert_eq!(projector.cursor(), 10);
     assert_eq!(scratch.dump(0).await, before);
@@ -1052,18 +1099,18 @@ async fn the_reach_tells_seq_time_and_gaps() {
 
     projector.apply(&script.facts).await.unwrap();
     assert_eq!(reach().await, Reach { seq: 3, time: 30, gaps: vec![] });
-    projector.skip_to(10, 100, &[]).await.unwrap();
+    projector.skip_to(10, 100, &[], false).await.unwrap();
     let first = Gap { from: Some(30), to: 100 };
     // The time is of the last fact read, not of the ones that are gone.
     assert_eq!(reach().await, Reach { seq: 9, time: 30, gaps: vec![first.clone()] });
     projector.apply(&[Fact::LimitSet { at: 100, name: "l".into(), capacity: 1 }]).await.unwrap();
-    projector.skip_to(20, 200, &[]).await.unwrap();
+    projector.skip_to(20, 200, &[], false).await.unwrap();
     let both = Reach { seq: 19, time: 100, gaps: vec![first, Gap { from: Some(100), to: 200 }] };
     assert_eq!(reach().await, both);
     assert_eq!(history.past(1).await.unwrap().0, both);
 
     // Nothing was read before the first gap of another.
-    scratch.projector(1).await.skip_to(5, 50, &[]).await.unwrap();
+    scratch.projector(1).await.skip_to(5, 50, &[], false).await.unwrap();
     let (reach, _) = History::new(&scratch.url, 1).unwrap().ended(&all()).await.unwrap();
     assert_eq!(reach, Reach { seq: 4, time: 0, gaps: vec![Gap { from: None, to: 50 }] });
     scratch.drop().await;

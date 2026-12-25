@@ -35,6 +35,15 @@ pub struct Entry {
     pub payload: Vec<u8>,
 }
 
+/// What [`Store::read_page`] gives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page {
+    /// The time of the fact right before the page, for a reader that has to know whether this is still the journal it
+    /// read that fact in. `None`: the journal no longer has it, or the page is empty.
+    pub before: Option<Ms>,
+    pub facts: Vec<Entry>,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct NewFact<'a> {
     pub at: Ms,
@@ -226,12 +235,30 @@ impl Store {
         Ok(seq.unwrap_or(0))
     }
 
-    /// Facts after `seq`, in ascending seq, at most `limit`.
+    /// The facts of [`Store::read_page`].
     pub async fn read_after(&self, seq: i64, limit: i64) -> Result<Vec<Entry>, StoreError> {
-        let sql = "select seq, to_ms(at), kind, payload from fact where shard = $1 and seq > $2 order by seq limit $3";
-        let rows: Vec<(i64, i64, String, Vec<u8>)> =
-            sqlx::query_as(sql).bind(self.shard).bind(seq).bind(limit).fetch_all(&self.pool).await?;
-        Ok(rows.into_iter().map(|(seq, at, kind, payload)| Entry { seq, at, kind, payload }).collect())
+        Ok(self.read_page(seq, limit).await?.facts)
+    }
+
+    /// Facts after `seq`, in ascending seq: at most `limit`, and none that takes their payloads over [`MOST_BYTES`]
+    /// but the first, without which a reader would never get past it. So only an empty page is the journal's end.
+    pub async fn read_page(&self, seq: i64, limit: i64) -> Result<Page, StoreError> {
+        // One statement, so that the fact before the page is of the same journal as the page. A payload's length is
+        // known without reading it, and the ones that are left out are not read.
+        let sql = "select seq, to_ms(at), kind, payload,
+                          (select to_ms(b.at) from fact b where b.shard = $1 and b.seq = $2)
+                   from (
+                       select seq, at, kind, payload,
+                              sum(octet_length(payload)) over (order by seq rows unbounded preceding) as bytes
+                       from fact where shard = $1 and seq > $2 order by seq limit $3
+                   ) page
+                   where bytes <= $4 or bytes = octet_length(payload) order by seq";
+        let query = sqlx::query_as(sql).bind(self.shard).bind(seq).bind(limit).bind(MOST_BYTES as i64);
+        type Row = (i64, Ms, String, Vec<u8>, Option<Ms>);
+        let rows: Vec<Row> = query.fetch_all(&self.pool).await?;
+        let before = rows.first().and_then(|row| row.4);
+        let facts = rows.into_iter().map(|(seq, at, kind, payload, _)| Entry { seq, at, kind, payload }).collect();
+        Ok(Page { before, facts })
     }
 
     /// Hears of every commit to this shard's journal. Holds one of the store's connections for as long as it lives,

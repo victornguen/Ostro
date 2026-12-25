@@ -10,7 +10,7 @@ pub use history::{
     Blame, EndedRun, FailedTask, Gap, History, MOST_ATTEMPTS, Outcome, PastAttempt, PastRun, PastTask, Projector,
     Reach, Wanted,
 };
-pub use journal::{Entry, Held, LeaderInfo, MOST_BYTES, MOST_ROWS, NewFact, NewKey, Tail};
+pub use journal::{Entry, Held, LeaderInfo, MOST_BYTES, MOST_ROWS, NewFact, NewKey, Page, Tail};
 
 /// Sessions that are not a leader's. No holder may take this name: a takeover ends the old holder's sessions by name.
 const PLAIN_NAME: &str = "ostro";

@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use ostro_store::{NewFact, NewKey, Store, StoreError};
+use ostro_store::{MOST_BYTES, NewFact, NewKey, Store, StoreError};
 use sqlx::postgres::PgConnectOptions;
 
 const LEASE: Duration = Duration::from_secs(10);
@@ -38,6 +38,13 @@ async fn database_in(name: &str, zone: Option<&str>) -> Option<String> {
     store.migrate().await.unwrap();
     store.keep_fact_partitions().await.unwrap();
     Some(url)
+}
+
+async fn drop_database(url: &str) {
+    let (server, name) = url.rsplit_once('/').unwrap();
+    let admin = sqlx::PgPool::connect(&format!("{server}/postgres")).await.unwrap();
+    let sql = format!("drop database {name} with (force)");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&admin).await.unwrap();
 }
 
 /// Holder names are unique per test: takeovers end sessions by that name.
@@ -276,6 +283,40 @@ async fn facts_are_read_in_order_with_their_bytes() {
     assert_eq!(read, [(2, now + 1, "test", bodies[1]), (3, now + 2, "test", bodies[2])]);
     assert_eq!(a.read_after(3, 10).await.unwrap()[0].payload, bodies[3]);
     assert!(a.read_after(4, 10).await.unwrap().is_empty());
+}
+
+/// A reader holds a page in memory, so what a page has is bounded in bytes too; but every page gets it further.
+#[tokio::test]
+async fn a_page_ends_before_the_fact_that_takes_it_over_the_bound() {
+    let Some(url) = database("page_bytes").await else { return };
+    let a = leader(&url, "journal-page-bytes-a").await;
+    let held = a.take_over("journal-page-bytes-a", "a:1", LEASE).await.unwrap().unwrap();
+    let (most, half) = (vec![b'x'; MOST_BYTES], vec![b'y'; MOST_BYTES / 2]);
+    let mut seq = 0;
+    // As many bytes as one batch may have, then one more; two halves, which fill a page to the byte; small ones.
+    for (n, payload) in [&most[..], b"z", &half, &half, b"", b"", &most].into_iter().enumerate() {
+        seq = a.append(1, seq, &[fact(held.now + n as i64, payload)], &[], LEASE).await.unwrap();
+    }
+    let small = vec![fact(held.now + 7, b"small"); 1000];
+    a.append(1, seq, &small, &[], LEASE).await.unwrap();
+    let page = async |after| {
+        let page = a.read_page(after, 1000).await.unwrap();
+        let bytes: usize = page.facts.iter().map(|entry| entry.payload.len()).sum();
+        assert!(bytes <= MOST_BYTES || page.facts.len() == 1, "{bytes} bytes");
+        (page.facts.iter().map(|entry| entry.seq).collect::<Vec<_>>(), page.before.map(|at| at - held.now))
+    };
+    // The fact before a page comes with its time alone, and takes nothing of the bound.
+    assert_eq!(page(0).await, (vec![1], None));
+    assert_eq!(page(1).await, (vec![2, 3], Some(0)));
+    assert_eq!(page(2).await, (vec![3, 4, 5, 6], Some(1)));
+    assert_eq!(page(6).await, (vec![7], Some(5)));
+    assert_eq!(page(7).await, ((8..=1007).collect(), Some(6)));
+    assert_eq!(page(1007).await, (vec![], None), "nothing follows, so nothing is told");
+    // No batch can write a larger fact. A reader that got none for one would stand still at it for ever.
+    let sql = "update fact set payload = payload || 'more' where seq = 7";
+    sqlx::raw_sql(sql).execute(&sqlx::PgPool::connect(&url).await.unwrap()).await.unwrap();
+    assert_eq!(page(6).await, (vec![7], Some(5)));
+    drop_database(&url).await;
 }
 
 #[tokio::test]

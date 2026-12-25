@@ -31,13 +31,17 @@ use tonic::transport::{Channel, Server};
 const GRACE: Duration = Duration::from_secs(5);
 /// Reads the node has not answered yet.
 const READS: usize = 1000;
+/// What is logged when `RUST_LOG` is not set. sqlx warns there of a key it does not know in a database's URL, with its
+/// value, and of a line it cannot read in a `.pgpass` file, with the line: either may be a password.
+const LOGGED: &str = "info,sqlx=warn,sqlx_postgres::options=error";
 
 const USAGE: &str = "usage:
   ostro-server serve                    needs OSTRO_DATABASE_URL; OSTRO_LISTEN (127.0.0.1:7400), OSTRO_SHARD (0),
                                         OSTRO_ADDRESS (http:// and the listen address), OSTRO_SNAPSHOT_SECS (300)
                                         other addresses need OSTRO_NO_AUTH=yes: nobody is asked who they are
-                                        OSTRO_HISTORY_URL, a Postgres database for the runs that ended, which may
-                                        be the journal's own (unset: none are kept)
+                                        OSTRO_HISTORY_URL, a Postgres database for the runs that ended (unset: none
+                                        are kept). It only grows. On a server of its own it leaves scheduling as it
+                                        is; on the journal's it shares the disk and the load
                                         and for the browser console, on a port of its own (unset: none):
                                         OSTRO_CONSOLE_LISTEN, an address under the same rule: whoever reaches it
                                         may read, trigger and cancel; OSTRO_CONSOLE_DIR, the built app;
@@ -59,7 +63,7 @@ The others talk to the nodes in OSTRO_SERVERS (http://127.0.0.1:7400), separated
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,sqlx=warn".into());
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| LOGGED.into());
     tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
@@ -260,4 +264,44 @@ async fn ask(mut client: ControlClient<Channel>, command: &str, arguments: &[&st
         _ => bail!(USAGE),
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What sqlx says of a database URL whose `password` is misspelt, under this filter.
+    fn said(filter: &str) -> String {
+        let log = Log::default();
+        let writer = log.clone();
+        let filter = tracing_subscriber::EnvFilter::new(filter);
+        let subscriber = tracing_subscriber::fmt().with_env_filter(filter).with_writer(move || writer.clone()).finish();
+        tracing::subscriber::with_default(subscriber, || {
+            History::new("postgres://someone@db.test/d?passwort=made-up", 0).unwrap();
+        });
+        let bytes = log.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_password_under_a_misspelt_key_is_not_logged() {
+        assert!(said("warn").contains("made-up"), "sqlx no longer logs it, and the filter needs no word on it");
+        assert_eq!(said(LOGGED), "");
+    }
 }

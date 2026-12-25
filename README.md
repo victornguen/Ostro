@@ -30,10 +30,16 @@ address other than loopback also needs `OSTRO_NO_AUTH=yes` (`docs/adr/0015-conso
 `compose.yaml` up, the three servers' consoles are at <http://localhost:7481>, <http://localhost:7482> and
 <http://localhost:7483>.
 
-With `OSTRO_HISTORY_URL` set to a Postgres database, which may be the journal's own, the servers keep every run that
-ended there. The console's Runs page then lists them, and a run whose tasks a server no longer has opens from them
-(`docs/adr/0016-run-history.md`). The local stack keeps them in a second database, `history`, on its Postgres. A stack
-whose volume is older than that needs it made once, and until then its console says that history does not answer:
+With `OSTRO_HISTORY_URL` set to a Postgres database, the servers keep every run that ended there. The console's Runs
+page then lists them, and a run whose tasks a server no longer has opens from them (`docs/adr/0016-run-history.md`).
+
+On a Postgres server of its own this history leaves scheduling as it is, slow or away. It may also be on the journal's
+server, or in the journal's own database, and then shares the disk, the write-ahead log and the read load. Nothing
+deletes old runs from it, so watch its size; and past the 30 days that the journal keeps, it is the only copy of a run,
+so back it up if that matters.
+
+The local stack keeps them in a second database, `history`, on the journal's Postgres. A stack whose volume is older
+than that needs it made once, and until then its console says that history does not answer:
 
 ```sh
 docker compose exec postgres createdb -U postgres history

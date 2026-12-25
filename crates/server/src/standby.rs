@@ -13,7 +13,7 @@ use ostro_proto::console::{FailedBy, Head, Overview};
 use ostro_proto::v2::{Agents, GetRunReply, TaskView};
 use ostro_store::{Store, StoreError};
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::{Instant, MissedTickBehavior, interval};
 use tracing::{info, warn};
 
@@ -473,9 +473,13 @@ impl Follower {
     pub async fn load(store: &Store) -> Result<Self, Stop> {
         let (state, applied) = match store.latest_snapshot().await? {
             Some((seq, body)) => {
-                let state = serde_json::from_slice(&body)
-                    .map_err(|error| Stop::Fault(format!("the snapshot at seq {seq} cannot be read: {error}")))?;
-                info!(seq, bytes = body.len(), "loaded the snapshot");
+                let unread = |error: String| Stop::Fault(format!("the snapshot at seq {seq} cannot be read: {error}"));
+                let bytes = body.len();
+                // On a thread for blocking work: a server that leads loads one too, for history, and must go on.
+                let state = spawn_blocking(move || serde_json::from_slice(&body)).await;
+                let state = state.map_err(|error| unread(error.to_string()))?;
+                let state = state.map_err(|error| unread(error.to_string()))?;
+                info!(seq, bytes, "loaded the snapshot");
                 (state, seq)
             }
             None => (State::default(), 0),

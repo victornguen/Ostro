@@ -187,11 +187,12 @@ runs of 1 + 50 tasks: 119,952 tasks and 486,866 facts. Times are in ms.
 - **The median** with history is 1 ms higher in five pairs and the same in one. Runs of one kind differ by 2 ms among
   themselves, and the figures are rounded to 1 ms. So there may be a cost of about 1 ms, and this does not show it.
 - **The tail.** It was seen once in six runs with history, in pair 3: a p99 of 438 ms and a slowest start of 1,282 ms.
-  None of the six without had it. That run is slow by the core's clock too: from `TaskReady` to `TaskRunning` p95 35,
-  p99 341 and at most 1,240 ms, against 13 to 20, 19 to 24 and 26 to 107 ms in the others. So the delay lies between
-  the core's decision that a task is ready and the agent's report that it runs, and not in the start of user code. The
-  cause is not known. The database's log has no checkpoint in the middle of that run, and nothing else was looked at.
-  It may be the machine, which was not idle, and it may be history.
+  None of the six without had it. A check with the same settings, apart from these six, saw it once without history: a
+  p99 of 461 ms and a slowest start of 1,507 ms; its raw output was not kept. The run of pair 3 is slow by the core's
+  clock too: from `TaskReady` to `TaskRunning` p95 35, p99 341 and at most 1,240 ms, against 13 to 20, 19 to 24 and 26
+  to 107 ms in the others. So the delay lies between the core's decision that a task is ready and the agent's report
+  that it runs, and not in the start of user code. The cause is not known. The database's log has no checkpoint in the
+  middle of that run, and nothing else was looked at. It may be the machine, which was not idle, and it may be history.
 - **History kept up.** In every run with history it held the whole journal when the test saw, by looking every 500 ms,
   that the last run had ended. It then had 2,352 ended runs, no gap, and 69 to 74 MB.
 - **The database** wrote 142,680 to 142,698 kB of write-ahead log in a run without history, and 304,286 to 323,877 kB

@@ -1,16 +1,16 @@
 //! Keeps run history: a loop in every server that reads the committed facts of the journal and has them written as rows
 //! into the history database. One server at a time does it for a shard, the one whose session has the lock there; the
 //! others go on asking for it. Nothing here decides anything, and nothing that decides waits for it.
-// ponytail: it shares the servers' threads and their connections to the journal. Make it a deployment of its own when it
-// costs them. A first catch-up goes as fast as it can: give it a pause between pages if that is felt.
+// ponytail: it shares the servers' threads and their connections to the journal. Make it a deployment of its own when
+// it costs them. A first catch-up goes as fast as it can: give it a pause between pages if that is felt.
 
 use std::collections::HashSet;
 use std::time::Duration;
 
 use anyhow::Context;
-use ostro_core::fact;
+use ostro_core::fact::{self, Feature};
 use ostro_core::ir::Flow;
-use ostro_store::{Entry, History, Projector, Store};
+use ostro_store::{Entry, History, Page, Projector, Store};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
@@ -22,18 +22,18 @@ use crate::standby::{self, Follower, PAGE, POLL, Stop};
 const AGAIN: Duration = Duration::from_secs(5);
 /// The longest that one step may take. The store waits without end for a host that vanished, and a server that no
 /// longer reaches the journal must not keep the lock from those that do. A first migration, or a page of small facts,
-/// takes well under a second. What a longer limit costs is only how late history may be.
-// ponytail: what needs longer is cut off, leaves nothing behind, and is begun again for ever, with one warning. A page
-// is bounded in facts and not in bytes, so one full of huge outputs could: halve it then. So could a later migration
-// over a large history: give that a limit of its own.
+/// takes well under a second, and a page is bounded in facts and in bytes. What a longer limit costs is only how late
+/// history may be.
+// ponytail: what needs longer is cut off, leaves nothing behind, and is begun again for ever. A later migration over a
+// large history could: give that a limit of its own.
 const LONGEST: Duration = Duration::from_secs(60);
 
-/// Returns only when the journal holds what this binary cannot read. The server goes on without it, and one of a newer
-/// binary can take the lock.
+/// Returns only when the journal holds what this binary cannot read, or is not the one that history was made from. The
+/// server goes on without it, and one of a newer binary can take the lock.
 ///
-/// `journal` is the node's own pool, of which this holds two connections at most: one that listens, and one while a page
-/// or a snapshot is read. It holds none while another server has the lock, and only the one that listens while history
-/// is written, so a slow history database takes no more. The leader's commits have a connection of their own.
+/// `journal` is the node's own pool, of which this holds two connections at most: one that listens, and one while a
+/// page or a snapshot is read. It holds none while another server has the lock, and only the one that listens while
+/// history is written, so a slow history database takes no more. The leader's commits have a connection of their own.
 pub async fn run(journal: Store, history: History) {
     // An error is heard once in each outage. Not with a pace: that would let the same words through at every try.
     let mut heard = HashSet::new();
@@ -94,8 +94,17 @@ where
 
 /// Writes the next page of the journal. `false`: there is none yet.
 async fn step(journal: &Store, projector: &mut Projector) -> Result<bool, Stop> {
-    let page = journal.read_after(projector.cursor(), PAGE).await?;
+    let Page { before, facts: page } = journal.read_page(projector.cursor(), PAGE).await?;
     let Some(first) = page.first() else { return Ok(false) };
+    // Looked at with every page: a journal that was set back is soon longer than history again, and this server may
+    // have had the lock all the while. What the journal let go of tells nothing, and is not there right after a gap.
+    if before.is_some_and(|at| at != projector.time()) {
+        let cursor = projector.cursor();
+        let fault = format!(
+            "the journal's seq {cursor} is not the fact that history read: it is another journal, or was set back"
+        );
+        return Err(Stop::Fault(fault));
+    }
     if first.seq > projector.cursor() + 1 {
         skip(journal, projector, first).await?;
     }
@@ -133,7 +142,9 @@ async fn skip(journal: &Store, projector: &mut Projector, first: &Entry) -> Resu
         return Err(Stop::Fault(format!("the journal begins at seq {next}, and no snapshot covers what was before")));
     }
     let flows: Vec<&Flow> = state.flows().values().flat_map(|entry| entry.versions.values()).collect();
-    projector.skip_to(next, first.at, &flows).await?;
+    // Of the snapshot's moment, which is mostly later than `next`: the store takes that into account.
+    let causes = state.enabled(Feature::FailureCause);
+    projector.skip_to(next, first.at, &flows, causes).await?;
     warn!(
         from = cursor + 1,
         to = next - 1,
@@ -145,10 +156,10 @@ async fn skip(journal: &Store, projector: &mut Projector, first: &Entry) -> Resu
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use ostro_core::fact::{Fact, RunEnd, Token, Trigger};
+    use ostro_core::fact::{Cause, Fact, RunEnd, Token, Trigger};
     use ostro_core::model::{Ms, RunId};
     use ostro_core::state::State;
-    use ostro_store::{NewFact, Wanted};
+    use ostro_store::{Blame, MOST_BYTES, NewFact, Wanted};
     use serde_json::json;
     use sqlx::PgPool;
     use tokio::net::TcpListener;
@@ -229,9 +240,21 @@ mod tests {
         }
 
         async fn lose(&self, seqs: &str) {
+            self.sql(format!("delete from fact where {seqs}")).await;
+        }
+
+        /// Of the journal.
+        async fn sql(&self, sql: String) {
             let journal = PgPool::connect(&self.journal.url).await.unwrap();
-            let sql = format!("delete from fact where {seqs}");
             sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&journal).await.unwrap();
+        }
+
+        /// As a restore to an earlier moment leaves the journal, whose state was this then. What is written from now
+        /// on is of a later time.
+        async fn set_back(&mut self, seq: i64, state: State) {
+            self.sql(format!("delete from fact where seq > {seq}; update core_lease set last_seq = {seq}")).await;
+            (self.seq, self.state) = (seq, state);
+            self.at += 1;
         }
 
         fn history(&self) -> History {
@@ -399,6 +422,90 @@ mod tests {
         kept.faulted().await;
         assert_eq!(kept.rows().await, rows);
         assert_eq!(kept.cursor().await, 9);
+        kept.drop().await;
+    }
+
+    /// Longer than history again, the journal looks like one that went on. What tells is the fact at the cursor.
+    #[tokio::test]
+    async fn a_journal_that_was_set_back_and_grew_past_the_cursor_is_not_projected() {
+        let Some(mut kept) = Kept::new("grown").await else { return };
+        kept.add(&kept.flow()).await;
+        let first = kept.run(1);
+        kept.add(&first[..3]).await;
+        let state = kept.state.clone();
+        kept.add(&first[3..]).await;
+        let running = tokio::spawn(run(kept.plain.clone(), kept.history()));
+        assert_eq!(kept.caught_up().await, [1]);
+        let rows = kept.rows().await;
+
+        // It has the lock and goes on asking while the journal changes under it.
+        kept.set_back(5, state).await;
+        kept.add(&kept.run(1)[3..]).await;
+        kept.add(&kept.run(2)).await;
+        assert_eq!(kept.seq, 16);
+        timeout(Duration::from_secs(60), running).await.expect("no fault ended it").unwrap();
+        assert_eq!(kept.rows().await, rows);
+        // Nor does a server that was started again go on.
+        kept.faulted().await;
+        assert_eq!(kept.rows().await, rows);
+        assert_eq!(kept.cursor().await, 9);
+        kept.drop().await;
+    }
+
+    /// The journal lets go of old facts, the one at the cursor too: that is no sign of another journal.
+    #[tokio::test]
+    async fn a_journal_that_let_go_of_all_that_history_read_goes_on() {
+        let Some(mut kept) = Kept::new("let_go").await else { return };
+        let facts = [&kept.flow()[..], &kept.run(1)].concat();
+        kept.add(&facts).await;
+        kept.history().projector().await.unwrap().unwrap().apply(&facts).await.unwrap();
+        kept.lose("seq <= 9").await;
+        kept.add(&kept.run(2)).await;
+        let running = tokio::spawn(run(kept.plain.clone(), kept.history()));
+        assert_eq!(kept.caught_up().await, [2, 1]);
+        assert_eq!(kept.gaps().await, vec![]);
+        running.abort();
+        drop(running.await);
+        kept.drop().await;
+    }
+
+    /// The process that reads a page also schedules, and must not hold as much as a thousand of the largest facts.
+    #[tokio::test]
+    async fn large_facts_are_read_a_few_at_a_time() {
+        let Some(mut kept) = Kept::new("large").await else { return };
+        for n in 0..5 {
+            let name = format!("{n}{}", "x".repeat(MOST_BYTES * 2 / 5));
+            kept.add(&[Fact::LimitSet { at: kept.at, name, capacity: 1 }]).await;
+        }
+        let mut projector = kept.history().projector().await.unwrap().unwrap();
+        let mut cursors = vec![];
+        while step(&kept.plain, &mut projector).await.unwrap() {
+            cursors.push(projector.cursor());
+        }
+        assert_eq!(cursors, [2, 4, 5], "two of them fit the bound, and a third does not");
+        drop(projector);
+        kept.drop().await;
+    }
+
+    /// The fact that enabled the feature is in the gap, and an agent that was confirmed gone gives no reason.
+    #[tokio::test]
+    async fn after_a_gap_the_snapshot_tells_that_causes_are_told() {
+        let Some(mut kept) = Kept::new("causes").await else { return };
+        kept.add(&kept.flow()).await;
+        kept.add(&[Fact::FeatureEnabled { at: kept.at, feature: Feature::FailureCause }]).await;
+        kept.plain.put_snapshot(3, &serde_json::to_vec(&kept.state).unwrap()).await.unwrap();
+        kept.lose("seq <= 3").await;
+        let (at, run) = (kept.at, 1);
+        kept.add(&kept.run(run)[..5]).await;
+        let failed = Fact::TaskFailed { at, run, task: 0, cause: Cause::Infra, retry_at: None, reason: None };
+        kept.add(&[failed, Fact::RunFinished { at, run, end: RunEnd::Failed }]).await;
+        let running = tokio::spawn(super::run(kept.plain.clone(), kept.history()));
+        assert_eq!(kept.caught_up().await, [run]);
+        assert_eq!(kept.gaps().await, [(1, 3)]);
+        let (_, past) = kept.history().past(run).await.unwrap();
+        assert_eq!(past.unwrap().attempts[0].failed_by, Some(Blame::Platform));
+        running.abort();
+        drop(running.await);
         kept.drop().await;
     }
 
