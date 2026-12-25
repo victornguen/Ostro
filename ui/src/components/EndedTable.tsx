@@ -1,5 +1,6 @@
 import { Link } from "@tanstack/react-router";
 import { nodeName } from "../api/clock";
+import { neverStarted } from "../api/history";
 import { runState } from "../api/run";
 import type { RunRow } from "../gen/console_pb";
 import { Remark } from "./Board";
@@ -24,7 +25,11 @@ function EndedRow({ row, linked, ofFlow }: { row: RunRow; linked: Linked; ofFlow
         <Time at={row.endedMs} />
       </Cell>
       <Cell className="took" data-label="Took">
-        <Took from={row.startedMs} to={row.endedMs} />
+        {neverStarted(row) ? (
+          <span className="muted">never started</span>
+        ) : (
+          <Took from={row.startedMs} to={row.endedMs} />
+        )}
       </Cell>
       <Cell className="remark">
         <Remark row={row} />
@@ -42,10 +47,12 @@ type Props = {
   // So many rows, then one that leads to all of them.
   most?: number;
   ofFlow?: boolean;
+  // Older runs are known to be on the page Runs: history is kept.
+  older?: boolean;
 };
 
 // A server lists only so many ended runs, of all flows together: nothing here says that no other run ended.
-export function EndedTable({ rows, node, none, linked, most = rows.length, ofFlow }: Props) {
+export function EndedTable({ rows, node, none, linked, most = rows.length, ofFlow, older }: Props) {
   return (
     <section aria-labelledby="ended">
       <div className="section-head">
@@ -85,7 +92,8 @@ export function EndedTable({ rows, node, none, linked, most = rows.length, ofFlo
         </div>
       )}
       <p className="note">
-        Among the runs that {nodeName(node)} lists. The page Runs says whether older ones are kept.
+        Among the runs that {nodeName(node)} lists.{" "}
+        {older ? "Older ones are on the page Runs." : "The page Runs says whether older ones are kept."}
       </p>
     </section>
   );

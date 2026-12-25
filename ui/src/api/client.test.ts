@@ -15,6 +15,7 @@ import {
   endedRunsQuery,
   flowQuery,
   overviewQuery,
+  pastRunQuery,
   queryClient,
   recentRunsQuery,
   runQuery,
@@ -233,7 +234,7 @@ function watchHistory() {
   return observer;
 }
 
-test("history is asked every 5 s, or more seldom in a hidden tab, and not while paused", async () => {
+test("history is asked every 5 s, not in a hidden tab, at once on its return, and not while paused", async () => {
   node.answers.listEndedRuns = { runs: [] };
   watchHistory();
   await pass(0);
@@ -243,13 +244,12 @@ test("history is asked every 5 s, or more seldom in a hidden tab, and not while 
   expect(asked()).toBe(2);
 
   focusManager.setFocused(false);
-  await pass(5000);
   const hidden = asked();
-  await pass(14_999);
+  await pass(60_000);
   expect(asked()).toBe(hidden);
-  await pass(1);
-  expect(asked()).toBe(hidden + 1);
   focusManager.setFocused(true);
+  await pass(0);
+  expect(asked()).toBe(hidden + 1);
 
   changeSettings({ updates: 0 });
   await pass(0);
@@ -344,4 +344,49 @@ test("what the call for the latest runs meets says nothing of the node", async (
   node.answers.getRecentRuns = { history: {} };
   await recent();
   expect(heard().failed).toBe(true);
+});
+
+function watchThe(query: unknown) {
+  stop = new QueryObserver(queryClient, query as QueryObserverOptions<unknown, Error>).subscribe(() => {});
+}
+
+test.each<[string, () => void]>([
+  ["the list of ended runs", () => void watchHistory()],
+  ["the latest runs", () => watchThe(recentRunsQuery("chain", 50))],
+])("once a server has said that it keeps no history, %s is not asked on an interval again", async (_name, watched) => {
+  watched();
+  await pass(60_000);
+  expect(asked()).toBe(1);
+});
+
+test("a history that does not answer is asked on an interval as before", async () => {
+  node.fails = { getRecentRuns: Code.Unavailable };
+  watchThe(recentRunsQuery("chain", 50));
+  await pass(10_000);
+  expect(asked()).toBe(3);
+});
+
+test.each<[string, () => void]>([
+  ["the latest runs", () => watchRecent()],
+  ["a past run that is not answered yet", () => watchThe(pastRunQuery("7"))],
+])("%s are not asked in a hidden tab, and are on its return", async (_name, watched) => {
+  node.fails = { getPastRun: Code.NotFound };
+  watched();
+  await pass(0);
+  focusManager.setFocused(false);
+  const hidden = asked();
+  await pass(60_000);
+  expect(asked()).toBe(hidden);
+  focusManager.setFocused(true);
+  await pass(0);
+  expect(asked()).toBe(hidden + 1);
+});
+
+test("a past run that is not answered is asked for every 5 s at most", async () => {
+  node.fails = { getPastRun: Code.NotFound };
+  watchThe(pastRunQuery("7"));
+  await pass(4999);
+  expect(asked()).toBe(1);
+  await pass(1);
+  expect(asked()).toBe(2);
 });

@@ -3,12 +3,12 @@ import { create } from "@bufbuild/protobuf";
 import { Code } from "@connectrpc/connect";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useParams } from "@tanstack/react-router";
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { flowQuery, historyHeard, recentRunsQuery, runQuery, serverWords } from "../api/client";
-import { formatTime, nodeName } from "../api/clock";
+import { formatTime, ms, nodeName } from "../api/clock";
 import { useFailure } from "../api/failure";
 import { scheduleWords, shortVersion } from "../api/flow";
-import { gapWords, kept, silentWords, stripWords, upToWords } from "../api/history";
+import { gapWords, heardWords, kept, lastGiven, silentWords, stripWords, upToWords, useLast } from "../api/history";
 import { type Live, useLive } from "../api/live";
 import { onlySchema, paramField, typeWords } from "../api/params";
 import { isUnfinished, ordered, runState } from "../api/run";
@@ -22,7 +22,7 @@ import { useLinked } from "../components/linked";
 import { NextDue } from "../components/NextDue";
 import { PageHead } from "../components/PageHead";
 import { RunStrip } from "../components/RunStrip";
-import { Said } from "../components/Said";
+import { Heard, Said } from "../components/Said";
 import { TaskTable, Waits } from "../components/TaskTable";
 import { TriggerDialog } from "../components/TriggerDialog";
 import { Unanswered } from "../components/Unanswered";
@@ -32,11 +32,17 @@ import { Active } from "./flows";
 
 export function Flow() {
   const { flow } = useParams({ from: "/flows/$flow" });
-  // What was chosen on one flow's page says nothing on another's.
-  return <OneFlow key={flow} id={flow} />;
+  const [heard, setHeard] = useState("");
+  return (
+    <>
+      <Heard words={heard} />
+      {/* What was chosen on one flow's page says nothing on another's. */}
+      <OneFlow key={flow} id={flow} onHeard={setHeard} />
+    </>
+  );
 }
 
-function OneFlow({ id }: { id: string }) {
+function OneFlow({ id, onHeard }: { id: string; onHeard: (words: string) => void }) {
   const answer = useQuery(flowQuery(id));
   const live = useLive(answer);
   const { data } = answer;
@@ -93,7 +99,7 @@ function OneFlow({ id }: { id: string }) {
       </PageHead>
       {triggering && <TriggerDialog flow={flow} page={data} onClose={onClose} />}
       <FlowFacts page={data} flow={flow} />
-      <LastRuns flow={flow.id} head={head} />
+      <LastRuns flow={flow.id} head={head} ended={data.runs?.ended ?? []} stale={live.stale} onHeard={onHeard} />
       <Graph page={data} flow={flow} own={live} />
       <div className="columns">
         <Runs page={data} flow={flow} head={head} />
@@ -125,10 +131,21 @@ const FlowFacts = ({ page, flow }: { page: FlowPage; flow: FlowRow }) => (
 // The strip shows so many; the servers give no more.
 const LAST = 50;
 
+type LastRunsProps = {
+  flow: string;
+  head: Head;
+  // The ended runs that the node lists for this flow.
+  ended: RunRow[];
+  // The node's answer is old.
+  stale: boolean;
+  onHeard: (words: string) => void;
+};
+
 // The flow's latest ended runs, from history. Where none is kept nothing is said, nor before any call of history has
 // answered in this session; after that the place is held, and says that history is waited for.
-function LastRuns({ flow, head }: { flow: string; head: Head }) {
+function LastRuns({ flow, head, ended, stale, onHeard }: LastRunsProps) {
   const query = useQuery(recentRunsQuery(flow, LAST));
+  const last = useLast();
   // A call that failed with no answer to show forgets why as soon as it is asked again.
   const [held, setHeld] = useState<Error>();
   if (query.error && query.error !== held) setHeld(query.error);
@@ -138,18 +155,30 @@ function LastRuns({ flow, head }: { flow: string; head: Head }) {
   const heard = query.data ? undefined : historyHeard();
   const history = query.data?.history ?? heard;
   const rows = query.data?.runs ?? [];
+  const gone = status === "silent" && serverWords(error) === undefined;
+  const news = heardWords(status, gone, query.data?.history, stale ? undefined : head);
+  useEffect(() => onHeard(news), [news, onHeard]);
   // The place is kept once history is known to be kept, so that the graph below does not move when the answer comes.
   if (status === "not kept" || (!query.data && (status === "kept" || (status === "waiting" && !heard)))) return null;
   const silent =
     status === "silent"
-      ? silentWords(serverWords(error) === undefined, query.data?.history?.timeMs, "the last runs are not shown")
+      ? silentWords(
+          serverWords(error) === undefined,
+          query.data?.history && lastGiven(query.data.history),
+          "the last runs are not shown",
+        )
       : undefined;
   let words = silent ?? "Waiting for history.";
-  let time = history && upToWords(history, head);
+  // Rows that history gave before it went silent stay, under what it is silent about. Their time is then not judged
+  // again.
+  // Only this page's own answer is a time that it gives.
+  const listed = query.data && { last, ended };
+  const time = (query.data && silent) || (history && upToWords(history, stale ? undefined : head, listed));
   if (query.data) {
-    words = rows.length > 0 ? stripWords(rows) : "No run of this flow has ended, as far as history goes.";
-    // Rows that history gave before it went silent stay, under what it is silent about.
-    time = silent ?? time;
+    words =
+      rows.length > 0
+        ? `${stripWords(rows)} The latest ended ${formatTime(ms(rows[0].endedMs))}.`
+        : "No run of this flow has ended, as far as history goes.";
   }
   return (
     <section aria-labelledby="last-runs">
@@ -309,6 +338,8 @@ const Declared = ({ page: { tasks, edges } }: { page: FlowPage }) =>
 
 function Runs({ page, flow, head }: { page: FlowPage; flow: FlowRow; head: Head }) {
   const { runs = [], ended = [] } = page.runs ?? {};
+  // The strip's own answer: no further call is made.
+  const recent = useQuery(recentRunsQuery(flow.id, LAST));
   // The page lists only so many; its flow's row counts them all.
   const total = Math.max(runs.length, flow.queued + flow.running);
   const runsLeftOut = total - runs.length;
@@ -339,6 +370,7 @@ function Runs({ page, flow, head }: { page: FlowPage; flow: FlowRow; head: Head 
         node={head.node}
         linked={linked}
         ofFlow
+        older={recent.data !== undefined && kept(recent) !== "not kept"}
         none={`None of the ended runs that ${nodeName(head.node)} lists is of this flow.`}
       />
     </div>

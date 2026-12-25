@@ -163,6 +163,7 @@ test.each<[RunState, number | undefined, string]>([
   [RunState.FAILED, 4, "The last run failed and took 4.0 s."],
   [RunState.CANCELLED, 90, "The last run was cancelled and took 1 min 30 s."],
   [RunState.CANCELLED, undefined, "The last run was cancelled and never started."],
+  [RunState.SUCCEEDED, undefined, "The last run succeeded and its start is not recorded."],
   [99 as RunState, 90, "The last run ended in another state and took 1 min 30 s."],
 ])("one run is said in a sentence of its own (%s, %s)", (state, seconds, words) => {
   const startedMs = seconds === undefined ? undefined : 0n;

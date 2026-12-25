@@ -1,17 +1,31 @@
 // The unfinished runs, then those that ended: every one that history holds where the node keeps history, and the latest
 // that the node remembers where it keeps none. The filters are part of the address.
 import { type InfiniteData, useInfiniteQuery, useQuery } from "@tanstack/react-query";
-import { Link, useLocation, useNavigate, useRouterState, useSearch } from "@tanstack/react-router";
+import { Link, useLocation, useNavigate, useRouter, useRouterState, useSearch } from "@tanstack/react-router";
 import { useEffect, useId, useRef, useState } from "react";
-import { endedRunsQuery, overviewQuery, serverWords } from "../api/client";
-import { ms, nodeName } from "../api/clock";
-import { gapWords, kept, merged, type PastFilter, pastFilter, silentWords, upToWords } from "../api/history";
+import { addedTo, endedRunsQuery, overviewQuery, queryClient, serverWords } from "../api/client";
+import { formatTime, ms, nodeName } from "../api/clock";
+import {
+  beyond,
+  caughtUp,
+  gapWords,
+  heardWords,
+  kept,
+  lastGiven,
+  merged,
+  type PastFilter,
+  pastFilter,
+  silentWords,
+  upToWords,
+  useLast,
+} from "../api/history";
 import { useLive } from "../api/live";
 import { filtered, isRunId, type RunFilter, runState } from "../api/run";
 import { useSettings } from "../api/settings";
 import { RunTable } from "../components/Board";
 import { useLinked } from "../components/linked";
 import { PageHead } from "../components/PageHead";
+import { Heard } from "../components/Said";
 import { FIND } from "../components/Shell";
 import { Unanswered } from "../components/Unanswered";
 import { Button } from "../components/ui/button";
@@ -22,14 +36,82 @@ const GROUPS = [
   ["ended", "Ended"],
 ] as const;
 
+// Where the list was left: how far the page was scrolled, and the link that had the focus.
+type Place = { y: number; link?: string | null };
+
+// By the entry of the browser's history: only a way back or forth comes to such an entry again.
+const left = new Map<string | undefined, Place>();
+
+// What is held of a list as it was is for a way back to it: a choice, or a visit that is no way back, starts it anew.
+function startAnew(wanted: PastFilter) {
+  queryClient.removeQueries({ queryKey: endedRunsQuery(wanted).queryKey, exact: true, type: "inactive" });
+}
+
+// What history is asked for by the filter in the address.
+const askedFor = (filter: RunFilter) => pastFilter({ ...filter, key: filter.key?.trim() || undefined });
+
+// The place to come back to, where "Older" had added pages to the list and they are still held.
+function usePlace(): Place | undefined {
+  const router = useRouter();
+  const [place] = useState(() => {
+    const { state, search } = router.state.location;
+    const wanted = askedFor(search as RunFilter);
+    if (!wanted) return undefined;
+    const before = left.get(state.__TSR_key);
+    if (before) return addedTo(wanted) ? before : undefined;
+    startAnew(wanted);
+    return undefined;
+  });
+  useEffect(
+    () =>
+      router.subscribe("onBeforeLoad", ({ fromLocation, toLocation }) => {
+        if (fromLocation?.pathname !== "/runs") return;
+        const link = document.activeElement?.closest("main a")?.getAttribute("href");
+        left.set(fromLocation.state.__TSR_key, { y: window.scrollY, link });
+        // A link or a choice taken on Runs does not draw the page again, so its list is started anew from here.
+        if (toLocation.pathname !== "/runs" || left.has(toLocation.state.__TSR_key)) return;
+        const wanted = askedFor(toLocation.search as RunFilter);
+        if (wanted) startAnew(wanted);
+      }),
+    [router],
+  );
+  return place;
+}
+
+// Once, when the rows are drawn: the Overview is asked anew on a way back, so they come after the router has looked for
+// the place, and after the focus has gone to the heading.
+function useBackTo(place: Place | undefined, drawn: boolean) {
+  const done = useRef(false);
+  useEffect(() => {
+    if (!place || !drawn || done.current) return;
+    const timer = setTimeout(() => {
+      done.current = true;
+      window.scrollTo(0, place.y);
+      // One who has gone on keeps the focus.
+      const at = document.activeElement;
+      if (!place.link || (at !== document.body && at?.tagName !== "H1")) return;
+      document.querySelector<HTMLElement>(`main a[href="${place.link}"]`)?.focus({ preventScroll: true });
+    });
+    return () => clearTimeout(timer);
+  }, [place, drawn]);
+}
+
 export function Runs() {
   const answer = useQuery(overviewQuery());
   const { data } = answer;
+  const place = usePlace();
+  const live = useLive(answer);
+  const [heard, setHeard] = useState("");
   useSettings(); // How times are written.
   return (
     <>
-      <PageHead title="Runs" live={useLive(answer)} />
-      {data?.head ? <List overview={data} head={data.head} /> : <Unanswered />}
+      <PageHead title="Runs" live={live} />
+      <Heard words={heard} />
+      {data?.head ? (
+        <List overview={data} head={data.head} stale={live.stale} place={place} onHeard={setHeard} />
+      ) : (
+        <Unanswered />
+      )}
     </>
   );
 }
@@ -161,6 +243,7 @@ function usePast(filter: RunFilter) {
   const key = useLater(filter.key, TYPED_MS);
   const wanted = pastFilter({ ...filter, key });
   const of = JSON.stringify(wanted);
+  const last = useLast(of);
   const query = useInfiniteQuery({ ...endedRunsQuery(wanted ?? NOTHING), enabled: wanted !== undefined });
   const [held, setHeld] = useState<{ data?: InfiniteData<EndedRuns>; error: Error | null; of?: string }>({
     error: null,
@@ -171,9 +254,11 @@ function usePast(filter: RunFilter) {
     setHeld({ data: query.data, error: query.error, of });
   }
   // What the last "Older" failed with. While that is history's last word it tells of the press alone: history is called
-  // silent only of a first page asked again, and with a second page shown nothing asks for that.
+  // silent only of a first page asked again. With a second page held nothing asks for that, so its error is a press's
+  // even where the page was drawn anew since and `failure` is gone.
   const [failure, setFailure] = useState<Error>();
-  const ofOlder = wanted !== undefined && held.error === failure && failure !== undefined && kept(held) === "silent";
+  const ofPress = (held.data?.pages.length ?? 0) > 1 || (failure !== undefined && held.error === failure);
+  const ofOlder = wanted !== undefined && kept(held) === "silent" && ofPress;
   // A choice since then ends what is said of the press. It may ask history the same, and then the error stays held.
   const [dismissed, setDismissed] = useState<Error>();
   // Absent: it was never asked, so nothing is known of it.
@@ -185,6 +270,7 @@ function usePast(filter: RunFilter) {
   const pending = wanted !== undefined && (key !== filter.key || held.of !== of || unasked);
   return {
     asked: wanted !== undefined,
+    last,
     status,
     error: held.error,
     failed: ofOlder && failure !== dismissed,
@@ -204,34 +290,72 @@ function usePast(filter: RunFilter) {
 
 const OLDER_FAILED = "Older runs could not be fetched. Press Older to try again.";
 
-// The sentences about ended runs at the foot of the list. `key` is what the list is narrowed by.
-function pastNotes(past: ReturnType<typeof usePast>, head: Head, key?: string) {
+type Note = string | false | undefined;
+
+// The sentences about ended runs. Above the table stand those that tell of what may be missing from it, at its foot the
+// rest. `key` is what the list is narrowed by.
+function pastNotes(
+  past: ReturnType<typeof usePast>,
+  overview: Overview,
+  head: Head,
+  stale: boolean,
+  key?: string,
+): { above: Note[]; below: Note[] } {
   const { asked, status, pages, pending, error, failed } = past;
   // Only unfinished runs are asked for: nothing is claimed of those that ended.
-  if (!asked) return [];
-  if (status === "not kept") return ["Older runs are not kept yet."];
+  if (!asked) return { above: [], below: [] };
+  if (status === "not kept") return { above: ["Older runs are not kept yet."], below: [] };
   // Nor of what history holds before it has answered the filter on screen.
-  if (pending) return ["Waiting for history."];
+  if (pending) return { above: [], below: ["Waiting for history."] };
   const history = pages[0]?.history;
+  // Made first: the time it gives is then that of all that is said of history. Once history is silent its answer is
+  // judged no more, and it is dated by the time last given.
+  const note =
+    history && status !== "silent"
+      ? // A node whose answer is old has no present to judge history against.
+        upToWords(history, stale ? undefined : head, { last: past.last, ended: overview.ended })
+      : undefined;
+  const upTo = history && lastGiven(history);
+  // What ended since history's time is on the list only as far as the node lists it, which is only the latest.
+  const missing =
+    history &&
+    history.timeMs > 0n &&
+    !caughtUp(history, head) &&
+    beyond(overview.ended, ms(history.timeMs)) &&
+    `Runs that ended after ${formatTime(ms(upTo))} may be missing: ` +
+      `history has not been read up to now, and ${nodeName(head.node)} lists only the latest.`;
   if (status === "silent") {
     // Without a server's words nobody that could answer was reached, so it is not history that is silent. Nor is it
     // told of the node, whose other calls may well be answered: the top bar says of it what they tell.
-    return [silentWords(serverWords(error) === undefined, history?.timeMs, "older runs are missing")];
+    const silent = silentWords(serverWords(error) === undefined, upTo, "older runs are missing");
+    return { above: [silent, missing], below: [] };
   }
-  if (!history) return [];
-  return [
-    upToWords(history, head),
-    key !== undefined &&
-      "History finds a key by its start, capitals counted; an unfinished run is found by any part of its key.",
-    gapWords(history.gaps),
-    failed && OLDER_FAILED,
-  ];
+  if (!history) return { above: [], below: [] };
+  return {
+    above: [missing],
+    below: [
+      note,
+      key !== undefined &&
+        "History finds a key by its start, capitals counted; an unfinished run is found by any part of its key.",
+      gapWords(history.gaps),
+      failed && OLDER_FAILED,
+    ],
+  };
 }
 
 // What history can tell of a run that ended, offered whether or not such a run is on the page.
 const ENDED_STATES = ["Succeeded", "Failed", "Cancelled"];
 
-function List({ overview, head }: { overview: Overview; head: Head }) {
+type ListProps = {
+  overview: Overview;
+  head: Head;
+  // The node's answer is old.
+  stale: boolean;
+  place?: Place;
+  onHeard: (words: string) => void;
+};
+
+function List({ overview, head, stale, place, onHeard }: ListProps) {
   const { runs, runsLeftOut, ended } = overview;
   const filter = useSearch({ from: "/runs" });
   const navigate = useNavigate();
@@ -259,6 +383,20 @@ function List({ overview, head }: { overview: Overview; head: Head }) {
   // Ended runs are then history's. Before that, where none is kept and where only unfinished runs are asked for, the
   // page is as without it.
   const withHistory = known && past.asked;
+  useBackTo(place, withHistory && past.pages.length > 1);
+  // Kept as it was while an answer is awaited, so that a choice is not told of history again.
+  const awaiting = past.pending || past.status === "waiting";
+  const gone = serverWords(past.error) === undefined;
+  let news: string | undefined = "";
+  if (past.asked) {
+    if (awaiting) news = undefined;
+    // Not the sentence above the table word for word: that one is there to be read in its place.
+    else if (past.status === "not kept") news = "No older runs are kept yet.";
+    else news = heardWords(past.status ?? "waiting", gone, past.pages[0]?.history, stale ? undefined : head);
+  }
+  useEffect(() => {
+    if (news !== undefined) onHeard(news);
+  }, [news, onHeard]);
   const rows = withHistory
     ? merged(
         overview,
@@ -319,13 +457,15 @@ function List({ overview, head }: { overview: Overview; head: Head }) {
   // Before history first answers, the count is not yet what a choice gave.
   const words = past.failed ? OLDER_FAILED : `${found}${why}${offered}`;
   const said = useSettled(words, asked, awaited || past.status === "waiting");
-  const note = [
+  // Where the sheet itself says that history is waited for, it is not said twice.
+  const notes = awaited && rows.length === 0 ? { above: [], below: [] } : pastNotes(past, overview, head, stale, key);
+  const above = notes.above.filter(Boolean).join(" ");
+  const below = [
     // Only of unfinished runs do the servers say how many there are.
     runsLeftOut > 0 &&
       filter.state !== "ended" &&
       `${runsLeftOut} more unfinished ${runsLeftOut === 1 ? "run is" : "runs are"} not listed: the servers list only so many.`,
-    // Where the sheet itself says that history is waited for, it is not said twice.
-    ...(awaited && rows.length === 0 ? [] : pastNotes(past, head, key)),
+    ...notes.below,
   ]
     .filter(Boolean)
     .join(" ");
@@ -359,6 +499,7 @@ function List({ overview, head }: { overview: Overview; head: Head }) {
           />
         </div>
       </div>
+      {above && <p className="note mt-0 mb-2.5">{above}</p>}
       {rows.length > 0 ? (
         <RunTable rows={rows} now={head.nowMs} linked={linked} />
       ) : awaited ? (
@@ -394,7 +535,7 @@ function List({ overview, head }: { overview: Overview; head: Head }) {
           </Button>
         </div>
       )}
-      {note && <p className="note">{note}</p>}
+      {below && <p className="note">{below}</p>}
     </section>
   );
 }

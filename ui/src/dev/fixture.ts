@@ -5,7 +5,8 @@
 // some runs advance, for the graph. `?ended=none` leaves no run that ended, and `?quiet` no run that is unfinished or
 // ended lately. `localStorage.down = "words"` makes every read fail as a server that says these words;
 // `localStorage.down = ""` as one that is silent. `localStorage.history = "none"` makes this a node that keeps no history,
-// `"silent"` one whose history does not answer, and `"slow"` one whose history takes 8 s.
+// `"silent"` one whose history does not answer, `"slow"` one whose history takes 8 s, and `"behind"` one whose history
+// has read the journal no further than 01:00:00.
 import type { MessageInitShape } from "@bufbuild/protobuf";
 import { Code, ConnectError, createRouterTransport, type Interceptor } from "@connectrpc/connect";
 import {
@@ -447,7 +448,7 @@ const overview = {
 // History: the runs above that had ended when it last read the journal, and older ones made up here, 50 a page. A run
 // that ended since then is listed by the node alone.
 const REACHED = at("03:11:00");
-const older = Array.from({ length: 80 }, (_, index): MessageInitShape<typeof RunRowSchema> => {
+const older = Array.from({ length: 130 }, (_, index): MessageInitShape<typeof RunRowSchema> => {
   const endedMs = at("01:00:00") - BigInt(index * 17 * 60_000);
   const failed = index % 11 === 3;
   // Some were cancelled, one of them before it started; the others took various times.
@@ -472,7 +473,7 @@ const older = Array.from({ length: 80 }, (_, index): MessageInitShape<typeof Run
 
 // One flow of which history holds a single run.
 older.push({
-  ...{ run: "4294967100", flow: "ledger_close", key: "2026-12-21", state: RunState.SUCCEEDED, rank: Rank.ENDED },
+  ...{ run: "4294966000", flow: "ledger_close", key: "2026-12-21", state: RunState.SUCCEEDED, rank: Rank.ENDED },
   ...{ createdMs: at("00:10:00"), startedMs: at("00:10:00"), endedMs: at("00:12:31"), tasks: 3, tasksDone: 3 },
 });
 
@@ -482,11 +483,12 @@ async function listEndedRuns({ flow, states, keyStart, beforeMs, beforeRun }: Li
   if (history === "none") throw new ConnectError("this server keeps no history", Code.FailedPrecondition, SAYS);
   if (history === "silent") throw new ConnectError("history did not answer", Code.Unavailable, SAYS);
   if (history === "slow") await new Promise((resolve) => setTimeout(resolve, 8000));
+  const reached = history === "behind" ? at("01:00:00") : REACHED;
   const found = [...ended, ...older]
     .map((row) => ({ ...row, spans: [], end: row.endedMs ?? 0n }))
     .filter(
       (row) =>
-        row.end <= REACHED &&
+        row.end <= reached &&
         (!flow || row.flow === flow) &&
         (states.length === 0 || states.includes(row.state ?? RunState.UNSPECIFIED)) &&
         (row.key ?? "").startsWith(keyStart) &&
@@ -497,7 +499,7 @@ async function listEndedRuns({ flow, states, keyStart, beforeMs, beforeRun }: Li
     .sort((a, b) => Number(b.end - a.end));
   const gap = BigInt(LOADED - 2 * 86_400_000);
   return {
-    history: { seq: 1n, timeMs: REACHED, nowMs, node, gaps: [{ fromMs: gap, toMs: gap + 3_600_000n }] },
+    history: { seq: 1n, timeMs: reached, nowMs, node, gaps: [{ fromMs: gap, toMs: gap + 3_600_000n }] },
     runs: found.slice(0, 50).map(({ end, ...row }) => row),
     more: found.length > 50,
   };

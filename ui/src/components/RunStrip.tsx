@@ -1,9 +1,9 @@
 // The latest runs of a flow that ended: a mark each, the oldest at the left, with a bar as high as the run took. It is
 // one stop for the keyboard, in which the arrows, Home and End move.
 import { Link } from "@tanstack/react-router";
-import { type KeyboardEvent, useState } from "react";
-import { formatLasted } from "../api/clock";
-import { lasted } from "../api/history";
+import { type KeyboardEvent, useCallback, useLayoutEffect, useRef, useState } from "react";
+import { formatLasted, formatTime, ms } from "../api/clock";
+import { lasted, neverStarted } from "../api/history";
 import { runState } from "../api/run";
 import type { RunRow } from "../gen/console_pb";
 import { StateMark } from "./StateMark";
@@ -41,6 +41,21 @@ export function RunStrip({ labelledby, rows, words, time, gaps, unseen }: Props)
   const [focused, setFocused] = useState<string>();
   // The latest, until another has had the focus; and again once that one has left the strip.
   const stop = rows.some(({ run }) => run === focused) ? focused : rows[0]?.run;
+  const list = useRef<HTMLOListElement>(null);
+  // A mark that had the focus is leaving the strip: the focus goes to the strip's stop, and not to nowhere.
+  const dropped = useRef(false);
+  // React calls the cleanup while the link is still on the page.
+  const watch = useCallback(
+    (link: HTMLAnchorElement) => () => {
+      dropped.current ||= document.activeElement === link;
+    },
+    [],
+  );
+  useLayoutEffect(() => {
+    if (!dropped.current) return;
+    dropped.current = false;
+    list.current?.querySelector<HTMLElement>('a[tabindex="0"]')?.focus();
+  });
   const longest = Math.max(0, ...rows.map((row) => lasted(row) ?? 0));
   const note = cn("note", unseen && "invisible");
   return (
@@ -48,16 +63,18 @@ export function RunStrip({ labelledby, rows, words, time, gaps, unseen }: Props)
       <div className="sheet strip">
         <div className="strip-scroll">
           {rows.length > 0 && (
-            <ol aria-labelledby={labelledby} onKeyDown={move}>
+            <ol ref={list} aria-labelledby={labelledby} onKeyDown={move}>
               {[...rows].reverse().map((row) => {
                 const { word, mark, tone } = runState(row);
                 const took = lasted(row);
-                const time = row.startedMs === undefined ? "never started" : `took ${formatLasted(took)}`;
-                const name = `${row.key}, ${word}, ${time}`;
+                const unstarted = neverStarted(row) ? "never started" : "start not recorded";
+                const time = row.startedMs === undefined ? unstarted : `took ${formatLasted(took)}`;
+                const name = `${row.key}, ${word}, ${time}, ended ${formatTime(ms(row.endedMs))}`;
                 const height = longest > 0 ? Math.max(LEAST, (FULL * (took ?? 0)) / longest) : LEAST;
                 return (
                   <li key={row.run}>
                     <Link
+                      ref={watch}
                       to="/runs/$run"
                       params={{ run: row.run }}
                       aria-label={name}

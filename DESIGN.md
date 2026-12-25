@@ -348,26 +348,33 @@ The browser's tab tells the state too: "Failed: chain crit-b" on a run's page, "
 each followed by the product's name. While the data is stale or paused it names no state and reads "Not live:" and what
 the page is about. A hidden tab goes on asking every 15 s, or at the chosen interval if that is longer, so that its
 title follows the run, and on return it asks at once. While it is hidden the page is judged old against that slower
-pace, after three of its intervals. A browser may hold back the timers of a tab hidden for minutes, and the title may
-then fall behind until the tab is shown. The icon is the console's own file: the mark of running in carriage blue on
+pace, after three of its intervals. History is not asked in a hidden tab: the only title it gives is that of a run that
+has ended, which does not change. It is asked at once when the tab is shown again, but for a list with "Older" pages,
+which nothing but "Older" asks for again. A browser may hold back the timers of a tab hidden for minutes, and the title
+may then fall behind until the tab is shown. The icon is the console's own file: the mark of running in carriage blue on
 white, so that it is seen on a dark tab strip.
 
 ### Page heading
 
-On the Overview the summary is followed, where runs have failed, by a link to them with the mark of failed. Where
-history is kept and has answered it reads "3 failed in the last 24 hours", a count that is the servers', by their
-clock. Where a gap of history reaches into those hours it reads "At least 3 failed in the last 24 hours". At none there
-is no link. The link opens every run that failed, latest first, not only those of the 24 hours, and says so: its name
-is "3 failed in the last 24 hours: the failed runs, latest first", and its title "The failed runs, latest first. Ended
-runs are from history, as of 21:47:22.", or "up to" the time of history's latest fact where history is behind the node,
-with the gap's words where there is one.
+On the Overview the summary is followed, where runs have failed, by the mark of failed with how many. Where history is
+kept and has answered it reads "3 failed in the last 24 hours.", a count that is the servers', by their clock. It is
+text, titled "Ended runs are from history, as of 21:47:22.", or "up to" a time where history is behind the node or the
+node's answer is old, by the rule of the note under the list of runs, with the gap's words where there is one. Where a
+gap of history reaches into those hours it reads "At least 3 failed in the last 24 hours." Beside it stands the link
+"All failed runs, latest first": it opens every run that failed, not only those counted, so it is no part of the count.
+It has the same title, so that a screen reader has the time and the reason for "At least". At none there is neither.
 
 History may be behind the node, and on a busy node nearly always is by a step, so that alone does not take its count
 away. The count gives way to the node's words where it may miss a failure that the node knows of: history is behind, and
 the node lists a failed run that ended at history's time or after, or the node lists ended runs and all of them ended
 then or after, so that how far back history lacks cannot be told. It comes back with an answer of history that has
 something later than that run, or has caught up. The node's words are also shown where history is not kept, does not
-answer or has not answered yet: "2 of 10 ended runs failed", titled "Among the runs that server-1 lists."
+answer or has not answered yet: "2 of 10 ended runs failed", a link, titled "Among the runs that server-1 lists."
+
+Where history is known to be kept, by a server's words or an earlier answer, and does not answer, a line in `ink-2`
+stands before the node's words, or alone where they have none: "Failures of the last 24 hours are not known: history
+does not answer.", or, of a call that no server answered, "The call for ended runs got no answer, so recent failures are
+not known." It is read out politely. It is not said where no history is kept, nor while history is merely waited for.
 
 The heading takes focus when the page changes, unless the address names a task, which then takes it. Under it is a
 line whose place is kept while it is empty (at least 28px). When the page is stale it reads, in amber with a ring,
@@ -381,22 +388,25 @@ the time and what follows it in `ink-2`, and the task's name is a link to its ro
 the page is stale or paused, the line of an unfinished run ends "As of HH:MM:SS.", the time of its answer.
 
 A run that ended and whose tasks the node no longer has, or that the node does not know, is shown from history, asked
-for at the page's interval until it answers with the run, keeps none, or cannot be read here. The page is a run's page:
-heading, state, facts, graph, clock, table and "Trigger another run". Nothing on it changes, so it is not said to be
-old, and under the line about its state stands "From history, up to 21:47:22.", the time of history's latest fact. The
-clock's note is "The line stands where the run ended. Every attempt that ran is drawn, from history.", or, when the
-page has no room for some, "The latest attempts are drawn; 50 more are not." in place of the second sentence. Of a task
-without a span there nothing is made: its lane says its state and reason, and "Took" is empty. An ended run that never
-started has no "Started" among its facts. Where the node's answer is on screen beside history's and is not refreshed,
-the page says "This page has not been refreshed since HH:MM:SS." and "Trigger another run" waits, as on any run's page.
+for every 5 s, or at the chosen interval if that is longer, and not in a hidden tab, until it answers with the run,
+keeps none, or cannot be read here. The page is a run's page: heading, state, facts, graph, clock, table and "Trigger
+another run". Nothing on it changes, so it is not said to be old, and under the line about its state stands "From
+history.", with no time, since nothing of an ended run changes. The clock's note is "The line stands where the run
+ended. Every attempt that ran is drawn, from history.", or, when the page has no room for some, "The latest attempts are
+drawn; 50 more are not." in place of the second sentence. Of a task without a span there nothing is made: its lane says
+its state and reason, and "Took" is empty. An ended run that never started has no "Started" among its facts. Where the
+node's answer is on screen beside history's and is not refreshed, the page says "This page has not been refreshed since
+HH:MM:SS." and "Trigger another run" waits, as on any run's page.
 
 Until history has answered, the page says "Waiting for history." in the place of the sentence about the run, save while
-a run just triggered is still being asked for. Where history then gives no page, the page is as without it. When
-history does not answer it says "This run ended, and history does not answer, so its tasks cannot be shown.", or of a
-run the node does not know "This server knows no run 7, and history does not answer." A run that a newer server wrote
-reads "This server cannot read what history holds of this run. A newer server can.", and one whose page the server could
-not make "This server could not build this run's page from what history holds." A run that neither knows reads "Neither
-this server nor history knows a run 7.", followed by history's gaps if it has any.
+a run just triggered is still being asked for; where a call got no answer, "The call for this run's history got no
+answer." stands before it. Where history then gives no page, the page is as without it. When history does not answer it
+says "This run ended, and history does not answer, so its tasks cannot be shown.", or of a run the node does not know
+"This server knows no run 7, and history does not answer." A run that a newer server wrote reads "This server cannot
+read what history holds of this run. A newer server can.", and one whose page the server could not make "This server
+could not build this run's page from what history holds." A run that neither knows reads "Neither this server nor
+history knows a run 7.", followed by history's gaps if it has any. Such a run, and one that the node does not know where
+no history is kept, is then asked of the node too no more often than history is asked, unless it was just triggered.
 
 ### Buttons
 
@@ -446,50 +456,78 @@ broken before "for" or "took". From 1101px, where "On task" stands beside "Tasks
 headings, at no cost to the remark.
 
 "Latest ended" is a table of fixed columns: Run (30%), Ended (130px), At (96px), Took (96px, right-aligned) and the
-remark, which takes the rest. The overview shows ten and then one row, "All 24 that server-1 lists", which leads to
-the list of runs; a flow's page shows all of its own and names a run by its key alone, as its board does. The note under
-it says which server's list it is and that the page Runs says whether older ones are kept. On the list of runs an ended
-row says "Ended 23:08:18, took 1 min 31 s".
+remark, which takes the rest. The overview shows ten and then one row, "All 24 that server-1 lists", which leads to the
+list of runs; a flow's page shows all of its own and names a run by its key alone, as its board does. The note under it
+says which server's list it is, and on a flow's page where history is kept "Older ones are on the page Runs.", or else
+that the page Runs says whether older ones are kept. "Took" of an ended run without a start reads "never started" where
+the run was cancelled, as the strip of a flow's page says it, and "not recorded" in any other state, of which nothing
+more is certain. On the list of runs an ended row says "Ended 23:08:18, took 1 min 31 s".
 
-The list of runs has a 220px field, "Key or run number", before its two filters. It narrows the rows as it is typed, is
-kept in the address and is emptied by Esc. An unfinished run is found by any part of its key whatever its case, and so
-is an ended one where no history is kept; history finds an ended run by the start of its key, and capitals count. "/"
-focuses the field from any page, unless a field, a menu or a dialog has the focus. While it holds something and no run
-of the list is from history, the count is "among the runs listed". Digits that match no listed row offer "Open run" with
-that number, also while history is waited for. A space at either end of what is typed or pasted does not count. What
-narrowing gave is read out once, half a second after the last choice, and not when an answer of the servers changes it;
-five seconds on it is taken away, so that it does not stand beside other rows. "Show all runs" leaves the focus in the
-field.
+The list of runs has a field at most 220px wide, "Key or run number", before its two filters; on the narrowest page its
+label wraps, and the page does not scroll sideways at 320px. It narrows the rows as it is typed, is kept in the address
+and is emptied by Esc. An unfinished run is found by any part of its key whatever its case, and so is an ended one where
+no history is kept; history finds an ended run by the start of its key, and capitals count. "/" focuses the field from
+any page, unless a field, a menu or a dialog has the focus. While it holds something and no run of the list is from
+history, the count is "among the runs listed". Digits that match no listed row offer "Open run" with that number, also
+while history is waited for. A space at either end of what is typed or pasted does not count. What narrowing gave is
+read out once, half a second after the last choice, and not when an answer of the servers changes it; five seconds on it
+is taken away, so that it does not stand beside other rows. "Show all runs" leaves the focus in the field.
 
 Where the node keeps history, the ended runs of the list are history's. It is headed "Unfinished and ended", with the
 count shown and, while history holds more, "and older" after it: unfinished runs first, then those that ended, the
 latest end first, and no run twice, though the two answers are of different ages. A button "Older" under the table adds
 the next 50 and gives the focus to the first of them, and says "Asking for older" while its call is out. "State" offers
 Succeeded, Failed and Cancelled whether or not such a run is listed, and "Flow" every published flow. History is asked
-every 5 s, or at the chosen interval if that is longer, and no more once a second page is shown, so that no row moves
-under the reader. A key is asked for 300 ms after its last letter, and what a choice gave is read out once history has
-answered it. The top bar says nothing of history.
+every 5 s, or at the chosen interval if that is longer. Once a second page is shown nothing but "Older" asks it for that
+list again (not the interval, a tab shown again, the network back, a changed interval or a way back to the list), so
+that history's rows do not move under the reader; the node's still change, and a run that ends takes its place among the
+ended. Once history has said that it keeps none, it is not asked on the interval again; a tab shown again, the network
+back, a changed interval or the page drawn anew still asks once, and an answer then brings the interval back. Pages that
+"Older" added are kept for 30 minutes after their list is left, and the way back or forth brings them without asking for
+them, whether it is from another page or between two lists on Runs. A way back asks anew for a list of one page, and
+from another page for what the node lists. From another page the way back also brings the place the page was scrolled to
+and the link that had the focus; between two lists the rows come back but not the place. A link from elsewhere or to
+another of the lists, and a choice in the filters, start a list anew. A key is asked for 300 ms after its last letter,
+and what a choice gave is read out once history has answered it. The top bar says nothing of history.
 
 When a press of "Older" gets nothing, the rows stay, and "Older runs could not be fetched. Press Older to try again."
-stands under them and is read out. It holds until the next call to history has ended, or a choice is made in the
-filters. The page does not say with it that history does not answer. That is said only of the first page, which is
-asked again for as long as it is all that is shown, so that the sentence can be taken back.
+stands under them and is read out. It holds until the next call for that list has ended, or a choice is made in the
+filters, and is not said again on a way back from another page. The page does not say with it that history does not
+answer. That is said only where the first page is all that is held, which is asked again, so that the sentence can be
+taken back; of a list with a second page an error is only ever that of a press.
 
 Where a key finds nothing, the empty sheet says what was searched: "No listed unfinished run has a key with "x", and
 history finds no ended run whose key starts with it, capitals counted." With a state of ended runs chosen it says "With
 these filters history finds no ended run whose key starts with "x", capitals counted."
 
 The note under that list says how far history has got: "Ended runs are from history, as of 21:47:22." once it has what
-the page's own answer has, "up to" the time of its latest fact before that, and "History has not caught up yet." while
-it holds no fact. With a key it says "History finds a key by its start, capitals counted; an unfinished run is found by
-any part of its key.", and of its gaps "Runs that ended or were under way between ... and ... may be missing: the
-journal no longer had them.", with "before ..." for a gap without a start. Where no history is kept the page is headed
-"Unfinished and latest ended" and says "Older runs are not kept yet." Until history has answered the filter on screen it
-says "Waiting for history.", in the note or, where there is no row, in the empty sheet. When history does not answer it
-says "History does not answer, so older runs are missing." or, over the rows that it gave before for the same filter,
-"History does not answer. Its runs are as of ...". A call that no server answered is not history's silence, and is not
-told of the node either, whose other calls may be answered: "The call for ended runs got no answer, so older runs are
-missing." or "The call for ended runs got no answer. The ended runs are as of ...".
+the page's own answer has, "up to" a time before that or while the node's answer is old, and "History has not caught up
+yet." while there is no time to give. The time "up to" is that of history's latest fact, or a later one that the page
+gave before for the same list: history had everything up to then, and a time on screen does not step back while history
+answers. A page left and come to again has forgotten what it gave, but for the pages that "Older" added. The later time
+is not given where history has been set back since, or where a gap reaches into the time between the two or the node
+lists a run that ended in it. The Overview's title and the line under a strip take their time by the same rule. With a
+key the note says "History finds a key by its start, capitals counted; an unfinished run is found by any part of its
+key.", and of its gaps "Runs that ended or were under way between ... and ... may be missing: the journal no longer had
+them.", with "before ..." for a gap without a start. Above the table stands what says that ended runs may be missing
+from it for want of history: that none are kept, that history does not answer, or that it has not been read up to now.
+The words of its gaps stand under the table, as does the count of unfinished runs that are not listed. Where no history
+is kept the page is headed "Unfinished and latest ended" and says there "Older runs are not kept yet." Until history has
+answered the filter on screen it says "Waiting for history.", in the note or, where there is no row, in the empty sheet.
+When history does not answer it says above the table "History does not answer, so older runs are missing." or, over the
+rows that it gave before for the same filter, "History does not answer. Its runs are as of ...". A call that no server
+answered is not history's silence, and is not told of the node either, whose other calls may be answered: "The call for
+ended runs got no answer, so older runs are missing." or "The call for ended runs got no answer. The ended runs are as
+of ...". That time is the one the page last gave for those rows, not that of history's latest fact: judged again against
+a node that has gone on, they would be dated earlier than the page has just said. The sentence about runs that may be
+missing takes the same time as the note, or as that sentence.
+
+Where history has not got as far as the node, and every run that the node lists as ended did so at the time of history's
+latest fact or after, runs that ended between the two may be in neither's part of the list. Above the table then stands
+"Runs that ended after 21:47:22 may be missing: history has not been read up to now, and server-1 lists only the
+latest." What becomes of history is also read out, politely and without its times, from a status that is not shown:
+"Ended runs are from history.", "History does not answer.", "The call for ended runs got no answer." or "No older runs
+are kept yet." A choice that history answers as before says nothing.
 
 Of a filter that asks for unfinished runs only, history is not asked. The page is then headed "Unfinished and latest
 ended" and says nothing of history; "State" and "Flow" still offer what history can tell of, where it has answered
@@ -546,20 +584,23 @@ On a flow's page, under the facts, a section headed "Last runs": the latest 50 r
 history, the oldest at the left, one mark each. A mark is a column 24px wide and 64px high, the whole of it a link to
 its run: a bar 12px wide, and 4px under it the run's state mark. The bar has the clock's fill for the state (solid for
 succeeded and for failed, a hollow outline for cancelled) and is as high as the run took between its recorded start and
-end: linear, the longest shown 40px, and none under 4px. A run that never started has the 4px. A link is named, and
-titled, "KEY, Succeeded, took 2 min 31 s", or "KEY, Cancelled, never started". Under the pointer the column takes the
-selection wash, and the focus ring is drawn inside it.
+end: linear, the longest shown 40px, and none under 4px. A run without a start has the 4px. A link is named, and titled,
+"KEY, Succeeded, took 2 min 31 s, ended 21:47:22", with the date when that was not today. In place of how long it took,
+a run without a start reads "never started" where it was cancelled and "start not recorded" in any other state. Under
+the pointer the column takes the selection wash, and the focus ring is drawn inside it.
 
 The heading names the section and the list of marks. The strip is one stop for the keyboard. That is the latest run
-until another mark has had the focus, and again once that mark's run has left the strip. Left and right arrows, Home
-and End move in it.
+until another mark has had the focus, and again once that mark's run has left the strip; if that mark had the focus, the
+focus goes to the new stop. Left and right arrows, Home and End move in it.
 
-Under the marks, in the same sheet: "Of the last 50: 46 succeeded, 3 failed, 1 cancelled. Half took 2 min 31 s or
-less." A state that none of them has is not named; runs in a state the page has no word for are counted as "in another
-state". Runs that never started are not among those the half is of, and where none started the second sentence is left
-out. Of one run it reads "The last run succeeded and took 2 min 31 s.", with "failed", "was cancelled" or "ended in
-another state" in place of "succeeded", and "never started" in place of the time. Under the sheet stands history's
-time, in the words of the list of runs, and where history has gaps their words, as there.
+Under the marks, in the same sheet: "Of the last 50: 46 succeeded, 3 failed, 1 cancelled. Half took 2 min 31 s or less.
+The latest ended 21:47:22.", with the date when that was not today. A state that none of them has is not named; runs in
+a state the page has no word for are counted as "in another state". Runs without a start are not among those the half is
+of, and where none has one the second sentence is left out. Of one run it reads "The last run succeeded and took 2 min
+31 s.", with "failed", "was cancelled" or "ended in another state" in place of "succeeded", and in place of the time
+"never started" for one that was cancelled without a start, or "its start is not recorded" for any other without one.
+Under the sheet stands history's time, in the words and by the rule of the list of runs, and where history has gaps
+their words, as there.
 
 Where the marks do not fit (50 of them are 1200px), the strip scrolls sideways by itself, begins with the latest in
 view and leaves the page as wide as it was; at 390px about 14 are in view. There are no fewer marks, so that they agree
@@ -571,7 +612,7 @@ Of history it shows one of four things.
 - **Kept:** the strip, or with no run "No run of this flow has ended, as far as history goes."
 - **Not kept:** no section, and the page is as without it.
 - **Silent:** with marks from an earlier answer, they stay, and history's time gives way to "History does not answer.
-  Its runs are as of 21:47:22.", the time of history's latest fact, or of a call that no server answered "The call for
+  Its runs are as of 21:47:22.", the time last given for those marks, or of a call that no server answered "The call for
   ended runs got no answer. The ended runs are as of 21:47:22." With no answer ever, "History does not answer, so the
   last runs are not shown.", or "The call for ended runs got no answer, so the last runs are not shown."
 - **Not answered yet:** once any call of history has been answered since the app was opened, the section stands as
@@ -582,7 +623,9 @@ Of history it shows one of four things.
 The height held is that of a mark, and at narrow widths of two lines of words: a longer sentence, a gap that history
 has only now met, or a sideways scrollbar that takes room where the marks overflow can still move what is below.
 
-History is asked for it every 5 s, or at the chosen interval if that is longer, and not while updates are paused.
+History is asked for it every 5 s, or at the chosen interval if that is longer, not while updates are paused and not in
+a hidden tab, and no more on the interval once it has said that it keeps none. That history does not answer, that a call
+got no answer and that ended runs are from history are read out here as on Runs; where none is kept nothing is said.
 
 Nothing in it moves. Under forced colours, which draw no background, a border keeps each bar's height.
 

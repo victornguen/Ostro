@@ -5,7 +5,7 @@ import { createGrpcWebTransport } from "@connectrpc/connect-web";
 import { infiniteQueryOptions, QueryClient, queryOptions } from "@tanstack/react-query";
 import { Console, type Head, type HistoryHead, type TriggerRequestSchema } from "../gen/console_pb";
 import { noteAnswer, noteFailure, pace } from "./clock";
-import { noPast, type PastFilter } from "./history";
+import { kept, noPast, type PastFilter } from "./history";
 import { settings, subscribe } from "./settings";
 
 // With these a server says no: it is there, and has answered.
@@ -32,9 +32,15 @@ const OF_HISTORY: readonly unknown[] = [
 // Every call passes here, so what the console says of the servers has one source.
 const observe: Interceptor = (next) => async (request) => {
   if (OF_HISTORY.includes(request.method)) {
-    const response = await next(request);
-    queryClient.setQueryData(HEARD, (response.message as { history?: HistoryHead }).history);
-    return response;
+    try {
+      const response = await next(request);
+      queryClient.setQueryData(HEARD, (response.message as { history?: HistoryHead }).history);
+      return response;
+    } catch (error) {
+      // A server that keeps none takes back what was heard of one.
+      if (ConnectError.from(error).code === Code.FailedPrecondition) queryClient.removeQueries({ queryKey: HEARD });
+      throw error;
+    }
   }
   try {
     const response = await next(request);
@@ -75,16 +81,16 @@ const HEARD = ["history-heard"];
 queryClient.setQueryDefaults(HEARD, { gcTime: Number.POSITIVE_INFINITY });
 export const historyHeard = () => queryClient.getQueryData<HistoryHead>(HEARD);
 
-// More than one page of ended runs is shown: nothing asks for them again, or rows would move under the reader.
-const paged = ({ state }: { state: { data?: unknown } }) =>
-  ((state.data as { pages?: unknown[] } | undefined)?.pages?.length ?? 0) > 1;
+// More than one page of ended runs is held: nothing asks for them again, or history's rows would move under the reader.
+const moreThanOne = (data: unknown) => ((data as { pages?: unknown[] } | undefined)?.pages?.length ?? 0) > 1;
+const paged = ({ state }: { state: { data?: unknown } }) => moreThanOne(state.data);
 
 // A query reads the interval again only after it has asked, so a changed interval makes the shown pages ask.
 let updates = settings().updates;
 subscribe(() => {
   if (updates === settings().updates) return;
   updates = settings().updates;
-  void queryClient.refetchQueries({ type: "active", predicate: (query) => !paged(query) });
+  void queryClient.refetchQueries({ type: "active" });
 });
 
 // The interval slows while the tab is hidden and does not stop, so that the title still tells a state. A failed request
@@ -120,20 +126,33 @@ export const runQuery = (run: string) =>
     queryFn: ({ signal }) => client.getRun({ run }, { signal }),
   });
 
-// History follows the journal and is asked more seldom than the node.
+// History follows the journal and is asked more seldom than the node, and not while the tab is hidden: the only title
+// it gives is that of a run that has ended, which does not change. A tab that is shown again asks at once.
 const HISTORY_MS = 5000;
+const ofHistory = { ...polled, refetchIntervalInBackground: false };
 
-function historyPace() {
+export function historyPace() {
   const every = pace(settings().updates);
   return every !== 0 && Math.max(every, HISTORY_MS);
 }
 
+// Once a server has said that it keeps no history, a list of it is not asked for on the interval.
+const notKept = ({ state }: { state: { data?: unknown; error: Error | null } }) => kept(state) === "not kept";
+
 type Before = { beforeMs?: bigint; beforeRun?: string };
+
+// How long the pages that "Older" added are kept once Runs is left, for a way back or forth to them.
+const KEPT_MS = 30 * 60_000;
+
+// Whether the list of this filter has pages that "Older" added.
+export const addedTo = (filter: PastFilter) => moreThanOne(queryClient.getQueryData(["history", "ended", filter]));
 
 // The runs that ended, from history, a page at a time: each next one ended before the last row of the one before it.
 export const endedRunsQuery = (filter: PastFilter) =>
   infiniteQueryOptions({
-    ...polled,
+    ...ofHistory,
+    // One page is dropped as soon as it is left, and asked anew.
+    gcTime: addedTo(filter) ? KEPT_MS : 0,
     queryKey: ["history", "ended", filter],
     queryFn: ({ signal, pageParam }) => client.listEndedRuns({ ...filter, ...pageParam }, { signal }),
     initialPageParam: {} as Before,
@@ -141,28 +160,31 @@ export const endedRunsQuery = (filter: PastFilter) =>
       const last = runs.at(-1);
       return more && last ? { beforeMs: last.endedMs, beforeRun: last.run } : undefined;
     },
-    refetchInterval: (query) => !paged(query) && historyPace(),
-    refetchOnWindowFocus: (query) => !paged(query) && settings().updates !== 0,
-    refetchOnReconnect: (query) => !paged(query) && settings().updates !== 0,
+    // After the functions above, so that the data's type is known to these. Pages that "Older" added are asked by
+    // nothing but "Older": never stale, so that no way to them, the focus, the network or a changed setting reads them
+    // again. That does not stop an interval.
+    staleTime: (query) => (paged(query) ? "static" : 0),
+    refetchInterval: (query) => !paged(query) && !notKept(query) && historyPace(),
   });
 
 // The latest runs that ended, of one flow or of all (""), and how many failed in the last 24 hours, from history.
 export const recentRunsQuery = (flow: string, most: number) =>
   queryOptions({
-    ...polled,
+    ...ofHistory,
     queryKey: ["history", "recent", flow, most],
     queryFn: ({ signal }) => client.getRecentRuns({ flow, most }, { signal }),
-    refetchInterval: historyPace,
+    refetchInterval: (query) => !notKept(query) && historyPace(),
   });
 
-// One run that ended, with every attempt, from history. It does not change, so it is asked at the page's interval only
+// One run that ended, with every attempt, from history. It does not change, so it is asked at history's pace only
 // until it is answered, or until no later answer would differ. A query that is not enabled is asked by nothing: not by
 // the interval, the tab coming back, the network, or a changed setting.
 export const pastRunQuery = (run: string) =>
   queryOptions({
-    ...polled,
+    ...ofHistory,
     queryKey: ["history", "run", run],
     queryFn: ({ signal }) => client.getPastRun({ run }, { signal }),
+    refetchInterval: historyPace,
     enabled: ({ state: { data, error } }) => !data && !(error && ["not kept", "unreadable"].includes(noPast(error))),
   });
 

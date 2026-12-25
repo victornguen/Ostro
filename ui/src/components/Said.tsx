@@ -9,6 +9,13 @@ type SaidProps = {
   reserved?: boolean;
 };
 
+// What became of history, read out and not shown: the page shows it in its own sentences, with their times.
+export const Heard = ({ words }: { words: string }) => (
+  <p role="status" className="sr-only heard">
+    {words}
+  </p>
+);
+
 // A line that is read out when it gets its words. For that it must be on the page before them, so it is always there.
 export const Said = ({ children, warn, reserved }: SaidProps) => (
   <p

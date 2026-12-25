@@ -1,14 +1,14 @@
 import "@testing-library/jest-dom/vitest";
-import type { MessageInitShape } from "@bufbuild/protobuf";
+import { create, type MessageInitShape } from "@bufbuild/protobuf";
 import { Code } from "@connectrpc/connect";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { RouterProvider } from "@tanstack/react-router";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { queryClient, recentRunsQuery } from "../api/client";
+import { afterEach, beforeEach, expect, onTestFinished, test, vi } from "vitest";
+import { flowQuery, queryClient, recentRunsQuery } from "../api/client";
 import { changeSettings } from "../api/settings";
-import { type RunRowSchema, RunState } from "../gen/console_pb";
+import { FlowPageSchema, HeadSchema, type RunRowSchema, RunState } from "../gen/console_pb";
 import { router } from "../router";
 import { node, resetNode } from "../test/transport";
 
@@ -51,6 +51,13 @@ async function show(path = "/flows/chain") {
   if (path.startsWith("/flows/")) await screen.findByRole("region", { name: "Flow" });
 }
 
+// The page of another flow, as an answer the app already has.
+const ordersPage = () => {
+  const page = create(FlowPageSchema, { flow: { id: "orders", active: true, version: "f4017147ad3d5c0b" } });
+  page.head = create(HeadSchema, { node: "server-1", nowMs: NOW, asOfMs: NOW });
+  return page;
+};
+
 const strip = () => screen.getByRole("region", { name: "Last runs" });
 const marks = () => within(within(strip()).getByRole("list")).getAllByRole("link");
 const shown = () => waitFor(() => expect(marks().length).toBeGreaterThan(0));
@@ -85,7 +92,11 @@ test("a mark to a run, the oldest at the left, named by its key, state and time,
   giveRecent(ran(3, undefined, RunState.CANCELLED), ran(2, 151, RunState.FAILED), ran(1, 3));
   await show();
   await shown();
-  const names = ["k1, Succeeded, took 3.0 s", "k2, Failed, took 2 min 31 s", "k3, Cancelled, never started"];
+  const names = [
+    "k1, Succeeded, took 3.0 s, ended 2026-12-24 01:01:00",
+    "k2, Failed, took 2 min 31 s, ended 2026-12-24 01:02:00",
+    "k3, Cancelled, never started, ended 2026-12-24 01:03:00",
+  ];
   expect(marks().map((mark) => mark.getAttribute("aria-label"))).toStrictEqual(names);
   expect(marks().map((mark) => mark.title)).toStrictEqual(names);
   expect(marks().map((mark) => mark.getAttribute("href"))).toStrictEqual(["/runs/1", "/runs/2", "/runs/3"]);
@@ -272,4 +283,206 @@ test("a node that keeps no history gets no place for the strip, whatever was hea
   await act(() => queryClient.refetchQueries({ queryKey: ["history"] }));
   await waitFor(() => expect(screen.queryByRole("region", { name: "Last runs" })).toBeNull());
   expect(screen.queryByRole("heading", { name: "Last runs" })).toBeNull();
+});
+
+const again = () => act(() => queryClient.refetchQueries({ queryKey: ["history"] }));
+
+// The day of the runs is today, so that their times stand without a date.
+function onTheDay() {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  vi.setSystemTime(Number(NOW));
+  onTestFinished(() => void vi.useRealTimers());
+}
+
+test("the sentence says when the latest ended, with the date when that was not today", async () => {
+  onTheDay();
+  giveRecent(ran(2, 3), ran(1, 3));
+  await show();
+  await shown();
+  expect(strip()).toHaveTextContent("Half took 3.0 s or less. The latest ended 01:02:00.");
+  const yesterday = BigInt(Date.UTC(2026, 11, 23, 22, 0));
+  giveRecent({ ...ran(3, 3), endedMs: yesterday, startedMs: yesterday - 3000n });
+  await again();
+  await waitFor(() =>
+    expect(strip()).toHaveTextContent("The last run succeeded and took 3.0 s. The latest ended 2026-12-23 22:00:00."),
+  );
+});
+
+// The one region that tells what became of history. It is always on the page, so that its words are read out.
+const aloud = () => {
+  const region = document.querySelector<HTMLElement>("main > .heard") as HTMLElement;
+  expect(region).toHaveAttribute("role", "status");
+  return region.textContent;
+};
+
+test("what became of history is said aloud, without its times", async () => {
+  node.delay = 50;
+  giveRecent(ran(1, 3));
+  await show();
+  expect(aloud()).toBe("");
+  await waitFor(() => expect(aloud()).toBe("Ended runs are from history."));
+  node.delay = 0;
+  node.fails = { getRecentRuns: Code.Unavailable };
+  node.says = "history did not answer";
+  await again();
+  await waitFor(() => expect(aloud()).toBe("History does not answer."));
+  node.says = undefined;
+  await again();
+  await waitFor(() => expect(aloud()).toBe("The call for ended runs got no answer."));
+  node.fails = {};
+  await again();
+  await waitFor(() => expect(aloud()).toBe("Ended runs are from history."));
+  // Where none is kept nothing is said of history.
+  node.answers.getRecentRuns = undefined;
+  await again();
+  await waitFor(() => expect(aloud()).toBe(""));
+});
+
+test("history that never answered is told of aloud too", async () => {
+  node.fails = { getRecentRuns: Code.Unavailable };
+  node.says = "history did not answer";
+  await show();
+  await waitFor(() => expect(aloud()).toBe("History does not answer."));
+});
+
+test("the focus of a mark that leaves the strip goes to the strip's stop", async () => {
+  giveRecent(ran(2, 1), ran(1, 1));
+  await show();
+  await shown();
+  act(() => marks()[0].focus());
+  giveRecent(ran(3, 1), ran(2, 1));
+  await again();
+  await waitFor(() => expect(marks()[0]).toHaveAccessibleName(/^k2,/));
+  expect(marks()[1]).toHaveAccessibleName(/^k3,/);
+  expect(marks()[1]).toHaveFocus();
+  // One who is elsewhere keeps the focus.
+  const trigger = screen.getByRole("button", { name: "Trigger run" });
+  act(() => trigger.focus());
+  giveRecent(ran(4, 1), ran(3, 1));
+  await again();
+  await waitFor(() => expect(marks()[0]).toHaveAccessibleName(/^k3,/));
+  expect(trigger).toHaveFocus();
+});
+
+test("once a server says it keeps no history, no place is held for a strip any more", async () => {
+  giveRecent(ran(1, 3));
+  await show();
+  await shown();
+  node.answers.getRecentRuns = undefined;
+  await again();
+  await waitFor(() => expect(screen.queryByRole("region", { name: "Last runs" })).toBeNull());
+  node.delay = 60_000;
+  node.answers.getFlow = { flow: { id: "orders", active: true, version: "f4017147ad3d5c0b" } };
+  act(() => void queryClient.setQueryData(flowQuery("orders").queryKey, ordersPage()));
+  await act(() => router.navigate({ to: "/flows/$flow", params: { flow: "orders" } }));
+  await screen.findByRole("heading", { level: 1, name: "orders" });
+  await act(() => new Promise((resolve) => setTimeout(resolve, 30)));
+  expect(screen.queryByRole("region", { name: "Last runs" })).toBeNull();
+});
+
+test("with the node failing history's rows are not said to be as of the present", async () => {
+  onTheDay();
+  giveRecent(ran(1, 3));
+  await show();
+  await shown();
+  expect(strip()).toHaveTextContent("Ended runs are from history, as of 03:12:30.");
+  node.down = true;
+  await act(() => queryClient.refetchQueries({ queryKey: flowQuery("chain").queryKey }));
+  await waitFor(() => expect(strip()).toHaveTextContent("Ended runs are from history, up to 03:12:30."));
+  expect(strip()).not.toHaveTextContent("as of");
+});
+
+// A flow's page with one ended run that never started, as the node lists it.
+const listedByNode = () => {
+  node.answers.getFlow = {
+    flow: { id: "chain", active: true, version: "f4017147ad3d5c0b" },
+    runs: { ended: [ran(1, undefined, RunState.CANCELLED)] },
+  };
+};
+const latest = () => screen.getByRole("region", { name: /^Latest ended/ });
+
+test("a run that never started reads the same in the strip and among the latest ended", async () => {
+  listedByNode();
+  giveRecent(ran(1, undefined, RunState.CANCELLED));
+  await show();
+  await shown();
+  expect(strip()).toHaveTextContent("The last run was cancelled and never started.");
+  const took = within(latest()).getAllByRole("cell")[3];
+  expect(took).toHaveTextContent(/^never started$/);
+  expect(latest()).not.toHaveTextContent("not recorded");
+});
+
+test.each<[string, () => void, string]>([
+  ["is kept", () => giveRecent(ran(1, 3)), "Older ones are on the page Runs."],
+  ["is not kept", () => {}, "The page Runs says whether older ones are kept."],
+])("under the latest ended, where history %s, the note says where older ones are", async (_how, give, words) => {
+  listedByNode();
+  give();
+  await show();
+  await historySaid();
+  await waitFor(() => expect(latest()).toHaveTextContent(`Among the runs that server-1 lists. ${words}`));
+});
+
+test("a mark says when its run ended without the date on the day itself", async () => {
+  onTheDay();
+  giveRecent(ran(1, 3));
+  await show();
+  await shown();
+  const name = "k1, Succeeded, took 3.0 s, ended 01:01:00";
+  expect(marks()[0]).toHaveAccessibleName(name);
+  expect(marks()[0].title).toBe(name);
+});
+
+test("of a run without a start that was not cancelled only this is said, that none is recorded", async () => {
+  onTheDay();
+  node.answers.getFlow = {
+    flow: { id: "chain", active: true, version: "f4017147ad3d5c0b" },
+    runs: { ended: [ran(1)] },
+  };
+  giveRecent(ran(1));
+  await show();
+  await shown();
+  expect(marks()[0]).toHaveAccessibleName("k1, Succeeded, start not recorded, ended 01:01:00");
+  expect(strip()).toHaveTextContent("The last run succeeded and its start is not recorded.");
+  expect(within(latest()).getAllByRole("cell")[3]).toHaveTextContent(/^not recorded$/);
+  expect(strip()).not.toHaveTextContent("never started");
+});
+
+test("the silent strip dates its marks by the time last shown, not by that of history's latest fact", async () => {
+  onTheDay();
+  const history = { node: "server-1", timeMs: at(3, 1), nowMs: NOW };
+  node.answers.getRecentRuns = { history, runs: [ran(1, 3)] };
+  await show();
+  await waitFor(() => expect(strip()).toHaveTextContent("Ended runs are from history, as of 03:12:30."));
+  node.fails = { getRecentRuns: Code.Unavailable };
+  node.says = "history did not answer";
+  await again();
+  await waitFor(() => expect(strip()).toHaveTextContent("History does not answer. Its runs are as of 03:12:30."));
+});
+
+test("while history answers, the strip's time does not step back when the node moves on", async () => {
+  onTheDay();
+  node.answers.getRecentRuns = { history: { node: "server-1", timeMs: at(3, 1), nowMs: NOW }, runs: [ran(1, 3)] };
+  await show();
+  await waitFor(() => expect(strip()).toHaveTextContent("Ended runs are from history, as of 03:12:30."));
+  const moved = async (ended: Row[]) => {
+    node.answers.getFlow = {
+      flow: { id: "chain", active: true, version: "f4017147ad3d5c0b" },
+      head: { node: "server-1", nowMs: NOW, asOfMs: NOW, seq: 1n },
+      runs: { ended },
+    };
+    await act(() => queryClient.refetchQueries({ queryKey: flowQuery("chain").queryKey }));
+  };
+  await moved([]);
+  await waitFor(() => expect(strip()).toHaveTextContent("Ended runs are from history, up to 03:12:30."));
+  // History's next answer has read a little more and is still behind. It has one run more, by which it is seen to be
+  // drawn.
+  const later = { node: "server-1", timeMs: at(3, 2), nowMs: NOW };
+  node.answers.getRecentRuns = { history: later, runs: [ran(2, 3), ran(1, 3)] };
+  await act(() => queryClient.refetchQueries({ queryKey: ["history"] }));
+  await waitFor(() => expect(strip()).toHaveTextContent("Of the last 2:"));
+  expect(strip()).toHaveTextContent("Ended runs are from history, up to 03:12:30.");
+  // The node lists a run that ended since history's latest fact: history did not have all of it.
+  await moved([ran(9, 3)].map((row) => ({ ...row, endedMs: at(3, 5) })));
+  await waitFor(() => expect(strip()).toHaveTextContent("Ended runs are from history, up to 03:02:00."));
 });

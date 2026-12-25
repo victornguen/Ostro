@@ -5,7 +5,7 @@ import { Code, ConnectError } from "@connectrpc/connect";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Link, useLocation, useNavigate, useParams, useRouter } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
-import { flowQuery, gapsQuery, pastRunQuery, queryClient, runQuery, serverWords } from "../api/client";
+import { flowQuery, gapsQuery, historyPace, pastRunQuery, queryClient, runQuery, serverWords } from "../api/client";
 import { formatTime, ms } from "../api/clock";
 import { useFailure } from "../api/failure";
 import { shortVersion, taskState } from "../api/flow";
@@ -60,15 +60,19 @@ function usePast(id: string, wanted: boolean) {
   // A query without data forgets its error each time it asks again. A call that no server answered is not history's word.
   const [said, setSaid] = useState<Error>();
   if (error && error !== said && serverWords(error) !== undefined) setSaid(error);
+  // Nor the words of a call that got none, until one does.
+  const [unanswered, setUnanswered] = useState(false);
+  const lost = error ? serverWords(error) === undefined : !data && unanswered;
+  if (lost !== unanswered) setUnanswered(lost);
   const history = data?.history;
   // The head of history's answer. It is never put in `useLive`: an ended run is not asked again, and does not age.
   const head = history && create(HeadSchema, { node: history.node, nowMs: history.nowMs, asOfMs: history.nowMs });
   return {
     page: head && data?.page && { ...data.page, head },
-    upTo: ms(history?.timeMs),
     leftOut: data?.attemptsLeftOut ?? 0,
     answeredAt: dataUpdatedAt,
     none: data || !said ? undefined : noPast(said),
+    lost,
   };
 }
 
@@ -76,6 +80,7 @@ const UNREADABLE = "This server cannot read what history holds of this run. A ne
 const UNBUILT = "This server could not build this run's page from what history holds.";
 
 const WAITING = "Waiting for history.";
+const UNANSWERED = `The call for this run's history got no answer. ${WAITING}`;
 
 // Of a run that the node does not know.
 function unknownWords(id: string, none: NoPast | undefined, gaps: string | undefined): string {
@@ -94,8 +99,11 @@ function OneRun({ id }: { id: string }) {
   const { state } = useLocation();
   const [triggered] = useState(state.triggered !== undefined);
   const query = runQuery(id);
+  // Set once neither the node nor history has the run: asking every second would not bring it sooner.
+  const [nobody, setNobody] = useState(false);
   const answer = useQuery({
     ...query,
+    ...(nobody && { refetchInterval: historyPace }),
     enabled: named,
     retry: (count, error) => {
       const before = queryClient.getQueryState(query.queryKey);
@@ -112,8 +120,12 @@ function OneRun({ id }: { id: string }) {
   // The node has no tasks of the run to show, so history is asked.
   const wanted = named && (unknown || data?.tasksKept === false);
   const past = usePast(id, wanted);
+  // A run just triggered is on its way: it is asked for as any other page.
+  const sought = !triggered && unknown && (past.none === "unknown" || past.none === "not kept");
+  if (sought !== nobody) setNobody(sought);
   // It has said nothing yet, so nothing is said of what it holds.
   const waiting = wanted && !past.page && past.none === undefined;
+  const waits = past.lost ? UNANSWERED : WAITING;
   // History's page stands where the node has no tasks of the run.
   const recorded = unknown || !data?.tasksKept ? past.page : undefined;
   const page = recorded ?? data;
@@ -156,7 +168,7 @@ function OneRun({ id }: { id: string }) {
           whole && (
             <>
               <WhyLine row={row} tasks={page.tasks} now={ms(page.head?.nowMs ?? 0n)} still={!recorded && live.still} />
-              {recorded && <p className="mt-1 text-ink-2 text-sm">From history, up to {formatTime(past.upTo)}.</p>}
+              {recorded && <p className="mt-1 text-ink-2 text-sm">From history.</p>}
             </>
           )
         }
@@ -204,7 +216,7 @@ function OneRun({ id }: { id: string }) {
           </Facts>
           <p className="sheet empty mt-9">
             {waiting ? (
-              WAITING
+              waits
             ) : past.none === "silent" ? (
               "This run ended, and history does not answer, so its tasks cannot be shown."
             ) : past.none === "unreadable" ? (
@@ -220,7 +232,7 @@ function OneRun({ id }: { id: string }) {
           </p>
         </>
       ) : (
-        <Unanswered unknown={unknown && (waiting ? WAITING : unknownWords(id, past.none, gaps && gapWords(gaps)))} />
+        <Unanswered unknown={unknown && (waiting ? waits : unknownWords(id, past.none, gaps && gapWords(gaps)))} />
       )}
     </>
   );

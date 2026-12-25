@@ -154,9 +154,10 @@
       max-width: 34ch;
       text-overflow: ellipsis;
     }
-    /* The field that finds a run by its key. */
+    /* The field that finds a run by its key. A width as a share of its room, so that it holds nothing wider than a
+       narrow page. */
     input {
-      width: 220px;
+      width: min(220px, 100%);
       min-width: 0;
     }
   }
@@ -326,9 +327,12 @@
       grid-row: 2;
       grid-column: 1 / -1;
     }
-    /* A line of its own, as wide as the page. */
+    /* A line of its own, as wide as the page; on the narrowest the label wraps rather than push the field off it. */
     .pick.find {
       flex: 1 0 100%;
+      label {
+        white-space: normal;
+      }
       input {
         flex: 1;
       }

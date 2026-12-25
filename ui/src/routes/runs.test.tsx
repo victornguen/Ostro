@@ -1667,7 +1667,7 @@ test("rows that history gave stay when it stops answering, dated by what it held
   node.says = SILENT;
   node.fails = { listEndedRuns: Code.Unavailable };
   await askAgain();
-  await says("History does not answer. Its runs are as of 03:12:29.");
+  await says("History does not answer. Its runs are as of 03:12:30.");
   expect(names()).toStrictEqual(["chain old"]);
   expect(title()).toHaveAccessibleName("Unfinished and ended 1 and older");
   expect(screen.getByRole("banner")).toHaveTextContent("Live from server-1");
@@ -1888,7 +1888,7 @@ test("a node that is gone is not told as a history that does not answer", async 
   // Only history is asked while updates are paused: nobody is reached, and no server has said anything.
   node.down = true;
   await askAgain();
-  await says("The call for ended runs got no answer. The ended runs are as of 03:12:29.");
+  await says("The call for ended runs got no answer. The ended runs are as of 03:12:30.");
   await userEvent.selectOptions(screen.getByRole("combobox", { name: "Flow" }), "chain");
   await says("The call for ended runs got no answer, so older runs are missing.");
   expect(main()).not.toHaveTextContent("History does not answer");
@@ -2045,7 +2045,7 @@ test("a run that the node does not know is shown from history, with every attemp
   expect(within(header()).getByText("Failed")).toBeVisible();
   expect(button("Trigger another run")).not.toBeNull();
   expect(button("Cancel run")).toBeNull();
-  expect(main()).toHaveTextContent(new RegExp(`From history, up to ${time("03:12:29")}\\.`));
+  expect(main()).toHaveTextContent("From history.");
   expect(main()).not.toHaveTextContent(/has not been refreshed|This server knows no run/);
   expect(region("Run")).toHaveTextContent("Parametersn = 3Run7");
   expect(await screen.findByTestId("graph")).toHaveTextContent("7: double flaky");
@@ -2079,7 +2079,7 @@ test("a run whose tasks the node does not have is shown from history, and the ba
   giveEnded();
   await show("/runs/7", "Run 7");
   await screen.findByRole("heading", { level: 1, name: "chain first" });
-  expect(main()).toHaveTextContent("From history, up to");
+  expect(main()).toHaveTextContent("From history.");
   expect(main()).not.toHaveTextContent("Its tasks are not kept yet");
   expect(button("Trigger another run")).not.toBeNull();
   expect(lines()).toHaveLength(3);
@@ -2098,7 +2098,7 @@ test("where history's page cannot trigger for want of the node, it says why as a
   await says(new RegExp(`This page has not been refreshed since ${time("03:12:30")}\\.`));
   expect(button("Trigger another run")).toHaveAttribute("aria-disabled", "true");
   // History's part of the page stands.
-  expect(main()).toHaveTextContent("From history, up to");
+  expect(main()).toHaveTextContent("From history.");
 });
 
 test("history is not asked while the node has the run's tasks", async () => {
@@ -2139,7 +2139,7 @@ test("over a page of history alone the bar names no leader, no age and no live d
   await act(() => vi.advanceTimersByTimeAsync(2000));
   expect(bar()).toHaveTextContent("Not answering");
   expect(bar()).not.toHaveTextContent(/old|history/i);
-  expect(main()).toHaveTextContent("From history, up to");
+  expect(main()).toHaveTextContent("From history.");
 });
 
 const NOT_KEPT_PAGE = "This run ended. Its tasks are not kept yet.";
@@ -2384,7 +2384,7 @@ test.each([
   if (history) {
     node.answers.getPastRun = { history: { timeMs: at(3, 12, 29), nowMs: NOW }, page: { run, tasksKept: true } };
     await showPast();
-    expect(main()).toHaveTextContent("From history, up to");
+    expect(main()).toHaveTextContent("From history.");
   } else {
     giveRun({ tasks: [], edges: [] }, { ...run, run: "7" } as never);
     await show("/runs/7", "chain first");
@@ -2399,4 +2399,408 @@ test("over a page of history alone the bar says that updates are paused", async 
   await showPast();
   await waitFor(() => expect(bar()).toHaveTextContent("Paused"));
   expect(bar()).not.toHaveTextContent(/Answering|Live|old|Leader/);
+});
+
+// Leaves the list by a run's link, as the keyboard does.
+async function open(name: string) {
+  act(() => screen.getByRole("link", { name }).focus());
+  await userEvent.keyboard("{Enter}");
+  await waitFor(() => expect(router.state.location.pathname).not.toBe("/runs"));
+}
+const back = () => act(async () => router.history.back());
+// Runs with a second page on it. The Overview is what the node answers, so that it is asked anew on a way back.
+async function twoPages() {
+  giveHistory([past("30", "e", at(2, 50))], true);
+  node.answers.getOverview = {};
+  // Another page before Runs, whatever the test before left in the browser's history. Written at once: two pushes in
+  // one go are written to the history as one.
+  router.history.push("/pools");
+  router.history.flush();
+  await show("/runs", "Runs");
+  await rows("chain e");
+  giveHistory([past("7", "c", at(2, 30))], true);
+  await userEvent.click(older() as HTMLElement);
+  await rows("chain e", "chain c");
+}
+
+// As the app has it. These tests otherwise keep what they are given for fresh, and then nothing that only switches to
+// a list would ask for it.
+const asTheApp = () =>
+  queryClient.setDefaultOptions({ queries: { ...queryClient.getDefaultOptions().queries, staleTime: 0 } });
+
+test("the pages that Older added are there on the way back and forth, with the place and the focus", async () => {
+  const scrolled = vi.fn();
+  vi.stubGlobal("scrollTo", scrolled);
+  await twoPages();
+  vi.stubGlobal("scrollY", 640);
+  await open("chain c");
+  vi.stubGlobal("scrollY", 0);
+  const asked = asks().length;
+  // The Overview takes a moment to come.
+  node.delay = 30;
+  await back();
+  await rows("chain e", "chain c");
+  await waitFor(() => expect(screen.getByRole("link", { name: "chain c" })).toHaveFocus());
+  expect(scrolled).toHaveBeenLastCalledWith(0, 640);
+  expect(asks()).toHaveLength(asked);
+  // Left backwards, to the page before Runs, and come to again forwards.
+  await back();
+  await waitFor(() => expect(router.state.location.pathname).not.toBe("/runs"));
+  scrolled.mockClear();
+  await act(async () => router.history.forward());
+  await rows("chain e", "chain c");
+  await waitFor(() => expect(scrolled).toHaveBeenCalledWith(0, 0));
+  expect(asks()).toHaveLength(asked);
+});
+
+test("a list of one page is asked anew on the way back, and moves nothing", async () => {
+  const scrolled = vi.fn();
+  vi.stubGlobal("scrollTo", scrolled);
+  giveHistory([past("30", "e", at(2, 50))], true);
+  node.answers.getOverview = {};
+  await show("/runs", "Runs");
+  await rows("chain e");
+  vi.stubGlobal("scrollY", 640);
+  await open("chain e");
+  giveHistory([past("31", "f", at(2, 55))]);
+  await back();
+  await rows("chain f");
+  await wait(30);
+  expect(scrolled).not.toHaveBeenCalledWith(0, 640);
+});
+
+test("a link to Runs starts the list anew, whatever Older had added", async () => {
+  await twoPages();
+  await open("chain c");
+  giveHistory([past("31", "f", at(2, 55))], true);
+  const asked = asks().length;
+  await userEvent.click(within(screen.getByRole("navigation", { name: "Areas" })).getByRole("link", { name: "Runs" }));
+  await rows("chain f");
+  expect(asks()).toHaveLength(asked + 1);
+});
+
+test.each<[string, number, string[]]>([
+  ["are kept for half an hour", 29, ["chain e", "chain c"]],
+  ["are then let go", 31, ["chain f"]],
+])("the pages that Older added %s once Runs is left", async (_how, minutes, expected) => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  await twoPages();
+  await open("chain c");
+  giveHistory([past("31", "f", at(2, 55))]);
+  await act(() => vi.advanceTimersByTimeAsync(minutes * 60_000));
+  await back();
+  await rows(...expected);
+});
+
+// Whether an element stands before another on the page.
+const before = (first: Element, then: Element) =>
+  Boolean(first.compareDocumentPosition(then) & Node.DOCUMENT_POSITION_FOLLOWING);
+const said = (words: string) => within(main()).getByText(words, { exact: false, selector: ".note" });
+const mayBeMissing = (since: string) =>
+  `Runs that ended after ${since} may be missing: history has not been read up to now, ` +
+  "and server-1 lists only the latest.";
+// Runs 201 to 203 ended after the time history has got to, and the node lists no older one.
+const newer = ["201", "202", "203"].map((run) => past(run, `n${run}`, at(3, 5, Number(run) - 200)));
+
+test("history behind all that the node lists has runs that may be missing, said above the table", async () => {
+  giveHistory([past("100", "old", at(2, 0))], false, { seq: 4n, timeMs: at(2, 0) });
+  giveOverview({ ended: newer }, { seq: 9n });
+  await show("/runs", "Runs");
+  await rows("chain n201", "chain n202", "chain n203", "chain old");
+  expect(before(said(mayBeMissing("02:00:00")), screen.getByRole("table"))).toBe(true);
+});
+
+test.each<[string, OverviewInit["ended"], bigint, bigint]>([
+  // Then nothing lies between the two.
+  ["the node's list reaches back past it", [...newer, past("99", "older", at(1, 0))], 4n, at(2, 0)],
+  ["it has caught up", newer, 9n, at(2, 0)],
+  ["it holds no fact yet", newer, 4n, 0n],
+  ["the node lists no ended run", [], 4n, at(2, 0)],
+])("nothing is said to be missing where %s", async (_why, ended, seq, timeMs) => {
+  giveHistory([past("100", "old", at(2, 0))], false, { seq, timeMs });
+  giveOverview({ ended }, { seq: 9n });
+  await show("/runs", "Runs");
+  await says("chain old");
+  expect(main()).not.toHaveTextContent("may be missing");
+});
+
+test.each<[string, () => void, string]>([
+  ["no history is kept", () => {}, "Older runs are not kept yet."],
+  [
+    "history is silent",
+    () => {
+      node.says = SILENT;
+      node.fails = { listEndedRuns: Code.Unavailable };
+    },
+    "History does not answer, so older runs are missing.",
+  ],
+  [
+    "the call gets no answer",
+    () => {
+      node.fails = { listEndedRuns: Code.Unavailable };
+    },
+    "The call for ended runs got no answer, so older runs are missing.",
+  ],
+])("where %s the sentence that says so stands above the table", async (_why, set, words) => {
+  set();
+  giveOverview(listed);
+  await show("/runs", "Runs");
+  await says(words);
+  expect(before(said(words), screen.getByRole("table"))).toBe(true);
+});
+
+test("with the node failing history's rows are not said to be as of the present", async () => {
+  giveHistory([past("30", "e", at(2, 50))]);
+  giveOverview({});
+  await show("/runs", "Runs");
+  await says("Ended runs are from history, as of 03:12:30.");
+  node.down = true;
+  await act(() => queryClient.refetchQueries({ queryKey: overviewQuery().queryKey }));
+  await says("Ended runs are from history, up to 03:12:30.");
+  expect(main()).not.toHaveTextContent("as of");
+});
+
+// The one region that tells what became of history. It is always on the page, so that its words are read out.
+const aloud = () => {
+  const region = document.querySelector<HTMLElement>("main > .heard") as HTMLElement;
+  expect(region).toHaveAttribute("role", "status");
+  return region.textContent;
+};
+
+test("what became of history is said aloud once, without its times", async () => {
+  node.delay = 50;
+  giveHistory([past("30", "e", at(2, 50))]);
+  giveOverview({ flows: [{ id: "chain" }] });
+  await show("/runs", "Runs");
+  expect(aloud()).toBe("");
+  await waitFor(() => expect(aloud()).toBe("Ended runs are from history."));
+  node.delay = 0;
+  node.says = SILENT;
+  node.fails = { listEndedRuns: Code.Unavailable };
+  await askAgain();
+  await waitFor(() => expect(aloud()).toBe("History does not answer."));
+  // No other region tells of it.
+  for (const region of within(main()).getAllByRole("status")) {
+    if (!region.classList.contains("heard")) expect(region).not.toHaveTextContent(/history|answer/i);
+  }
+  node.says = undefined;
+  await askAgain();
+  await waitFor(() => expect(aloud()).toBe("The call for ended runs got no answer."));
+  node.fails = {};
+  await askAgain();
+  await waitFor(() => expect(aloud()).toBe("Ended runs are from history."));
+  // A choice that history answers as before says nothing new.
+  node.delay = 100;
+  const changes: string[] = [];
+  const observer = new MutationObserver(() => changes.push(aloud() ?? ""));
+  observer.observe(document.querySelector("main > .heard") as Element, {
+    childList: true,
+    characterData: true,
+    subtree: true,
+  });
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "Flow" }), "chain");
+  await wait(250);
+  observer.disconnect();
+  expect(changes).toStrictEqual([]);
+});
+
+test("that history is not kept is said aloud, and nothing of it where it is not asked", async () => {
+  giveOverview(listed);
+  await show("/runs", "Runs");
+  await waitFor(() => expect(aloud()).toBe("No older runs are kept yet."));
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "State" }), "unfinished");
+  expect(aloud()).toBe("");
+});
+
+test.each<[string, () => void]>([
+  ["ended", giveEnded],
+  ["unknown", () => (node.fails.getRun = Code.NotFound)],
+])(
+  "where the call for history gets no answer, the page of a run that the node has %s says so",
+  async (_which, give) => {
+    give();
+    node.fails.getPastRun = Code.Unavailable;
+    await show("/runs/7", "Run 7");
+    await says("The call for this run's history got no answer. Waiting for history.");
+  },
+);
+
+test.each<[string, Code, string | undefined]>([
+  ["history knows no such run either", Code.NotFound, "no such run"],
+  ["no history is kept", Code.FailedPrecondition, "this server keeps no history"],
+])("a run that the node does not know, where %s, is asked for every 5 s at most", async (_why, code, words) => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  changeSettings({ updates: 1000 });
+  node.says = words;
+  node.fails = { getRun: Code.NotFound, getPastRun: code };
+  await show("/runs/7", "Run 7");
+  await says(/knows (no|a) run 7/);
+  await act(() => vi.advanceTimersByTimeAsync(6000));
+  node.calls.length = 0;
+  await act(() => vi.advanceTimersByTimeAsync(20_000));
+  for (const call of ["getRun 7", "getPastRun 7"]) {
+    expect(node.calls.filter((made) => made === call).length).toBeLessThanOrEqual(4);
+  }
+  expect(node.calls).toContain("getRun 7");
+});
+
+test("a choice starts its list anew, also a choice back to a list that Older had added to", async () => {
+  await twoPages();
+  const state = screen.getByRole("combobox", { name: "State" });
+  // History answers this one with a run of its own, so that its list is seen to have come.
+  giveHistory([past("9", "f", at(2, 40), { state: RunState.FAILED })]);
+  await userEvent.selectOptions(state, "Failed");
+  await rows("chain f");
+  giveHistory([past("30", "e", at(2, 50))], true);
+  await userEvent.selectOptions(state, "");
+  await rows("chain e");
+  expect(older()).not.toBeNull();
+});
+
+test("a link to another list, taken on Runs, starts that list anew, and Back still brings what was held", async () => {
+  asTheApp();
+  await twoPages();
+  const toFailed = () => act(() => router.navigate({ to: "/runs", search: { state: "Failed" } }));
+  giveHistory([past("9", "f", at(2, 40), { state: RunState.FAILED })]);
+  await toFailed();
+  await rows("chain f");
+  // A way back: what "Older" added is still there, and still when any answer would have come.
+  const asked = asks().length;
+  await back();
+  await wait(100);
+  await rows("chain e", "chain c");
+  expect(asks()).toHaveLength(asked);
+  await toFailed();
+  await rows("chain f");
+  // A link: no way back.
+  giveHistory([past("30", "e", at(2, 50))], true);
+  await userEvent.click(screen.getByRole("link", { name: "Runs" }));
+  await rows("chain e");
+  expect(older()).not.toBeNull();
+});
+
+test("a time on screen never steps back when history falls silent after having caught up", async () => {
+  giveHistory([past("20", "old", at(1, 0))]);
+  giveOverview({});
+  await show("/runs", "Runs");
+  await says("Ended runs are from history, as of 03:12:30.");
+  node.says = SILENT;
+  node.fails = { listEndedRuns: Code.Unavailable };
+  await askAgain();
+  await says("History does not answer. Its runs are as of 03:12:30.");
+  // The node goes on, past what history's last answer held, and lists a run that ended since.
+  act(() => giveOverview({ ended: [past("31", "new", at(3, 12, 30))] }, { seq: 1n }));
+  await says("Runs that ended after 03:12:30 may be missing");
+  await says("History does not answer. Its runs are as of 03:12:30.");
+  expect(main()).not.toHaveTextContent("03:12:29");
+});
+
+test("a failed Older is not told on the way back as a history that does not answer", async () => {
+  asTheApp();
+  await twoPages();
+  node.says = SILENT;
+  node.fails = { listEndedRuns: Code.Unavailable };
+  await userEvent.click(older() as HTMLElement);
+  await says("Older runs could not be fetched. Press Older to try again.");
+  await open("chain c");
+  node.says = undefined;
+  node.fails = {};
+  const asked = asks().length;
+  await back();
+  await rows("chain e", "chain c");
+  // Past any answer.
+  await wait(100);
+  expect(asks()).toHaveLength(asked);
+  expect(main()).not.toHaveTextContent(/does not answer|got no answer/);
+  expect(aloud()).toBe("Ended runs are from history.");
+  // "Older" still asks there.
+  giveHistory([past("5", "a", at(2, 10))]);
+  await userEvent.click(older() as HTMLElement);
+  await rows("chain e", "chain c", "chain a");
+});
+
+test.each<[string, () => void]>([
+  ["answers", () => {}],
+  [
+    "does not answer",
+    () => {
+      node.says = SILENT;
+      node.fails = { listEndedRuns: Code.Unavailable };
+    },
+  ],
+])("where history %s, a way back to another of the lists asks none of its kept pages", async (_how, then) => {
+  asTheApp();
+  const failed = { state: RunState.FAILED };
+  giveHistory([past("30", "e", at(2, 50), failed)], true);
+  node.answers.getOverview = {};
+  await show("/runs?state=Failed", "Runs");
+  await rows("chain e");
+  giveHistory([past("7", "c", at(2, 30), failed)], true);
+  await userEvent.click(older() as HTMLElement);
+  await rows("chain e", "chain c");
+  giveHistory([past("31", "f", at(2, 55))]);
+  await userEvent.click(screen.getByRole("link", { name: "Runs" }));
+  await rows("chain f");
+  then();
+  const asked = asks().length;
+  await back();
+  await wait(100);
+  await rows("chain e", "chain c");
+  expect(asks()).toHaveLength(asked);
+  expect(main()).not.toHaveTextContent(/does not answer|got no answer/);
+  expect(aloud()).not.toMatch(/answer/);
+});
+
+// History that has not got as far as the node has moved: its latest fact is of 03:01, and it had all that the node had
+// when the page last said "as of".
+const standing = { timeMs: at(3, 1), seq: 5n };
+const asOfFirst = async () => {
+  giveHistory([past("20", "old", at(1, 0))], false, standing);
+  giveOverview({ flows: [{ id: "chain" }] }, { seq: 5n });
+  await show("/runs", "Runs");
+  await says("Ended runs are from history, as of 03:12:30.");
+};
+
+test.each<[string, object, OverviewInit, string]>([
+  ["the node has only moved on", {}, {}, "03:12:30"],
+  ["a gap lies before history's own time", { gaps: [{ toMs: at(3, 0) }] }, {}, "03:12:30"],
+  ["a gap lies between the two times", { gaps: [{ fromMs: at(3, 2), toMs: at(3, 5) }] }, {}, "03:01:00"],
+  ["the node lists an end between them", {}, { ended: [past("31", "new", at(3, 5))] }, "03:01:00"],
+  ["history has been set back", { seq: 4n }, {}, "03:01:00"],
+])("while history answers, where %s, the note says up to the right time", async (_why, history, overview, time) => {
+  await asOfFirst();
+  giveHistory([past("20", "old", at(1, 0))], false, { ...standing, ...history });
+  act(() => giveOverview(overview, { seq: 6n }));
+  // A later answer of history, not the one that the time was given for.
+  await askAgain();
+  // It is drawn once the words of its gap are there, where it has one.
+  if ("gaps" in history) await says("the journal no longer had them.");
+  await says(`Ended runs are from history, up to ${time}.`);
+});
+
+test("while history answers, the sentence about runs that may be missing has the note's time", async () => {
+  await asOfFirst();
+  act(() => giveOverview({ ended: [past("31", "new", at(3, 12, 31))] }, { seq: 6n }));
+  await says(mayBeMissing("03:12:30"));
+  await says("Ended runs are from history, up to 03:12:30.");
+});
+
+test("the time given for one list of Runs is not given for another", async () => {
+  await asOfFirst();
+  act(() => giveOverview({ flows: [{ id: "chain" }] }, { seq: 6n }));
+  await says("Ended runs are from history, up to 03:12:30.");
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "Flow" }), "chain");
+  await says("Ended runs are from history, up to 03:01:00.");
+  // Back to the first list, which is asked anew: what this page gave for it stands.
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "Flow" }), "");
+  await says("Ended runs are from history, up to 03:12:30.");
+});
+
+test("on the way back to kept pages the time stands, though the node has moved on", async () => {
+  await twoPages();
+  await open("chain c");
+  node.answers.getOverview = { head: { node: "server-1", nowMs: NOW, asOfMs: NOW, seq: 1n } };
+  await back();
+  await rows("chain e", "chain c");
+  await says("Ended runs are from history, up to 03:12:30.");
 });

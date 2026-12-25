@@ -790,17 +790,21 @@ function giveRecent(failed: number, gaps: { fromMs?: bigint; toMs: bigint }[] = 
 const historySaid = () =>
   vi.waitFor(() => expect(queryClient.getQueryState(recentRunsQuery("", 0).queryKey)?.status).not.toBe("pending"));
 const failedLink = () => within(screen.getByRole("main")).queryByRole("link", { name: /failed/ });
-// The words that can be seen, then where the link leads.
-const counted = (words: string) => `${words}: the failed runs, latest first`;
+// The count is text; beside it stands the link, whose words say what it opens.
+const FAILED_RUNS = "All failed runs, latest first";
+const counted = (words: string) => screen.findByText(`${words}.`);
 
 test("with history the first line counts the runs that failed in the last 24 hours", async () => {
   giveRecent(3, [{ toMs: SINCE }]);
   await show(failedOnNode);
-  const link = await screen.findByRole("link", { name: counted("3 failed in the last 24 hours") });
+  const count = await counted("3 failed in the last 24 hours");
+  const link = screen.getByRole("link", { name: FAILED_RUNS });
   expect(link).toHaveAttribute("href", "/runs?state=Failed");
+  expect(link).toHaveTextContent(/^All failed runs, latest first$/);
+  // The count is no part of the link, which opens more runs than are counted.
+  expect(link).not.toContainElement(count);
   // The answer was built at the node's time, and history had all that the node had.
-  expect(link).toHaveTextContent(/^3 failed in the last 24 hours$/);
-  expect(link).toHaveAttribute("title", "The failed runs, latest first. Ended runs are from history, as of 03:12:30.");
+  expect(count.closest("[title]")).toHaveAttribute("title", "Ended runs are from history, as of 03:12:30.");
   expect(screen.queryByText(/ended runs? failed/)).toBeNull();
   expect(node.calls).toContain("getRecentRuns  0");
 });
@@ -808,8 +812,10 @@ test("with history the first line counts the runs that failed in the last 24 hou
 test("a gap of history that reaches into the 24 hours makes the count the least there are", async () => {
   giveRecent(3, [{ fromMs: SINCE - 1000n, toMs: SINCE + 1000n }]);
   await show(failedOnNode);
-  const link = await screen.findByRole("link", { name: counted("At least 3 failed in the last 24 hours") });
-  expect(link.getAttribute("title")).toMatch(/^The failed runs, .* may be missing: the journal no longer had them\.$/);
+  const count = await counted("At least 3 failed in the last 24 hours");
+  expect(count.closest("[title]")?.getAttribute("title")).toMatch(
+    /^Ended runs are from history, .* may be missing: the journal no longer had them\.$/,
+  );
 });
 
 test("with history and no run that failed in the 24 hours the first line says nothing of failures", async () => {
@@ -853,8 +859,8 @@ test.each<[string, Init]>([
 ])("history behind the page %s gives the count", async (_name, listed) => {
   giveRecent(3, [], 8n);
   await show(listed, { seq: 9n });
-  const link = await screen.findByRole("link", { name: counted("3 failed in the last 24 hours") });
-  expect(link).toHaveAttribute("title", "The failed runs, latest first. Ended runs are from history, up to 03:12:29.");
+  const count = await counted("3 failed in the last 24 hours");
+  expect(count.closest("[title]")).toHaveAttribute("title", "Ended runs are from history, up to 03:12:29.");
 });
 
 test("history behind the page with no failure in the 24 hours or since its time says nothing", async () => {
@@ -886,15 +892,122 @@ test("where all that the node lists ended since history's time, it may lack a fa
 test("history that has caught up with the page gives the count, whatever ended at its time", async () => {
   giveRecent(3, [], 9n);
   await show({ ended: [bad("1", at(3, 12, 29))] }, { seq: 9n });
-  expect(await screen.findByRole("link", { name: counted("3 failed in the last 24 hours") })).toBeVisible();
+  expect(await counted("3 failed in the last 24 hours")).toBeVisible();
 });
 
 test("when history stops answering the first line goes back to the node's words", async () => {
   giveRecent(3);
   await show(failedOnNode);
-  await screen.findByRole("link", { name: counted("3 failed in the last 24 hours") });
+  await counted("3 failed in the last 24 hours");
   node.fails = { getRecentRuns: Code.Unavailable };
   await act(() => queryClient.refetchQueries({ queryKey: recentRunsQuery("", 0).queryKey }));
   expect(await screen.findByRole("link", { name: TODAY })).toBeVisible();
   expect(screen.queryByText(/24 hours/)).toBeNull();
+});
+
+const NOT_KNOWN = "Failures of the last 24 hours are not known: history does not answer.";
+const LOST = "The call for ended runs got no answer, so recent failures are not known.";
+const askHistory = () => act(() => queryClient.refetchQueries({ queryKey: recentRunsQuery("", 0).queryKey }));
+function silence() {
+  node.says = "history did not answer";
+  node.fails = { getRecentRuns: Code.Unavailable };
+}
+
+test("where history that answered no longer does, the first line says that the failures are not known", async () => {
+  giveRecent(3);
+  await show(failedOnNode);
+  await counted("3 failed in the last 24 hours");
+  silence();
+  await askHistory();
+  const words = await screen.findByText(NOT_KNOWN);
+  // Beside what the node itself lists, and in place of the count, which is old now.
+  expect(screen.getByRole("link", { name: TODAY })).toBeVisible();
+  expect(screen.queryByText("3 failed in the last 24 hours.")).toBeNull();
+  expect(screen.queryByRole("link", { name: FAILED_RUNS })).toBeNull();
+  expect(words.closest("[aria-live]")).toHaveAttribute("aria-live", "polite");
+  // The region was there before the words, which are then read out.
+  node.fails = {};
+  await askHistory();
+  await counted("3 failed in the last 24 hours");
+  expect(words).toBeInTheDocument();
+  expect(words).toBeEmptyDOMElement();
+});
+
+test("history that says it does not answer is said so also where the node lists no failure", async () => {
+  silence();
+  await show({});
+  expect(await screen.findByText(NOT_KNOWN)).toBeVisible();
+  // While it is asked again it has not answered either.
+  node.delay = 60_000;
+  act(() => void queryClient.refetchQueries({ queryKey: recentRunsQuery("", 0).queryKey }));
+  await pass(50);
+  expect(screen.getByText(NOT_KNOWN)).toBeVisible();
+});
+
+test("a lost call is told of where history was heard before", async () => {
+  giveRecent(3);
+  await show(failedOnNode);
+  await counted("3 failed in the last 24 hours");
+  node.fails = { getRecentRuns: Code.Unavailable };
+  await askHistory();
+  expect(await screen.findByText(LOST)).toBeVisible();
+});
+
+test.each<[string, () => void]>([
+  ["is not kept", () => {}],
+  // Nothing has ever said that there is a history.
+  [
+    "was never reached",
+    () => {
+      node.says = undefined;
+      node.fails = { getRecentRuns: Code.Unavailable };
+    },
+  ],
+  [
+    "has not answered",
+    () => {
+      node.delay = 60_000;
+    },
+  ],
+])("where history %s nothing is said of what is not known", async (name, set) => {
+  set();
+  await show(failedOnNode);
+  if (name !== "has not answered") await historySaid();
+  await pass(50);
+  expect(screen.getByRole("main")).not.toHaveTextContent(/not known/);
+});
+
+test("a run that was cancelled before it started reads so among the latest ended", async () => {
+  const ended = { state: RunState.CANCELLED, endedMs: at(3, 4, 51) };
+  await show({ ended: [{ ...ended, run: "8", flow: "orders", key: "a" }] });
+  expect(screen.getByRole("row", { name: "orders a Cancelled 03:04:51 never started" })).toBeVisible();
+});
+
+test("the link after the count carries the count's time and why it says at least", async () => {
+  giveRecent(3, [{ fromMs: SINCE - 1000n, toMs: SINCE + 1000n }]);
+  await show(failedOnNode);
+  const count = await counted("At least 3 failed in the last 24 hours");
+  const words = count.closest("[title]")?.getAttribute("title") ?? "";
+  expect(words).toMatch(/^Ended runs are from history, .* may be missing: the journal no longer had them\.$/);
+  expect(screen.getByRole("link", { name: FAILED_RUNS })).toHaveAccessibleDescription(words);
+});
+
+test("while history answers, the count's time does not step back when the node moves on", async () => {
+  const history = { seq: 5n, node: "server-1", timeMs: at(3, 1), nowMs: BigInt(NOW), gaps: [] };
+  node.answers.getRecentRuns = { history, failed: 3, failedSinceMs: SINCE };
+  await show({}, { seq: 5n });
+  const titled = async () => (await counted("3 failed in the last 24 hours")).closest("[title]");
+  expect(await titled()).toHaveAttribute("title", "Ended runs are from history, as of 03:12:30.");
+  const moved = create(OverviewSchema, {});
+  moved.head = create(HeadSchema, { ...head, seq: 6n });
+  act(() => void queryClient.setQueryData(overviewQuery().queryKey, moved));
+  await vi.waitFor(async () =>
+    expect(await titled()).toHaveAttribute("title", "Ended runs are from history, up to 03:12:30."),
+  );
+  // History's next answer has read a little more and is still behind. It counts one run more, by which it is seen to
+  // be drawn.
+  node.answers.getRecentRuns = { history: { ...history, timeMs: at(3, 2) }, failed: 4, failedSinceMs: SINCE };
+  await askHistory();
+  const next = (await counted("4 failed in the last 24 hours")).closest("[title]");
+  expect(next).toHaveAttribute("title", "Ended runs are from history, up to 03:12:30.");
 });

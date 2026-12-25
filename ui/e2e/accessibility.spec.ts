@@ -73,7 +73,7 @@ for (const colorScheme of ["light", "dark"] as const) {
       await check(page, testInfo, "runs");
       await forget(page);
       await page.goto(run);
-      await expect(page.getByText(/^From history, up to /)).toBeVisible({ timeout: 30_000 });
+      await expect(page.getByText("From history.", { exact: true })).toBeVisible({ timeout: 30_000 });
       await expect(page.getByLabel("Graph of the tasks")).toBeVisible();
       // Opened, so that the words of the attempts are looked at too.
       await taskRow(page, "flaky")
