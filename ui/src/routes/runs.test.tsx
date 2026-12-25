@@ -12,6 +12,7 @@ import { PROJECT } from "../api/project";
 import { changeSettings } from "../api/settings";
 import {
   CancelReplySchema,
+  FailedBy,
   FlowPageSchema,
   HeadSchema,
   OverviewSchema,
@@ -364,7 +365,9 @@ test("a run whose tasks are not kept shows its end and nothing it does not know"
   giveEnded();
   await show("/runs/7", "Run 7");
   expect(within(header()).getByText("Failed")).toBeVisible();
-  expect(screen.getByRole("main")).toHaveTextContent("This run ended. Its tasks are not kept yet.");
+  await waitFor(() =>
+    expect(screen.getByRole("main")).toHaveTextContent("This run ended. Its tasks are not kept yet."),
+  );
   expect(region("Run")).toHaveTextContent("Run7Ended03:05:00");
   expect(screen.getByRole("main")).not.toHaveTextContent(/1970|Created|Version/);
   expect(within(header()).queryByRole("button")).toBeNull();
@@ -463,7 +466,7 @@ test("a run that the server knows no more is not shown as it was", async () => {
   node.fails.getRun = Code.NotFound;
   await again();
   expect(await screen.findByRole("heading", { level: 1, name: "Run 7" })).toBeVisible();
-  expect(screen.getByText(/This server knows no run 7:/)).toBeVisible();
+  expect(await screen.findByText(/This server knows no run 7:/)).toBeVisible();
   expect(header()).toHaveTextContent(/^Run 7$/);
   expect(screen.queryByRole("table")).toBeNull();
 });
@@ -827,7 +830,7 @@ test("the page goes from what happened to the facts, the graph, the clock and th
   for (const [index, element] of order.slice(1).entries())
     expect(order[index].compareDocumentPosition(element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   // The graph is lower here than on a flow's page, and opens on the task that the run's state is about.
-  expect(screen.getByTestId("graph")).toHaveAttribute("data-most", "320");
+  expect(await screen.findByTestId("graph")).toHaveAttribute("data-most", "320");
 });
 
 test("the line under the heading says what failed, and leads to that task's row", async () => {
@@ -1932,4 +1935,452 @@ test.each(["Unfinished", "All"])("a filter come back to by way of %s is waited f
   await userEvent.selectOptions(state, "Failed");
   expect(main().querySelector(".note")?.textContent).toBe("Waiting for history.");
   await waitFor(() => expect(older()).not.toBeNull(), { timeout: 3000 });
+});
+
+test("after a failed Older a choice that asks history the same reads out its count and drops the sentence", async () => {
+  giveHistory([past("30", "e", at(2, 50))], true);
+  giveOverview({});
+  await show("/runs", "Runs");
+  await rows("chain e");
+  node.says = SILENT;
+  node.fails = { listEndedRuns: Code.Unavailable };
+  await userEvent.click(older() as HTMLElement);
+  await waitFor(() => expect(spoken().textContent).toBe(OLDER_FAILED), { timeout: 3000 });
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "State" }), "ended");
+  await waitFor(() => expect(spoken().textContent).toBe("1 run shown."), { timeout: 3000 });
+  expect(main()).not.toHaveTextContent(OLDER_FAILED);
+  // The press failed, and that is all that history was asked: it is not silent for it.
+  expect(main()).not.toHaveTextContent("History does not answer");
+  // A press that fails after the choice is told again.
+  await userEvent.click(older() as HTMLElement);
+  await says(OLDER_FAILED);
+}, 10_000);
+
+// A run that ended, as history answers for it: `flaky` was lost, failed outside its own code, then in it.
+const attempt = (number: number, from: bigint, to: bigint, more = {}) => ({
+  task: "flaky",
+  attempt: number,
+  agent: "agent-2",
+  kind: SpanKind.FAILED,
+  fromMs: from,
+  toMs: to,
+  ...more,
+});
+const tried = [
+  attempt(1, at(3, 1, 0), at(3, 1, 30), { failedBy: FailedBy.LOST }),
+  attempt(2, at(3, 2, 0), at(3, 2, 30), { failedBy: FailedBy.PLATFORM }),
+  attempt(3, at(3, 3, 0), at(3, 5, 0), { failedBy: FailedBy.TASK, reason: "ValueError: no price" }),
+];
+function givePast(attemptsLeftOut = 0, spans: object[] = tried) {
+  const why = { case: "failed" as const, value: { reason: "ValueError: no price", attempts: 3 } };
+  node.answers.getPastRun = {
+    history: { node: "server-1", nowMs: NOW, timeMs: at(3, 12, 29) },
+    attemptsLeftOut,
+    page: {
+      run: {
+        run: "7",
+        flow: "chain",
+        key: "first",
+        state: RunState.FAILED,
+        createdMs: at(3, 0),
+        startedMs: at(3, 0),
+        endedMs: at(3, 5),
+        sinceMs: at(3, 5),
+        task: "flaky",
+        remark: { why },
+        rank: Rank.ENDED,
+      },
+      version: "f4017147ad3d5c0b",
+      trigger: "manual",
+      paramsJson: '{"n":3}',
+      tasksKept: true,
+      tasks: [
+        { id: "double", state: TaskState.SUCCEEDED, attempt: 1, most: 3, sinceMs: at(3, 0, 50) },
+        {
+          id: "flaky",
+          state: TaskState.FAILED,
+          attempt: 3,
+          most: 3,
+          userFailures: 1,
+          platformFailures: 2,
+          sinceMs: at(3, 5),
+          remark: { why },
+          spans,
+        },
+      ],
+      edges: [{ from: "double", to: "flaky" }],
+    },
+  };
+}
+
+const pastAsks = () => node.calls.filter((call) => call.startsWith("getPastRun"));
+const bar = () => screen.getByRole("banner");
+// The history page of run 7, which the node does not know.
+async function showPast() {
+  node.fails.getRun = Code.NotFound;
+  await show("/runs/7", "chain first");
+}
+const flaky = () => within(screen.getByRole("table")).getByRole("row", { name: /^flaky/ });
+const lines = () =>
+  within(flaky())
+    .queryAllByRole("listitem")
+    .map((item) => item.textContent);
+// A page that names a date writes it before the time.
+const time = (clock: string) => `(\\d{4}-\\d\\d-\\d\\d )?${clock}`;
+
+test("a run that the node does not know is shown from history, with every attempt on the clock and in words", async () => {
+  givePast();
+  await showPast();
+  expect(within(header()).getByText("Failed")).toBeVisible();
+  expect(button("Trigger another run")).not.toBeNull();
+  expect(button("Cancel run")).toBeNull();
+  expect(main()).toHaveTextContent(new RegExp(`From history, up to ${time("03:12:29")}\\.`));
+  expect(main()).not.toHaveTextContent(/has not been refreshed|This server knows no run/);
+  expect(region("Run")).toHaveTextContent("Parametersn = 3Run7");
+  expect(await screen.findByTestId("graph")).toHaveTextContent("7: double flaky");
+  expect(screen.getByTestId("graph")).toHaveAttribute("data-frozen", "false");
+  expect(region("Tasks against the clock")).toHaveTextContent(
+    "The line stands where the run ended. Every attempt that ran is drawn, from history.",
+  );
+  expect(document.querySelectorAll(".bar-fail:not(.swatch)")).toHaveLength(3);
+  const summary = within(flaky()).getByText("3 attempts").closest("summary") as HTMLElement;
+  expect(summary).toHaveTextContent("3 attempts of flaky");
+  expect(summary.closest("details")).not.toHaveAttribute("open");
+  await userEvent.click(summary);
+  expect(summary.closest("details")).toHaveAttribute("open");
+  expect(lines()).toStrictEqual([
+    expect.stringMatching(/^flaky, attempt 1 on agent-2: failed at .*, lost: its agent stopped answering$/),
+    expect.stringMatching(
+      /^flaky, attempt 2 on agent-2: failed at .*, outside the task's own code, reason not recorded$/,
+    ),
+    expect.stringMatching(/^flaky, attempt 3 on agent-2: failed at .*, in the task's own code, ValueError: no price$/),
+  ]);
+  // The same words on the clock.
+  expect(
+    screen.getByRole("img", { name: /^flaky: Failed\. flaky, attempt 3 on agent-2: .*ValueError: no price$/ }),
+  ).toBeVisible();
+  expect(node.calls).toContain("getPastRun 7");
+});
+
+test("a run whose tasks the node does not have is shown from history, and the bar goes on with the node's answer", async () => {
+  changeSettings({ updates: 5000 });
+  givePast();
+  giveEnded();
+  await show("/runs/7", "Run 7");
+  await screen.findByRole("heading", { level: 1, name: "chain first" });
+  expect(main()).toHaveTextContent("From history, up to");
+  expect(main()).not.toHaveTextContent("Its tasks are not kept yet");
+  expect(button("Trigger another run")).not.toBeNull();
+  expect(lines()).toHaveLength(3);
+  expect(bar()).toHaveTextContent("Live from server-1");
+});
+
+test("where history's page cannot trigger for want of the node, it says why as a live page does", async () => {
+  changeSettings({ updates: 5000 });
+  givePast();
+  giveEnded();
+  await show("/runs/7", "Run 7");
+  await screen.findByRole("heading", { level: 1, name: "chain first" });
+  expect(main()).not.toHaveTextContent("has not been refreshed");
+  node.down = true;
+  await again();
+  await says(new RegExp(`This page has not been refreshed since ${time("03:12:30")}\\.`));
+  expect(button("Trigger another run")).toHaveAttribute("aria-disabled", "true");
+  // History's part of the page stands.
+  expect(main()).toHaveTextContent("From history, up to");
+});
+
+test("history is not asked while the node has the run's tasks", async () => {
+  changeSettings({ updates: 1000 });
+  giveRun();
+  await show("/runs/7", "chain first");
+  await wait(20);
+  expect(pastAsks()).toHaveLength(0);
+});
+
+test("history is asked once where it answers with the run, also when the interval is changed", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  changeSettings({ updates: 1000 });
+  givePast();
+  await showPast();
+  const pass = (milliseconds: number) => act(() => vi.advanceTimersByTimeAsync(milliseconds));
+  await pass(5000);
+  act(() => changeSettings({ updates: 2000 }));
+  await pass(10_000);
+  act(() => focusManager.setFocused(false));
+  act(() => focusManager.setFocused(true));
+  await pass(100);
+  expect(pastAsks()).toHaveLength(1);
+});
+
+// The bar says of the node what it has heard of it, and nothing of a page that holds nothing of the node's.
+test("over a page of history alone the bar names no leader, no age and no live data", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  changeSettings({ updates: 1000 });
+  givePast();
+  // As reached from another page: a head has been heard.
+  await showPast();
+  await act(() => vi.advanceTimersByTimeAsync(10_000));
+  expect(bar()).toHaveTextContent("Answering");
+  expect(bar()).not.toHaveTextContent(/Live|old|Leader|server-/);
+  // The node is still asked, and is told of as ever.
+  node.down = true;
+  await act(() => vi.advanceTimersByTimeAsync(2000));
+  expect(bar()).toHaveTextContent("Not answering");
+  expect(bar()).not.toHaveTextContent(/old|history/i);
+  expect(main()).toHaveTextContent("From history, up to");
+});
+
+const NOT_KEPT_PAGE = "This run ended. Its tasks are not kept yet.";
+const UNREADABLE = "this server cannot read what history holds of this run";
+const CANNOT_READ = "This server cannot read what history holds of this run. A newer server can.";
+const NO_RUN =
+  "This server knows no run 7: it never existed, it ended before this server started, or this server no longer remembers it.";
+
+test.each<[string, "ended" | "unknown", Code, string, string, "again" | "once"]>([
+  [
+    "history is silent",
+    "ended",
+    Code.Unavailable,
+    SILENT,
+    "This run ended, and history does not answer, so its tasks cannot be shown.",
+    "again",
+  ],
+  [
+    "history is silent",
+    "unknown",
+    Code.Unavailable,
+    SILENT,
+    "This server knows no run 7, and history does not answer.",
+    "again",
+  ],
+  ["history cannot be read here", "ended", Code.Unavailable, UNREADABLE, CANNOT_READ, "once"],
+  ["history cannot be read here", "unknown", Code.Unavailable, UNREADABLE, CANNOT_READ, "once"],
+  [
+    "neither knows it",
+    "unknown",
+    Code.NotFound,
+    "no such run",
+    "Neither this server nor history knows a run 7.",
+    "again",
+  ],
+  // Of a run that the node knows nothing is said of who does not: history may not have come to it yet.
+  ["history has no such run", "ended", Code.NotFound, "no such run", NOT_KEPT_PAGE, "again"],
+  ["no history is kept", "ended", Code.FailedPrecondition, "this server keeps no history", NOT_KEPT_PAGE, "once"],
+  ["no history is kept", "unknown", Code.FailedPrecondition, "this server keeps no history", NO_RUN, "once"],
+])("where %s, the page of a run that the node has %s says so", async (_why, which, code, words, sentence, asked) => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  changeSettings({ updates: 1000 });
+  node.says = words;
+  node.fails.getPastRun = code;
+  if (which === "ended") {
+    node.answers.getRun = { run: { run: "7", state: RunState.FAILED, endedMs: at(3, 5) } };
+  } else node.fails.getRun = Code.NotFound;
+  await show("/runs/7", "Run 7");
+  await says(sentence);
+  const before = pastAsks().length;
+  await act(() => vi.advanceTimersByTimeAsync(5000));
+  if (asked === "once") expect(pastAsks()).toHaveLength(before);
+  else expect(pastAsks().length).toBeGreaterThan(before);
+  expect(main()).toHaveTextContent(sentence);
+  expect(bar()).not.toHaveTextContent(/history/i);
+});
+
+test("a silent history's sentence stays while it is asked again, and its later answer replaces it", async () => {
+  node.says = SILENT;
+  node.fails.getPastRun = Code.Unavailable;
+  node.fails.getRun = Code.NotFound;
+  await show("/runs/7", "Run 7");
+  await says("This server knows no run 7, and history does not answer.");
+  node.delay = 300;
+  const again = () => act(() => void queryClient.refetchQueries({ queryKey: ["history"] }));
+  again();
+  await wait(50);
+  expect(main()).toHaveTextContent("This server knows no run 7, and history does not answer.");
+  node.fails.getPastRun = undefined;
+  givePast();
+  again();
+  await screen.findByRole("heading", { level: 1, name: "chain first" }, { timeout: 3000 });
+  expect(main()).not.toHaveTextContent("history does not answer");
+});
+
+test("a run that neither knows is told of history's gaps", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  changeSettings({ updates: 1000 });
+  node.says = "history has no such run that ended";
+  node.fails = { getRun: Code.NotFound, getPastRun: Code.NotFound };
+  giveHistory([], false, { gaps: [{ fromMs: at(1, 0), toMs: at(2, 0) }] });
+  await show("/runs/7", "Run 7");
+  await says(
+    new RegExp(
+      `Neither this server nor history knows a run 7\\. Runs that ended or were under way between ${time("01:00:00")} and ${time("02:00:00")} may be missing: the journal no longer had them\\.`,
+    ),
+  );
+  // Asked for the gaps alone, and once: no run ended before all time.
+  await act(() => vi.advanceTimersByTimeAsync(5000));
+  expect(asks()).toStrictEqual(["listEndedRuns  []  0/0"]);
+});
+
+test.each<[string, string, () => void]>([
+  ["has not answered", "ended", () => (node.delay = 60_000)],
+  ["has not answered", "unknown", () => (node.delay = 500)],
+  // Nobody that could answer was reached, so it is not history that is silent.
+  ["was not reached", "ended", () => (node.fails.getPastRun = Code.Unavailable)],
+  ["was not reached", "unknown", () => (node.fails.getPastRun = Code.Unavailable)],
+])("while history %s, the page of a run that the node has %s says that it waits", async (_how, which, make) => {
+  make();
+  if (which === "ended") giveEnded();
+  else node.fails.getRun = Code.NotFound;
+  await show("/runs/7", "Run 7");
+  await says("Waiting for history.");
+  await wait(20);
+  expect(main()).toHaveTextContent("Waiting for history.");
+  expect(main()).not.toHaveTextContent(/not kept|knows no run|does not answer/);
+});
+
+test("history is not asked, and not said to be waited for, during a triggered run's first tries", async () => {
+  await show("/pools", "Pools");
+  node.calls.length = 0;
+  node.fails.getRun = Code.NotFound;
+  act(() => router.history.push("/runs/7", { triggered: "new" }));
+  const tries = () => node.calls.filter((call) => call === "getRun 7").length;
+  await waitFor(() => expect(tries()).toBeGreaterThan(2));
+  expect(pastAsks()).toHaveLength(0);
+  expect(main()).not.toHaveTextContent("Waiting for history.");
+  expect(await screen.findByText(/This server knows no run 7:/, {}, { timeout: 3000 })).toBeVisible();
+  expect(tries()).toBe(6);
+  await waitFor(() => expect(pastAsks()).toHaveLength(1));
+});
+
+test("where neither knows the run, gaps that cannot be asked for are not asked for again", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  changeSettings({ updates: 1000 });
+  node.says = SILENT;
+  node.fails = { getRun: Code.NotFound, getPastRun: Code.NotFound, listEndedRuns: Code.Unavailable };
+  await show("/runs/7", "Run 7");
+  await says("Neither this server nor history knows a run 7.");
+  await act(() => vi.advanceTimersByTimeAsync(5000));
+  act(() => changeSettings({ updates: 2000 }));
+  await act(() => vi.advanceTimersByTimeAsync(5000));
+  expect(asks()).toHaveLength(1);
+});
+
+const settingsMenu = async () => {
+  screen.getByRole("button", { name: "Settings" }).focus();
+  await userEvent.keyboard("{Enter}");
+  return screen.getByRole("menu");
+};
+
+// On a narrow page the menu is where the leader and its epoch are read, so it says what the bar says of them.
+test.each<[string, () => unknown, string | undefined]>([
+  [
+    "a page of history alone",
+    () => {
+      changeSettings({ updates: 5000 });
+      node.fails.getRun = Code.NotFound;
+    },
+    undefined,
+  ],
+  // As every test here begins.
+  ["a page of history alone while updates are paused", () => (node.fails.getRun = Code.NotFound), undefined],
+  ["a page with the node's answer", () => giveRun(), "Leader server-3, epoch 2"],
+  [
+    "a page with no leader",
+    () => {
+      giveRun();
+      noteAnswer(create(HeadSchema, { ...HEAD, epoch: undefined }));
+    },
+    "No leader",
+  ],
+])("over %s the settings menu says of the leader what the bar says", async (which, give, words) => {
+  givePast();
+  node.fails.getRun = undefined;
+  await give();
+  const head = create(HeadSchema, { ...HEAD, epoch: which === "a page with no leader" ? undefined : 2n });
+  await show("/runs/7", "chain first");
+  act(() => noteAnswer(head));
+  const menu = await settingsMenu();
+  if (words === undefined) {
+    // Read by its class: the menu is open over the page, so the banner has no role while it is.
+    const own = which.endsWith("paused") ? "Paused" : "Answering";
+    expect(document.querySelector("header .age")).toHaveTextContent(own);
+    expect(menu).not.toHaveTextContent(/Leader|leader|epoch|server-/);
+    expect(bar()).not.toHaveTextContent(/Leader|leader|epoch|server-/);
+  } else {
+    expect(menu).toHaveTextContent(words);
+    expect(bar()).toHaveTextContent(words);
+  }
+});
+
+// A node keeps only the latest attempts, and history may leave some out: the summary counts the lines under it.
+const summaryOf = () => flaky().querySelector("summary") as HTMLElement;
+test.each<[number, string]>([
+  [2, "2 of 5 attempts of flaky"],
+  [5, "5 attempts of flaky"],
+])("on a live page with %i of 5 attempts the summary counts its lines", async (kept, words) => {
+  const spans = Array.from({ length: kept }, (_, index) => attempt(5 - index, at(3, index), at(3, index, 30)));
+  giveRun({
+    tasks: [{ id: "flaky", state: TaskState.FAILED, attempt: 5, most: 5, spans }],
+    edges: [],
+  });
+  await show("/runs/7", "chain first");
+  expect(summaryOf()).toHaveTextContent(words);
+  await userEvent.click(summaryOf());
+  expect(lines()).toHaveLength(kept);
+  // In the order of the attempts, and nothing of who failed one or why, which a node does not send.
+  expect(lines()[0]).toMatch(new RegExp(`^flaky, attempt ${6 - kept} on agent-2: failed at [^,]+, after 30 s$`));
+  expect(pastAsks()).toHaveLength(0);
+});
+
+test("on history's page with attempts left out the summary counts its lines", async () => {
+  givePast(2, tried.slice(2));
+  await showPast();
+  expect(summaryOf()).toHaveTextContent("1 of 3 attempts of flaky");
+});
+
+test.each([
+  [1, "The latest attempts are drawn; 1 more is not."],
+  [50, "The latest attempts are drawn; 50 more are not."],
+])("with %i attempts left out the clock says so, and nothing is made of a task without a span", async (left, words) => {
+  givePast(left, []);
+  await showPast();
+  expect(region("Tasks against the clock")).toHaveTextContent(`The line stands where the run ended. ${words}`);
+  expect(region("Tasks against the clock")).not.toHaveTextContent("Every attempt");
+  // The row's state, and nothing drawn from the absence of a span.
+  expect(main()).not.toHaveTextContent(/Attempts not kept|not recorded|never|not accepted/);
+  expect(screen.getByRole("img", { name: "flaky: Failed. ValueError: no price" })).toBeVisible();
+  expect(screen.getByRole("img", { name: "double: Succeeded" })).toBeVisible();
+  expect(within(flaky()).queryByText(/attempts$/)).toBeNull();
+});
+
+test.each([
+  ["history's", true],
+  ["the node's", false],
+])("of a run that was cancelled while queued, %s page names no start", async (_whose, history) => {
+  const run = {
+    run: "7",
+    flow: "chain",
+    key: "first",
+    state: RunState.CANCELLED,
+    createdMs: at(3, 0),
+    endedMs: at(3, 1),
+  };
+  if (history) {
+    node.answers.getPastRun = { history: { timeMs: at(3, 12, 29), nowMs: NOW }, page: { run, tasksKept: true } };
+    await showPast();
+    expect(main()).toHaveTextContent("From history, up to");
+  } else {
+    giveRun({ tasks: [], edges: [] }, { ...run, run: "7" } as never);
+    await show("/runs/7", "chain first");
+  }
+  expect(main()).toHaveTextContent("This run ended before it started any task.");
+  expect(region("Run")).toHaveTextContent("Created");
+  expect(region("Run")).not.toHaveTextContent(/Started|not recorded/);
+});
+
+test("over a page of history alone the bar says that updates are paused", async () => {
+  givePast();
+  await showPast();
+  await waitFor(() => expect(bar()).toHaveTextContent("Paused"));
+  expect(bar()).not.toHaveTextContent(/Answering|Live|old|Leader/);
 });

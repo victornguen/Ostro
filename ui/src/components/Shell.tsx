@@ -26,15 +26,20 @@ function useEverySecond() {
 
 function Cluster() {
   // The bar asks nothing itself: it says what the screens' calls have told.
-  const { head, answered, ...heard } = useHeard();
-  const { asOf, error } = useOnScreen();
+  const { head: latest, answered, ...heard } = useHeard();
+  const { asOf, error, recorded } = useOnScreen();
+  // Over history's page alone nothing of the node's is on screen, and no answer brings a head: what the last one told of
+  // the leader, and its age, would be said of a page that has neither.
+  const head = recorded ? undefined : latest;
   const { updates } = useSettings();
   useEverySecond();
   // Of what the page shows, if it shows anything: the latest call may have been for something else.
   const failed = asOf === undefined ? heard.failed : error !== undefined;
   const words = asOf === undefined ? heard.words : error && serverWords(error);
   const old = asOf === undefined ? age() : (serverNow() ?? asOf) - asOf;
-  const stale = old !== undefined && (failed || isStale(old, updates));
+  // Such a page asks nothing that could make the age say so.
+  const paused = recorded && updates === 0;
+  const stale = head !== undefined && old !== undefined && (failed || isStale(old, updates));
   const node = head && nodeName(head.node);
   const silent = words
     ? `${node ?? "The server"} cannot answer: ${words}`
@@ -55,10 +60,12 @@ function Cluster() {
               <span className="epoch">, epoch {String(head.epoch)}</span>
             </span>
           ))}
-        <span className={cn("age", (stale || (!head && failed)) && "is-warn")}>
+        <span className={cn("age", (stale || (!head && (failed || paused))) && "is-warn")}>
           {head && <span className="pulse" aria-hidden="true" />}
           {!head ? (
-            <span title={words && silent}>{failed ? silent : answered ? "Answering" : "Connecting"}</span>
+            <span title={words && silent}>
+              {failed ? silent : paused ? "Paused" : answered ? "Answering" : "Connecting"}
+            </span>
           ) : stale ? (
             <span title={words && silent}>
               {updates === 0 && "Paused, "}
@@ -75,7 +82,7 @@ function Cluster() {
       <span role="status" className="sr-only">
         {failed ? silent : ""}
       </span>
-      <SettingsMenu />
+      <SettingsMenu head={head} />
     </div>
   );
 }

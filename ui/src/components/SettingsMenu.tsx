@@ -1,7 +1,8 @@
 import { DropdownMenu } from "radix-ui";
 import { useId } from "react";
-import { nodeName, useHeard } from "../api/clock";
+import { nodeName } from "../api/clock";
 import { CHOICES, changeSettings, type Settings, useSettings } from "../api/settings";
+import type { Head } from "../gen/console_pb";
 import { Button } from "./ui/button";
 
 // A setting's name, the words of its choices, and, where the name does not tell it, what it is about.
@@ -13,9 +14,9 @@ const WORDS: { [K in keyof Settings]: [string, Record<Settings[K], string>, stri
   shortcuts: ["Shortcut keys", { on: "On", off: "Off" }, "/ finds a run by its key or number"],
 };
 
-export function SettingsMenu() {
+// `head` is what the top bar reads, so that the two say the same of the leader.
+export function SettingsMenu({ head }: { head?: Head }) {
   const current = useSettings();
-  const { head } = useHeard();
   const id = useId();
   return (
     // Not modal: a modal menu hides the page from assistive tools while its links can still take focus.
@@ -36,9 +37,15 @@ export function SettingsMenu() {
           className="z-10 max-h-(--radix-dropdown-menu-content-available-height) min-w-44 overflow-y-auto rounded-[3px] border border-rule-2 bg-sheet p-1 text-ink"
         >
           {/* Where the top bar has no room for it. */}
-          {head?.epoch !== undefined && (
+          {head && (
             <DropdownMenu.Label className="max-w-64 px-2 pt-2 pb-1 text-ink-2 text-sm min-[961px]:hidden">
-              Leader <b>{nodeName(head.leader)}</b>, epoch {String(head.epoch)}
+              {head.epoch === undefined ? (
+                "No leader"
+              ) : (
+                <>
+                  Leader <b>{nodeName(head.leader)}</b>, epoch {String(head.epoch)}
+                </>
+              )}
             </DropdownMenu.Label>
           )}
           {(Object.keys(CHOICES) as (keyof Settings)[]).map((name) => {

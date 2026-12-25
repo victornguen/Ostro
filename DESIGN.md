@@ -331,10 +331,14 @@ State has a shape in each place it appears:
 A 48px bar in carriage blue: the product's name, then Overview, Flows, Runs, Pools and Limits. A link is
 `shell-ink-2` at weight 500; the current one is white, weight 600, underlined by 2px. Hover fills with `shell-hover`.
 
-At the right end are the leader and its epoch, the age of the data and the settings button. Fresh data reads
-"Live from" and the server's name after a green dot. Stale or paused data turns amber, the dot becomes a ring, and
-the text gives the age and, after a failure, the server's own words on at most two lines, whole in the tooltip.
-"No leader" is amber too. The settings button opens a menu with five groups of choices, a tick beside the chosen one.
+At the right end are the leader and its epoch, the age of the data and the settings button. Fresh data reads "Live
+from" and the server's name after a green dot. Stale or paused data turns amber, the dot becomes a ring, and the text
+gives the age and, after a failure, the server's own words on at most two lines, whole in the tooltip. "No leader" is
+amber too. Over a run's page that is history's alone, with nothing of the node's on screen, the bar names no leader and
+no age. It reads "Answering", or "Paused" in amber while updates are paused. When the node does not answer it reads
+"Not answering", or "The server cannot answer: ..." with the server's words. The settings button opens a menu with five
+groups of choices, a tick beside the chosen one. Where the bar has no room for the epoch, the menu names the leader as
+the bar does: none over a history-only page, and "No leader" where there is none.
 
 The bar is one line from 961px and two below (see Layout), and is never wider than the page. On one line a long server
 name is cut with an ellipsis where the page has no room for it, and its tooltip has it whole; the leader's epoch after
@@ -360,6 +364,23 @@ agent-2 at 23:07:55." with the reason and how many more tasks failed; "flaky wai
 "slow runs on agent-1, for 32 s."; "Waiting for agent-1 to stop slow."; "Took 1 min 31 s." The words are in `ink`,
 the time and what follows it in `ink-2`, and the task's name is a link to its row, which keeps its own remark. While
 the page is stale or paused, the line of an unfinished run ends "As of HH:MM:SS.", the time of its answer.
+
+A run that ended and whose tasks the node no longer has, or that the node does not know, is shown from history, asked
+for at the page's interval until it answers with the run, keeps none, or cannot be read here. The page is a run's page:
+heading, state, facts, graph, clock, table and "Trigger another run". Nothing on it changes, so it is not said to be
+old, and under the line about its state stands "From history, up to 21:47:22.", the time of history's latest fact. The
+clock's note is "The line stands where the run ended. Every attempt that ran is drawn, from history.", or, when the
+page has no room for some, "The latest attempts are drawn; 50 more are not." in place of the second sentence. Of a task
+without a span there nothing is made: its lane says its state and reason, and "Took" is empty. An ended run that never
+started has no "Started" among its facts. Where the node's answer is on screen beside history's and is not refreshed,
+the page says "This page has not been refreshed since HH:MM:SS." and "Trigger another run" waits, as on any run's page.
+
+Until history has answered, the page says "Waiting for history." in the place of the sentence about the run, save while
+a run just triggered is still being asked for. Where history then gives no page, the page is as without it. When
+history does not answer it says "This run ended, and history does not answer, so its tasks cannot be shown.", or of a
+run the node does not know "This server knows no run 7, and history does not answer." A run that a newer server wrote
+reads "This server cannot read what history holds of this run. A newer server can." A run that neither knows reads
+"Neither this server nor history knows a run 7.", followed by history's gaps if it has any.
 
 ### Buttons
 
@@ -393,10 +414,16 @@ them.
 ### Board and tables
 
 A sheet holding a ruled table in the semi-condensed face. The unfinished runs' board has Run, State, Since, Tasks
-ended, On task, Agent and Remark. A run is named by its flow (weight 650) and its key (`ink-2`). The remark wraps,
-and its follow-on ("Retries at ...") is in `ink-2`. A sentence that names tasks names three at most; of more it names
-two, then "and 16 more", and its title has them all. Pointing at or focusing a run lights its row on the board and its
-lane on the clock.
+ended, On task, Agent and Remark. A run is named by its flow (weight 650) and its key (`ink-2`). The remark wraps, and
+its follow-on ("Retries at ...") is in `ink-2`. A sentence that names tasks names three at most; of more it names two,
+then "and 16 more", and its title has them all. Pointing at or focusing a run lights its row on the board and its lane
+on the clock.
+
+On a run's page a task with more than one attempt has, under its remark, a closed "3 attempts" that opens to one line
+for each attempt the page has, or "2 of 5 attempts" where the page has fewer than the task has had: its agent, how and
+when it ended and how long it took. On history's page a failed attempt also says who failed it, "in the task's own
+code", "outside the task's own code" or "lost: its agent stopped answering", and its reason, or "reason not recorded";
+of a lost attempt no reason is missed.
 
 The columns beside the remark are kept narrow for its sake: a time with how long takes a second line where it must,
 broken before "for" or "took". From 1101px, where "On task" stands beside "Tasks ended", a wider gap parts the two
@@ -428,9 +455,9 @@ under the reader. A key is asked for 300 ms after its last letter, and what a ch
 answered it. The top bar says nothing of history.
 
 When a press of "Older" gets nothing, the rows stay, and "Older runs could not be fetched. Press Older to try again."
-stands under them and is read out. It holds until the next call to history has ended, or another filter is chosen. The
-page does not say with it that history does not answer. That is said only of the first page, which is asked again for as
-long as it is all that is shown, so that the sentence can be taken back.
+stands under them and is read out. It holds until the next call to history has ended, or a choice is made in the
+filters. The page does not say with it that history does not answer. That is said only of the first page, which is
+asked again for as long as it is all that is shown, so that the sentence can be taken back.
 
 Where a key finds nothing, the empty sheet says what was searched: "No listed unfinished run has a key with "x", and
 history finds no ended run whose key starts with it, capitals counted." With a state of ended runs chosen it says "With

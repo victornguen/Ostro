@@ -1,6 +1,6 @@
 // What a run's row and the overview say in words, and the board's orders. Why something waits is in `remark.ts`.
 import type { Mark, Tone } from "../components/StateMark";
-import { type Overview, Rank, type RunRow, RunState, type Span, SpanKind } from "../gen/console_pb";
+import { FailedBy, type Overview, Rank, type RunRow, RunState, type Span, SpanKind } from "../gen/console_pb";
 import { formatDuration, formatLasted, formatTime, ms } from "./clock";
 import { list, remarkText, sentence } from "./remark";
 
@@ -153,8 +153,16 @@ export function dueText({ kind, dueMs }: Span): string | undefined {
   return kind === SpanKind.WAITING ? `retries ${formatTime(ms(dueMs))}` : undefined;
 }
 
-export function spanText(span: Span): string {
-  const { task, attempt, agent, kind } = span;
+// Who failed an attempt, where the journal told it.
+const FAILED_BY: Partial<Record<FailedBy, string>> = {
+  [FailedBy.TASK]: "in the task's own code",
+  [FailedBy.PLATFORM]: "outside the task's own code",
+  [FailedBy.LOST]: "lost: its agent stopped answering",
+};
+
+// `past`: the span is history's, which has every reason that was recorded. A node sends none with a span.
+export function spanText(span: Span, past = false): string {
+  const { task, attempt, agent, kind, failedBy, reason } = span;
   const from = ms(span.fromMs);
   const to = ms(span.toMs);
   const what = `${task}${attempt ? `, attempt ${attempt}` : ""}${agent && ` on ${agent}`}`;
@@ -166,8 +174,10 @@ export function spanText(span: Span): string {
     if (from !== undefined) text += `, ${ended ? "after" : "for"} ${formatLasted(to - from)}`;
   } else if (from !== undefined) text += ` since ${formatTime(from)}`;
   if (from === undefined) text += ", start not recorded";
-  const due = dueText(span);
-  return due ? `${text}, ${due}` : text;
+  // A lost attempt has no reason but that.
+  const unsaid = past && kind === SpanKind.FAILED && failedBy !== FailedBy.LOST;
+  const why = reason || (unsaid ? "reason not recorded" : "");
+  return [text, dueText(span), FAILED_BY[failedBy], why].filter(Boolean).join(", ");
 }
 
 // The line under a run's heading, in parts: `task` is a link to its row, and `rest` is the time and what follows it.

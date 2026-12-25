@@ -3,7 +3,7 @@ import { Code, ConnectError } from "@connectrpc/connect";
 import { beforeEach, expect, test } from "vitest";
 import { GapSchema, HeadSchema, HistoryHeadSchema, RunRowSchema, RunState } from "../gen/console_pb";
 import { noteAnswer } from "./clock";
-import { gapWords, kept, merged, pastFilter, upToWords } from "./history";
+import { gapWords, kept, merged, noPast, pastFilter, upToWords } from "./history";
 import type { RunFilter } from "./run";
 import { changeSettings } from "./settings";
 
@@ -124,4 +124,17 @@ test("a gap is told with its times, and without a start where history held nothi
   expect(gapWords([gap({ toMs: old }), gap({ fromMs: at(1, 0), toMs: at(2, 0) })])).toBe(
     "Runs that ended or were under way before 2026-11-02 03:10:00, and between 01:00:00 and 02:00:00, may be missing: the journal no longer had them.",
   );
+});
+
+// The status and the message together: the message is the server's own, and nothing else of it says which this is.
+const UNREADABLE = "this server cannot read what history holds of this run";
+test.each<[Code, string, ReturnType<typeof noPast>]>([
+  [Code.FailedPrecondition, "this server keeps no history", "not kept"],
+  [Code.NotFound, "history has no such run that ended", "unknown"],
+  [Code.Unavailable, UNREADABLE, "unreadable"],
+  [Code.Unavailable, "history did not answer", "silent"],
+  [Code.Internal, UNREADABLE, "silent"],
+  [Code.Internal, "the page could not be built", "silent"],
+])("a page of a run that history did not give, with code %s and %j, is %s", (code, message, expected) => {
+  expect(noPast(new ConnectError(message, code))).toBe(expected);
 });

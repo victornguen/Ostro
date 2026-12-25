@@ -1,15 +1,18 @@
-// One run: what it is, its tasks against the clock, in a table and as a graph, and "Cancel run".
+// One run: what it is, its tasks against the clock, in a table and as a graph, and "Cancel run". Of a run that ended and
+// whose tasks the node no longer has, the page is history's.
+import { create } from "@bufbuild/protobuf";
 import { Code, ConnectError } from "@connectrpc/connect";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Link, useLocation, useNavigate, useParams, useRouter } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
-import { flowQuery, queryClient, runQuery } from "../api/client";
+import { flowQuery, gapsQuery, pastRunQuery, queryClient, runQuery, serverWords } from "../api/client";
 import { formatTime, ms } from "../api/clock";
 import { useFailure } from "../api/failure";
 import { shortVersion, taskState } from "../api/flow";
+import { gapWords, type NoPast, noPast } from "../api/history";
 import { useLive } from "../api/live";
 import { retriedText, taskRemark } from "../api/remark";
-import { isRunId, isUnfinished, paramWords, reasonLine, runState } from "../api/run";
+import { isRunId, isUnfinished, paramWords, reasonLine, runState, spanText } from "../api/run";
 import { useSettings } from "../api/settings";
 import { Remark } from "../components/Board";
 import { CancelRun } from "../components/CancelRun";
@@ -29,6 +32,7 @@ import { Button } from "../components/ui/button";
 import { Body, Cell, ColumnHead, Head, Row, Table } from "../components/ui/table";
 import {
   type FlowPage,
+  HeadSchema,
   type RunPage,
   type RunRow,
   RunState,
@@ -47,6 +51,40 @@ export function Run() {
 // called unknown. Only in the first round: from then on at the ordinary interval.
 const TRIES = 5;
 const AGAIN = 200;
+
+// History's page of a run, and why there is none where history has said why not. `wanted`: the node has no tasks of the
+// run to show.
+function usePast(id: string, wanted: boolean) {
+  const query = pastRunQuery(id);
+  const { data, error, dataUpdatedAt } = useQuery({ ...query, enabled: wanted && query.enabled });
+  // A query without data forgets its error each time it asks again. A call that no server answered is not history's word.
+  const [said, setSaid] = useState<Error>();
+  if (error && error !== said && serverWords(error) !== undefined) setSaid(error);
+  const history = data?.history;
+  // The head of history's answer. It is never put in `useLive`: an ended run is not asked again, and does not age.
+  const head = history && create(HeadSchema, { node: history.node, nowMs: history.nowMs, asOfMs: history.nowMs });
+  return {
+    page: head && data?.page && { ...data.page, head },
+    upTo: ms(history?.timeMs),
+    leftOut: data?.attemptsLeftOut ?? 0,
+    answeredAt: dataUpdatedAt,
+    none: data || !said ? undefined : noPast(said),
+  };
+}
+
+const UNREADABLE = "This server cannot read what history holds of this run. A newer server can.";
+
+const WAITING = "Waiting for history.";
+
+// Of a run that the node does not know.
+function unknownWords(id: string, none: NoPast | undefined, gaps: string | undefined): string {
+  if (none === "silent") return `This server knows no run ${id}, and history does not answer.`;
+  if (none === "unreadable") return UNREADABLE;
+  if (none === "unknown") {
+    return [`Neither this server nor history knows a run ${id}.`, gaps].filter(Boolean).join(" ");
+  }
+  return `This server knows no run ${id}: it never existed, it ended before this server started, or this server no longer remembers it.`;
+}
 
 function OneRun({ id }: { id: string }) {
   const named = isRunId(id);
@@ -68,13 +106,25 @@ function OneRun({ id }: { id: string }) {
   const failure = useFailure(answer, id);
   useSettings(); // How times are written.
   const { data } = answer;
-  const row = data?.head && data.run;
   const unknown = !named || failure === Code.NotFound;
+  // The node has no tasks of the run to show, so history is asked.
+  const wanted = named && (unknown || data?.tasksKept === false);
+  const past = usePast(id, wanted);
+  // It has said nothing yet, so nothing is said of what it holds.
+  const waiting = wanted && !past.page && past.none === undefined;
+  // History's page stands where the node has no tasks of the run.
+  const recorded = unknown || !data?.tasksKept ? past.page : undefined;
+  const page = recorded ?? data;
+  const row = page?.head && page.run;
   // The query keeps its last data when a later answer is an error. That is shown as old, or not at all.
-  const shown = row && !unknown;
-  const { stale } = live;
-  // Of a run whose tasks are gone the servers keep its id, how it ended and when, and nothing else.
-  const whole = shown && data.tasksKept;
+  const shown = row && (recorded !== undefined || !unknown);
+  // What the node does not know it has no old answer of.
+  const stale = !unknown && live.stale;
+  // Of a run whose tasks are gone a node keeps its id, how it ended and when, and nothing else.
+  const whole = shown && page?.tasksKept;
+  const asked = gapsQuery();
+  const neither = unknown && past.none === "unknown";
+  const gaps = useQuery({ ...asked, enabled: neither && asked.enabled }).data?.history?.gaps;
   // What the heading and the browser's tab call the run.
   const about = whole ? `${row.flow} ${row.key}` : `Run ${id}`;
   return (
@@ -100,8 +150,17 @@ function OneRun({ id }: { id: string }) {
             </>
           ) : undefined
         }
-        under={whole && <WhyLine row={row} tasks={data.tasks} now={ms(data.head?.nowMs ?? 0n)} still={live.still} />}
-        live={shown ? live : undefined}
+        under={
+          whole && (
+            <>
+              <WhyLine row={row} tasks={page.tasks} now={ms(page.head?.nowMs ?? 0n)} still={!recorded && live.still} />
+              {recorded && <p className="mt-1 text-ink-2 text-sm">From history, up to {formatTime(past.upTo)}.</p>}
+            </>
+          )
+        }
+        // Nothing on history's page changes, so it is not said to be old, unless the node's answer beside it is, which
+        // holds back "Trigger another run".
+        live={shown && (!recorded || stale) ? live : undefined}
         tab={shown ? { words: `${runState(row).word}: ${about}`, about } : undefined}
       >
         {shown && <StateMark {...runState(row)} />}
@@ -110,7 +169,7 @@ function OneRun({ id }: { id: string }) {
           <div className="actions">
             <TriggerAnother
               flow={row.flow}
-              from={{ key: row.key, params: data.paramsJson }}
+              from={{ key: row.key, params: page?.paramsJson ?? "" }}
               gone={!whole}
               stale={stale}
             />
@@ -121,8 +180,14 @@ function OneRun({ id }: { id: string }) {
       <Note run={id} whole={whole === true} />
       {whole ? (
         <>
-          <RunFacts page={data} row={row} />
-          <Tasks page={data} row={row} answeredAt={answer.dataUpdatedAt} frozen={live.still} />
+          <RunFacts page={page} row={row} />
+          <Tasks
+            page={page}
+            row={row}
+            answeredAt={recorded ? past.answeredAt : answer.dataUpdatedAt}
+            frozen={!recorded && live.still}
+            past={recorded && { leftOut: past.leftOut }}
+          />
         </>
       ) : shown ? (
         <>
@@ -136,16 +201,22 @@ function OneRun({ id }: { id: string }) {
             </Fact>
           </Facts>
           <p className="sheet empty mt-9">
-            <strong>This run ended.</strong> Its tasks are not kept yet.
+            {waiting ? (
+              WAITING
+            ) : past.none === "silent" ? (
+              "This run ended, and history does not answer, so its tasks cannot be shown."
+            ) : past.none === "unreadable" ? (
+              UNREADABLE
+            ) : (
+              // Also where history has no such run yet.
+              <>
+                <strong>This run ended.</strong> Its tasks are not kept yet.
+              </>
+            )}
           </p>
         </>
       ) : (
-        <Unanswered
-          unknown={
-            unknown &&
-            `This server knows no run ${id}: it never existed, it ended before this server started, or this server no longer remembers it.`
-          }
-        />
+        <Unanswered unknown={unknown && (waiting ? WAITING : unknownWords(id, past.none, gaps && gapWords(gaps)))} />
       )}
     </>
   );
@@ -247,6 +318,8 @@ function RunFacts({ page, row }: { page: RunPage; row: RunRow }) {
   const queued = row.state === RunState.QUEUED;
   // Two facts that say the same time are one.
   const together = !queued && formatTime(ms(row.createdMs)) === formatTime(ms(row.startedMs));
+  // Cancelled while queued: there was no start, so none is missing from the record.
+  const never = !isUnfinished(row) && row.startedMs === undefined;
   return (
     <Facts label="Run">
       {/* They tell two runs of a flow apart, so they come first. */}
@@ -267,7 +340,7 @@ function RunFacts({ page, row }: { page: RunPage; row: RunRow }) {
       <Fact name={together ? "Created and started" : "Created"}>
         <Time at={row.createdMs} />
       </Fact>
-      {!together && (
+      {!together && !never && (
         <Fact name="Started">{queued ? <span className="muted">not yet</span> : <Time at={row.startedMs} />}</Fact>
       )}
       {!isUnfinished(row) && (
@@ -287,11 +360,22 @@ const lost = ({ state, spans }: TaskRow) =>
 // A big flow's graph would push the clock away.
 const GRAPH_HEIGHT = 320;
 
-type TasksProps = { page: RunPage; row: RunRow; answeredAt: number; frozen: boolean };
-function Tasks({ page, row, answeredAt, frozen }: TasksProps) {
+// Of a page that is history's: how many attempts it has no room for.
+type Past = { leftOut: number };
+
+const clockNote = ({ leftOut }: Past) =>
+  `The line stands where the run ended. ${
+    leftOut > 0
+      ? `The latest attempts are drawn; ${leftOut} more ${leftOut === 1 ? "is" : "are"} not.`
+      : "Every attempt that ran is drawn, from history."
+  }`;
+
+type TasksProps = { page: RunPage; row: RunRow; answeredAt: number; frozen: boolean; past?: Past };
+function Tasks({ page, row, answeredAt, frozen, past }: TasksProps) {
   const { head, tasks, edges } = page;
   const linked = useLinked();
   const { run } = row;
+  const recorded = past !== undefined;
   const lanes = useMemo(
     () =>
       tasks.map((task) => ({
@@ -308,9 +392,11 @@ function Tasks({ page, row, answeredAt, frozen }: TasksProps) {
           </>
         ),
         row: task,
-        empty: lost(task) ? { text: "Attempts not kept" } : taskRemark(task),
+        // History kept every attempt: a task without a span there never ran, or its spans did not fit.
+        empty: !recorded && lost(task) ? { text: "Attempts not kept" } : taskRemark(task),
+        past: recorded,
       })),
-    [tasks, run],
+    [tasks, run, recorded],
   );
   if (!head) return null;
   if (tasks.length === 0) {
@@ -344,6 +430,7 @@ function Tasks({ page, row, answeredAt, frozen }: TasksProps) {
         startedAt={ms(row.startedMs ?? row.createdMs)}
         endedAt={isUnfinished(row) ? undefined : ms(row.endedMs)}
         frozen={frozen}
+        note={past && clockNote(past)}
       />
       <section aria-labelledby="tasks">
         <div className="section-head">
@@ -351,14 +438,15 @@ function Tasks({ page, row, answeredAt, frozen }: TasksProps) {
             Tasks <span className="count">{tasks.length}</span>
           </h2>
         </div>
-        <TaskRows tasks={tasks} now={head.nowMs} linked={linked} />
+        <TaskRows tasks={tasks} now={head.nowMs} linked={linked} past={recorded} />
         <p className="note">Task output is not shown yet: it stays on the agent that ran the task.</p>
       </section>
     </>
   );
 }
 
-function TaskRows({ tasks, now, linked }: { tasks: TaskRow[]; now: bigint; linked: Linked }) {
+type TaskRowsProps = { tasks: TaskRow[]; now: bigint; linked: Linked; past: boolean };
+function TaskRows({ tasks, now, linked, past }: TaskRowsProps) {
   const { hash } = useLocation();
   const router = useRouter();
   useEffect(() => {
@@ -389,7 +477,14 @@ function TaskRows({ tasks, now, linked }: { tasks: TaskRow[]; now: bigint; linke
         </Head>
         <Body>
           {tasks.map((task) => (
-            <OneTask key={task.id} task={task} now={now} linked={linked} marked={hash === `task-${task.id}`} />
+            <OneTask
+              key={task.id}
+              task={task}
+              now={now}
+              linked={linked}
+              marked={hash === `task-${task.id}`}
+              past={past}
+            />
           ))}
         </Body>
       </Table>
@@ -404,20 +499,38 @@ const ENDINGS: Partial<Record<TaskState, SpanKind>> = {
 };
 
 // The last attempt of a finished task, whose two recorded times say how long it took; without its span they are not
-// known. Undefined: it has not finished, or it was cancelled and may never have started.
-function lastAttempt({ state, attempt, spans }: TaskRow): { fromMs?: bigint; toMs?: bigint } | undefined {
+// known. Undefined: it has not finished, or it was cancelled and may never have started. On history's page a span that is
+// not there tells nothing: the times may well be recorded.
+function lastAttempt(
+  { state, attempt, spans }: TaskRow,
+  past: boolean,
+): { fromMs?: bigint; toMs?: bigint } | undefined {
   if (ENDINGS[state] === undefined) return undefined;
   const last = spans.find((span) => span.attempt === attempt && span.kind === ENDINGS[state]);
-  return last ?? (state === TaskState.CANCELLED ? undefined : {});
+  return last ?? (past || state === TaskState.CANCELLED ? undefined : {});
 }
 
-type OneTaskProps = { task: TaskRow; now: bigint; linked: Linked; marked: boolean };
-function OneTask({ task, now, linked, marked }: OneTaskProps) {
+// Each attempt that has a span, in words. One that was running and then told to stop has two.
+function attemptWords({ spans }: TaskRow, past: boolean): [number, string][] {
+  const attempts = new Map<number, string[]>();
+  for (const span of spans) {
+    if (span.attempt === 0) continue;
+    attempts.set(span.attempt, [...(attempts.get(span.attempt) ?? []), spanText(span, past)]);
+  }
+  return [...attempts].sort(([a], [b]) => a - b).map(([number, words]) => [number, words.join("; ")]);
+}
+
+type OneTaskProps = { task: TaskRow; now: bigint; linked: Linked; marked: boolean; past: boolean };
+function OneTask({ task, now, linked, marked, past }: OneTaskProps) {
   const { id, attempt, most, agent, sinceMs } = task;
   const { lit, handlers } = useLinkedRow(linked, id);
   const state = taskState(task);
   const more = retriedText(task);
-  const last = lastAttempt(task);
+  const last = lastAttempt(task, past);
+  // The clock is a picture: what it shows of earlier attempts is said here.
+  const attempts = attempt > 1 ? attemptWords(task, past) : [];
+  // A node keeps only the latest, and history may leave some out: the lines are what is counted.
+  const count = attempts.length === attempt ? `${attempt}` : `${attempts.length} of ${attempt}`;
   const none = <span className="muted">none</span>;
   return (
     <Row
@@ -444,6 +557,18 @@ function OneTask({ task, now, linked, marked }: OneTaskProps) {
       <Cell className="remark">
         <Remark row={task} />
         {more && <span className="when more"> {more}</span>}
+        {attempts.length > 0 && (
+          <details className="attempts">
+            <summary>
+              {count} attempts<span className="sr-only"> of {id}</span>
+            </summary>
+            <ul>
+              {attempts.map(([number, words]) => (
+                <li key={number}>{words}</li>
+              ))}
+            </ul>
+          </details>
+        )}
       </Cell>
     </Row>
   );

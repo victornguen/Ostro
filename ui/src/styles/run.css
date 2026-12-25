@@ -17,6 +17,18 @@
   .board .more {
     display: block;
   }
+  /* A task's attempts in words, closed until asked for. */
+  .board .attempts {
+    summary {
+      width: fit-content;
+      padding-block: 2px;
+      cursor: pointer;
+      color: var(--ink-2);
+    }
+    li {
+      padding-top: 4px;
+    }
+  }
   h1 {
     min-width: 0;
     overflow-wrap: anywhere;

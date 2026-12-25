@@ -43,8 +43,8 @@ const lastErrors = new WeakMap<object, Error>();
 
 // Of all that the page on screen shows: when its oldest answer was built, and why a part of it could not be refreshed or
 // read. A page may ask for several things, and one call may fail while the others are answered. Both are absent while
-// nothing is shown.
-export function useOnScreen(): { asOf?: number; error?: Error } {
+// nothing of the node's is shown. `recorded`: what is shown then is history's page of a run.
+export function useOnScreen(): { asOf?: number; error?: Error; recorded?: boolean } {
   const cache = useQueryClient().getQueryCache();
   const subscribe = useCallback((listener: () => void) => cache.subscribe(listener), [cache]);
   const parts = () =>
@@ -62,5 +62,11 @@ export function useOnScreen(): { asOf?: number; error?: Error } {
     parts().reduce((first, { head }) => Math.min(first, ms(head?.asOfMs) ?? first), Infinity),
   );
   const error = useSyncExternalStore(subscribe, () => parts().find((part) => part.error)?.error);
-  return asOf === Infinity ? {} : { asOf, error };
+  // By its observers and not as `active`: once answered it is disabled, and is still on the page.
+  const recorded = useSyncExternalStore(subscribe, () =>
+    cache
+      .findAll({ queryKey: ["history", "run"] })
+      .some((query) => query.getObserversCount() > 0 && !!query.state.data),
+  );
+  return asOf === Infinity ? { recorded } : { asOf, error };
 }

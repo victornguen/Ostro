@@ -367,7 +367,9 @@ test("a latest ended run that cannot be read, or has no tasks kept, leaves the g
   giveFlow({ runs: { ended } });
   giveRun("1", "first", { tasksKept: false, tasks: [], edges: [] });
   await show("/flows/chain", "chain");
-  expect(await screen.findByText("This run ended. Its tasks are not kept yet, so no states are shown.")).toBeVisible();
+  expect(
+    await screen.findByText("This run ended. This server no longer has its tasks, so no states are shown."),
+  ).toBeVisible();
   expect(screen.getByTestId("graph")).toHaveTextContent("no run: double total");
   expect(graphStates()).toBe("");
 });
@@ -646,7 +648,7 @@ test("a run whose tasks are not kept says so", async () => {
   giveRun("1", "first", { tasksKept: false, tasks: [], edges: [] });
   await show("/flows/chain", "chain");
   expect(await screen.findByTestId("graph")).toHaveTextContent("no run: double total");
-  expect(screen.getByText(/Its tasks are not kept yet/)).toBeVisible();
+  expect(screen.getByText(/This server no longer has its tasks/)).toBeVisible();
 });
 
 test("a flow that was never published is told from a server that is silent", async () => {

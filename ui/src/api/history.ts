@@ -56,6 +56,20 @@ export function merged(
   ];
 }
 
+// A newer server wrote the run: this one cannot read it, however often it is asked. Its words are all that tells it from
+// a history that does not answer, so the status and the words are matched together.
+const UNREADABLE = "this server cannot read what history holds of this run";
+
+// Why history gave no page of a run. `unknown`: it has no such run that ended, which it may have later.
+export type NoPast = "not kept" | "unknown" | "unreadable" | "silent";
+
+export function noPast(error: unknown): NoPast {
+  const { code, rawMessage } = ConnectError.from(error);
+  if (code === Code.FailedPrecondition) return "not kept";
+  if (code === Code.NotFound) return "unknown";
+  return code === Code.Unavailable && rawMessage === UNREADABLE ? "unreadable" : "silent";
+}
+
 // How far history had got when it answered. `head` is the overview's: once history has its facts, what it holds is as
 // new as the clock of the node that answered. Without it the time is that of history's latest fact.
 export function upToWords({ seq, timeMs, nowMs }: HistoryHead, head?: Head): string {

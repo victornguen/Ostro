@@ -173,9 +173,12 @@ function usePast(filter: RunFilter) {
   // What the last "Older" failed with. While that is history's last word it tells of the press alone: history is called
   // silent only of a first page asked again, and with a second page shown nothing asks for that.
   const [failure, setFailure] = useState<Error>();
-  const failed = wanted !== undefined && held.error === failure && failure !== undefined && kept(held) === "silent";
+  const ofOlder = wanted !== undefined && held.error === failure && failure !== undefined && kept(held) === "silent";
+  // A choice since then ends what is said of the press. It may ask history the same, and then the error stays held.
+  const [dismissed, setDismissed] = useState<Error>();
   // Absent: it was never asked, so nothing is known of it.
-  const status = held.data || held.error ? kept(failed ? { data: held.data, error: null } : held) : wanted && "waiting";
+  const status =
+    held.data || held.error ? kept(ofOlder ? { data: held.data, error: null } : held) : wanted && "waiting";
   // The filter on screen has had no answer yet. Asking a silent history again is not that, but coming back to a filter
   // is: its rows are still held, and its query is a new one.
   const unasked = held.data !== undefined && !query.data && !query.error;
@@ -184,7 +187,8 @@ function usePast(filter: RunFilter) {
     asked: wanted !== undefined,
     status,
     error: held.error,
-    failed,
+    failed: ofOlder && failure !== dismissed,
+    dismiss: () => setDismissed(failure),
     // Those of the last filter that was answered, until this one is: the list holds them to the filter on screen.
     pages: (status !== "not kept" && held.data?.pages) || [],
     pending,
@@ -274,6 +278,7 @@ function List({ overview, head }: { overview: Overview; head: Head }) {
   const choose = (search: RunFilter, text = search.key ?? "") => {
     setTyped(text);
     setFirst(undefined);
+    past.dismiss();
     setAsked((times) => times + 1);
     void navigate({ to: "/runs", search, replace: true });
   };

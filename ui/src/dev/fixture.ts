@@ -22,7 +22,7 @@ import {
 } from "../gen/console_pb";
 import { SAYS, says } from "../test/says";
 import { flowPage, flowRows, trigger } from "./flows";
-import { canceller, onePage } from "./runs";
+import { canceller, NOT_KEPT, NOT_KEPT_ENDED, onePage, pastPage } from "./runs";
 
 // The times below are those of an imagined 03:12:30 and are moved to when the page was loaded.
 const LOADED = Date.now();
@@ -493,6 +493,19 @@ async function listEndedRuns({ flow, states, keyStart, beforeMs, beforeRun }: Li
   };
 }
 
+// Of the runs that history holds, and of the one whose tasks the node does not keep.
+async function getPastRun({ run }: { run: string }) {
+  const { history } = await listEndedRuns({ flow: "", states: [], keyStart: "", beforeMs: 0n } as never);
+  const ran = NOT_KEPT_ENDED - 120_000n;
+  const lost = { run: NOT_KEPT, flow: "orders", key: "2026-12-22T22", state: RunState.FAILED, rank: Rank.ENDED };
+  const row =
+    run === NOT_KEPT
+      ? { ...lost, createdMs: ran, startedMs: ran, endedMs: NOT_KEPT_ENDED }
+      : [...ended, ...older].find((each) => each.run === run && (each.endedMs ?? 0n) <= REACHED);
+  if (!row) throw new ConnectError("history has no such run that ended", Code.NotFound, SAYS);
+  return { history, page: pastPage(row) };
+}
+
 function head() {
   const down = localStorage.getItem("down");
   if (down !== null) throw new ConnectError(down, Code.Unavailable, down ? SAYS : {});
@@ -516,6 +529,7 @@ export function createGrpcWebTransport({ interceptors = [] }: { interceptors?: I
       service(Console, {
         getOverview: () => ({ ...overview, head: head() }),
         listEndedRuns,
+        getPastRun,
         getFlow: ({ flow }) => flowPage(flow, overview.flows, runs, ended, head()),
         getRun: ({ run }) => onePage(run, runs, ended, head()),
         trigger: (request) => trigger(request, runs),

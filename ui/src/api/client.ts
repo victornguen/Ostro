@@ -5,7 +5,7 @@ import { createGrpcWebTransport } from "@connectrpc/connect-web";
 import { infiniteQueryOptions, QueryClient, queryOptions } from "@tanstack/react-query";
 import { Console, type Head, type TriggerRequestSchema } from "../gen/console_pb";
 import { noteAnswer, noteFailure, pace } from "./clock";
-import type { PastFilter } from "./history";
+import { noPast, type PastFilter } from "./history";
 import { settings, subscribe } from "./settings";
 
 // With these a server says no: it is there, and has answered.
@@ -128,6 +128,28 @@ export const endedRunsQuery = (filter: PastFilter) =>
     },
     refetchOnWindowFocus: (query) => !paged(query) && settings().updates !== 0,
     refetchOnReconnect: (query) => !paged(query) && settings().updates !== 0,
+  });
+
+// One run that ended, with every attempt, from history. It does not change, so it is asked at the page's interval only
+// until it is answered, or until no later answer would differ. A query that is not enabled is asked by nothing: not by
+// the interval, the tab coming back, the network, or a changed setting.
+export const pastRunQuery = (run: string) =>
+  queryOptions({
+    ...polled,
+    queryKey: ["history", "run", run],
+    queryFn: ({ signal }) => client.getPastRun({ run }, { signal }),
+    enabled: ({ state: { data, error } }) => !data && !(error && ["not kept", "unreadable"].includes(noPast(error))),
+  });
+
+// Where history has gaps, for a run that it does not know: a refused call brings no head, so the runs that ended before
+// all time are asked for, which are none.
+export const gapsQuery = () =>
+  queryOptions({
+    gcTime: 0,
+    queryKey: ["history", "gaps"],
+    queryFn: ({ signal }) => client.listEndedRuns({ beforeMs: 0n }, { signal }),
+    // Once, answered or not: the page says what it has to say without them.
+    enabled: ({ state }) => state.dataUpdateCount + state.errorUpdateCount === 0,
   });
 
 export const trigger = (request: MessageInitShape<typeof TriggerRequestSchema>) => client.trigger(request);

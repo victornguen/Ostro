@@ -230,7 +230,7 @@ function Picture({ page, flow, run, answeredAt, frozen }: PictureProps) {
         frozen={frozen && ofRun !== undefined}
       />
       {run && !run.tasksKept && (
-        <p className="note">This run ended. Its tasks are not kept yet, so no states are shown.</p>
+        <p className="note">This run ended. This server no longer has its tasks, so no states are shown.</p>
       )}
       {other && (
         <>

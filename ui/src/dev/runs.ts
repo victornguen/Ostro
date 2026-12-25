@@ -2,6 +2,7 @@
 import type { MessageInitShape } from "@bufbuild/protobuf";
 import { Code, ConnectError } from "@connectrpc/connect";
 import {
+  FailedBy,
   type HeadSchema,
   Rank,
   type RunPageSchema,
@@ -17,7 +18,8 @@ import { runPage } from "./flows";
 type RunInit = MessageInitShape<typeof RunRowSchema>;
 type TaskInit = MessageInitShape<typeof TaskRowSchema>;
 
-const NOT_KEPT = "4294967290";
+export const NOT_KEPT = "4294967290";
+export const NOT_KEPT_ENDED = BigInt(Date.now() - 3_600_000);
 const REFUSING = "4294967303";
 const SILENT = "4294967305";
 // With `?moving` in the first address the tasks of these advance by themselves, for the graph, and the heading and the
@@ -88,8 +90,8 @@ export function onePage(
   head: MessageInitShape<typeof HeadSchema>,
 ): MessageInitShape<typeof RunPageSchema> {
   if (id === NOT_KEPT) {
-    const at = BigInt(Date.now() - 3_600_000);
-    return { head, run: { run: id, state: RunState.SUCCEEDED, endedMs: at, sinceMs: at, rank: Rank.ENDED } };
+    const at = NOT_KEPT_ENDED;
+    return { head, run: { run: id, state: RunState.FAILED, endedMs: at, sinceMs: at, rank: Rank.ENDED } };
   }
   const page = runPage(id, [...runs, ...ended], head);
   const run = page.run as RunInit;
@@ -116,6 +118,48 @@ export function onePage(
             spans: (run.spans ?? []).filter((span) => span.task === task.id),
           }))
         : tasks.map(({ id = "" }) => resting(run, id, upstream(id))),
+  } as MessageInitShape<typeof RunPageSchema>;
+}
+
+// History's page of a run that ended, whatever its flow: `load` took three attempts, of which the first was lost and the
+// second failed outside its own code with no reason.
+export function pastPage(run: RunInit): MessageInitShape<typeof RunPageSchema> {
+  const from = run.startedMs ?? 0n;
+  const part = (hundredths: number) => from + (((run.endedMs ?? 0n) - from) * BigInt(hundredths)) / 100n;
+  const failed = run.state === RunState.FAILED;
+  const span = (task: string, attempt: number, kind: SpanKind, start: number, end: number, more = {}) => ({
+    ...{ task, attempt, kind, agent: "agent-2", fromMs: part(start), toMs: part(end) },
+    ...more,
+  });
+  const extract = [span("extract", 1, SpanKind.SUCCEEDED, 0, 20)];
+  const reason = "ValueError: 14 products of the stock file have no price";
+  const load = [
+    span("load", 1, SpanKind.FAILED, 21, 38, { agent: "agent-1", failedBy: FailedBy.LOST }),
+    span("load", 2, SpanKind.FAILED, 46, 62, { failedBy: FailedBy.PLATFORM }),
+    failed
+      ? span("load", 3, SpanKind.FAILED, 70, 100, { failedBy: FailedBy.TASK, reason })
+      : span("load", 3, SpanKind.SUCCEEDED, 70, 100),
+  ];
+  const why = { why: { case: "failed" as const, value: { reason, attempts: 3 } } };
+  const task = (id: string, spans: typeof load, state: TaskState, more = {}) => ({
+    ...{ id, spans, state, attempt: spans.length, most: 3, agent: "agent-2", sinceMs: spans.at(-1)?.toMs },
+    ...more,
+  });
+  return {
+    run: { ...run, spans: [], ...(failed && { task: "load", agent: "agent-2", sinceMs: run.endedMs, remark: why }) },
+    version: "f4017147ad3d5c0b",
+    trigger: "schedule",
+    paramsJson: '{"day":"2026-12-23"}',
+    tasksKept: true,
+    tasks: [
+      task("extract", extract, TaskState.SUCCEEDED),
+      task("load", load, failed ? TaskState.FAILED : TaskState.SUCCEEDED, {
+        userFailures: failed ? 1 : 0,
+        platformFailures: 2,
+        remark: failed ? why : undefined,
+      }),
+    ],
+    edges: [{ from: "extract", to: "load" }],
   } as MessageInitShape<typeof RunPageSchema>;
 }
 

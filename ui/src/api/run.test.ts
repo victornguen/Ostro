@@ -280,3 +280,32 @@ test.each<[string, Row, number, object]>([
 ])("the line under a run's heading: %s", (_name, row, more, line) => {
   expect(reasonLine(create(RunRowSchema, row), Number(at(3, 12, 30)), more)).toStrictEqual(line);
 });
+
+const failed = { task: "flaky", attempt: 1, agent: "a", kind: SpanKind.FAILED, fromMs: at(3, 0, 0), toMs: at(3, 0, 4) };
+const FAILED_AT = "flaky, attempt 1 on a: failed at 03:00:04, after 4.0 s";
+
+test.each<[string, MessageInitShape<typeof SpanSchema>, boolean, string]>([
+  [
+    "the task's own code",
+    { failedBy: FailedBy.TASK, reason: "ValueError: no price" },
+    true,
+    ", in the task's own code, ValueError: no price",
+  ],
+  [
+    "the platform, no reason",
+    { failedBy: FailedBy.PLATFORM },
+    true,
+    ", outside the task's own code, reason not recorded",
+  ],
+  ["a lost attempt", { failedBy: FailedBy.LOST }, true, ", lost: its agent stopped answering"],
+  ["a cause that was not told", {}, true, ", reason not recorded"],
+  // A node's own span carries neither, and says nothing of what it was not given.
+  ["a node's span", {}, false, ""],
+])("a failed attempt in words says who failed it and why: %s", (_name, more, past, words) => {
+  expect(spanText(create(SpanSchema, { ...failed, ...more }), past)).toBe(`${FAILED_AT}${words}`);
+});
+
+test("of an attempt that did not fail nothing is said to be missing", () => {
+  const span = create(SpanSchema, { ...failed, kind: SpanKind.SUCCEEDED });
+  expect(spanText(span, true)).toBe("flaky, attempt 1 on a: succeeded at 03:00:04, after 4.0 s");
+});

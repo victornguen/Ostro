@@ -84,6 +84,8 @@ export type LaneRow = {
   row: RunRow | TaskRow;
   // Said in a lane that has no spans; where there is none, the lane says `word`.
   empty?: RemarkText;
+  // Its spans are history's.
+  past?: boolean;
   // A run that ended, among runs that have not.
   over?: boolean;
 };
@@ -177,7 +179,7 @@ function Bar({ span, subrow, axis, row }: { span: Span; subrow: number; axis: Ra
           "--subrow": subrow,
         } as CSSProperties
       }
-      title={reason ? `${spanText(span)}. ${reason}` : spanText(span)}
+      title={reason ? `${spanText(span, row.past)}. ${reason}` : spanText(span, row.past)}
     />
   );
 }
@@ -206,7 +208,7 @@ function Pins({ spans, axis, width, passed }: { spans: Span[]; axis: Range; widt
   ));
 }
 
-function laneText({ name, word, task: named, row: { spans }, empty }: LaneRow): string {
+function laneText({ name, word, task: named, row: { spans }, empty, past }: LaneRow): string {
   const open = spans.filter(({ toMs }) => toMs === undefined);
   // The state is that of the run's named task, so its span goes with it, also where another task ran after it.
   const current =
@@ -214,7 +216,7 @@ function laneText({ name, word, task: named, row: { spans }, empty }: LaneRow): 
     open.at(-1) ??
     spans.filter(({ task }) => task === named).at(-1) ??
     spans.at(-1);
-  const detail = current ? spanText(current) : empty?.text;
+  const detail = current ? spanText(current, past) : empty?.text;
   return `${name}: ${word}${detail ? `. ${detail}` : ""}`;
 }
 
@@ -441,11 +443,13 @@ type LaneClockProps = {
   unlisted?: number;
   // Nothing grows past the answer on screen: later ones have failed, or none is asked for.
   frozen: boolean;
+  // In the place of what is said below the clock of a node's answer.
+  note?: ReactNode;
 };
 
 export function LaneClock(props: LaneClockProps) {
   const { title, about, column, head, rows, linked, flows, flowsLeftOut = 0, startedAt, endedAt, frozen } = props;
-  const { ended, unlisted = 0 } = props;
+  const { ended, unlisted = 0, note } = props;
   const ofRun = startedAt !== undefined;
   const [shown, setShown] = useState<Minutes | "whole">(ofRun ? "whole" : 40);
   // The whole of a run that is over fits it. One that ends while it is watched keeps its axis, so that nothing jumps,
@@ -565,14 +569,18 @@ export function LaneClock(props: LaneClockProps) {
           </div>
         )}
       </div>
-      <Notes
-        head={head}
-        axis={axis}
-        flowsLeftOut={flowsLeftOut}
-        ended={endedAt !== undefined}
-        notDrawn={inTime - drawn}
-        cut={inTime === ended?.length}
-      />
+      {note ? (
+        <p className="note">{note}</p>
+      ) : (
+        <Notes
+          head={head}
+          axis={axis}
+          flowsLeftOut={flowsLeftOut}
+          ended={endedAt !== undefined}
+          notDrawn={inTime - drawn}
+          cut={inTime === ended?.length}
+        />
+      )}
     </section>
   );
 }

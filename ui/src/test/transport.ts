@@ -64,6 +64,13 @@ export function createGrpcWebTransport(options: { interceptors?: Interceptor[]; 
           }
           return node.answers.listEndedRuns;
         },
+        async getPastRun({ run }) {
+          await hear("getPastRun", `getPastRun ${run}`);
+          if (!node.answers.getPastRun) {
+            throw new ConnectError("this server keeps no history", Code.FailedPrecondition, SAYS);
+          }
+          return node.answers.getPastRun;
+        },
         async trigger({ flow, key, paramsJson }) {
           await hear("trigger", `trigger ${flow} ${key} ${paramsJson}`);
           return { run: "4294967297" };
