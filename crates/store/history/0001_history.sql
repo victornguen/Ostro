@@ -60,8 +60,9 @@ create table run (
     tasks_done bigint not null default 0,
     primary key (shard, run)
 );
-create index run_by_end on run (shard, state, ended_at_ms desc, run desc);
-create index run_of_flow on run (shard, flow, state, ended_at_ms desc, run desc);
+-- `key` last, so that a key's start is decided in the index, without fetching the rows that do not match.
+create index run_by_end on run (shard, state, ended_at_ms desc, run desc, key);
+create index run_of_flow on run (shard, flow, state, ended_at_ms desc, run desc, key);
 create index run_by_key on run (shard, key);
 
 -- A task without a row is pending.

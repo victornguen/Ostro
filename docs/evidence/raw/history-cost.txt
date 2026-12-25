@@ -1,0 +1,811 @@
+# 2026-12-25, docs/evidence/history-cost.md tells how. The lines that start with `#` were written by the script that ran
+# the test.
+
+# host: Apple M4 Pro, 14 cores, 25769803776 bytes of memory, macOS 27.2.1
+# host: rustc 1.100.0 (0ef1bc386 2026-11-09)
+# host: Docker 29.10.2 under Docker Desktop, its machine 14 CPUs and 4363177984 bytes
+# host: Postgres settings: fsync on, jit on, max_wal_size 1GB, shared_buffers 128MB, synchronous_commit on, work_mem 4MB
+
+# load average and free disk before:
+ 8:30  up 13 days, 22:46, 3 users, load averages: 4.53 4.28 5.95
+Filesystem        Size    Used   Avail Capacity iused ifree %iused  Mounted on
+/dev/disk3s1s1   460Gi    13Gi    30Gi    31%    487k  311M    0%   /
+
+# once a minute during the run (UTC, uptime, free disk):
+05:30:14
+ 8:30  up 13 days, 22:46, 3 users, load averages: 3.82 4.15 5.95
+/dev/disk3s1s1   460Gi    13Gi    30Gi    31%    487k  311M    0%   /
+05:31:14
+ 8:31  up 13 days, 22:47, 3 users, load averages: 3.28 3.99 5.77
+/dev/disk3s1s1   460Gi    13Gi    29Gi    31%    487k  305M    0%   /
+05:32:14
+ 8:32  up 13 days, 22:48, 3 users, load averages: 3.44 3.89 5.61
+/dev/disk3s1s1   460Gi    13Gi    28Gi    32%    487k  297M    0%   /
+05:33:15
+ 8:33  up 13 days, 22:49, 3 users, load averages: 11.64 6.72 6.58
+/dev/disk3s1s1   460Gi    13Gi    28Gi    32%    487k  290M    0%   /
+
+# after:
+ 8:33  up 13 days, 22:49, 3 users, load averages: 10.38 6.62 6.55
+Filesystem        Size    Used   Avail Capacity iused ifree %iused  Mounted on
+/dev/disk3s1s1   460Gi    13Gi    28Gi    32%    487k  291M    0%   /
+
+# what the test printed, whole:
+    Finished `release` profile [optimized] target(s) in 0.41s
+     Running tests/history.rs (target/release/build/ostro-store/73e4d4cf5ebc96b2/out/history-73e4d4cf5ebc96b2)
+
+running 1 test
+PostgreSQL 17.12 on aarch64-unknown-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit, shared_buffers 128MB
+runs 1 to 40000: 596821 facts in 7.6 s of apply (7.7 s with their making): 78300 facts per second
+runs 40001 to 80000: 596800 facts in 6.2 s of apply (6.3 s with their making): 95581 facts per second
+runs 80001 to 120000: 596800 facts in 6.2 s of apply (6.3 s with their making): 96483 facts per second
+runs 120001 to 160000: 596800 facts in 6.3 s of apply (6.4 s with their making): 94424 facts per second
+runs 160001 to 200000: 596800 facts in 6.3 s of apply (6.4 s with their making): 94693 facts per second
+200000 runs: 2984021 facts in 32.7 s of apply: 91325 facts per second
+database: 457119411 bytes
+over 200000 runs, after analyze, a page of 51:
+  any flow, every end: slowest 9.48 ms, median 1.62 ms, 51 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Index Scan using run_by_end on run
+      |                                 Index Cond: ((shard = '0'::smallint) AND (state = e.state))
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  any flow, failed: slowest 2.15 ms, median 1.58 ms, 51 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Index Scan using run_by_end on run
+      |                                 Index Cond: ((shard = '0'::smallint) AND (state = e.state))
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  one flow of twenty, every end: slowest 1.88 ms, median 1.53 ms, 51 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Index Scan using run_of_flow on run
+      |                                 Index Cond: ((shard = '0'::smallint) AND (flow = 'flow-07'::text) AND (state = e.state))
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  one flow, failed: slowest 2.15 ms, median 1.60 ms, 51 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Index Scan using run_of_flow on run
+      |                                 Index Cond: ((shard = '0'::smallint) AND (flow = 'flow-07'::text) AND (state = e.state))
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  any flow, before the middle of history: slowest 1.61 ms, median 1.49 ms, 51 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Index Scan using run_by_end on run
+      |                                 Index Cond: ((shard = '0'::smallint) AND (state = e.state) AND (ROW(ended_at_ms, run) < ROW('1492021'::bigint, '100000'::bigint)))
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  one flow, before the middle of history: slowest 2.19 ms, median 1.53 ms, 51 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Index Scan using run_of_flow on run
+      |                                 Index Cond: ((shard = '0'::smallint) AND (flow = 'flow-07'::text) AND (state = e.state) AND (ROW(ended_at_ms, run) < ROW('1492021'::bigint, '100000'::bigint)))
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  a key's start that one run has: slowest 1.49 ms, median 1.36 ms, 1 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Sort
+      |                                 Sort Key: run.ended_at_ms DESC, run.run DESC
+      |                                 ->  Index Scan using run_by_key on run
+      |                                       Index Cond: ((shard = '0'::smallint) AND (key >= 'k-0012345'::text) AND (key < 'k-0012346'::text))
+      |                                       Filter: (starts_with(key, 'k-0012345'::text) AND (state = e.state))
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  a key's start that 100 runs have: slowest 1.75 ms, median 1.60 ms, 51 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Sort
+      |                                 Sort Key: run.ended_at_ms DESC, run.run DESC
+      |                                 ->  Index Scan using run_by_key on run
+      |                                       Index Cond: ((shard = '0'::smallint) AND (key >= 'k-00123'::text) AND (key < 'k-00124'::text))
+      |                                       Filter: (starts_with(key, 'k-00123'::text) AND (state = e.state))
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  a key's start that 9,500 old runs have: slowest 18.54 ms, median 9.49 ms, 51 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Index Scan using run_by_end on run
+      |                                 Index Cond: ((shard = '0'::smallint) AND (state = e.state) AND (key >= 'k-001'::text) AND (key < 'k-002'::text))
+      |                                 Filter: starts_with(key, 'k-001'::text)
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  a key's start that 95,000 old runs have: slowest 6.43 ms, median 6.25 ms, 51 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Index Scan using run_by_end on run
+      |                                 Index Cond: ((shard = '0'::smallint) AND (state = e.state) AND (key >= 'k-00'::text) AND (key < 'k-01'::text))
+      |                                 Filter: starts_with(key, 'k-00'::text)
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  a key's start that every run has: slowest 2.15 ms, median 1.64 ms, 51 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Index Scan using run_by_end on run
+      |                                 Index Cond: ((shard = '0'::smallint) AND (state = e.state) AND (key >= 'k'::text) AND (key < 'l'::text))
+      |                                 Filter: starts_with(key, 'k'::text)
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  a key's start that no run has: slowest 1.48 ms, median 1.34 ms, 0 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Sort
+      |                                 Sort Key: run.ended_at_ms DESC, run.run DESC
+      |                                 ->  Index Scan using run_by_key on run
+      |                                       Index Cond: ((shard = '0'::smallint) AND (key >= 'z'::text) AND (key < '{'::text))
+      |                                       Filter: (starts_with(key, 'z'::text) AND (state = e.state))
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  one flow and a key's start that 9,500 old runs have: slowest 2.46 ms, median 1.94 ms, 51 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Index Scan using run_of_flow on run
+      |                                 Index Cond: ((shard = '0'::smallint) AND (flow = 'flow-07'::text) AND (state = e.state) AND (key >= 'k-001'::text) AND (key < 'k-002'::text))
+      |                                 Filter: starts_with(key, 'k-001'::text)
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  one flow and a key's start that 95,000 old runs have: slowest 1.87 ms, median 1.76 ms, 51 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Index Scan using run_of_flow on run
+      |                                 Index Cond: ((shard = '0'::smallint) AND (flow = 'flow-07'::text) AND (state = e.state) AND (key >= 'k-00'::text) AND (key < 'k-01'::text))
+      |                                 Filter: starts_with(key, 'k-00'::text)
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  a key's start that only failed runs have, every end: slowest 8.24 ms, median 6.64 ms, 51 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Index Scan using run_by_end on run
+      |                                 Index Cond: ((shard = '0'::smallint) AND (state = e.state) AND (key >= 'kf-'::text) AND (key < 'kf.'::text))
+      |                                 Filter: starts_with(key, 'kf-'::text)
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  a key's start that only failed runs have, failed: slowest 2.32 ms, median 1.75 ms, 51 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Index Scan using run_by_end on run
+      |                                 Index Cond: ((shard = '0'::smallint) AND (state = e.state) AND (key >= 'kf-'::text) AND (key < 'kf.'::text))
+      |                                 Filter: starts_with(key, 'kf-'::text)
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  one flow and a key's start that only failed runs have: slowest 2.15 ms, median 1.87 ms, 51 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Index Scan using run_of_flow on run
+      |                                 Index Cond: ((shard = '0'::smallint) AND (flow = 'flow-07'::text) AND (state = e.state) AND (key >= 'kf-'::text) AND (key < 'kf.'::text))
+      |                                 Filter: starts_with(key, 'kf-'::text)
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  past, a run that succeeded: slowest 3.43 ms, median 2.15 ms, 3 rows, 0 errors
+  past, a run that failed: slowest 2.30 ms, median 2.15 ms, 3 rows, 0 errors
+after 200000 runs: database 457119411 bytes, free disk Some(31592611840) bytes
+test history_cost has been running for over 60 seconds
+runs 200001 to 400000: 2984000 facts in 31.0 s of apply (31.4 s with their making): 96180 facts per second
+runs 400001 to 600000: 2984000 facts in 32.2 s of apply (32.6 s with their making): 92695 facts per second
+runs 600001 to 800000: 2984000 facts in 31.7 s of apply (32.1 s with their making): 94143 facts per second
+runs 800001 to 1000000: 2984000 facts in 32.8 s of apply (33.2 s with their making): 90950 facts per second
+database: 1848227507 bytes
+over 1000000 runs, after analyze, a page of 51:
+  any flow, every end: slowest 9.46 ms, median 1.63 ms, 51 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Index Scan using run_by_end on run
+      |                                 Index Cond: ((shard = '0'::smallint) AND (state = e.state))
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  any flow, failed: slowest 1.74 ms, median 1.56 ms, 51 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Index Scan using run_by_end on run
+      |                                 Index Cond: ((shard = '0'::smallint) AND (state = e.state))
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  one flow of twenty, every end: slowest 2.23 ms, median 1.53 ms, 51 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Index Scan using run_of_flow on run
+      |                                 Index Cond: ((shard = '0'::smallint) AND (flow = 'flow-07'::text) AND (state = e.state))
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  one flow, failed: slowest 2.35 ms, median 1.60 ms, 51 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Index Scan using run_of_flow on run
+      |                                 Index Cond: ((shard = '0'::smallint) AND (flow = 'flow-07'::text) AND (state = e.state))
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  any flow, before the middle of history: slowest 2.24 ms, median 1.43 ms, 51 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Index Scan using run_by_end on run
+      |                                 Index Cond: ((shard = '0'::smallint) AND (state = e.state) AND (ROW(ended_at_ms, run) < ROW('7460021'::bigint, '500000'::bigint)))
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  one flow, before the middle of history: slowest 6.46 ms, median 1.53 ms, 51 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Index Scan using run_of_flow on run
+      |                                 Index Cond: ((shard = '0'::smallint) AND (flow = 'flow-07'::text) AND (state = e.state) AND (ROW(ended_at_ms, run) < ROW('7460021'::bigint, '500000'::bigint)))
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  a key's start that one run has: slowest 1.74 ms, median 1.38 ms, 1 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Sort
+      |                                 Sort Key: run.ended_at_ms DESC, run.run DESC
+      |                                 ->  Index Scan using run_by_key on run
+      |                                       Index Cond: ((shard = '0'::smallint) AND (key >= 'k-0012345'::text) AND (key < 'k-0012346'::text))
+      |                                       Filter: (starts_with(key, 'k-0012345'::text) AND (state = e.state))
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  a key's start that 100 runs have: slowest 1.67 ms, median 1.57 ms, 51 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Sort
+      |                                 Sort Key: run.ended_at_ms DESC, run.run DESC
+      |                                 ->  Index Scan using run_by_key on run
+      |                                       Index Cond: ((shard = '0'::smallint) AND (key >= 'k-00123'::text) AND (key < 'k-00124'::text))
+      |                                       Filter: (starts_with(key, 'k-00123'::text) AND (state = e.state))
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  a key's start that 9,500 old runs have: slowest 363.14 ms, median 45.36 ms, 51 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Index Scan using run_by_end on run
+      |                                 Index Cond: ((shard = '0'::smallint) AND (state = e.state) AND (key >= 'k-001'::text) AND (key < 'k-002'::text))
+      |                                 Filter: starts_with(key, 'k-001'::text)
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  a key's start that 95,000 old runs have: slowest 47.09 ms, median 44.34 ms, 51 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Index Scan using run_by_end on run
+      |                                 Index Cond: ((shard = '0'::smallint) AND (state = e.state) AND (key >= 'k-00'::text) AND (key < 'k-01'::text))
+      |                                 Filter: starts_with(key, 'k-00'::text)
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  a key's start that every run has: slowest 1.95 ms, median 1.70 ms, 51 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Index Scan using run_by_end on run
+      |                                 Index Cond: ((shard = '0'::smallint) AND (state = e.state) AND (key >= 'k'::text) AND (key < 'l'::text))
+      |                                 Filter: starts_with(key, 'k'::text)
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  a key's start that no run has: slowest 1.48 ms, median 1.25 ms, 0 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Sort
+      |                                 Sort Key: run.ended_at_ms DESC, run.run DESC
+      |                                 ->  Index Scan using run_by_key on run
+      |                                       Index Cond: ((shard = '0'::smallint) AND (key >= 'z'::text) AND (key < '{'::text))
+      |                                       Filter: (starts_with(key, 'z'::text) AND (state = e.state))
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  one flow and a key's start that 9,500 old runs have: slowest 17.79 ms, median 3.95 ms, 51 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Index Scan using run_of_flow on run
+      |                                 Index Cond: ((shard = '0'::smallint) AND (flow = 'flow-07'::text) AND (state = e.state) AND (key >= 'k-001'::text) AND (key < 'k-002'::text))
+      |                                 Filter: starts_with(key, 'k-001'::text)
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  one flow and a key's start that 95,000 old runs have: slowest 5.12 ms, median 3.52 ms, 51 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Index Scan using run_of_flow on run
+      |                                 Index Cond: ((shard = '0'::smallint) AND (flow = 'flow-07'::text) AND (state = e.state) AND (key >= 'k-00'::text) AND (key < 'k-01'::text))
+      |                                 Filter: starts_with(key, 'k-00'::text)
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  a key's start that only failed runs have, every end: slowest 36.61 ms, median 28.99 ms, 51 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Index Scan using run_by_end on run
+      |                                 Index Cond: ((shard = '0'::smallint) AND (state = e.state) AND (key >= 'kf-'::text) AND (key < 'kf.'::text))
+      |                                 Filter: starts_with(key, 'kf-'::text)
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  a key's start that only failed runs have, failed: slowest 2.17 ms, median 1.80 ms, 51 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Index Scan using run_by_end on run
+      |                                 Index Cond: ((shard = '0'::smallint) AND (state = e.state) AND (key >= 'kf-'::text) AND (key < 'kf.'::text))
+      |                                 Filter: starts_with(key, 'kf-'::text)
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  one flow and a key's start that only failed runs have: slowest 3.98 ms, median 2.93 ms, 51 rows, 0 errors
+      | Nested Loop Left Join
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: run.ended_at_ms DESC, run.run DESC
+      |               ->  Nested Loop
+      |                     ->  Function Scan on unnest e
+      |                     ->  Limit
+      |                           ->  Index Scan using run_of_flow on run
+      |                                 Index Cond: ((shard = '0'::smallint) AND (flow = 'flow-07'::text) AND (state = e.state) AND (key >= 'kf-'::text) AND (key < 'kf.'::text))
+      |                                 Filter: starts_with(key, 'kf-'::text)
+      |   ->  Limit
+      |         ->  Sort
+      |               Sort Key: t.ended_at_ms, t."position"
+      |               ->  Result
+      |                     One-Time Filter: (run.state = 'failed'::text)
+      |                     ->  Nested Loop
+      |                           ->  Index Scan using task_pkey on task t
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run))
+      |                                 Filter: (state = 'failed'::text)
+      |                           ->  Index Scan using attempt_pkey on attempt a
+      |                                 Index Cond: ((shard = '0'::smallint) AND (run = run.run) AND ("position" = t."position") AND (number = t.attempts))
+  past, a run that succeeded: slowest 5.42 ms, median 2.47 ms, 3 rows, 0 errors
+  past, a run that failed: slowest 2.59 ms, median 2.34 ms, 3 rows, 0 errors
+free disk at the end: Some(29734486016) bytes
+test history_cost ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 23 filtered out; finished in 168.97s
+

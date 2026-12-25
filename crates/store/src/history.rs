@@ -6,12 +6,14 @@
 //! is not in a journal.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use ostro_core::fact::{Cause, Fact, Feature, RunEnd, SkipReason, Trigger};
 use ostro_core::ir::Flow;
 use ostro_core::model::{Ms, RunId};
-use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions};
-use sqlx::{ConnectOptions, Connection};
+use sqlx::postgres::{PgArguments, PgConnectOptions, PgConnection, PgPool, PgPoolOptions, PgRow, Postgres};
+use sqlx::query::QueryAs;
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection, FromRow};
 
 use crate::{PLAIN_NAME, StoreError};
 
@@ -21,10 +23,180 @@ const LOCK: i32 = 1_751_741_300;
 const READERS: u32 = 4;
 /// Named in every session, so it is found whatever the role is called.
 pub(crate) const SCHEMA: &str = "history";
+/// Of the attempts of one run that are read at once.
+pub const MOST_ATTEMPTS: i64 = 10_000;
+
+/// One read is one moment: how far history has got is that of the rows that come with it.
+const READ: &str = "begin isolation level repeatable read, read only";
+
+/// What a list says of each run of `$of`, the latest end first. The task that failed first is looked up for the rows
+/// that are answered with, and no others.
+macro_rules! ended_runs {
+    ($of:literal) => {
+        concat!(
+            "select r.run, r.flow, r.key, r.state, r.created_at_ms, r.started_at_ms, r.ended_at_ms, r.tasks,
+                    r.tasks_done, f.id, f.attempts, f.agent, f.failed_at_ms, f.failed_by, f.reason
+             from (",
+            $of,
+            ") r
+             left join lateral (
+                 select t.id, t.attempts, a.agent, t.ended_at_ms as failed_at_ms, a.failed_by, a.reason
+                 from task t
+                 join attempt a on (a.shard, a.run, a.position, a.number) = (t.shard, t.run, t.position, t.attempts)
+                 where r.state = 'failed' and t.shard = $1 and t.run = r.run and t.state = 'failed'
+                 order by t.ended_at_ms, t.position
+                 limit 1
+             ) f on true
+             order by r.ended_at_ms desc, r.run desc"
+        )
+    };
+}
+
+/// One text for every filter. What is not asked for is bound as null, which a custom plan folds away, so each kind of
+/// question meets its index: `run_by_end`, `run_of_flow` with a flow, `run_by_key` with a key's start that few runs
+/// have. A start that many have is read by end instead, and decided in the index, which holds the key too. Each end is
+/// read by itself, since an index gives the runs of one state in the order of their ends.
+const ENDED: &str = ended_runs!(
+    "select p.* from unnest($2::text[]) as e (state)
+     cross join lateral (
+         select * from run
+         where shard = $1 and state = e.state
+           and ($3::text is null or flow = $3)
+           and ($4::text is null or starts_with(key, $4))
+           and ($5::bigint is null or (ended_at_ms, run) < ($5, $6))
+         order by ended_at_ms desc, run desc
+         limit $7
+     ) p
+     order by p.ended_at_ms desc, p.run desc
+     limit $7"
+);
+const ONE_ENDED: &str =
+    ended_runs!("select * from run where shard = $1 and run = $2 and state in ('succeeded', 'failed', 'cancelled')");
+
+/// Facts that were gone before history read them. `from` is the time of the last fact before them, none if history
+/// held nothing, and `to` that of the first after them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gap {
+    pub from: Option<Ms>,
+    pub to: Ms,
+}
+
+/// How far history has got; `time` 0: nowhere yet.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reach {
+    pub seq: i64,
+    pub time: Ms,
+    pub gaps: Vec<Gap>,
+}
+
+/// Which runs that ended are asked for, the latest end first.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Wanted<'a> {
+    pub flow: Option<&'a str>,
+    /// Empty: all three.
+    pub ends: &'a [RunEnd],
+    /// Keys that begin with this, with regard to case.
+    pub key_start: Option<&'a str>,
+    /// Only those that ended before this time, or then and with a lower number than this run.
+    pub before: Option<(Ms, RunId)>,
+    /// How many at most.
+    pub most: i64,
+}
+
+/// Who caused an attempt to fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blame {
+    Task,
+    Platform,
+    /// Its agent stopped answering.
+    Lost,
+}
+
+/// The task that failed first of a run that failed, with its latest attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedTask {
+    pub id: String,
+    pub attempts: i64,
+    pub agent: String,
+    pub ended_at: Ms,
+    /// None: the journal did not tell yet.
+    pub by: Option<Blame>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndedRun {
+    pub run: RunId,
+    pub flow: String,
+    pub key: String,
+    pub end: RunEnd,
+    pub created_at: Ms,
+    /// None: cancelled while queued.
+    pub started_at: Option<Ms>,
+    pub ended_at: Ms,
+    pub tasks: i64,
+    pub tasks_done: i64,
+    pub failed: Option<FailedTask>,
+}
+
+/// How an attempt that is over ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Succeeded,
+    Failed,
+    Cancelled,
+    /// Given to an agent that never took it up.
+    Abandoned,
+}
+
+/// A task that something happened to. One that is not listed stayed pending.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct PastTask {
+    /// In its version of the flow.
+    pub position: i32,
+    pub state: String,
+    pub attempts: i64,
+    pub user_failures: i64,
+    pub infra_failures: i64,
+    pub ended_at: Option<Ms>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PastAttempt {
+    pub position: i32,
+    pub number: i64,
+    pub agent: String,
+    pub assigned_at: Ms,
+    pub started_at: Option<Ms>,
+    pub ended_at: Option<Ms>,
+    pub outcome: Option<Outcome>,
+    pub failed_by: Option<Blame>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PastRun {
+    pub run: EndedRun,
+    pub version: String,
+    pub partition: Option<String>,
+    pub generation: i32,
+    pub trigger: String,
+    pub params_json: String,
+    /// The version's whole `Ir`.
+    pub graph_json: String,
+    /// By position.
+    pub tasks: Vec<PastTask>,
+    /// By position and number.
+    pub attempts: Vec<PastAttempt>,
+    /// Of a run with more than [`MOST_ATTEMPTS`].
+    pub attempts_left_out: i64,
+}
 
 /// The read model. Every session has a schema of its own to look in, `history`: the database may be the journal's.
 #[derive(Debug, Clone)]
 pub struct History {
+    /// The reads': the server gives up a statement of theirs after 3 s, and a connection is waited for 2 s. Neither
+    /// bounds a whole call, and a server that has gone silent is waited for: the caller sets its own limit.
     pool: PgPool,
     shard: i16,
 }
@@ -37,12 +209,115 @@ impl History {
         let options = options
             .application_name(PLAIN_NAME)
             .options([("search_path", SCHEMA), ("plan_cache_mode", "force_custom_plan")]);
-        Ok(Self { pool: PgPoolOptions::new().max_connections(READERS).connect_lazy_with(options), shard })
+        let pool = PgPoolOptions::new()
+            .max_connections(READERS)
+            .acquire_timeout(Duration::from_secs(2))
+            .connect_lazy_with(options.options([("statement_timeout", "3s")]));
+        Ok(Self { pool, shard })
+    }
+
+    /// Runs that ended, the latest end first, and how far history had got when they were read.
+    pub async fn ended(&self, wanted: &Wanted<'_>) -> Result<(Reach, Vec<EndedRun>), StoreError> {
+        let mut read = self.pool.begin_with(READ).await?;
+        let reach = self.reach(&mut read).await?;
+        let rows: Vec<EndedRow> = self.asked(sqlx::query_as(ENDED), wanted).fetch_all(&mut *read).await?;
+        read.commit().await?;
+        Ok((reach, rows.into_iter().map(EndedRow::read).collect::<Result<_, _>>()?))
+    }
+
+    /// `None`: history has no such run that ended.
+    pub async fn past(&self, run: RunId) -> Result<(Reach, Option<PastRun>), StoreError> {
+        let mut read = self.pool.begin_with(READ).await?;
+        let reach = self.reach(&mut read).await?;
+        let row: Option<EndedRow> =
+            sqlx::query_as(ONE_ENDED).bind(self.shard).bind(run).fetch_optional(&mut *read).await?;
+        let Some(row) = row else { return Ok((reach, None)) };
+        let sql = "select r.version, r.partition, r.generation, r.trigger, r.params_json, v.graph_json
+                   from run r join flow_version v using (shard, flow, version)
+                   where r.shard = $1 and r.run = $2";
+        type About = (String, Option<String>, i32, String, String, String);
+        let (version, partition, generation, trigger, params_json, graph_json): About =
+            sqlx::query_as(sql).bind(self.shard).bind(run).fetch_one(&mut *read).await?;
+        let sql = "select position, state, attempts, user_failures, infra_failures, ended_at_ms as ended_at
+                   from task where shard = $1 and run = $2 order by position";
+        let tasks: Vec<PastTask> = sqlx::query_as(sql).bind(self.shard).bind(run).fetch_all(&mut *read).await?;
+        // The latest of every task before any other, so that none is shown without how it stands.
+        let sql = "select * from (
+                       select a.run, a.position, a.number, a.agent, a.assigned_at_ms, a.started_at_ms, a.ended_at_ms,
+                              a.outcome, a.failed_by, a.reason
+                       from attempt a
+                       join task t on (t.shard, t.run, t.position) = (a.shard, a.run, a.position)
+                       where a.shard = $1 and a.run = $2
+                       order by a.number = t.attempts desc, a.assigned_at_ms desc, a.position, a.number desc
+                       limit $3
+                   ) kept order by position, number";
+        let attempts: Vec<AttemptRow> =
+            sqlx::query_as(sql).bind(self.shard).bind(run).bind(MOST_ATTEMPTS).fetch_all(&mut *read).await?;
+        read.commit().await?;
+        let attempts_left_out = tasks.iter().map(|task| task.attempts).sum::<i64>() - attempts.len() as i64;
+        let past = PastRun {
+            run: row.read()?,
+            version,
+            partition,
+            generation,
+            trigger,
+            params_json,
+            graph_json,
+            tasks,
+            attempts: attempts.into_iter().map(AttemptRow::read).collect::<Result<_, _>>()?,
+            attempts_left_out,
+        };
+        Ok((reach, Some(past)))
+    }
+
+    /// For the test that each question meets its index: the plan of what [`History::ended`] sends, with the same
+    /// values, in a session of the reads.
+    #[doc(hidden)]
+    pub async fn plan(&self, wanted: &Wanted<'_>) -> Result<Vec<String>, StoreError> {
+        let query = sqlx::query_as(AssertSqlSafe(format!("explain (costs off) {ENDED}")));
+        let lines: Vec<(String,)> = self.asked(query, wanted).fetch_all(&self.pool).await?;
+        Ok(lines.into_iter().map(|line| line.0).collect())
+    }
+
+    /// The values of [`ENDED`], in its order.
+    fn asked<'q, O>(
+        &self,
+        query: QueryAs<'q, Postgres, O, PgArguments>,
+        wanted: &Wanted<'_>,
+    ) -> QueryAs<'q, Postgres, O, PgArguments>
+    where
+        O: for<'r> FromRow<'r, PgRow>,
+    {
+        // Each end once, whatever was asked.
+        let ends: Vec<&str> = [RunEnd::Succeeded, RunEnd::Failed, RunEnd::Cancelled]
+            .into_iter()
+            .filter(|end| wanted.ends.is_empty() || wanted.ends.contains(end))
+            .map(end_word)
+            .collect();
+        query
+            .bind(self.shard)
+            .bind(ends)
+            .bind(wanted.flow.map(str::to_owned))
+            .bind(wanted.key_start.map(str::to_owned))
+            .bind(wanted.before.map(|before| before.0))
+            .bind(wanted.before.map(|before| before.1))
+            .bind(wanted.most)
+    }
+
+    async fn reach(&self, read: &mut PgConnection) -> Result<Reach, StoreError> {
+        let sql = "select seq, time_ms from projected where shard = $1";
+        let at: Option<(i64, Ms)> = sqlx::query_as(sql).bind(self.shard).fetch_optional(&mut *read).await?;
+        let (seq, time) = at.unwrap_or_default();
+        let sql = "select from_ms, to_ms from gap where shard = $1 order by from_seq";
+        let gaps: Vec<(Option<Ms>, Ms)> = sqlx::query_as(sql).bind(self.shard).fetch_all(read).await?;
+        Ok(Reach { seq, time, gaps: gaps.into_iter().map(|(from, to)| Gap { from, to }).collect() })
     }
 
     /// The right to write, `None` while another session has it. Brings the schema up to date first.
     pub async fn projector(&self) -> Result<Option<Projector>, StoreError> {
         let options = (*self.pool.connect_options()).clone().options([
+            // The reads' time limit is not for migrations and batches. The later setting wins.
+            ("statement_timeout", "0"),
             // Rows and cursor are lost together, and the journal still has the facts.
             ("synchronous_commit", "off"),
             // As a leader's: Postgres drops the session of a node that vanished, and with it the lock.
@@ -172,6 +447,92 @@ fn tells_causes(fact: &Fact) -> bool {
     )
 }
 
+/// As the journal writes it, and as history keeps it.
+fn end_word(end: RunEnd) -> &'static str {
+    match end {
+        RunEnd::Succeeded => "succeeded",
+        RunEnd::Failed => "failed",
+        RunEnd::Cancelled => "cancelled",
+    }
+}
+
+/// A word that a newer binary wrote.
+fn unknown(word: &str) -> StoreError {
+    sqlx::Error::Decode(format!("history holds a word this binary does not know: {word:?}").into()).into()
+}
+
+fn end_of(word: &str) -> Result<RunEnd, StoreError> {
+    match word {
+        "succeeded" => Ok(RunEnd::Succeeded),
+        "failed" => Ok(RunEnd::Failed),
+        "cancelled" => Ok(RunEnd::Cancelled),
+        other => Err(unknown(other)),
+    }
+}
+
+fn outcome_of(word: &str) -> Result<Outcome, StoreError> {
+    match word {
+        "succeeded" => Ok(Outcome::Succeeded),
+        "failed" => Ok(Outcome::Failed),
+        "cancelled" => Ok(Outcome::Cancelled),
+        "abandoned" => Ok(Outcome::Abandoned),
+        other => Err(unknown(other)),
+    }
+}
+
+fn blame_of(word: &str) -> Result<Blame, StoreError> {
+    match word {
+        "task" => Ok(Blame::Task),
+        "platform" => Ok(Blame::Platform),
+        "lost" => Ok(Blame::Lost),
+        other => Err(unknown(other)),
+    }
+}
+
+/// A row of [`ended_runs`]: the run, and the task that failed it if it failed.
+#[derive(sqlx::FromRow)]
+struct EndedRow {
+    run: RunId,
+    flow: String,
+    key: String,
+    state: String,
+    created_at_ms: Ms,
+    started_at_ms: Option<Ms>,
+    ended_at_ms: Ms,
+    tasks: i64,
+    tasks_done: i64,
+    id: Option<String>,
+    attempts: Option<i64>,
+    agent: Option<String>,
+    failed_at_ms: Option<Ms>,
+    failed_by: Option<String>,
+    reason: Option<String>,
+}
+
+impl EndedRow {
+    fn read(self) -> Result<EndedRun, StoreError> {
+        let failed = match (self.id, self.attempts, self.agent, self.failed_at_ms) {
+            (Some(id), Some(attempts), Some(agent), Some(ended_at)) => {
+                let by = self.failed_by.as_deref().map(blame_of).transpose()?;
+                Some(FailedTask { id, attempts, agent, ended_at, by, reason: self.reason })
+            }
+            _ => None,
+        };
+        Ok(EndedRun {
+            run: self.run,
+            flow: self.flow,
+            key: self.key,
+            end: end_of(&self.state)?,
+            created_at: self.created_at_ms,
+            started_at: self.started_at_ms,
+            ended_at: self.ended_at_ms,
+            tasks: self.tasks,
+            tasks_done: self.tasks_done,
+            failed,
+        })
+    }
+}
+
 /// Text that no text column has held on its way here, which Postgres would refuse for a zero character. Names of
 /// flows, versions, keys and agents are refused with one before they are journaled.
 fn text(raw: &str) -> String {
@@ -250,6 +611,20 @@ struct AttemptRow {
 }
 
 impl AttemptRow {
+    fn read(self) -> Result<PastAttempt, StoreError> {
+        Ok(PastAttempt {
+            position: self.position,
+            number: self.number,
+            agent: self.agent,
+            assigned_at: self.assigned_at_ms,
+            started_at: self.started_at_ms,
+            ended_at: self.ended_at_ms,
+            outcome: self.outcome.as_deref().map(outcome_of).transpose()?,
+            failed_by: self.failed_by.as_deref().map(blame_of).transpose()?,
+            reason: self.reason,
+        })
+    }
+
     fn end(&mut self, at: Ms, outcome: &str, failed_by: Option<&str>, reason: Option<&str>) {
         self.ended_at_ms = Some(at);
         self.outcome = Some(outcome.to_owned());
@@ -347,12 +722,7 @@ impl Rows {
             }
             Fact::RunFinished { at, run, end } => {
                 if let Some(row) = self.runs.get_mut(run) {
-                    let end = match end {
-                        RunEnd::Succeeded => "succeeded",
-                        RunEnd::Failed => "failed",
-                        RunEnd::Cancelled => "cancelled",
-                    };
-                    row.state = end.to_owned();
+                    row.state = end_word(*end).to_owned();
                     row.ended_at_ms = Some(*at);
                 }
             }

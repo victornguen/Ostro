@@ -6,7 +6,10 @@ use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 
 mod history;
 mod journal;
-pub use history::{History, Projector};
+pub use history::{
+    Blame, EndedRun, FailedTask, Gap, History, MOST_ATTEMPTS, Outcome, PastAttempt, PastRun, PastTask, Projector,
+    Reach, Wanted,
+};
 pub use journal::{Entry, Held, LeaderInfo, MOST_BYTES, MOST_ROWS, NewFact, NewKey, Tail};
 
 /// Sessions that are not a leader's. No holder may take this name: a takeover ends the old holder's sessions by name.

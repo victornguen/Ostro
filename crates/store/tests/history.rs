@@ -12,7 +12,10 @@ use ostro_core::fact::{Cause, Fact, Feature, RunEnd, SkipReason, Token, Trigger}
 use ostro_core::ir::Flow;
 use ostro_core::model::{Ms, RunId};
 use ostro_core::state::{Run, State, TaskState};
-use ostro_store::{History, NewFact, Projector, Store, StoreError};
+use ostro_store::{
+    Blame, EndedRun, FailedTask, Gap, History, MOST_ATTEMPTS, NewFact, Outcome, PastAttempt, PastTask, Projector,
+    Reach, Store, StoreError, Wanted,
+};
 use serde_json::{Value as Json, json};
 use sqlx::PgPool;
 
@@ -118,13 +121,17 @@ fn attempt(
 
 /// Flow `f` with tasks of these ids.
 fn flow(version: &str, tasks: &[&str]) -> Flow {
+    flow_of("f", version, tasks)
+}
+
+fn flow_of(id: &str, version: &str, tasks: &[&str]) -> Flow {
     let task = |id: &&str| {
         json!({"id": id, "kind": "python", "entrypoint": "pkg.mod:t", "code_hash": "h", "inputs": [], "after": [],
                "outputs": [], "retry": {"max_attempts": 9, "delay_ms": 0, "backoff": 1.0, "max_delay_ms": 0},
                "timeout_ms": null, "lease_ms": 1000, "limits": [], "resources": {}, "mode": "warm"})
     };
     let tasks: Vec<Json> = tasks.iter().map(task).collect();
-    let ir = json!({"format": 2, "id": "f", "namespace": "n", "version": version, "image": "i", "pool": "p",
+    let ir = json!({"format": 2, "id": id, "namespace": "n", "version": version, "image": "i", "pool": "p",
                     "params": {}, "schedule": null, "catch_up": "none", "max_active_runs": 9, "max_active_tasks": 9,
                     "tasks": tasks});
     serde_json::from_value(ir).unwrap()
@@ -154,12 +161,16 @@ impl Script {
     }
 
     fn created(&mut self, run: RunId, version: &str) -> &mut Self {
+        self.created_as(run, "f", version, &format!("k{run}"))
+    }
+
+    fn created_as(&mut self, run: RunId, flow: &str, version: &str, key: &str) -> &mut Self {
         self.add(|at| Fact::RunCreated {
             at,
             run,
-            flow: "f".into(),
+            flow: flow.into(),
             version: version.into(),
-            key: format!("k{run}"),
+            key: key.into(),
             partition: None,
             generation: 1,
             params: json!({"x": "a\0b"}),
@@ -702,6 +713,464 @@ async fn one_projector_at_a_time() {
     scratch.drop().await;
 }
 
+/// Shard 0's history of these facts, to read.
+async fn held(scratch: &Scratch, facts: &[Fact]) -> History {
+    project(&mut scratch.projector(0).await, facts, 1000).await;
+    History::new(&scratch.url, 0).unwrap()
+}
+
+/// Every run that ended, if there are not more than a thousand.
+fn all<'a>() -> Wanted<'a> {
+    Wanted { most: 1000, ..Wanted::default() }
+}
+
+async fn listed(history: &History, wanted: Wanted<'_>) -> Vec<RunId> {
+    history.ended(&wanted).await.unwrap().1.iter().map(|run| run.run).collect()
+}
+
+#[tokio::test]
+async fn pages_follow_one_another_without_loss_or_repeat() {
+    let Some(scratch) = Scratch::new("pages").await else { return };
+    let mut script = Script::default();
+    script.registered(flow("0", &[]));
+    for run in 1..=120 {
+        script.created(run, "0").started(run);
+    }
+    // The middle third ended at one and the same time, across the end of a page.
+    let (mut ends, mut same) = (Vec::new(), None);
+    for run in 1..=120 {
+        let end = if run % 7 == 0 { RunEnd::Cancelled } else { RunEnd::Succeeded };
+        script.add(|at| {
+            let at = if (41..=80).contains(&run) { *same.get_or_insert(at) } else { at };
+            ends.push((at, run));
+            Fact::RunFinished { at, run, end }
+        });
+    }
+    let history = held(&scratch, &script.facts).await;
+    ends.sort_by(|a, b| b.cmp(a));
+    let whole: Vec<RunId> = ends.iter().map(|&(_, run)| run).collect();
+    assert_eq!(listed(&history, all()).await, whole);
+
+    let (mut joined, mut sizes, mut before) = (Vec::new(), Vec::new(), None);
+    loop {
+        let (_, page) = history.ended(&Wanted { most: 50, before, ..all() }).await.unwrap();
+        let Some(last) = page.last() else { break };
+        before = Some((last.ended_at, last.run));
+        sizes.push(page.len());
+        joined.extend(page.iter().map(|run| run.run));
+        assert!(joined.len() <= whole.len(), "a page repeats");
+    }
+    assert_eq!((sizes, joined), (vec![50, 50, 20], whole));
+    scratch.drop().await;
+}
+
+#[tokio::test]
+async fn each_filter_alone_and_together() {
+    use RunEnd::{Cancelled, Failed, Succeeded};
+    let Some(scratch) = Scratch::new("filters").await else { return };
+    let mut script = Script::default();
+    script.registered(flow_of("f", "0", &[])).registered(flow_of("g", "0", &[]));
+    let runs = [
+        ("f", "A-1", Succeeded),
+        ("f", "a-2", Failed),
+        ("g", "a-3", Cancelled),
+        ("g", "ab", Succeeded),
+        ("f", "%_x", Succeeded),
+        ("g", "%_y", Failed),
+        ("f", "%ax", Cancelled),
+    ];
+    for (run, (flow, key, end)) in (1..).zip(runs) {
+        script.created_as(run, flow, "0", key).started(run).finished(run, end);
+    }
+    let history = held(&scratch, &script.facts).await;
+    let (_, rows) = history.ended(&all()).await.unwrap();
+    let ended = |run: RunId| rows.iter().find(|row| row.run == run).unwrap().ended_at;
+    let flow = |flow| Wanted { flow: Some(flow), ..all() };
+    let key = |start| Wanted { key_start: Some(start), ..all() };
+    let ends = |ends| Wanted { ends, ..all() };
+    let before = |time, run| Wanted { before: Some((time, run)), ..all() };
+
+    for (what, wanted, expected) in [
+        ("everything", all(), vec![7, 6, 5, 4, 3, 2, 1]),
+        ("a flow", flow("f"), vec![7, 5, 2, 1]),
+        ("a flow nobody has", flow("h"), vec![]),
+        ("one end", ends(&[Failed]), vec![6, 2]),
+        ("two ends", ends(&[Cancelled, Succeeded]), vec![7, 5, 4, 3, 1]),
+        ("an end twice", ends(&[Failed, Failed]), vec![6, 2]),
+        ("what a pattern would read otherwise", key("%_"), vec![6, 5]),
+        ("a small letter", key("a"), vec![4, 3, 2]),
+        ("a capital", key("A"), vec![1]),
+        ("before a time", before(ended(4), 0), vec![3, 2, 1]),
+        ("before a time and a run", before(ended(4), 5), vec![4, 3, 2, 1]),
+        ("at most", Wanted { most: 2, ..all() }, vec![7, 6]),
+        (
+            "all of them",
+            Wanted { flow: Some("g"), ends: &[Failed, Cancelled], key_start: Some("a"), ..before(ended(7), 0) },
+            vec![3],
+        ),
+        ("a flow, a key and a time", Wanted { flow: Some("f"), key_start: Some("%"), ..before(ended(7), 0) }, vec![5]),
+    ] {
+        assert_eq!(listed(&history, wanted).await, expected, "{what}");
+    }
+    assert!(listed(&History::new(&scratch.url, 1).unwrap(), all()).await.is_empty(), "another shard's");
+    scratch.drop().await;
+}
+
+#[tokio::test]
+async fn an_unfinished_run_is_neither_listed_nor_returned() {
+    let Some(scratch) = Scratch::new("unfinished").await else { return };
+    let mut script = Script::default();
+    script.registered(flow("1", &["a"]));
+    script.created(1, "1"); // queued
+    script.created(2, "1").started(2).begun(2, 0, 1);
+    script.created(3, "1").started(3).run_cancelling(3);
+    script.created(4, "1").run_cancelling(4).finished(4, RunEnd::Cancelled);
+    let history = held(&scratch, &script.facts).await;
+    assert_eq!(listed(&history, all()).await, [4]);
+    for run in [1, 2, 3, 99] {
+        assert_eq!(history.past(run).await.unwrap().1, None, "run {run}");
+    }
+    assert!(history.past(4).await.unwrap().1.is_some());
+    assert_eq!(History::new(&scratch.url, 1).unwrap().past(4).await.unwrap().1, None, "another shard's");
+    scratch.drop().await;
+}
+
+#[tokio::test]
+async fn a_failed_run_names_the_task_that_failed_first() {
+    let Some(scratch) = Scratch::new("failed").await else { return };
+    let mut script = Script::default();
+    script.registered(flow("1", &["a", "b", "c"]));
+    // Told no cause yet.
+    script.created(1, "1").started(1).begun(1, 0, 1).failed(1, 0, Cause::User, false, None);
+    script.skipped(1, 1, SkipReason::NotTaken).skipped(1, 2, SkipReason::NotTaken).finished(1, RunEnd::Failed);
+    script.enabled(Feature::FailureCause);
+    // The last by position fails first.
+    script.created(2, "1").started(2).begun(2, 0, 1).begun(2, 1, 1).begun(2, 2, 1);
+    script.failed(2, 2, Cause::User, true, Some("once")).begun(2, 2, 2);
+    script.failed(2, 2, Cause::User, false, Some("c broke"));
+    let third_failed = script.facts.last().unwrap().at();
+    script.failed(2, 1, Cause::Infra, false, Some("b broke")).succeeded(2, 0, 1).finished(2, RunEnd::Failed);
+    // Two at the same time: the first by position.
+    script.created(3, "1").started(3).begun(3, 0, 1).begun(3, 1, 1).begun(3, 2, 1).succeeded(3, 2, 1);
+    let same = script.facts.last().unwrap().at() + 1;
+    for task in [1, 0] {
+        script.add(|_| Fact::TaskFailed { at: same, run: 3, task, cause: Cause::Infra, retry_at: None, reason: None });
+    }
+    script.finished(3, RunEnd::Failed);
+    // An agent that stopped answering.
+    script.created(4, "1").started(4).begun(4, 1, 1).suspected(4, 1, false);
+    let lost = script.facts.last().unwrap().at();
+    script.skipped(4, 0, SkipReason::NotTaken).skipped(4, 2, SkipReason::NotTaken).finished(4, RunEnd::Failed);
+    // Neither a run that succeeded after a failure nor a cancelled one failed by a task.
+    script.created(5, "1").started(5).begun(5, 0, 1).failed(5, 0, Cause::User, true, None);
+    script.begun(5, 0, 2).succeeded(5, 0, 2);
+    script.skipped(5, 1, SkipReason::NotTaken).skipped(5, 2, SkipReason::NotTaken).finished(5, RunEnd::Succeeded);
+    script.created(6, "1").started(6).begun(6, 0, 1).failed(6, 0, Cause::User, false, None);
+    script.skipped(6, 1, SkipReason::NotTaken).skipped(6, 2, SkipReason::NotTaken).finished(6, RunEnd::Cancelled);
+    let history = held(&scratch, &script.facts).await;
+
+    let (_, rows) = history.ended(&all()).await.unwrap();
+    let failed: BTreeMap<RunId, Option<FailedTask>> = rows.iter().map(|row| (row.run, row.failed.clone())).collect();
+    let task = |id: &str, attempts, ended_at, by, reason: Option<&str>| {
+        let reason = reason.map(str::to_owned);
+        Some(FailedTask { id: id.into(), attempts, agent: format!("agent-{attempts}"), ended_at, by, reason })
+    };
+    let first_failed = failed[&1].as_ref().unwrap().ended_at;
+    assert_eq!(failed[&1], task("a", 1, first_failed, None, None));
+    assert_eq!(failed[&2], task("c", 2, third_failed, Some(Blame::Task), Some("c broke")));
+    assert_eq!(failed[&3], task("a", 1, same, Some(Blame::Platform), None));
+    assert_eq!(failed[&4], task("b", 1, lost, Some(Blame::Lost), None));
+    assert_eq!((&failed[&5], &failed[&6]), (&None, &None));
+    // One run alone says the same of itself as the list does.
+    for row in rows {
+        assert_eq!(history.past(row.run).await.unwrap().1.unwrap().run, row);
+    }
+    scratch.drop().await;
+}
+
+#[tokio::test]
+async fn a_run_is_returned_with_every_attempt() {
+    let Some(scratch) = Scratch::new("past").await else { return };
+    let mut script = Script::default();
+    let params = json!({"day": "d"});
+    script.enabled(Feature::FailureCause).registered(flow("1", &["a", "b"]));
+    script.add(|at| Fact::RunCreated {
+        at,
+        run: 1,
+        flow: "f".into(),
+        version: "1".into(),
+        key: "k".into(),
+        partition: Some("p".into()),
+        generation: 3,
+        params: params.clone(),
+        trigger: Trigger::Schedule,
+    });
+    script.started(1).begun(1, 0, 1).suspected(1, 0, true);
+    script.begun(1, 0, 2).failed(1, 0, Cause::Infra, true, Some("no memory"));
+    script.begun(1, 0, 3).failed(1, 0, Cause::User, false, Some("bad"));
+    script.skipped(1, 1, SkipReason::UpstreamFailed).finished(1, RunEnd::Failed);
+    // And the other ways an attempt ends.
+    script.created(2, "1").started(2).ready(2, 0).assigned(2, 0, 1).abandoned(2, 0).assigned(2, 0, 2);
+    script.add(|at| Fact::TaskRunning { at, run: 2, task: 0 }).succeeded(2, 0, 2);
+    script.begun(2, 1, 1).run_cancelling(2).cancelling(2, 1).cancelled(2, 1).finished(2, RunEnd::Cancelled);
+    let history = held(&scratch, &script.facts).await;
+
+    let (reach, past) = history.past(1).await.unwrap();
+    assert_eq!(reach, history.ended(&all()).await.unwrap().0);
+    let past = past.unwrap();
+    let failed = FailedTask {
+        id: "a".into(),
+        attempts: 3,
+        agent: "agent-3".into(),
+        ended_at: 160,
+        by: Some(Blame::Task),
+        reason: Some("bad".into()),
+    };
+    let run = EndedRun {
+        run: 1,
+        flow: "f".into(),
+        key: "k".into(),
+        end: RunEnd::Failed,
+        created_at: 30,
+        started_at: Some(40),
+        ended_at: 180,
+        tasks: 2,
+        tasks_done: 2,
+        failed: Some(failed),
+    };
+    assert_eq!(past.run, run);
+    let about = (&*past.version, past.partition.as_deref(), past.generation, &*past.trigger, &*past.params_json);
+    assert_eq!(about, ("1", Some("p"), 3, "schedule", &*params.to_string()));
+    assert_eq!(serde_json::from_str::<Flow>(&past.graph_json).unwrap(), flow("1", &["a", "b"]));
+    let task = |position, state: &str, attempts, user_failures, infra_failures, ended_at| PastTask {
+        position,
+        state: state.into(),
+        attempts,
+        user_failures,
+        infra_failures,
+        ended_at: Some(ended_at),
+    };
+    assert_eq!(past.tasks, [task(0, "failed", 3, 1, 2, 160), task(1, "upstream_failed", 0, 0, 0, 170)]);
+    let attempt = |number: i64, assigned_at, ended_at, by, reason: Option<&str>| PastAttempt {
+        position: 0,
+        number,
+        agent: format!("agent-{number}"),
+        assigned_at,
+        started_at: Some(assigned_at + 10),
+        ended_at: Some(ended_at),
+        outcome: Some(Outcome::Failed),
+        failed_by: Some(by),
+        reason: reason.map(str::to_owned),
+    };
+    let attempts = [
+        attempt(1, 60, 80, Blame::Lost, None),
+        attempt(2, 100, 120, Blame::Platform, Some("no memory")),
+        attempt(3, 140, 160, Blame::Task, Some("bad")),
+    ];
+    assert_eq!((past.attempts.as_slice(), past.attempts_left_out), (&attempts[..], 0));
+
+    let past = history.past(2).await.unwrap().1.unwrap();
+    let outcomes: Vec<_> = past.attempts.iter().map(|a| (a.position, a.number, a.outcome, a.failed_by)).collect();
+    let outcome = |position, number, outcome| (position, number, Some(outcome), None);
+    assert_eq!(
+        outcomes,
+        [outcome(0, 1, Outcome::Abandoned), outcome(0, 2, Outcome::Succeeded), outcome(1, 1, Outcome::Cancelled)]
+    );
+    scratch.drop().await;
+}
+
+#[tokio::test]
+async fn what_a_run_has_more_than_the_most_is_counted() {
+    let Some(scratch) = Scratch::new("most").await else { return };
+    let mut script = Script::default();
+    script.registered(flow("1", &["a", "b", "c"])).created(1, "1").started(1);
+    // Two tasks whose only attempts are the oldest of all, and one with all the others.
+    script.begun(1, 0, 1).succeeded(1, 0, 1).begun(1, 1, 1).succeeded(1, 1, 1);
+    let last = MOST_ATTEMPTS as u32 + 48;
+    for attempt in 1..=last {
+        script.begun(1, 2, attempt).failed(1, 2, Cause::User, attempt < last, None);
+    }
+    script.finished(1, RunEnd::Failed);
+    let history = held(&scratch, &script.facts).await;
+    let past = history.past(1).await.unwrap().1.unwrap();
+    assert_eq!((past.attempts.len() as i64, past.attempts_left_out), (MOST_ATTEMPTS, 50));
+    let kept: Vec<(i32, i64)> = past.attempts.iter().map(|attempt| (attempt.position, attempt.number)).collect();
+    let expected: Vec<(i32, i64)> =
+        [(0, 1), (1, 1)].into_iter().chain((51..=i64::from(last)).map(|number| (2, number))).collect();
+    assert_eq!(kept, expected);
+    scratch.drop().await;
+}
+
+#[tokio::test]
+async fn the_reach_tells_seq_time_and_gaps() {
+    let Some(scratch) = Scratch::new("reach").await else { return };
+    let mut script = Script::default();
+    script.registered(flow("0", &[])).created(1, "0").started(1);
+    let mut projector = scratch.projector(0).await;
+    let history = History::new(&scratch.url, 0).unwrap();
+    let reach = async || history.ended(&all()).await.unwrap().0;
+    assert_eq!(reach().await, Reach::default());
+
+    projector.apply(&script.facts).await.unwrap();
+    assert_eq!(reach().await, Reach { seq: 3, time: 30, gaps: vec![] });
+    projector.skip_to(10, 100, &[]).await.unwrap();
+    let first = Gap { from: Some(30), to: 100 };
+    // The time is of the last fact read, not of the ones that are gone.
+    assert_eq!(reach().await, Reach { seq: 9, time: 30, gaps: vec![first.clone()] });
+    projector.apply(&[Fact::LimitSet { at: 100, name: "l".into(), capacity: 1 }]).await.unwrap();
+    projector.skip_to(20, 200, &[]).await.unwrap();
+    let both = Reach { seq: 19, time: 100, gaps: vec![first, Gap { from: Some(100), to: 200 }] };
+    assert_eq!(reach().await, both);
+    assert_eq!(history.past(1).await.unwrap().0, both);
+
+    // Nothing was read before the first gap of another.
+    scratch.projector(1).await.skip_to(5, 50, &[]).await.unwrap();
+    let (reach, _) = History::new(&scratch.url, 1).unwrap().ended(&all()).await.unwrap();
+    assert_eq!(reach, Reach { seq: 4, time: 0, gaps: vec![Gap { from: None, to: 50 }] });
+    scratch.drop().await;
+}
+
+/// Until some session waits for a lock on the table of runs.
+async fn waits_for_the_runs(pool: &PgPool) {
+    let sql = "select exists (select from pg_locks l join pg_database d on d.oid = l.database
+               where d.datname = current_database() and l.relation = 'history.run'::regclass and not l.granted)";
+    let since = Instant::now();
+    while !sqlx::query_scalar::<_, bool>(sql).fetch_one(pool).await.unwrap() {
+        assert!(since.elapsed() < Duration::from_secs(60), "nobody waited");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_read_is_of_one_moment() {
+    let Some(scratch) = Scratch::new("moment").await else { return };
+    let mut script = Script::default();
+    script.registered(flow("0", &[])).created(1, "0").started(1).finished(1, RunEnd::Succeeded);
+    let history = held(&scratch, &script.facts).await;
+    let mut lock = scratch.pool.begin().await.unwrap();
+    sqlx::raw_sql("lock table history.run in access exclusive mode").execute(&mut *lock).await.unwrap();
+    // The read has seen how far history got, and waits for the runs while both change.
+    let read = tokio::spawn(async move { history.ended(&all()).await });
+    waits_for_the_runs(&scratch.pool).await;
+    let sql = "update history.projected set seq = 99;
+               update history.run set key = 'later';";
+    sqlx::raw_sql(sql).execute(&mut *lock).await.unwrap();
+    lock.commit().await.unwrap();
+    let (reach, runs) = read.await.unwrap().unwrap();
+    assert_eq!((reach.seq, &*runs[0].key), (4, "k1"));
+    scratch.drop().await;
+}
+
+/// A statement of a read that takes too long is given up; the projector, and its migrations, take as long as they take.
+#[tokio::test]
+async fn only_the_reads_give_up() {
+    let Some(scratch) = Scratch::new("timeout").await else { return };
+    let mut script = Script::default();
+    script.registered(flow("0", &[])).created(1, "0");
+    let mut projector = scratch.projector(0).await;
+    let history = History::new(&scratch.url, 0).unwrap();
+    let mut lock = scratch.pool.begin().await.unwrap();
+    sqlx::raw_sql("lock table history.run in access exclusive mode").execute(&mut *lock).await.unwrap();
+    let facts = script.facts.clone();
+    let write = tokio::spawn(async move { projector.apply(&facts).await });
+    waits_for_the_runs(&scratch.pool).await;
+
+    let since = Instant::now();
+    // The bound only ends a read that would wait for ever.
+    let read = tokio::time::timeout(Duration::from_secs(60), history.ended(&all())).await.expect("never gave up");
+    let waited = since.elapsed();
+    let Err(StoreError::Database(sqlx::Error::Database(error))) = read else { panic!("{read:?}") };
+    assert_eq!(error.code().as_deref(), Some("57014"), "{error}"); // cancelled for its statement's time
+    assert!(waited >= Duration::from_secs(3), "{waited:?}");
+    assert!(!write.is_finished(), "the projector waits on");
+    lock.rollback().await.unwrap();
+    write.await.unwrap().unwrap();
+
+    // Nor does a read wait long for a database that takes a connection and says nothing.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("postgres://postgres@{}/d?sslmode=disable", silent.local_addr().unwrap());
+    let since = Instant::now();
+    let read = History::new(&url, 0).unwrap().past(1).await;
+    assert!(matches!(read, Err(StoreError::Database(sqlx::Error::PoolTimedOut))), "{read:?}");
+    assert!(since.elapsed() >= Duration::from_secs(2), "{:?}", since.elapsed());
+    scratch.drop().await;
+}
+
+/// A `History` may end up in a log line or in the `Debug` of whatever holds it.
+#[tokio::test]
+async fn what_is_printed_of_it_has_no_password() {
+    let history = History::new("postgres://someone:not-for-logs@db.test/d", 0).unwrap();
+    let printed = format!("{history:?}");
+    assert!(!printed.contains("not-for-logs"), "{printed}");
+}
+
+/// Where no projector has ever run there are no tables: that is not an empty history, which would answer.
+#[tokio::test]
+async fn a_read_where_no_projector_ever_ran_is_an_error() {
+    let Some(scratch) = Scratch::new("no_schema").await else { return };
+    let history = History::new(&scratch.url, 0).unwrap();
+    for read in [history.ended(&all()).await.map(drop), history.past(1).await.map(drop)] {
+        let Err(StoreError::Database(sqlx::Error::Database(error))) = read else { panic!("{read:?}") };
+        assert_eq!(error.code().as_deref(), Some("42P01"), "{error}"); // there is no such table
+    }
+    scratch.drop().await;
+}
+
+/// The plan of one question, and of its scan of this index: the node above it and its condition.
+async fn scan(history: &History, wanted: Wanted<'_>, index: &str) -> (String, String) {
+    let plan = history.plan(&wanted).await.unwrap();
+    let text = plan.join("\n");
+    // What was not asked for is not in the plan at all.
+    assert!(!text.contains("IS NULL"), "{text}");
+    let at = plan.iter().position(|line| line.contains(&format!("using {index} on run")));
+    assert!(at.is_some(), "{index} is not used:\n{text}");
+    let at = at.unwrap();
+    let above = plan[..at].iter().rfind(|line| line.contains("->")).unwrap();
+    (above.clone(), plan[at + 1].clone())
+}
+
+#[tokio::test]
+async fn each_question_uses_its_index() {
+    let Some(scratch) = Scratch::new("index").await else { return };
+    drop(scratch.projector(0).await); // the schema
+    let sql = "insert into history.run (shard, run, flow, version, key, generation, trigger, params_json,
+                                        created_at_ms, started_at_ms, ended_at_ms, state, tasks, tasks_done)
+               select 0, n, 'flow-' || (n % 20), '1', 'key-' || lpad(n::text, 8, '0'), 1, 'manual', '{}', n, n, n,
+                      case when n % 20 = 0 then 'failed' when n % 50 = 1 then 'cancelled' else 'succeeded' end, 3, 3
+               from generate_series(1, 20000) n;
+               analyze history.run;";
+    sqlx::raw_sql(sql).execute(&scratch.pool).await.unwrap();
+    let history = History::new(&scratch.url, 0).unwrap();
+    let page = Wanted { most: 51, ..Wanted::default() };
+    let before = Some((10_000, 10_000));
+
+    // By end: the index gives each state's runs in order, so nothing sorts them before the page is full.
+    for (what, wanted, index, condition) in [
+        ("any flow", page, "run_by_end", "state = e.state"),
+        ("any flow, before", Wanted { before, ..page }, "run_by_end", "ROW(ended_at_ms, run) <"),
+        ("one flow", Wanted { flow: Some("flow-3"), ..page }, "run_of_flow", "flow = 'flow-3'"),
+        ("one flow, before", Wanted { flow: Some("flow-3"), before, ..page }, "run_of_flow", "ROW(ended_at_ms, run) <"),
+    ] {
+        let (above, found) = scan(&history, wanted, index).await;
+        assert!(above.contains("Limit"), "{what}: {above}");
+        assert!(found.contains("Index Cond") && found.contains(condition), "{what}: {found}");
+    }
+    // A start that many runs have is read by end as well, and decided in the index: a run whose key does not match is
+    // not fetched.
+    for (what, wanted, index) in [
+        ("a broad start", Wanted { key_start: Some("key-"), ..page }, "run_by_end"),
+        ("a broad start of a flow", Wanted { key_start: Some("key-"), flow: Some("flow-3"), ..page }, "run_of_flow"),
+    ] {
+        let (above, found) = scan(&history, wanted, index).await;
+        assert!(above.contains("Limit"), "{what}: {above}");
+        assert!(found.contains("Index Cond") && found.contains("(key >= 'key-'"), "{what}: {found}");
+    }
+    // By a key's start that few runs have: a range of the keys, sorted after.
+    let (_, found) = scan(&history, Wanted { key_start: Some("key-000012"), ..page }, "run_by_key").await;
+    assert!(found.contains("Index Cond") && found.contains("(key >= 'key-000012'"), "a key's start: {found}");
+    scratch.drop().await;
+}
+
 #[tokio::test]
 async fn history_and_the_journal_can_share_a_database() {
     for (name, journal_first) in [("shared_journal_first", true), ("shared_history_first", false)] {
@@ -733,4 +1202,237 @@ async fn history_and_the_journal_can_share_a_database() {
         assert_eq!(tables, ["history._sqlx_migrations", "history.run", "public._sqlx_migrations", "public.fact"]);
         scratch.drop().await;
     }
+}
+
+/// Fact number `step` of run `run`, of three tasks: 15 facts of a run that succeeds or fails, and 11 of one that is
+/// cancelled while its first task runs. Of each flow's runs one in twenty fails and one in fifty is cancelled. Keys are
+/// in the order of the runs, and those of failed runs have a start of their own, so that one can be asked for whose
+/// runs all have one end.
+fn step_of(run: RunId, step: u16, at: Ms) -> Option<Fact> {
+    // The run's flow is `run % 20`, so this is its number among that flow's runs.
+    let nth = run / 20;
+    let (failed, cancelled) = (nth % 20 == 0, nth % 50 == 1);
+    let token = |task| Token { run, task, attempt: 1, nonce: 7 };
+    Some(match (step, cancelled) {
+        (0, _) => Fact::RunCreated {
+            at,
+            run,
+            flow: format!("flow-{:02}", run % 20),
+            version: "1".into(),
+            key: format!("{}-{run:07}", if failed { "kf" } else { "k" }),
+            partition: None,
+            generation: 1,
+            params: json!({"day": "2026-01-01"}),
+            trigger: Trigger::Manual,
+        },
+        (1, _) => Fact::RunStarted { at, run },
+        (5, true) => Fact::RunCancelling { at, run },
+        (6, true) => Fact::TaskCancelling { at, run, task: 0 },
+        (7..=9, true) => Fact::TaskCancelled { at, run, task: step - 7 },
+        (10, true) => Fact::RunFinished { at, run, end: RunEnd::Cancelled },
+        (11.., true) => return None,
+        (13, false) if failed => {
+            let (cause, reason) = (Cause::User, Some("the task raised an error".into()));
+            Fact::TaskFailed { at, run, task: 2, cause, retry_at: None, reason }
+        }
+        (2..=13, _) => {
+            let task = (step - 2) / 4;
+            match (step - 2) % 4 {
+                0 => Fact::TaskReady { at, run, task },
+                1 => Fact::TaskAssigned { at, token: token(task), agent: format!("agent-{}", run % 16) },
+                2 => Fact::TaskRunning { at, run, task },
+                _ => Fact::TaskSucceeded { at, token: token(task), outputs: Vec::new() },
+            }
+        }
+        (14, false) => {
+            let end = if failed { RunEnd::Failed } else { RunEnd::Succeeded };
+            Fact::RunFinished { at, run, end }
+        }
+        _ => return None,
+    })
+}
+
+/// A journal made up as it is projected: 100 runs at a time are under way, their facts taking turns.
+#[derive(Default)]
+struct Journal {
+    waiting: Vec<Fact>,
+    at: Ms,
+    runs: RunId,
+    facts: i64,
+    applying: Duration,
+}
+
+impl Journal {
+    /// With the twenty flows registered.
+    fn of_flows() -> Self {
+        let mut journal = Self::default();
+        for n in 0..20 {
+            let flow = flow_of(&format!("flow-{n:02}"), "1", &["a", "b", "c"]);
+            journal.add(|at| Some(Fact::FlowRegistered { at, flow }));
+        }
+        journal.add(|at| Some(Fact::FeatureEnabled { at, feature: Feature::FailureCause }));
+        journal
+    }
+
+    /// The facts of these runs, which are under way together and take turns.
+    fn make(&mut self, runs: std::ops::RangeInclusive<RunId>) {
+        for step in 0..15 {
+            for run in runs.clone() {
+                self.add(|at| step_of(run, step, at));
+            }
+        }
+        self.runs = *runs.end();
+    }
+
+    fn add(&mut self, fact: impl FnOnce(Ms) -> Option<Fact>) {
+        if let Some(fact) = fact(self.at + 1) {
+            self.at += 1;
+            self.waiting.push(fact);
+        }
+    }
+
+    /// Projects up to the run `last`, in pages of 1,000 facts, and tells how fast. Only `apply` is timed.
+    async fn project(&mut self, projector: &mut Projector, last: RunId) {
+        let (mut facts, mut applying, since) = (self.facts, self.applying, Instant::now());
+        let from = self.runs;
+        while self.runs < last {
+            self.make(self.runs + 1..=(self.runs + 100).min(last));
+            let full = if self.runs == last { 1 } else { 1000 };
+            while self.waiting.len() >= full {
+                let page: Vec<Fact> = self.waiting.drain(..self.waiting.len().min(1000)).collect();
+                let began = Instant::now();
+                projector.apply(&page).await.unwrap();
+                self.applying += began.elapsed();
+                self.facts += page.len() as i64;
+            }
+        }
+        (facts, applying) = (self.facts - facts, self.applying - applying);
+        println!(
+            "runs {} to {last}: {facts} facts in {:.1} s of apply ({:.1} s with their making): {:.0} facts per second",
+            from + 1,
+            applying.as_secs_f64(),
+            since.elapsed().as_secs_f64(),
+            facts as f64 / applying.as_secs_f64()
+        );
+    }
+}
+
+/// Twenty answers to one question, the slowest and the median of them.
+async fn twenty<T>(what: &str, mut ask: impl AsyncFnMut(RunId) -> Result<T, StoreError>, rows: impl Fn(&T) -> usize) {
+    let (mut times, mut found, mut errors) = (Vec::new(), 0, Vec::new());
+    for n in 0..20 {
+        let began = Instant::now();
+        let answer = ask(n).await;
+        times.push(began.elapsed());
+        match answer {
+            Ok(answer) => found = rows(&answer),
+            Err(error) => errors.push(error.to_string()),
+        }
+    }
+    times.sort();
+    let ms = |time: Duration| time.as_secs_f64() * 1000.0;
+    let (slowest, median) = (ms(times[19]), ms((times[9] + times[10]) / 2));
+    println!("  {what}: slowest {slowest:.2} ms, median {median:.2} ms, {found} rows, {} errors", errors.len());
+    if let Some(error) = errors.first() {
+        println!("    the first error: {error}");
+    }
+}
+
+async fn answers(scratch: &Scratch, runs: RunId) {
+    sqlx::raw_sql("analyze history.run, history.task, history.attempt").execute(&scratch.pool).await.unwrap();
+    let history = History::new(&scratch.url, 0).unwrap();
+    let sql = "select ended_at_ms from history.run where run = $1";
+    let middle: i64 = sqlx::query_scalar(sql).bind(runs / 2).fetch_one(&scratch.pool).await.unwrap();
+    let page = Wanted { most: 51, ..Wanted::default() };
+    let flow = Wanted { flow: Some("flow-07"), ..page };
+    let key = |start| Wanted { key_start: Some(start), ..page };
+    let before = Some((middle, runs / 2));
+    history.ended(&page).await.unwrap(); // connects, which no answer below has to
+    println!("over {runs} runs, after analyze, a page of 51:");
+    for (what, wanted) in [
+        ("any flow, every end", page),
+        ("any flow, failed", Wanted { ends: &[RunEnd::Failed], ..page }),
+        ("one flow of twenty, every end", flow),
+        ("one flow, failed", Wanted { ends: &[RunEnd::Failed], ..flow }),
+        ("any flow, before the middle of history", Wanted { before, ..page }),
+        ("one flow, before the middle of history", Wanted { before, ..flow }),
+        ("a key's start that one run has", key("k-0012345")),
+        ("a key's start that 100 runs have", key("k-00123")),
+        ("a key's start that 9,500 old runs have", key("k-001")),
+        ("a key's start that 95,000 old runs have", key("k-00")),
+        ("a key's start that every run has", key("k")),
+        ("a key's start that no run has", key("z")),
+        ("one flow and a key's start that 9,500 old runs have", Wanted { flow: Some("flow-07"), ..key("k-001") }),
+        ("one flow and a key's start that 95,000 old runs have", Wanted { flow: Some("flow-07"), ..key("k-00") }),
+        // An end that fewer runs have than a page holds, here none at all: the other two of the three.
+        ("a key's start that only failed runs have, every end", key("kf-")),
+        ("a key's start that only failed runs have, failed", Wanted { ends: &[RunEnd::Failed], ..key("kf-") }),
+        ("one flow and a key's start that only failed runs have", Wanted { flow: Some("flow-07"), ..key("kf-") }),
+    ] {
+        twenty(what, async |_| history.ended(&wanted).await, |(_, rows)| rows.len()).await;
+        for line in history.plan(&wanted).await.unwrap() {
+            println!("      | {line}");
+        }
+    }
+    // Runs spread over the whole of history, a different one each time: the 5th of a flow's twenty succeeded, the
+    // 20th failed.
+    let one = async |run| history.past(run).await;
+    let rows = |answer: &(Reach, Option<ostro_store::PastRun>)| answer.1.as_ref().map_or(0, |run| run.attempts.len());
+    let apart = runs / 400;
+    twenty("past, a run that succeeded", async |n| one((n * apart + 5) * 20 + 3).await, rows).await;
+    twenty("past, a run that failed", async |n| one((n + 1) * apart * 20).await, rows).await;
+}
+
+async fn database_size(scratch: &Scratch) -> i64 {
+    let sql = "select pg_database_size(current_database())";
+    sqlx::query_scalar(sql).fetch_one(&scratch.pool).await.unwrap()
+}
+
+/// Of the disk that holds `/`, in bytes, from a file with the output of `df -k /` that whoever measures keeps fresh:
+/// this crate starts no process. None without one.
+fn free_disk() -> Option<i64> {
+    let text = std::fs::read_to_string(std::env::var_os("OSTRO_HISTORY_COST_DF")?).unwrap();
+    Some(text.lines().nth(1).unwrap().split_whitespace().nth(3).unwrap().parse::<i64>().unwrap() * 1024)
+}
+
+/// Not a check: prints how fast facts are projected and how long the reads take. It grows to a million runs only if
+/// the database is small and the disk is known to be empty enough after the first 200,000.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement: minutes, and gigabytes of disk"]
+async fn history_cost() {
+    const FIRST: RunId = 200_000;
+    const LAST: RunId = 1_000_000;
+    let Some(scratch) = Scratch::new("cost").await else { return };
+    let sql = "select version() || ', shared_buffers ' || current_setting('shared_buffers')";
+    println!("{}", sqlx::query_scalar::<_, String>(sql).fetch_one(&scratch.pool).await.unwrap());
+    let mut projector = scratch.projector(0).await;
+    // The made-up journal is one a server could have written: its first runs fold.
+    let (mut sample, mut state) = (Journal::of_flows(), State::default());
+    sample.make(1..=100);
+    sample.waiting.iter().for_each(|fact| state.fold(fact).unwrap());
+
+    let mut journal = Journal::of_flows();
+    for last in (FIRST / 5..=FIRST).step_by(FIRST as usize / 5) {
+        journal.project(&mut projector, last).await;
+    }
+    let seconds = journal.applying.as_secs_f64();
+    let rate = journal.facts as f64 / seconds;
+    println!("{FIRST} runs: {} facts in {seconds:.1} s of apply: {rate:.0} facts per second", journal.facts);
+    let size = database_size(&scratch).await;
+    println!("database: {size} bytes");
+    answers(&scratch, FIRST).await;
+
+    let free = free_disk();
+    println!("after {FIRST} runs: database {size} bytes, free disk {free:?} bytes");
+    if size < 1_000_000_000 && free.is_some_and(|free| free >= 15 << 30) {
+        for last in (2 * FIRST..=LAST).step_by(FIRST as usize) {
+            journal.project(&mut projector, last).await;
+        }
+        println!("database: {} bytes", database_size(&scratch).await);
+        answers(&scratch, LAST).await;
+        println!("free disk at the end: {:?} bytes", free_disk());
+    } else {
+        println!("{LAST} runs were not measured: that needs a database under 1 GB and 15 GiB free by now");
+    }
+    scratch.drop().await;
 }
