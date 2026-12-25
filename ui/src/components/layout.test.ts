@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { layout, middle, opening, PLATE } from "./layout";
+import { layout, middle, opening, outOfSight, PLATE, turned } from "./layout";
 
 const edge = (from: string, to: string, orderOnly = false) => ({ from, to, orderOnly });
 const ids = ["double", "flaky", "slow", "total"];
@@ -27,6 +27,24 @@ test("an edge that skips tasks passes beside them, not under them", () => {
     expect(levels[index][0]).toBe(x + PLATE.width);
     expect(levels[index][1] < y || levels[index][1] > y + PLATE.height).toBe(true);
   }
+});
+
+// Ten tasks in a chain, the first of which also feeds all the others, and four of which each feeds all the later ones.
+const ten = Array.from({ length: 10 }, (_, index) => `t${index}`);
+const skipping = [...ten.slice(1).map((to, i) => edge(ten[i], to)), ...ten.slice(2).map((to) => edge("t0", to))];
+const four = ten.slice(0, 4);
+const allPairs = four.flatMap((from, i) => four.slice(i + 1).map((to) => edge(from, to)));
+
+// Lines that skip tasks pass beside the plates: in the first graph below the last of them, in the second above the first.
+test.each([
+  ["below", ten, skipping],
+  ["above", four, allPairs],
+])("the drawing's size takes in a line that passes %s the plates", (_name, tasks, links) => {
+  const { nodes, edges: drawn, height } = layout(tasks, links);
+  // Every number of a path comes in pairs, across and down.
+  const downs = drawn.flatMap(({ path }) => [...path.matchAll(/(\S+) (\S+?)(?= |$)/g)].map(([, , y]) => Number(y)));
+  expect(Math.min(...downs, ...nodes.map(({ y }) => y))).toBeGreaterThanOrEqual(0);
+  expect(Math.max(...downs, ...nodes.map(({ y }) => y + PLATE.height))).toBeLessThanOrEqual(height);
 });
 
 test("two edges between the same tasks are one, and an edge to an unknown task is none", () => {
@@ -71,4 +89,38 @@ test("a long name is cut in the middle", () => {
   const cut = middle("load_customer_addresses_from_warehouse_eu");
   expect(cut).toMatch(/^load_cust.*….*house_eu$/);
   expect(cut.length).toBeLessThanOrEqual(26);
+});
+
+const chain = () => {
+  const names = Array.from({ length: 9 }, (_, place) => `t${place}`);
+  return layout(
+    names,
+    names.slice(1).map((to, place) => edge(names[place], to)),
+  );
+};
+
+test("a run's named task is where the drawing opens, also where nothing is open", () => {
+  const placed = chain();
+  const sheet = { width: 360, height: 180 };
+  const whole = { x: 1, y: 2, zoom: 0.15 };
+  const { x, zoom } = opening(placed, sheet, whole, () => false, "t6");
+  const left = (placed.nodes.find(({ id }) => id === "t6")?.x ?? 0) * zoom + x;
+  // Far enough in that the tag at the sheet's edge does not cover its name.
+  expect(left).toBeGreaterThanOrEqual(80);
+  expect(left + PLATE.width * zoom).toBeLessThanOrEqual(sheet.width);
+  // A name that is no task of the drawing opens it as without one.
+  expect(opening(placed, sheet, whole, () => false, "gone")).toStrictEqual(opening(placed, sheet, whole, () => false));
+});
+
+test("plates out of sight are counted at each side, and a press turns the view by one screen", () => {
+  const placed = chain();
+  const view = { x: -700, y: 0, zoom: 1 };
+  // Plates are 212 wide and stand 276 apart: three lie left of a sheet of 500, one within it and five right of it.
+  expect(outOfSight(placed.nodes, view, 500)).toStrictEqual([3, 5]);
+  expect(outOfSight(placed.nodes, { x: 0, y: 0, zoom: 0.1 }, 500)).toStrictEqual([0, 0]);
+  expect(turned(placed, view, 500, -1)).toStrictEqual({ ...view, x: -200 });
+  expect(turned(placed, view, 500, 1)).toStrictEqual({ ...view, x: -1200 });
+  // Not past the drawing's edge.
+  expect(turned(placed, { ...view, x: -100 }, 500, -1).x).toBe(14);
+  expect(turned(placed, { ...view, x: -1900 }, 500, 1).x).toBe(500 - placed.width - 14);
 });

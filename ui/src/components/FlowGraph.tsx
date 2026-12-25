@@ -18,13 +18,14 @@ import {
   useStoreApi,
 } from "@xyflow/react";
 import { type KeyboardEvent, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { type Look, taskState } from "../api/flow";
+import type { Look } from "../api/flow";
 import { useSettings } from "../api/settings";
 import type { Remark, TaskState } from "../gen/console_pb";
 import "../styles/graph.css";
-import { type Link as Line, layout, middle, opening, PLATE } from "./layout";
+import { GraphFoot, lineClass, viewOf } from "./GraphFoot";
+import { type Link as Line, layout, middle, opening, outOfSight, PLATE, type Placed, turned } from "./layout";
 import { StateMark } from "./StateMark";
-import { Button } from "./ui/button";
+import { HIGHEST, sheetOf } from "./shape";
 import { cn } from "./ui/cn";
 
 // A task of a flow, or of a run: then it has a state.
@@ -39,11 +40,6 @@ const SETTLED = 900;
 const ZOOM = { least: 0.1, most: 2, fitted: 1 };
 const PADDING = 0.08;
 const EASE_OUT = { interpolate: "linear", ease: (t: number) => 1 - (1 - t) ** 3 } as const;
-
-const viewOf = ({ state, remark }: GraphTask) => (state === undefined ? undefined : taskState({ state, remark }));
-
-// How a line looks by the task it leaves: that one has handed over, or never will. Otherwise it is plain.
-const WAY_FROM: Partial<Record<Look, string>> = { done: "is-passed", fail: "is-quiet", end: "is-quiet" };
 
 // The looks of a task that has ended; one without a state has not begun, and none of a plain graph has.
 const OVER = new Set<Look>(["done", "fail", "end"]);
@@ -201,6 +197,10 @@ type Props = {
   // These states are old, or updates are paused: they stand still, as without motion, and the frame says so. What
   // changed until the next answer is not played.
   frozen?: boolean;
+  // The sheet is never higher than this.
+  most?: number;
+  // The task that the page is about: a graph too large to read whole opens on it.
+  named?: string;
 };
 
 export const FlowGraph = (props: Props) => (
@@ -209,7 +209,7 @@ export const FlowGraph = (props: Props) => (
   </ReactFlowProvider>
 );
 
-function Drawing({ tasks, edges, run, answeredAt = Infinity, frozen = false }: Props) {
+function Drawing({ tasks, edges, run, answeredAt = Infinity, frozen = false, most = HIGHEST, named }: Props) {
   // Every answer brings new objects; the texts tell whether anything in them is new, so that a page that only asks
   // again neither lays the graph out nor draws it again.
   const shape = JSON.stringify([
@@ -243,7 +243,8 @@ function Drawing({ tasks, edges, run, answeredAt = Infinity, frozen = false }: P
       ),
       placed.edges.map(({ from, to, orderOnly, path, arrow }): Way => {
         const source = lookAt(from);
-        const flowing = lookAt(to) === "run";
+        const target = lookAt(to);
+        const flowing = target === "run";
         return {
           id: JSON.stringify([from, to]),
           type: "task",
@@ -251,7 +252,7 @@ function Drawing({ tasks, edges, run, answeredAt = Infinity, frozen = false }: P
           target: to,
           // The table under the graph says the same in words.
           domAttributes: { "aria-hidden": true },
-          className: cn(orderOnly && "is-order", flowing ? "is-flowing" : source && WAY_FROM[source]),
+          className: lineClass(orderOnly, source, target),
           data: { path, arrow, flowing, pulse: source === "done" && isNew.has(from) },
         };
       }),
@@ -280,9 +281,19 @@ function Drawing({ tasks, edges, run, answeredAt = Infinity, frozen = false }: P
     if (fitted.current.placed !== placed) fitted.current = { placed, until: now + GLIDE };
     // The sheet takes its new height a moment after the layout changed, still during the glide.
     const over = new Set(tasks.filter((task) => OVER.has(viewOf(task)?.look ?? "end")).map(({ id }) => id));
-    const viewport = opening(placed, { width, height }, whole(), (id) => !over.has(id));
+    const viewport = opening(placed, { width, height }, whole(), (id) => !over.has(id), named);
     void setViewport(viewport, { ...EASE_OUT, duration: now < fitted.current.until ? duration : 0 });
   }, [placed, run, width, height]);
+
+  // ponytail: only what is past the left and right edges is told; "Fit the graph" shows what is past the others.
+  const graph = useRef<HTMLDivElement>(null);
+  const turn = (side: -1 | 1, tag: Element) => {
+    const next = turned(placed, getViewport(), width, side);
+    // The last press takes the tag away: a focus that was on it goes to the graph, not back to the page's start.
+    if (tag === document.activeElement && outOfSight(placed.nodes, next, width)[side < 0 ? 0 : 1] === 0)
+      graph.current?.focus({ preventScroll: true });
+    void setViewport(next, { ...EASE_OUT, duration });
+  };
 
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.ctrlKey || event.metaKey || event.altKey) return;
@@ -300,8 +311,9 @@ function Drawing({ tasks, edges, run, answeredAt = Infinity, frozen = false }: P
   return (
     <div className={frozen ? "is-frozen" : "is-live"}>
       {frozen && <p className="graph-old is-warned">Not live</p>}
-      <div style={{ height: Math.min(560, Math.max(180, placed.height + 72)) }}>
+      <div className="graph-view" style={{ height: sheetOf(placed.height, most) }}>
         <ReactFlow
+          ref={graph}
           className={cn("graph", moved && "is-moved", since === Infinity && "is-hidden")}
           aria-label="Graph of the tasks"
           aria-describedby="graph-keys"
@@ -326,45 +338,42 @@ function Drawing({ tasks, edges, run, answeredAt = Infinity, frozen = false }: P
           preventScrolling={false}
           proOptions={{ hideAttribution: true }}
         />
+        <Beyond placed={placed} onTurn={turn} />
       </div>
-      <div className="graph-foot">
-        <div className="graph-legend">
-          <Key words="Passes a value" />
-          <Key words="Order only" className="is-order" />
-          {run && (
-            <>
-              <Key words="Work flows into a running task" className="is-flowing" />
-              <Key words="From a task that succeeded" className="is-passed" />
-              <Key words="From a task that ended without success" className="is-quiet" />
-            </>
-          )}
-        </div>
-        <p id="graph-keys">When focused: arrows move, + and - zoom, 0 fits.</p>
-        <div className="graph-tools">
-          <Tool name="Zoom out" path="M3 7h8" onClick={() => void zoomOut({ duration })} />
-          <Tool name="Zoom in" path="M3 7h8M7 3v8" onClick={() => void zoomIn({ duration })} />
-          <Tool name="Fit the graph" path="M2 5V2h3M9 2h3v3M12 9v3H9M5 12H2V9" onClick={fitAll} />
-        </div>
-      </div>
+      <GraphFoot
+        classes={ways.map((way) => way.className ?? "")}
+        tools={{
+          onZoomOut: () => void zoomOut({ duration }),
+          onZoomIn: () => void zoomIn({ duration }),
+          onFit: fitAll,
+        }}
+      />
     </div>
   );
 }
 
-const Key = ({ words, className }: { words: string; className?: string }) => (
-  <span>
-    <svg viewBox="0 0 34 10" aria-hidden="true" className={className}>
-      <path className="way" d="M0 5h26" />
-      <path className="way-head" d="M26 1l7 4-7 4" />
-      {className === "is-flowing" && <path className="way-flow" d="M0 5h26" />}
-    </svg>
-    {words}
-  </span>
-);
-
-const Tool = ({ name, path, onClick }: { name: string; path: string; onClick: () => void }) => (
-  <Button className="size-8 px-0" aria-label={name} title={name} onClick={onClick}>
-    <svg viewBox="0 0 14 14" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.5">
-      <path d={path} strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  </Button>
-);
+// A tag on each side that has plates out of sight: the graph goes on there.
+function Beyond({ placed, onTurn }: { placed: Placed; onTurn: (side: -1 | 1, tag: Element) => void }) {
+  // As one text, so that moving the view draws this again only when a number changes.
+  const counts = useStore(({ transform: [x, y, zoom], width }) =>
+    width === 0 ? "0 0" : outOfSight(placed.nodes, { x, y, zoom }, width).join(" "),
+  );
+  return counts.split(" ").map((count, index) => {
+    const side = index === 0 ? -1 : 1;
+    const where = side < 0 ? "left" : "right";
+    if (count === "0") return null;
+    return (
+      <button
+        key={where}
+        type="button"
+        className={`graph-more is-${where}`}
+        onClick={(event) => onTurn(side, event.currentTarget)}
+      >
+        <svg viewBox="0 0 8 10" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.5">
+          <path d={side < 0 ? "M6 1L2 5l4 4" : "M2 1l4 4-4 4"} strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+        {count} more <span className="sr-only">to the {where}</span>
+      </button>
+    );
+  });
+}

@@ -1,35 +1,38 @@
 // The board: every unfinished run with the reason it is where it is.
-import { remarkText } from "../api/remark";
+import { remarkText, taskRemark } from "../api/remark";
 import { emptyBoard, isUnfinished, runState } from "../api/run";
 import type { Overview, RunRow, TaskRow } from "../gen/console_pb";
 import { type Linked, useLinkedRow } from "./linked";
 import { RunLink } from "./RunLink";
+import { rowLink } from "./rowLink";
 import { StateMark } from "./StateMark";
-import { Since, Time } from "./Time";
+import { Since, Time, Took } from "./Time";
 import { Body, Cell, ColumnHead, Head, Row, Table } from "./ui/table";
 
 const None = () => <span className="muted">none</span>;
 
 export function Remark({ row }: { row: RunRow | TaskRow }) {
-  const { text, when } = remarkText(row.remark);
+  // A task's row; a run has no attempts of its own.
+  const { text, when, full } = "attempt" in row ? taskRemark(row) : remarkText(row.remark);
   if (!text) return null;
   return (
     <>
-      {text} {when && <span className="when">{when}</span>}
+      {full ? <span title={full}>{text}</span> : text} {when && <span className="when">{when}</span>}
     </>
   );
 }
 
-// `now` is the time of the answer.
-function BoardRow({ row, now, linked }: { row: RunRow; now: bigint; linked: Linked }) {
+// `now` is the time of the answer. `ofFlow`: the page is one flow's, so a run is named by its key alone.
+type BoardRowProps = { row: RunRow; now: bigint; linked: Linked; ofFlow?: boolean };
+function BoardRow({ row, now, linked, ofFlow }: BoardRowProps) {
   const { lit, handlers } = useLinkedRow(linked, row.run);
   const state = runState(row);
   const over = !isUnfinished(row);
   const none = over ? null : <None />;
   return (
-    <Row className={lit ? "is-linked" : undefined} {...handlers}>
+    <Row className={lit ? "is-linked" : undefined} {...handlers} {...rowLink}>
       <Cell>
-        <RunLink row={row} />
+        <RunLink row={row} ofFlow={ofFlow} />
       </Cell>
       <Cell>
         <StateMark {...state} />
@@ -38,6 +41,14 @@ function BoardRow({ row, now, linked }: { row: RunRow; now: bigint; linked: Link
       {over ? (
         <Cell>
           Ended <Time at={row.endedMs} />
+          {row.startedMs !== undefined && row.endedMs !== undefined && (
+            <>
+              ,{" "}
+              <span className="whitespace-nowrap">
+                took <Took from={row.startedMs} to={row.endedMs} />
+              </span>
+            </>
+          )}
         </Cell>
       ) : (
         <Cell data-label="Since">
@@ -57,7 +68,8 @@ function BoardRow({ row, now, linked }: { row: RunRow; now: bigint; linked: Link
   );
 }
 
-export const RunTable = ({ rows, now, linked }: { rows: RunRow[]; now: bigint; linked: Linked }) => (
+type RunTableProps = { rows: RunRow[]; now: bigint; linked: Linked; ofFlow?: boolean };
+export const RunTable = ({ rows, now, linked, ofFlow }: RunTableProps) => (
   <div className="sheet">
     <Table className="board steady">
       <Head>
@@ -73,7 +85,7 @@ export const RunTable = ({ rows, now, linked }: { rows: RunRow[]; now: bigint; l
       </Head>
       <Body>
         {rows.map((row) => (
-          <BoardRow key={row.run} row={row} now={now} linked={linked} />
+          <BoardRow key={row.run} row={row} now={now} linked={linked} ofFlow={ofFlow} />
         ))}
       </Body>
     </Table>
@@ -88,9 +100,10 @@ type BoardProps = {
   linked: Linked;
   // Where the page would show a run that the servers left out.
   where?: string;
+  ofFlow?: boolean;
 };
 
-export function Board({ overview, now, rows, linked, where = "here or on the clock" }: BoardProps) {
+export function Board({ overview, now, rows, linked, where = "here or on the clock", ofFlow }: BoardProps) {
   const { runsLeftOut } = overview;
   if (rows.length === 0 && runsLeftOut === 0) {
     return (
@@ -101,7 +114,7 @@ export function Board({ overview, now, rows, linked, where = "here or on the clo
   }
   return (
     <>
-      <RunTable rows={rows} now={now} linked={linked} />
+      <RunTable rows={rows} now={now} linked={linked} ofFlow={ofFlow} />
       {runsLeftOut > 0 && (
         <p className="note">
           {runsLeftOut} more unfinished {runsLeftOut === 1 ? "run is" : "runs are"} not listed {where}.

@@ -4,11 +4,13 @@ import { nodeName, useHeard } from "../api/clock";
 import { CHOICES, changeSettings, type Settings, useSettings } from "../api/settings";
 import { Button } from "./ui/button";
 
-const WORDS: { [K in keyof Settings]: [string, Record<Settings[K], string>] } = {
+// A setting's name, the words of its choices, and, where the name does not tell it, what it is about.
+const WORDS: { [K in keyof Settings]: [string, Record<Settings[K], string>, string?] } = {
   theme: ["Theme", { system: "System", light: "Light", dark: "Dark" }],
   motion: ["Animation", { full: "Full", simple: "Simple" }],
   updates: ["Updates", { 1000: "Every 1 s", 2000: "Every 2 s", 5000: "Every 5 s", 0: "Paused" }],
   times: ["Times", { local: "Local", utc: "UTC" }],
+  shortcuts: ["Shortcut keys", { on: "On", off: "Off" }, "/ finds a run by its key or number"],
 };
 
 export function SettingsMenu() {
@@ -35,16 +37,17 @@ export function SettingsMenu() {
         >
           {/* Where the top bar has no room for it. */}
           {head?.epoch !== undefined && (
-            <DropdownMenu.Label className="max-w-64 px-2 pt-2 pb-1 text-ink-2 text-sm min-[721px]:hidden">
+            <DropdownMenu.Label className="max-w-64 px-2 pt-2 pb-1 text-ink-2 text-sm min-[961px]:hidden">
               Leader <b>{nodeName(head.leader)}</b>, epoch {String(head.epoch)}
             </DropdownMenu.Label>
           )}
           {(Object.keys(CHOICES) as (keyof Settings)[]).map((name) => {
-            const [title, words] = WORDS[name] as [string, Record<string, string>];
+            const [title, words, about] = WORDS[name] as [string, Record<string, string>, string?];
             return (
               <DropdownMenu.RadioGroup
                 key={name}
                 aria-labelledby={`${id}${name}`}
+                aria-describedby={about && `${id}${name}about`}
                 value={String(current[name])}
                 onValueChange={(picked) =>
                   changeSettings({ [name]: CHOICES[name].find((choice) => String(choice) === picked) })
@@ -53,6 +56,11 @@ export function SettingsMenu() {
                 <DropdownMenu.Label id={`${id}${name}`} className="px-2 pt-2 pb-1 font-semibold text-ink-3 text-xs">
                   {title}
                 </DropdownMenu.Label>
+                {about && (
+                  <DropdownMenu.Label id={`${id}${name}about`} className="max-w-64 px-2 pb-1 text-ink-2 text-xs">
+                    {about}
+                  </DropdownMenu.Label>
+                )}
                 {CHOICES[name].map((choice) => (
                   <DropdownMenu.RadioItem
                     key={choice}

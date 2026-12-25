@@ -5,7 +5,7 @@ import { useMemo, useState } from "react";
 import { overviewQuery } from "../api/client";
 import { nodeName } from "../api/clock";
 import { useLive } from "../api/live";
-import { failedListed, type Order, ordered, summary } from "../api/run";
+import { failedListed, type Order, ordered, summary, tabWords } from "../api/run";
 import { useSettings } from "../api/settings";
 import { Board } from "../components/Board";
 import { Clock } from "../components/Clock";
@@ -18,6 +18,9 @@ import { StateMark } from "../components/StateMark";
 import { Unanswered } from "../components/Unanswered";
 import { Segmented } from "../components/ui/segmented";
 import type { Head, Overview as OverviewMessage } from "../gen/console_pb";
+
+// The ended runs listed here; the rest are on Runs.
+const ENDED = 10;
 
 const ORDERS = [
   ["attention", "Needs attention first"],
@@ -32,17 +35,21 @@ export function Overview() {
   const failed = data ? failedListed(data) : 0;
   return (
     <>
-      <PageHead title="Overview" live={live}>
+      <PageHead title="Overview" live={live} tab={data?.head && { words: tabWords(data), about: "Overview" }}>
         {total && (
           <p className="summary">
             <strong>{total}</strong> {detail}
           </p>
         )}
         {data?.head && failed > 0 && (
-          <Link to="/runs" search={{ state: "Failed" }}>
+          <Link
+            to="/runs"
+            search={{ state: "Failed" }}
+            title={`Among the runs that ${nodeName(data.head.node)} lists.`}
+          >
             <StateMark
               mark="fail"
-              word={`${failed} failed among the ended runs ${nodeName(data.head.node)} remembers`}
+              word={`${failed} of ${data.ended.length} ended ${data.ended.length === 1 ? "run" : "runs"} failed`}
             />
           </Link>
         )}
@@ -72,15 +79,9 @@ function Answered({ overview, head, still }: { overview: OverviewMessage; head: 
         </div>
         <Board overview={overview} now={head.nowMs} rows={rows} linked={linked} />
       </section>
-      <div className="columns">
-        <div className="stack">
-          <Clock overview={overview} head={head} rows={rows} linked={linked} frozen={still} />
-          <EndedTable
-            rows={overview.ended}
-            node={head.node}
-            none={`${nodeName(head.node)} remembers no run that ended.`}
-          />
-        </div>
+      {/* One column has them in this order. Where there are two, the styles set the limits and pools beside. */}
+      <div className="columns overview">
+        <Clock overview={overview} head={head} rows={rows} linked={linked} frozen={still} />
         <div className="stack">
           <section aria-labelledby="limits">
             <div className="section-head">
@@ -95,6 +96,13 @@ function Answered({ overview, head, still }: { overview: OverviewMessage; head: 
             <PoolList pools={overview.pools} head={head} />
           </section>
         </div>
+        <EndedTable
+          rows={overview.ended}
+          node={head.node}
+          linked={linked}
+          most={ENDED}
+          none={`${nodeName(head.node)} lists no run that ended.`}
+        />
       </div>
     </>
   );

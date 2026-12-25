@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { PROJECT } from "./project";
 
 const KEY = `${PROJECT.toLowerCase()}.console.settings`;
-const DEFAULTS = { theme: "system", motion: "full", updates: 1000, times: "local" };
+const DEFAULTS = { theme: "system", motion: "full", updates: 1000, times: "local", shortcuts: "on" };
 let reduced = false;
 let motionChanged = () => {};
 

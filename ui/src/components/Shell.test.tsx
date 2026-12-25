@@ -80,18 +80,28 @@ const current = () =>
     .map((link) => link.textContent);
 
 test.each([
-  ["/", "Overview", "Overview"],
-  ["/flows", "Flows", "Flows"],
-  ["/flows/chain", "chain", "Flows"],
-  ["/runs", "Runs", "Runs"],
-  ["/runs/4294967297", "Run 4294967297", "Runs"],
-  ["/pools", "Pools", "Pools"],
-  ["/limits", "Limits", "Limits"],
-])("%s has its heading, its title and its area", async (path, heading, area) => {
+  // The overview's tab tells how many runs are unfinished, once it has an answer.
+  ["/", "Overview", "Overview", "No run is unfinished"],
+  ["/flows", "Flows", "Flows", "Flows"],
+  ["/flows/chain", "chain", "Flows", "chain"],
+  ["/runs", "Runs", "Runs", "Runs"],
+  ["/runs/4294967297", "Run 4294967297", "Runs", "Run 4294967297"],
+  ["/pools", "Pools", "Pools", "Pools"],
+  ["/limits", "Limits", "Limits", "Limits"],
+])("%s has its heading, its title and its area", async (path, heading, area, title) => {
   await open(path);
   expect(await screen.findByRole("heading", { level: 1, name: heading })).toBeVisible();
-  expect(document.title).toBe(`${heading} - ${PROJECT}`);
+  await vi.waitFor(() => expect(document.title).toBe(`${title} - ${PROJECT}`));
   expect(current()).toStrictEqual([area]);
+});
+
+test("the leader and the age stand together, so that a narrow bar writes one over the other without the epoch", async () => {
+  await open();
+  showOverview();
+  await vi.waitFor(() => expect(banner()).toHaveTextContent("Live from server-1"));
+  const who = banner().querySelector(".who");
+  expect(who).toHaveTextContent("Leader server-3, epoch 2Live from server-1");
+  expect(who?.querySelector(".leader .epoch")).toHaveTextContent(", epoch 2");
 });
 
 test("the areas are in order, and the first thing in the page skips to its content", async () => {
@@ -295,9 +305,12 @@ test("the settings are chosen from the keyboard", async () => {
   const user = userEvent.setup();
   screen.getByRole("button", { name: "Settings" }).focus();
   await user.keyboard("{Enter}");
-  for (const name of ["Theme", "Animation", "Updates", "Times"]) {
+  for (const name of ["Theme", "Animation", "Updates", "Times", "Shortcut keys"]) {
     expect(screen.getByRole("group", { name })).toBeInTheDocument();
   }
+  const keys = screen.getByRole("group", { name: "Shortcut keys" });
+  expect(keys).toHaveAccessibleDescription("/ finds a run by its key or number");
+  expect(within(keys).getByRole("menuitemradio", { name: "On" })).toBeChecked();
   const dark = screen.getByRole("menuitemradio", { name: "Dark" });
   expect(screen.getByRole("menuitemradio", { name: "System" })).toBeChecked();
   await act(async () => dark.focus());
@@ -310,4 +323,10 @@ test("the settings are chosen from the keyboard", async () => {
   await act(async () => screen.getByRole("menuitemradio", { name: "Paused" }).focus());
   await user.keyboard("{Enter}");
   expect(app.settings().updates).toBe(0);
+
+  screen.getByRole("button", { name: "Settings" }).focus();
+  await user.keyboard("{Enter}");
+  await act(async () => screen.getByRole("menuitemradio", { name: "Off" }).focus());
+  await user.keyboard("{Enter}");
+  expect(app.settings().shortcuts).toBe("off");
 });

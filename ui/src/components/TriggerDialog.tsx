@@ -4,7 +4,7 @@ import { useMutation } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 import { isRefusal, trigger } from "../api/client";
-import { buildParams, onlySchema, wholeParams } from "../api/params";
+import { buildParams, onlySchema, prefill, wholeParams } from "../api/params";
 import type { FlowPage, FlowRow } from "../gen/console_pb";
 import { Failure } from "./Failure";
 import { LabelledField, ParamField } from "./ParamField";
@@ -26,14 +26,27 @@ function atField(error: Error | null, page: FlowPage, whole: boolean): Errors | 
   return page.params.some((param) => param.name === name) ? { params: new Map([[name, rawMessage]]) } : undefined;
 }
 
-export function TriggerDialog({ flow, page, onClose }: { flow: FlowRow; page: FlowPage; onClose: () => void }) {
+type DialogProps = {
+  flow: FlowRow;
+  page: FlowPage;
+  // The run to trigger another like: its parameters, as recorded, fill the fields. The key is never copied.
+  from?: { key: string; params: string };
+  onClose: () => void;
+};
+
+export function TriggerDialog({ flow, page, from, onClose }: DialogProps) {
   const title = useId();
+  const note = useId();
   const dialog = useRef<HTMLDialogElement>(null);
   const failure = useRef<HTMLDivElement>(null);
   const navigate = useNavigate();
   const [errors, setErrors] = useState<Errors>({ params: new Map() });
   const { mutate, isPending, error } = useMutation({ mutationFn: trigger });
   const whole = onlySchema(page.params, page.paramsJson);
+  // As the dialog was opened: a later answer changes nothing in what has been filled in and typed over, and the run
+  // keeps its name here if the servers forget it meanwhile.
+  const [source] = useState(from);
+  const [filled] = useState(() => (source && !whole ? prefill(page.params, source.params) : undefined));
 
   useEffect(() => {
     dialog.current?.showModal();
@@ -85,9 +98,30 @@ export function TriggerDialog({ flow, page, onClose }: { flow: FlowRow; page: Fl
   }
 
   return (
-    <dialog ref={dialog} className="dialog" aria-labelledby={title} onClose={onClose}>
+    <dialog
+      ref={dialog}
+      className="dialog"
+      aria-labelledby={title}
+      aria-describedby={source ? note : undefined}
+      onClose={onClose}
+    >
       <form onSubmit={onSubmit} noValidate>
         <h2 id={title}>Trigger a run of {flow.id}</h2>
+        {source && (
+          <div className="from" id={note}>
+            <p>Filled in from run {source.key}. The key is for you to choose.</p>
+            {filled?.gone.map((name) => (
+              <p key={name}>
+                <strong>{name}</strong> is not a parameter of this flow any more.
+              </p>
+            ))}
+            {filled?.unfit.map(({ name, said }) => (
+              <p key={name}>
+                <strong>{name}</strong> {said}.
+              </p>
+            ))}
+          </div>
+        )}
         <div className="fields">
           <LabelledField
             label="Key"
@@ -95,10 +129,24 @@ export function TriggerDialog({ flow, page, onClose }: { flow: FlowRow; page: Fl
             required
             error={errors.key}
           >
-            {(described) => <input type="text" name="key" autoComplete="off" spellCheck={false} {...described} />}
+            {(described) => (
+              <input
+                type="text"
+                name="key"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder={source?.key}
+                {...described}
+              />
+            )}
           </LabelledField>
           {page.params.map((param) => (
-            <ParamField key={param.name} param={param} error={errors.params.get(param.name)} />
+            <ParamField
+              key={param.name}
+              param={param}
+              value={filled?.values.get(param.name)}
+              error={errors.params.get(param.name)}
+            />
           ))}
           {whole && (
             <LabelledField
@@ -107,7 +155,16 @@ export function TriggerDialog({ flow, page, onClose }: { flow: FlowRow; page: Fl
               required={false}
               error={errors.whole}
             >
-              {(described) => <textarea name="params" rows={5} spellCheck={false} placeholder="{}" {...described} />}
+              {(described) => (
+                <textarea
+                  name="params"
+                  rows={5}
+                  spellCheck={false}
+                  placeholder="{}"
+                  defaultValue={source?.params}
+                  {...described}
+                />
+              )}
             </LabelledField>
           )}
         </div>

@@ -45,11 +45,12 @@
     position: relative;
     /* What has not come yet is tinted behind the bars, so nothing drawn there loses contrast. */
     --at: calc(var(--label) + (100% - var(--label)) * var(--now));
-    background: linear-gradient(
-      to right,
-      transparent var(--at),
-      color-mix(in srgb, var(--ground) 80%, var(--sheet)) var(--at)
-    );
+    --tint: color-mix(in srgb, var(--ground) 80%, var(--sheet));
+    background: linear-gradient(to right, transparent var(--at), var(--tint) var(--at));
+  }
+  /* All is over: nothing is still to come. */
+  .diagram.is-ended .lanes {
+    background: none;
   }
   .lane-row {
     min-height: 32px;
@@ -79,9 +80,52 @@
       outline-offset: -2px;
     }
   }
+  /* What stands in the place of all lanes where nothing ran. Its row lies above the line of now, which then runs
+     behind the words and not through them. */
+  .lane-row.is-quiet {
+    position: relative;
+    z-index: 1;
+  }
+  .lane .quiet {
+    /* Above the grid's lines, which are positioned. */
+    position: relative;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 12px;
+    width: fit-content;
+    max-width: 100%;
+    min-height: 32px;
+    padding: 0 8px;
+    color: var(--ink-2);
+    background: var(--sheet);
+    button {
+      position: relative;
+      /* 32px to see, 44px to the touch: the border and 7px above and below. */
+      &::after {
+        content: "";
+        position: absolute;
+        inset: -7px 0;
+      }
+    }
+  }
+  /* A task's state mark, before its name. */
+  .diagram.of-tasks .lane-row .label {
+    gap: 8px;
+  }
+  /* Only a row that opens something washes under the pointer. */
   .lane-row[class~="is-linked"],
-  .lane-row:hover {
-    background: color-mix(in srgb, var(--run) 12%, transparent);
+  .lane-row[data-opens]:hover {
+    /* How much of `run` lies over the row. The patch under a lane's words takes as much, and fades with it. */
+    --washed: 12%;
+    background: color-mix(in srgb, var(--run) var(--washed), transparent);
+  }
+  /* Runs that ended, under those that have not: a stronger line between, and their names quieter. */
+  .lane-row:has(+ .lane-row.is-first-over) {
+    border-bottom-color: var(--rule-2);
+  }
+  .lane-row.is-over .run-link .flow {
+    color: var(--ink-2);
   }
   .lane {
     /* Bars that share the lane are thinner; their rows are centred in it. */
@@ -97,6 +141,8 @@
       inset: 0;
       background-image: linear-gradient(to right, var(--rule) 1px, transparent 1px);
       background-size: var(--grid) 100%;
+      /* An axis that fits an ended run does not begin on a step. */
+      background-position-x: var(--grid-from, 0);
       mask-image: linear-gradient(
         to right,
         #000 calc(var(--bare-from, -9px) - 2px),
@@ -104,6 +150,11 @@
         #000 0
       );
     }
+  }
+  /* The button's touch area reaches past the quiet lane. Where lanes are taller, the sentence stands in the middle. */
+  .lane-row.is-quiet .lane {
+    overflow: visible;
+    align-content: center;
   }
 
   .lane.of-2 {
@@ -274,6 +325,10 @@
       padding: 4px 6px;
       border-radius: 2px;
     }
+    /* So near the edge that the label stands left of its line. */
+    &.at-edge b {
+      transform: translateX(-100%);
+    }
   }
 
   .legend {
@@ -322,10 +377,27 @@
       .run-link span {
         display: block;
       }
+      /* The whole key stays, unseen, for who does not see the page: the link's name. */
+      .run-link .key.is-cut {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+      }
     }
     .pin::after,
     .due-label {
       display: none;
+    }
+    /* Beside the empty column of names the words would take three lines. */
+    .lane-row.is-quiet {
+      .label {
+        display: none;
+      }
+      .lane {
+        grid-column: 1 / -1;
+      }
     }
   }
 }

@@ -4,24 +4,25 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { Link, useLocation, useNavigate, useParams, useRouter } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
 import { flowQuery, queryClient, runQuery } from "../api/client";
-import { formatDuration, ms } from "../api/clock";
+import { formatTime, ms } from "../api/clock";
 import { useFailure } from "../api/failure";
 import { shortVersion, taskState } from "../api/flow";
 import { useLive } from "../api/live";
-import { retriedText } from "../api/remark";
-import { isRunId, isUnfinished, paramWords, runState } from "../api/run";
+import { retriedText, taskRemark } from "../api/remark";
+import { isRunId, isUnfinished, paramWords, reasonLine, runState } from "../api/run";
 import { useSettings } from "../api/settings";
 import { Remark } from "../components/Board";
 import { CancelRun } from "../components/CancelRun";
 import { LaneClock } from "../components/Clock";
+import { Copy } from "../components/Copy";
 import { Fact, Facts } from "../components/Facts";
 import { LazyGraph } from "../components/LazyGraph";
 import { type Linked, useLinked, useLinkedRow } from "../components/linked";
 import { PageHead, useOpener } from "../components/PageHead";
 import { Said } from "../components/Said";
 import { StateMark } from "../components/StateMark";
-import { upstreamWords } from "../components/TaskTable";
-import { Since, Time } from "../components/Time";
+import { Waits } from "../components/TaskTable";
+import { Since, Time, Took } from "../components/Time";
 import { TriggerDialog } from "../components/TriggerDialog";
 import { Unanswered } from "../components/Unanswered";
 import { Button } from "../components/ui/button";
@@ -74,6 +75,8 @@ function OneRun({ id }: { id: string }) {
   const { stale } = live;
   // Of a run whose tasks are gone the servers keep its id, how it ended and when, and nothing else.
   const whole = shown && data.tasksKept;
+  // What the heading and the browser's tab call the run.
+  const about = whole ? `${row.flow} ${row.key}` : `Run ${id}`;
   return (
     <>
       {whole && (
@@ -88,12 +91,29 @@ function OneRun({ id }: { id: string }) {
           </Link>
         </nav>
       )}
-      <PageHead title={whole ? `${row.flow}, run ${row.key}` : `Run ${id}`} live={shown ? live : undefined}>
+      <PageHead
+        title={about}
+        heading={
+          whole ? (
+            <>
+              <span className="flow">{row.flow}</span> <span className="key">{row.key}</span>
+            </>
+          ) : undefined
+        }
+        under={whole && <WhyLine row={row} tasks={data.tasks} now={ms(data.head?.nowMs ?? 0n)} still={live.still} />}
+        live={shown ? live : undefined}
+        tab={shown ? { words: `${runState(row).word}: ${about}`, about } : undefined}
+      >
         {shown && <StateMark {...runState(row)} />}
         {/* Also there when the run no longer is: a dialog that is open stays until the person closes it. */}
         {row && (
           <div className="actions">
-            <TriggerAnother flow={row.flow} gone={!whole} stale={stale} />
+            <TriggerAnother
+              flow={row.flow}
+              from={{ key: row.key, params: data.paramsJson }}
+              gone={!whole}
+              stale={stale}
+            />
             <CancelRun row={row} gone={unknown} stale={stale} />
           </div>
         )}
@@ -101,19 +121,16 @@ function OneRun({ id }: { id: string }) {
       <Note run={id} whole={whole === true} />
       {whole ? (
         <>
-          {/* A remark about a task stands in the task's row. */}
-          {!row.task && row.remark && (
-            <p className="summary mb-4">
-              <Remark row={row} />
-            </p>
-          )}
           <RunFacts page={data} row={row} />
           <Tasks page={data} row={row} answeredAt={answer.dataUpdatedAt} frozen={live.still} />
         </>
       ) : shown ? (
         <>
           <Facts label="Run">
-            <Fact name="Run">{id}</Fact>
+            <Fact name="Run">
+              {id}
+              <Copy text={id} what="the run's number" />
+            </Fact>
             <Fact name="Ended">
               <Time at={row.endedMs} />
             </Fact>
@@ -131,6 +148,39 @@ function OneRun({ id }: { id: string }) {
         />
       )}
     </>
+  );
+}
+
+type WhyProps = {
+  row: RunRow;
+  tasks: TaskRow[];
+  now: number;
+  // The page is old or paused.
+  still: boolean;
+};
+
+// What failed, or what the run waits for, right under the heading. It keeps a line's height whatever it says.
+function WhyLine({ row, tasks, now, still }: WhyProps) {
+  const others = tasks.filter(({ id, state }) => state === TaskState.FAILED && id !== row.task).length;
+  const { before, task, after, rest } = reasonLine(row, now, others);
+  return (
+    <p className="why-line">
+      {before}
+      {task && (
+        <Link to="/runs/$run" params={{ run: row.run }} hash={`task-${task}`}>
+          {task}
+        </Link>
+      )}
+      {after}
+      {rest && <span className="rest">{rest}</span>}
+      {/* A page that stands still says when its present was. */}
+      {still && isUnfinished(row) && (task || after) && (
+        <>
+          {" "}
+          <span className="rest whitespace-nowrap">As of {formatTime(now)}.</span>
+        </>
+      )}
+    </p>
   );
 }
 
@@ -159,7 +209,8 @@ function Note({ run, whole }: { run: string; whole: boolean }) {
   );
 }
 
-function TriggerAnother({ flow, gone, stale }: { flow: string; gone: boolean; stale: boolean }) {
+type AnotherProps = { flow: string; from: { key: string; params: string }; gone: boolean; stale: boolean };
+function TriggerAnother({ flow, from, gone, stale }: AnotherProps) {
   // What the dialog was opened with. Asked for once per click, so that no later answer opens it.
   const [page, setPage] = useState<FlowPage>();
   const [opener, giveBack] = useOpener();
@@ -185,40 +236,56 @@ function TriggerAnother({ flow, gone, stale }: { flow: string; gone: boolean; st
           {isPending ? "Opening" : "Trigger another run"}
         </Button>
       )}
-      {page?.flow && <TriggerDialog flow={page.flow} page={page} onClose={onClose} />}
+      {page?.flow && <TriggerDialog flow={page.flow} page={page} from={from} onClose={onClose} />}
     </>
   );
 }
 
 const TRIGGERS: Record<string, string> = { manual: "by hand", schedule: "by schedule" };
 
-const RunFacts = ({ page, row }: { page: RunPage; row: RunRow }) => (
-  <Facts label="Run">
-    <Fact name="Run">{row.run}</Fact>
-    <Fact name="Version" title={page.version}>
-      {shortVersion(page.version)}
-    </Fact>
-    <Fact name="Triggered">{TRIGGERS[page.trigger] ?? page.trigger}</Fact>
-    {page.partition !== undefined && <Fact name="Partition">{page.partition}</Fact>}
-    <Fact name="Created">
-      <Time at={row.createdMs} />
-    </Fact>
-    <Fact name="Started">
-      {row.state === RunState.QUEUED ? <span className="muted">not yet</span> : <Time at={row.startedMs} />}
-    </Fact>
-    {!isUnfinished(row) && (
-      <Fact name="Ended">
-        <Time at={row.endedMs} />
+function RunFacts({ page, row }: { page: RunPage; row: RunRow }) {
+  const queued = row.state === RunState.QUEUED;
+  // Two facts that say the same time are one.
+  const together = !queued && formatTime(ms(row.createdMs)) === formatTime(ms(row.startedMs));
+  return (
+    <Facts label="Run">
+      {/* They tell two runs of a flow apart, so they come first. */}
+      <Fact name="Parameters">{paramWords(page.paramsJson) || <span className="muted">none</span>}</Fact>
+      <Fact name="Run">
+        {row.run}
+        <Copy text={row.run} what="the run's number" />
       </Fact>
-    )}
-    <Fact name="Parameters">{paramWords(page.paramsJson) || <span className="muted">none</span>}</Fact>
-  </Facts>
-);
+      <Fact name="Key">
+        {row.key}
+        <Copy text={row.key} what="the key" />
+      </Fact>
+      <Fact name="Version" title={page.version}>
+        {shortVersion(page.version)}
+      </Fact>
+      <Fact name="Triggered">{TRIGGERS[page.trigger] ?? page.trigger}</Fact>
+      {page.partition !== undefined && <Fact name="Partition">{page.partition}</Fact>}
+      <Fact name={together ? "Created and started" : "Created"}>
+        <Time at={row.createdMs} />
+      </Fact>
+      {!together && (
+        <Fact name="Started">{queued ? <span className="muted">not yet</span> : <Time at={row.startedMs} />}</Fact>
+      )}
+      {!isUnfinished(row) && (
+        <Fact name="Ended">
+          <Time at={row.endedMs} />
+        </Fact>
+      )}
+    </Facts>
+  );
+}
 
 // A task that succeeded or failed has spans, unless the servers dropped them: they keep only so many of a run. One that
 // was cancelled may never have started, and the answer does not say which.
 const lost = ({ state, spans }: TaskRow) =>
   spans.length === 0 && (state === TaskState.SUCCEEDED || state === TaskState.FAILED);
+
+// A big flow's graph would push the clock away.
+const GRAPH_HEIGHT = 320;
 
 type TasksProps = { page: RunPage; row: RunRow; answeredAt: number; frozen: boolean };
 function Tasks({ page, row, answeredAt, frozen }: TasksProps) {
@@ -233,12 +300,15 @@ function Tasks({ page, row, answeredAt, frozen }: TasksProps) {
         word: taskState(task).word,
         task: task.id,
         label: (
-          <Link className="run-link" to="/runs/$run" params={{ run }} hash={`task-${task.id}`} title={task.id}>
-            <span className="flow">{task.id}</span>
-          </Link>
+          <>
+            <StateMark {...taskState(task)} bare />
+            <Link className="run-link" to="/runs/$run" params={{ run }} hash={`task-${task.id}`} title={task.id}>
+              <span className="flow">{task.id}</span>
+            </Link>
+          </>
         ),
         row: task,
-        empty: lost(task) ? "Attempts not kept" : undefined,
+        empty: lost(task) ? { text: "Attempts not kept" } : taskRemark(task),
       })),
     [tasks, run],
   );
@@ -247,9 +317,23 @@ function Tasks({ page, row, answeredAt, frozen }: TasksProps) {
     const why = isUnfinished(row) ? "This run has no tasks yet." : "This run ended before it started any task.";
     return <p className="sheet empty mt-9">{why}</p>;
   }
-  const upstream = upstreamWords(edges);
   return (
     <>
+      <section aria-labelledby="graph">
+        <div className="section-head">
+          <h2 id="graph">Graph</h2>
+        </div>
+        <LazyGraph
+          tasks={tasks}
+          edges={edges}
+          run={run}
+          answeredAt={answeredAt}
+          frozen={frozen}
+          most={GRAPH_HEIGHT}
+          named={row.task || undefined}
+        />
+        <Waits label="What each task waits for" tasks={tasks} edges={edges} />
+      </section>
       <LaneClock
         title="Tasks against the clock"
         about="A picture of the run over time, one row per task. The table below says in text where each task is and why."
@@ -268,20 +352,6 @@ function Tasks({ page, row, answeredAt, frozen }: TasksProps) {
           </h2>
         </div>
         <TaskRows tasks={tasks} now={head.nowMs} linked={linked} />
-      </section>
-      <section aria-labelledby="graph">
-        <div className="section-head">
-          <h2 id="graph">Graph</h2>
-        </div>
-        <LazyGraph tasks={tasks} edges={edges} run={run} answeredAt={answeredAt} frozen={frozen} />
-        {/* The lines of the picture, for who does not see it. */}
-        <ul className="sr-only" aria-label="What each task waits for">
-          {tasks.map(({ id }) => (
-            <li key={id}>
-              {id}: {upstream.get(id) ? `after ${upstream.get(id)}` : "waits for no task"}
-            </li>
-          ))}
-        </ul>
         <p className="note">Task output is not shown yet: it stays on the agent that ran the task.</p>
       </section>
     </>
@@ -305,7 +375,7 @@ function TaskRows({ tasks, now, linked }: { tasks: TaskRow[]; now: bigint; linke
   }, [hash, router]);
   return (
     <div className="sheet">
-      <Table className="board steady">
+      <Table className="board steady of-run">
         <Head>
           <Row>
             <ColumnHead>Task</ColumnHead>
@@ -313,6 +383,7 @@ function TaskRows({ tasks, now, linked }: { tasks: TaskRow[]; now: bigint; linke
             <ColumnHead className="of-count">Attempt</ColumnHead>
             <ColumnHead className="of-agent">Agent</ColumnHead>
             <ColumnHead className="of-since">Since</ColumnHead>
+            <ColumnHead className="of-took">Took</ColumnHead>
             <ColumnHead>Remark</ColumnHead>
           </Row>
         </Head>
@@ -332,11 +403,12 @@ const ENDINGS: Partial<Record<TaskState, SpanKind>> = {
   [TaskState.CANCELLED]: SpanKind.CANCELLED,
 };
 
-// How long the last attempt of a finished task took, from its two recorded times.
-function tookText({ state, attempt, spans }: TaskRow): string {
+// The last attempt of a finished task, whose two recorded times say how long it took; without its span they are not
+// known. Undefined: it has not finished, or it was cancelled and may never have started.
+function lastAttempt({ state, attempt, spans }: TaskRow): { fromMs?: bigint; toMs?: bigint } | undefined {
+  if (ENDINGS[state] === undefined) return undefined;
   const last = spans.find((span) => span.attempt === attempt && span.kind === ENDINGS[state]);
-  if (last?.fromMs === undefined || last.toMs === undefined) return "";
-  return `Took ${formatDuration(ms(last.toMs) - ms(last.fromMs))}.`;
+  return last ?? (state === TaskState.CANCELLED ? undefined : {});
 }
 
 type OneTaskProps = { task: TaskRow; now: bigint; linked: Linked; marked: boolean };
@@ -344,7 +416,8 @@ function OneTask({ task, now, linked, marked }: OneTaskProps) {
   const { id, attempt, most, agent, sinceMs } = task;
   const { lit, handlers } = useLinkedRow(linked, id);
   const state = taskState(task);
-  const more = [retriedText(task), tookText(task)].filter(Boolean).join(" ");
+  const more = retriedText(task);
+  const last = lastAttempt(task);
   const none = <span className="muted">none</span>;
   return (
     <Row
@@ -365,6 +438,9 @@ function OneTask({ task, now, linked, marked }: OneTaskProps) {
       </Cell>
       <Cell data-label="Agent">{agent || none}</Cell>
       <Cell data-label="Since">{state.mark === "run" ? <Since at={sinceMs} now={now} /> : <Time at={sinceMs} />}</Cell>
+      <Cell className="of-took" data-label={last ? "Took" : undefined}>
+        {last && <Took from={last.fromMs} to={last.toMs} />}
+      </Cell>
       <Cell className="remark">
         <Remark row={task} />
         {more && <span className="when more"> {more}</span>}

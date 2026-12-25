@@ -1,5 +1,6 @@
-// One field of the "Trigger run" dialog. The form reads the fields by name when it is sent, so they keep no state here.
-import { type ReactNode, useId } from "react";
+// One field of the "Trigger run" dialog. The form reads the fields by name when it is sent, so they keep no state here;
+// only a date field keeps what it holds, to say how it is sent.
+import { type ReactNode, useId, useState } from "react";
 import { DATETIME_FORM, type ParamField as Field, paramField, typeWords } from "../api/params";
 import type { Param } from "../gen/console_pb";
 
@@ -57,10 +58,14 @@ export function LabelledField({
   );
 }
 
-export function ParamField({ param, error }: { param: Param; error?: string }) {
+// `value` is what the field starts with, in the form it is typed in.
+export function ParamField({ param, value, error }: { param: Param; value?: string; error?: string }) {
   const field = paramField(param);
   const { name, input, fallback, required, choices } = field;
-  const hint = `${capital(typeWords(param.typeJson))}${FORMS[input] ?? ""}.${whenEmpty(field)}`;
+  // A browser shows a date in the reader's own order, which is not the one that is sent.
+  const [date, setDate] = useState(value ?? "");
+  const sent = input === "date" ? ` Sent as ${date || "YYYY-MM-DD"}.` : "";
+  const hint = `${capital(typeWords(param.typeJson))}${FORMS[input] ?? ""}.${whenEmpty(field)}${sent}`;
   return (
     <LabelledField label={name} hint={hint} required={required && input !== "bool"} error={error}>
       {(described) => {
@@ -68,10 +73,12 @@ export function ParamField({ param, error }: { param: Param; error?: string }) {
         const { "aria-required": _, ...tick } = described;
         switch (input) {
           case "bool":
-            return <input type="checkbox" {...tick} name={shared.name} defaultChecked={fallback === "true"} />;
+            return (
+              <input type="checkbox" {...tick} name={shared.name} defaultChecked={(value ?? fallback) === "true"} />
+            );
           case "choice":
             return (
-              <select {...shared} defaultValue="">
+              <select {...shared} defaultValue={value ?? ""}>
                 <option value="">
                   {required ? "Choose one" : fallback === undefined ? "None" : `Default: ${fallback}`}
                 </option>
@@ -83,10 +90,18 @@ export function ParamField({ param, error }: { param: Param; error?: string }) {
               </select>
             );
           case "json":
-            return <textarea {...shared} rows={3} placeholder={fallback} />;
+            return <textarea {...shared} rows={3} placeholder={fallback} defaultValue={value} />;
           case "date":
             // The browser shows its own pattern in place of a placeholder; the default is in the hint.
-            return <input type="date" max="9999-12-31" {...shared} />;
+            return (
+              <input
+                type="date"
+                max="9999-12-31"
+                defaultValue={value}
+                onChange={(event) => setDate(event.target.value)}
+                {...shared}
+              />
+            );
           default:
             // Not a number field: a browser empties one that holds no number, and the default would be sent unseen.
             return (
@@ -96,6 +111,7 @@ export function ParamField({ param, error }: { param: Param; error?: string }) {
                   input === "int" ? "numeric" : input === "float" || input === "decimal" ? "decimal" : undefined
                 }
                 placeholder={fallback}
+                defaultValue={value}
                 {...shared}
               />
             );

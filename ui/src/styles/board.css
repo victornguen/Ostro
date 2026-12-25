@@ -40,6 +40,29 @@
   .stack > * + * {
     margin-top: 28px;
   }
+  .columns + section {
+    margin-top: 36px;
+  }
+  /* The overview: with two columns the limits and pools stand beside the clock and the ended runs under it. The first
+     row is as tall as the clock, so that a long column beside them opens no gap between the two. */
+  @media (min-width: 1101px) {
+    .columns.overview {
+      grid-template-areas:
+        "clock side"
+        "ended side";
+      grid-template-rows: auto 1fr;
+      row-gap: 28px;
+      > :nth-child(1) {
+        grid-area: clock;
+      }
+      > :nth-child(2) {
+        grid-area: side;
+      }
+      > :nth-child(3) {
+        grid-area: ended;
+      }
+    }
+  }
   .sheet {
     background: var(--sheet);
     border: 1px solid var(--rule);
@@ -66,7 +89,7 @@
     border: 1px solid var(--rule-2);
     border-radius: 3px;
     overflow: hidden;
-    background: var(--sheet);
+    background: var(--ground);
     button {
       height: 30px;
       padding: 0 12px;
@@ -84,17 +107,25 @@
     button:hover {
       color: var(--ink);
     }
+    /* The line along the foot, as on the top bar's current page: inside, so that it moves no word. */
     button[aria-pressed="true"] {
-      background: var(--shell);
-      color: #fff;
-      font-weight: 600;
+      background: var(--sheet);
+      color: var(--ink);
+      font-weight: 650;
+      box-shadow: inset 0 -2px 0 var(--ink);
     }
-    /* Inside, since the frame would cut it. */
+    /* Inside, since the frame would cut it, and a pixel clear of the line along the foot: under forced colours both are
+       drawn in one colour. */
     button:focus-visible {
-      outline-offset: -3px;
+      outline-offset: -5px;
     }
-    button[aria-pressed="true"]:focus-visible {
-      outline-color: #fff;
+  }
+  /* Forced colours draw no shadow, and weight alone does not tell the pressed choice: the foot line is a border in the
+     system's colour for what is selected, with as much above it, so that no word moves. */
+  @media (forced-colors: active) {
+    .seg button[aria-pressed="true"] {
+      padding-top: 2px;
+      border-bottom: 2px solid Highlight;
     }
   }
 
@@ -129,7 +160,8 @@
     tbody tr:last-child {
       border-bottom: 0;
     }
-    tbody tr:hover,
+    /* Only a row that opens something, or that lights its lane, answers the pointer. */
+    tbody tr[data-opens]:hover,
     tbody tr.is-linked {
       background: var(--select);
     }
@@ -175,6 +207,13 @@
     .of-agent {
       width: 100px;
     }
+    /* Narrow padding: a time of an hour and more stands on one line in 84px. */
+    .of-took {
+      width: 84px;
+      padding-inline: 4px;
+      text-align: right;
+      white-space: nowrap;
+    }
     td {
       padding-block: 6px;
       line-height: 1.35;
@@ -186,8 +225,32 @@
       min-width: 0;
     }
   }
-  .board.narrow th:first-child {
-    width: 46%;
+  /* The ended runs: their rows change as runs end. The reason takes what is left. */
+  .board.of-ended {
+    table-layout: fixed;
+    th:first-child {
+      width: 30%;
+    }
+    .of-state {
+      width: 130px;
+    }
+    .of-at,
+    th.took {
+      width: 96px;
+    }
+    td {
+      padding-block: 6px;
+      line-height: 1.35;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+    .took {
+      text-align: right;
+    }
+    .remark {
+      width: auto;
+      min-width: 0;
+    }
   }
   .run-link {
     text-decoration: none;
@@ -198,11 +261,25 @@
     .key {
       color: var(--ink-2);
     }
-    &:hover .flow {
-      text-decoration: underline;
-      text-decoration-thickness: 1px;
-      text-underline-offset: 0.18em;
+    /* On one flow's page the key alone names the run. */
+    .key.is-name {
+      color: var(--ink);
+      font-weight: 650;
     }
+  }
+  /* Only a narrow page's lane writes a key cut: see the clock's styles. */
+  .run-link .key-cut {
+    display: none;
+  }
+  /* A row that a click opens, as its link would. */
+  [data-opens] {
+    cursor: pointer;
+  }
+  .run-link:hover :is(.flow, .is-name),
+  [data-opens]:hover .run-link :is(.flow, .is-name) {
+    text-decoration: underline;
+    text-decoration-thickness: 1px;
+    text-underline-offset: 0.18em;
   }
   .board .run-link {
     display: inline-flex;
@@ -286,15 +363,42 @@
   }
   /* Narrower than this the reasons would have no room: the sheet scrolls. */
   @media (min-width: 721px) {
+    .board.of-ended {
+      min-width: 680px;
+      /* Tighter than elsewhere: a date, which a time of another day has before it, and a time of an hour and more
+         have 96px. */
+      th:is(.of-at, .took),
+      td:is([data-label="At"], .took) {
+        padding-inline: 4px;
+      }
+    }
     .board.steady {
       min-width: 800px;
     }
+    /* A run's tasks have the most columns. */
+    .board.steady.of-run {
+      min-width: 960px;
+    }
   }
-  /* Beside a column of other things, as on a flow's page: the times break into two lines, for the reasons' sake. */
   @media (min-width: 1101px) {
+    /* Room between the headings "Tasks ended" and "On task", which would read as one: from here on both stand. The
+       agent's column gives what it takes, so that the reasons keep theirs. */
+    .board.steady:not(.of-run) {
+      th.of-count.num {
+        width: 112px;
+      }
+      :is(th.of-count.num, td.num.ended) {
+        padding-right: 28px;
+      }
+      .of-agent {
+        width: 86px;
+      }
+    }
+    /* Beside a column of other things, as on a flow's page: the times break into two lines, for the reasons' sake.
+       That page names a run by its key alone, so the first column is narrow. */
     .columns .board.steady {
       th:first-child {
-        width: 17%;
+        width: 14%;
       }
       .of-state {
         width: 150px;
@@ -303,12 +407,13 @@
         width: 130px;
       }
       .of-count {
-        width: 104px;
+        width: 112px;
       }
       .of-task {
         width: 110px;
       }
-      .of-agent {
+      /* With its element, so that it outweighs the width above by its selector and not by coming later. */
+      th.of-agent {
         width: 88px;
       }
     }
@@ -372,7 +477,23 @@
         min-width: 0;
         padding: 2px 0 0;
       }
-      .remark:empty {
+      /* As specific as the tables' own widths and padding, which this takes back. */
+      &.of-ended td {
+        padding: 0;
+      }
+      &.of-ended .remark {
+        padding-top: 2px;
+      }
+      &.of-ended .all {
+        grid-column: 1 / -1;
+      }
+      &.steady .of-took {
+        width: auto;
+        padding: 0;
+        text-align: left;
+      }
+      .remark:empty,
+      .of-took:empty {
         display: none;
       }
       .run-link {

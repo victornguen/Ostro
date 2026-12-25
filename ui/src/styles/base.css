@@ -22,6 +22,10 @@
     text-decoration-thickness: 1px;
     text-underline-offset: 0.18em;
   }
+  /* A link inside a sentence shows that it is one. Elsewhere its place says so. */
+  p a {
+    text-decoration-line: underline;
+  }
   main {
     padding: 28px 24px 56px;
     max-width: 1680px;

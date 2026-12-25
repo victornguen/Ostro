@@ -4,7 +4,7 @@ import { Code, ConnectError, createClient, type Interceptor } from "@connectrpc/
 import { createGrpcWebTransport } from "@connectrpc/connect-web";
 import { QueryClient, queryOptions } from "@tanstack/react-query";
 import { Console, type Head, type TriggerRequestSchema } from "../gen/console_pb";
-import { noteAnswer, noteFailure } from "./clock";
+import { noteAnswer, noteFailure, pace } from "./clock";
 import { settings, subscribe } from "./settings";
 
 // With these a server says no: it is there, and has answered.
@@ -63,12 +63,14 @@ subscribe(() => {
   void queryClient.refetchQueries({ type: "active" });
 });
 
-// The interval stops by itself while the tab is hidden, and a failed request leaves the last answer in place.
+// The interval slows while the tab is hidden and does not stop, so that the title still tells a state. A failed request
+// leaves the last answer in place.
 const polled = {
   // A page left behind is asked for anew and not shown again as it was. Pages that share an answer still do: the next
   // one takes it over before the last one lets go.
   gcTime: 0,
-  refetchInterval: () => settings().updates || (false as const),
+  refetchInterval: () => pace(settings().updates) || (false as const),
+  refetchIntervalInBackground: true,
   refetchOnWindowFocus: () => settings().updates !== 0,
   refetchOnReconnect: () => settings().updates !== 0,
 };

@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { axisAt, dueMarks, MINUTE, place, ticks, wholeAxis } from "./axis";
+import { axisAt, dueMarks, endedAxis, gridFrom, MINUTE, noteSide, place, spaced, ticks, wholeAxis } from "./axis";
 
 const NOW = Date.UTC(2026, 11, 24, 3, 12, 30);
 const at = (hour: number, minute: number, second = 0) => Date.UTC(2026, 11, 24, hour, minute, second);
@@ -124,4 +124,58 @@ test("due times: one mark for one time, and a label only where it has room", () 
   ]);
   expect(marks.map(({ label }) => label)).toStrictEqual([undefined, "c", "late"]);
   expect(dueMarks(axis, flows.slice(1, 3), 786)[0].label).toBe("a and 1 more");
+});
+
+test("the whole of a run that ended: from its start to a little past its end, never less than five seconds", () => {
+  const started = at(3, 12, 31) + 400;
+  expect(endedAxis(started, started + 400)).toStrictEqual({ start: started, end: started + 5000, step: 1000 });
+  expect(endedAxis(started, started + 8000)).toStrictEqual({ start: started, end: started + 8320, step: 2000 });
+  expect(endedAxis(started, started + 25_000)).toStrictEqual({ start: started, end: started + 26_000, step: 5000 });
+  expect(endedAxis(started, started + 60_000)).toStrictEqual({ start: started, end: started + 62_400, step: 10_000 });
+  for (const lasted of [0, 4000, 90_000, 40 * MINUTE, 500 * MINUTE, 9000 * MINUTE]) {
+    const { start, end, step } = endedAxis(started, started + lasted);
+    const said = `${lasted} ms`;
+    expect(start, said).toBe(started);
+    expect(end - start, said).toBeCloseTo(Math.max(lasted * 1.04, 5000));
+    expect((end - start) / step, said).toBeLessThanOrEqual(8);
+  }
+});
+
+test("ticks stand at round times where the axis starts between two, and their lines with them", () => {
+  const started = at(3, 12, 31) + 400;
+  const axis = endedAxis(started, started + 4000);
+  const marks = ticks(axis, started + 4000, 1000);
+  expect(marks.map(({ time }) => time - at(3, 12, 30))).toStrictEqual([2000, 3000, 4000, 5000, 6000]);
+  // The first line is 600 ms in, the next ones a step apart.
+  expect(gridFrom(axis)).toBeCloseTo(600 / (5000 - 1000));
+  // An axis that starts on a tick keeps its lines where they were.
+  expect(gridFrom(axisAt(NOW, 40))).toBe(0);
+  // No label runs over an edge of such an axis, or over the label of the end.
+  const shown = ticks(axis, started + 4000, 200).filter(({ hidden }) => !hidden);
+  for (const { left } of shown) expect(Math.min(left, 1 - left) * 200).toBeGreaterThanOrEqual(28);
+});
+
+test("two pins of one lane: the second has no label where the first's is", () => {
+  const pin = (left: number) => ({ left, label: "retries 03:13:40" });
+  expect(spaced([pin(0.5), pin(0.52)], 600)).toStrictEqual([true, false]);
+  expect(spaced([pin(0.52), pin(0.5)], 600)).toStrictEqual([false, true]);
+  expect(spaced([pin(0.2), pin(0.6)], 600)).toStrictEqual([true, true]);
+  // No room up to the end of the lane, and a lane not measured yet.
+  expect(spaced([pin(0.95)], 600)).toStrictEqual([false]);
+  expect(spaced([pin(0.95), pin(0.96)], 0)).toStrictEqual([true, true]);
+});
+
+// The line of now, the lanes' width, whether all is over, and where the words of a lane without spans then stand.
+test.each([
+  ["room after the line, and before it too", 0.5, 1000, false, "right"],
+  ["just 160px after it", 0.83, 1000, false, "right"],
+  ["too little after it", 0.84, 1000, false, "before"],
+  ["too little on either side, as on a narrow screen", 0.6, 220, false, undefined],
+  ["over, with the line far enough along", 0.9, 1000, true, "left"],
+  ["over, with the line near the start", 0.1, 1000, true, "right"],
+  ["over, with too little on either side", 0.5, 300, true, undefined],
+  ["not measured yet", 0.9, 0, false, "right"],
+  ["not measured yet, over", 0.9, 0, true, "left"],
+] as const)("a lane's words: %s", (_name, position, width, over, side) => {
+  expect(noteSide(position, width, over)).toBe(side);
 });

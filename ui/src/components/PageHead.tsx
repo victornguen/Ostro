@@ -8,22 +8,31 @@ export const focusHeading = () => document.querySelector("h1")?.focus();
 
 type PageHeadProps = {
   title: string;
+  // What the heading shows, where that is more than the title's plain words.
+  heading?: ReactNode;
+  // A line that belongs right under the heading.
+  under?: ReactNode;
   // Of a page that shows an answer. The line under the heading says when it is an old one.
   live?: Live;
+  // Of a page whose tab tells a state: the words, and what the page is about, for when they are too old to tell.
+  tab?: { words: string; about: string };
   children?: ReactNode;
 };
 
-export function PageHead({ title, live, children }: PageHeadProps) {
+export function PageHead({ title, heading, under, live, tab, children }: PageHeadProps) {
+  // A state is never named while what is on screen is old or no newer one is asked for.
+  const told = tab ? (live?.still ? `Not live: ${tab.about}` : tab.words) : title;
   useEffect(() => {
-    document.title = `${title} - ${PROJECT}`;
-  }, [title]);
+    document.title = `${told} - ${PROJECT}`;
+  }, [told]);
   return (
     <>
       <div className="page-head">
         {/* It takes the focus of a button beside it that is gone, and of a link that led to this page. */}
-        <h1 tabIndex={-1}>{title}</h1>
+        <h1 tabIndex={-1}>{heading ?? title}</h1>
         {children}
       </div>
+      {under}
       <Said reserved warn>
         {live?.stale && `This page has not been refreshed since ${formatTime(live.since)}.`}
       </Said>

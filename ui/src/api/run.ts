@@ -1,7 +1,8 @@
 // What a run's row and the overview say in words, and the board's orders. Why something waits is in `remark.ts`.
 import type { Mark, Tone } from "../components/StateMark";
-import { type Overview, type RunRow, RunState, type Span, SpanKind } from "../gen/console_pb";
-import { formatDuration, formatTime, ms } from "./clock";
+import { type Overview, Rank, type RunRow, RunState, type Span, SpanKind } from "../gen/console_pb";
+import { formatDuration, formatLasted, formatTime, ms } from "./clock";
+import { list, remarkText, sentence } from "./remark";
 
 type Group = "running" | "waiting" | "cancelling" | "silent";
 type StateView = { word: string; mark: Mark; tone: Tone; group?: Group };
@@ -49,12 +50,14 @@ export const isUnfinished = ({ state }: RunRow) =>
 // Any other text in the address names no run, and cannot even be put into a request.
 export const isRunId = (id: string) => /^\d{1,19}$/.test(id) && BigInt(id) < 2n ** 63n;
 
-// `state` is `unfinished`, `ended`, or a state's word as the list shows it.
-export type RunFilter = { flow?: string; state?: string };
+// `state` is `unfinished`, `ended`, or a state's word as the list shows it; `key` is any part of a run's key.
+export type RunFilter = { flow?: string; state?: string; key?: string };
 
-export function filtered(runs: RunRow[], { flow, state }: RunFilter): RunRow[] {
+export function filtered(runs: RunRow[], { flow, state, key }: RunFilter): RunRow[] {
+  const part = key?.toLowerCase();
   return runs.filter((row) => {
     if (flow !== undefined && row.flow !== flow) return false;
+    if (part !== undefined && !row.key.toLowerCase().includes(part)) return false;
     if (state === undefined) return true;
     if (state === "unfinished" || state === "ended") return isUnfinished(row) === (state === "unfinished");
     return runState(row).word === state;
@@ -83,11 +86,6 @@ const GROUPS: [Group, string][] = [
   ["silent", "on an agent that is not connected"],
 ];
 
-function list(parts: string[]): string {
-  if (parts.length < 3) return parts.join(" and ");
-  return `${parts.slice(0, -1).join(", ")}, and ${parts.at(-1)}`;
-}
-
 // How many runs are unfinished, and how many of the listed ones are in each state.
 export function summary({ runs, runsLeftOut }: Overview): [string, string] {
   const total = runs.length + runsLeftOut;
@@ -102,7 +100,18 @@ export function summary({ runs, runsLeftOut }: Overview): [string, string] {
   return detail ? [`${unfinished}:`, detail] : [`${unfinished}.`, ""];
 }
 
-// How many of the ended runs that the server lists have failed. The list is what it remembers, so this is no count of a
+// The overview's tab: how many runs are unfinished, and how many of them wait. Of those left out nothing says whether
+// they do, so a count of the listed ones alone is only the least there are.
+export function tabWords({ runs, runsLeftOut }: Overview): string {
+  const total = runs.length + runsLeftOut;
+  if (total === 0) return "No run is unfinished";
+  const waiting = runs.filter((row) => runState(row).group === "waiting").length;
+  if (waiting === 0) return `${total} unfinished`;
+  const least = runsLeftOut > 0 ? "at least " : "";
+  return `${total} unfinished, ${least}${waiting} ${waiting === 1 ? "waits" : "wait"}`;
+}
+
+// How many of the ended runs that the server lists have failed. It lists only the latest, so this is no count of a
 // period.
 export const failedListed = ({ ended }: Overview) => ended.filter(({ state }) => state === RunState.FAILED).length;
 
@@ -154,9 +163,53 @@ export function spanText(span: Span): string {
   if (to !== undefined) {
     const ended = ENDINGS.has(kind);
     text += ` ${ended ? "at" : "until"} ${formatTime(to)}`;
-    if (from !== undefined) text += `, ${ended ? "after" : "for"} ${formatDuration(to - from)}`;
+    if (from !== undefined) text += `, ${ended ? "after" : "for"} ${formatLasted(to - from)}`;
   } else if (from !== undefined) text += ` since ${formatTime(from)}`;
   if (from === undefined) text += ", start not recorded";
   const due = dueText(span);
   return due ? `${text}, ${due}` : text;
+}
+
+// The line under a run's heading, in parts: `task` is a link to its row, and `rest` is the time and what follows it.
+export type Reason = { before?: string; task?: string; after?: string; rest?: string };
+
+// `now` is the time of the answer on screen; `others` is how many more of the run's tasks failed.
+export function reasonLine(row: RunRow, now: number, others: number): Reason {
+  const { state, task, agent, remark } = row;
+  const why = remark?.why ?? { case: undefined };
+  const { text, when } = remarkText(remark);
+  const said = when ? `${text} ${when}` : text;
+  const since = ms(row.sinceMs);
+  const started = ms(row.startedMs);
+  const ended = ms(row.endedMs);
+  const took = started === undefined || ended === undefined ? {} : { rest: `Took ${formatLasted(ended - started)}.` };
+  switch (state) {
+    case RunState.FAILED: {
+      if (!task) return took;
+      const at = since === undefined ? "a time that was not recorded" : formatTime(since);
+      const more = others > 0 && `${others} more ${others === 1 ? "task" : "tasks"} failed.`;
+      // A recorded reason may end no sentence, and another one follows it.
+      const reason = text && more ? sentence(text) : text;
+      return {
+        task,
+        after: ` failed${agent && ` on ${agent}`} at `,
+        rest: [`${at}.`, reason, more].filter(Boolean).join(" "),
+      };
+    }
+    case RunState.SUCCEEDED:
+    case RunState.CANCELLED:
+      return took;
+    case RunState.CANCELLING:
+      if (why.case !== "stopping") return {};
+      return { before: `Waiting for ${why.value.agent} to stop `, task: why.value.task, after: "." };
+  }
+  // Queued or running.
+  if (!task) return said ? { after: said } : {};
+  if (why.case === "agentSilent") return { task, after: ":", rest: ` ${said}` };
+  if (why.case !== undefined) return { task, after: " waits.", rest: ` ${said}` };
+  // The servers send no reason of a task that became ready after they last worked the reasons out.
+  if (row.rank !== Rank.RUNNING) return { task, after: " waits." };
+  const runs = `runs${agent && ` on ${agent}`}`;
+  if (since === undefined || now < since) return { task, after: ` ${runs}.` };
+  return { task, after: ` ${runs}, `, rest: `for ${formatDuration(now - since)}.` };
 }

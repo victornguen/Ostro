@@ -8,6 +8,8 @@ export type Settings = {
   // Milliseconds between requests; 0 is paused.
   updates: 1000 | 2000 | 5000 | 0;
   times: "local" | "utc";
+  // The keys that act without a modifier: a person may need them off (WCAG 2.2, 2.1.4).
+  shortcuts: "on" | "off";
 };
 
 export const CHOICES: { [K in keyof Settings]: readonly Settings[K][] } = {
@@ -15,6 +17,7 @@ export const CHOICES: { [K in keyof Settings]: readonly Settings[K][] } = {
   motion: ["full", "simple"],
   updates: [1000, 2000, 5000, 0],
   times: ["local", "utc"],
+  shortcuts: ["on", "off"],
 };
 
 const KEY = `${PROJECT.toLowerCase()}.console.settings`;
@@ -38,7 +41,8 @@ function stored(): Partial<Settings> {
 
 function resolve(): Settings {
   const reduced = globalThis.matchMedia?.(REDUCED_MOTION).matches;
-  return { theme: "system", motion: reduced ? "simple" : "full", updates: 1000, times: "local", ...chosen };
+  const motion = reduced ? "simple" : "full";
+  return { theme: "system", motion, updates: 1000, times: "local", shortcuts: "on", ...chosen };
 }
 
 // The choices are held here, so that they apply while the page is open also where storage is denied or full; storage

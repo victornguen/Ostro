@@ -3,9 +3,9 @@ import { Link, Outlet, useRouter } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { serverWords } from "../api/client";
 import { age, formatDuration, isStale, nodeName, serverNow, useHeard } from "../api/clock";
-import { useOnScreen } from "../api/live";
+import { everySecond, useOnScreen } from "../api/live";
 import { PROJECT } from "../api/project";
-import { useSettings } from "../api/settings";
+import { settings, useSettings } from "../api/settings";
 import { focusHeading } from "./PageHead";
 import { SettingsMenu } from "./SettingsMenu";
 import { cn } from "./ui/cn";
@@ -21,10 +21,7 @@ const AREAS = [
 // The age of the data grows while no answer arrives, so it needs a clock of its own.
 function useEverySecond() {
   const [, setTick] = useState(0);
-  useEffect(() => {
-    const timer = setInterval(() => setTick((tick) => tick + 1), 1000);
-    return () => clearInterval(timer);
-  }, []);
+  useEffect(() => everySecond(() => setTick((tick) => tick + 1)), []);
 }
 
 function Cluster() {
@@ -46,29 +43,34 @@ function Cluster() {
       : "Not answering";
   return (
     <div className="cluster">
-      {head &&
-        (head.epoch === undefined ? (
-          <span className="leader is-warn">No leader</span>
-        ) : (
-          <span className="leader">
-            Leader <b>{nodeName(head.leader)}</b>, epoch {String(head.epoch)}
-          </span>
-        ))}
-      <span className={cn("age", (stale || (!head && failed)) && "is-warn")}>
-        {head && <span className="pulse" aria-hidden="true" />}
-        {!head ? (
-          <span title={words && silent}>{failed ? silent : answered ? "Answering" : "Connecting"}</span>
-        ) : stale ? (
-          <span title={words && silent}>
-            {updates === 0 && "Paused, "}
-            {formatDuration(old)} old{failed && `, ${silent}`}
-          </span>
-        ) : (
-          <span>
-            Live from <b>{node}</b>
-          </span>
-        )}
-      </span>
+      {/* One on the bar, and on a narrow page two lines of it. */}
+      <div className="who">
+        {head &&
+          (head.epoch === undefined ? (
+            <span className="leader is-warn">No leader</span>
+          ) : (
+            // A long name is cut on the bar, and the title has it whole.
+            <span className="leader" title={nodeName(head.leader)}>
+              Leader <b>{nodeName(head.leader)}</b>
+              <span className="epoch">, epoch {String(head.epoch)}</span>
+            </span>
+          ))}
+        <span className={cn("age", (stale || (!head && failed)) && "is-warn")}>
+          {head && <span className="pulse" aria-hidden="true" />}
+          {!head ? (
+            <span title={words && silent}>{failed ? silent : answered ? "Answering" : "Connecting"}</span>
+          ) : stale ? (
+            <span title={words && silent}>
+              {updates === 0 && "Paused, "}
+              {formatDuration(old)} old{failed && `, ${silent}`}
+            </span>
+          ) : (
+            <span title={node}>
+              Live from <b>{node}</b>
+            </span>
+          )}
+        </span>
+      </div>
       {/* Said once when a call fails, and again only in other words; the age above changes every second and is not read out. */}
       <span role="status" className="sr-only">
         {failed ? silent : ""}
@@ -76,6 +78,35 @@ function Cluster() {
       <SettingsMenu />
     </div>
   );
+}
+
+// The field that finds a run by its key, on Runs.
+export const FIND = "find-run";
+
+// "/" goes to it from any page, to Runs first. A field, a menu and a dialog keep their keys, and where shortcut keys
+// are off it is a character like any other.
+function useFindKey() {
+  const router = useRouter();
+  useEffect(() => {
+    const listener = (event: KeyboardEvent) => {
+      if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented) return;
+      if (settings().shortcuts === "off") return;
+      // Held down, the press that led to the field would go on typing into it.
+      if (event.repeat && (event.target as Element).id === FIND) {
+        event.preventDefault();
+        return;
+      }
+      const typing = (event.target as Element).closest("input, textarea, select, [contenteditable], [role=menu]");
+      if (typing || document.querySelector("dialog[open]")) return;
+      event.preventDefault();
+      const field = document.getElementById(FIND);
+      if (field) field.focus();
+      // The address names the field, so the field takes the focus itself and not the page's heading.
+      else void router.navigate({ to: "/runs", search: true, hash: FIND });
+    };
+    document.addEventListener("keydown", listener);
+    return () => document.removeEventListener("keydown", listener);
+  }, [router]);
 }
 
 // A link that led to another page is gone with its own page, and its focus with it. A task that the address names takes
@@ -93,6 +124,7 @@ function useFocusOnPage() {
 
 export function Shell() {
   useFocusOnPage();
+  useFindKey();
   return (
     <>
       <a

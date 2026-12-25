@@ -75,7 +75,7 @@ test("a link followed from the keyboard gives the focus to the heading of its pa
   const link = page.getByRole("region", { name: /^Unfinished runs/ }).getByRole("link", { name: `chain ${key}` });
   await link.focus();
   await page.keyboard.press("Enter");
-  await expect(page.getByRole("heading", { level: 1, name: `chain, run ${key}` })).toBeFocused();
+  await expect(page.getByRole("heading", { level: 1, name: `chain ${key}` })).toBeFocused();
 });
 
 test("the overview fits a screen 390 pixels wide", async ({ page }) => {

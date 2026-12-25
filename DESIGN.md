@@ -15,6 +15,9 @@ colors:
   shell-ink-2: "#b9c9dc"
   shell-hover: "#153a61"
   shell-wait: "#f0be55"
+  action: "light-dark(#0b2a4a, #c9d8ea)"
+  action-ink: "light-dark(#ffffff, #0b2a4a)"
+  action-hover: "light-dark(#153a61, #e7ecf2)"
   run: "light-dark(#1f6feb, #5b9bff)"
   run-ink: "light-dark(#1557c0, #8db8ff)"
   wait: "light-dark(#b97a00, #e0a526)"
@@ -87,13 +90,13 @@ components:
   button-default-active:
     backgroundColor: "{colors.ground}"
   button-primary:
-    backgroundColor: "{colors.shell}"
-    textColor: "#fff"
+    backgroundColor: "{colors.action}"
+    textColor: "{colors.action-ink}"
     rounded: "{rounded.md}"
     height: "32px"
     padding: "0 12px"
   button-primary-hover:
-    backgroundColor: "{colors.shell-hover}"
+    backgroundColor: "{colors.action-hover}"
   button-danger:
     backgroundColor: "{colors.sheet}"
     textColor: "{colors.fail-ink}"
@@ -108,13 +111,13 @@ components:
     backgroundColor: "{colors.shell-hover}"
     textColor: "{colors.shell-ink}"
   segment:
-    backgroundColor: "{colors.sheet}"
+    backgroundColor: "{colors.ground}"
     textColor: "{colors.ink-2}"
     height: "30px"
     padding: "0 12px"
   segment-pressed:
-    backgroundColor: "{colors.shell}"
-    textColor: "#fff"
+    backgroundColor: "{colors.sheet}"
+    textColor: "{colors.ink}"
   field:
     backgroundColor: "{colors.sheet}"
     textColor: "{colors.ink}"
@@ -168,7 +171,7 @@ recorded, what they did not, and how old the answer is.
 
 ### What a person can change
 
-The settings menu on the top bar keeps four choices in the browser. A new screen must honour all four.
+The settings menu on the top bar keeps five choices in the browser. A new screen must honour all five.
 
 | Setting | Choices | Effect |
 | --- | --- | --- |
@@ -176,6 +179,12 @@ The settings menu on the top bar keeps four choices in the browser. A new screen
 | Animation | Full, Simple | Simple stops everything that moves by itself. It is the default under reduced motion. |
 | Updates | Every 1 s, 2 s, 5 s, Paused | How often the page asks. Data older than three intervals is stale. |
 | Times | Local, UTC | How every time is written: `HH:MM:SS`, with the date when it is not today. |
+| Shortcut keys | On, Off | Whether "/" goes to the field that finds a run. |
+
+A key that acts without a modifier can fire by accident or clash with assistive software, so "Shortcut keys" can turn
+such keys off (WCAG 2.2, 2.1.4). The one there is, "/", finds a run by its key or number, and the menu says so under
+the setting's name. It is on unless turned off, holds at once on an open page and is kept like the others. Off, "/" is
+a character like any other and the field no longer announces it. A new shortcut obeys the same choice.
 
 ## Colors
 
@@ -184,8 +193,11 @@ Cool neutrals carry the page; saturated colour is kept for state. Every colour i
 
 ### Primary
 
-- **Carriage blue** (`shell`, with `shell-hover`, `shell-rule`): the top bar, the primary button and the pressed
-  segment of a segmented control. White text sits on it (`shell-ink`), quieter links in `shell-ink-2`.
+- **Carriage blue** (`shell`, with `shell-hover`, `shell-rule`): the top bar. White text sits on it (`shell-ink`),
+  quieter links in `shell-ink-2`.
+- **Main action** (`action`, with `action-ink`, `action-hover`): the fill of the primary button and of nothing else.
+  Carriage blue with white text by day; by night a pale blue with carriage blue text, since the dark fill would be
+  lost against the page.
 - **Lamp amber** (`shell-wait`): a warning on the top bar, which is dark in both themes.
 
 ### Secondary
@@ -197,7 +209,7 @@ Cool neutrals carry the page; saturated colour is kept for state. Every colour i
 
 - **Caution amber** (`wait`, `wait-ink`): waiting, retrying, an agent that is not connected, a full limit, old data.
 - **Stop red** (`fail`, `fail-ink`): failed, a limit that does not exist, a refusal.
-- **Clear green** (`done`, `done-ink`): succeeded, connected, active.
+- **Clear green** (`done`, `done-ink`): succeeded, connected.
 - **Withdrawn grey** (`off`, `off-ink`): cancelled, cancelling, not taken, upstream failed, not active.
 
 ### Neutral
@@ -206,8 +218,9 @@ Cool neutrals carry the page; saturated colour is kept for state. Every colour i
 - **Sheet** (`sheet`): every surface that holds data, fields, menus and dialogs.
 - **Ink** (`ink`, `ink-2`, `ink-3`): text; secondary text and column heads; counts, notes and absent values.
 - **Rules** (`rule`, `rule-2`): hairlines between rows; the stronger line under a head and around controls.
-- **Selection wash** (`select`): the row under the pointer, the linked run, the task named by the address.
-- **Focus blue** (`focus`): the focus ring. On the top bar and on a pressed segment the ring is white.
+- **Selection wash** (`select`): the row under the pointer where a click opens it, the linked run or task, the task
+  named by the address.
+- **Focus blue** (`focus`): the focus ring. On the top bar the ring is white.
 
 ### Named Rules
 
@@ -248,19 +261,35 @@ One column of sections under a 48px top bar, centred and at most 1680px wide, wi
 its right end. A page's action sits at the right end of its heading.
 
 Where a main list has companions, a two-column grid gives it three parts to one (the narrow column at least 280px,
-32px apart). On the overview the board is first and full width; the clock and the latest ended runs take the wide
-column, limits and pools the narrow one. A page that is a single list stops at 860px, so a figure stays near its name.
+32px apart). A page that is a single list stops at 860px, so a figure stays near its name.
+
+The overview goes from what is unfinished to what is over: the board, full width; the clock; limits and pools; the
+latest ended runs. With two columns the ended runs stand under the clock in the wide one and limits and pools beside
+both in the narrow one; with one column the page is read in that order, which is the document's at every width.
+
+A flow's page goes: the facts; the graph; the flow's runs, unfinished and then ended, beside its parameters and
+versions; and "Tasks as declared".
 
 Table rows are 36px with 14px cell padding, and column heads 32px. The tables that show the state of runs and tasks
 as it changes have fixed column widths, so that a change of state moves no column.
 
+A run's page goes from what happened to what bears it out: the heading with the line under it, the facts, the graph,
+the tasks against the clock, the tasks. Its facts begin with the parameters, which tell two runs of a flow apart; the
+run's number and key each have a 24px button that copies them; Created and Started are one fact when they fall in one
+second. Its task table says how long a finished task's last attempt took in a right-aligned column of 84px, so that the
+remark is left for reasons.
+
 The page is usable at 390px wide without sideways scrolling of the page itself.
 
 - **At 1100px and narrower:** the two columns become one, and the board's task and agent columns are dropped.
-- **At 720px and narrower:** the top bar wraps and the areas become a row of their own that scrolls; the leader
-  moves into the settings menu unless it is a warning. Each table row becomes a two-column block, column heads are
-  hidden from sight only, and values carry their own labels. The clock's label column shrinks to 140px.
-- **Above 720px:** a board with fixed columns is at least 800px wide, and its sheet scrolls sideways if need be.
+- **At 960px and narrower:** the top bar wraps and the areas become a row of their own that scrolls. Its right end
+  is two lines of 0.8125rem at 18px, right-aligned in the 44px of the row: the age of the data ("Live from" and the
+  server's name) over the leader, without its epoch, which the settings menu still says. A warning about the data
+  takes both lines, and the leader then shows only if it is a warning too.
+- **At 720px and narrower:** each table row becomes a two-column block, in the list of flows two halves, column heads
+  are hidden from sight only, and values carry their own labels. The clock's label column shrinks to 140px.
+- **Above 720px:** a board with fixed columns is at least 800px wide (the ended runs' 680px), a run's tasks at least
+  960px, and its sheet scrolls sideways if need be.
 
 ## Elevation & Depth
 
@@ -287,7 +316,7 @@ State has a shape in each place it appears:
 | State | Mark (12px square) | Bar on the clock | Band on a plate |
 | --- | --- | --- | --- |
 | Succeeded | solid with a tick | solid | solid |
-| Failed | solid with a cross | solid, with a cross at its end while the failure stands | solid |
+| Failed | solid with a cross | solid; with a cross at its end while the failure stands, "Failed" in the legend, and without it "Failed, then tried again" | solid |
 | Running | hatched in a frame | hatched one way | hatched |
 | Agent not connected | hatched, amber | hatched upright, amber | hatched upright |
 | Cancelling | hatched, grey | hatched the other way, grey | hatched the other way |
@@ -305,7 +334,19 @@ A 48px bar in carriage blue: the product's name, then Overview, Flows, Runs, Poo
 At the right end are the leader and its epoch, the age of the data and the settings button. Fresh data reads
 "Live from" and the server's name after a green dot. Stale or paused data turns amber, the dot becomes a ring, and
 the text gives the age and, after a failure, the server's own words on at most two lines, whole in the tooltip.
-"No leader" is amber too. The settings button opens a menu with four groups of choices, a tick beside the chosen one.
+"No leader" is amber too. The settings button opens a menu with five groups of choices, a tick beside the chosen one.
+
+The bar is one line from 961px and two below (see Layout), and is never wider than the page. On one line a long server
+name is cut with an ellipsis where the page has no room for it, and its tooltip has it whole; the leader's epoch after
+it is never cut.
+
+The browser's tab tells the state too: "Failed: chain crit-b" on a run's page, "2 unfinished, 1 waits" on the overview,
+each followed by the product's name. While the data is stale or paused it names no state and reads "Not live:" and what
+the page is about. A hidden tab goes on asking every 15 s, or at the chosen interval if that is longer, so that its
+title follows the run, and on return it asks at once. While it is hidden the page is judged old against that slower
+pace, after three of its intervals. A browser may hold back the timers of a tab hidden for minutes, and the title may
+then fall behind until the tab is shown. The icon is the console's own file: the mark of running in carriage blue on
+white, so that it is seen on a dark tab strip.
 
 ### Page heading
 
@@ -313,12 +354,19 @@ The heading takes focus when the page changes, unless the address names a task, 
 line whose place is kept while it is empty (at least 28px). When the page is stale it reads, in amber with a ring,
 "This page has not been refreshed since HH:MM:SS."
 
+A run is headed by its flow (weight 700) and its key (400, `ink-2`). Between that and the line above, one more line
+says what its state is about, at most 75ch wide, and keeps its height when it has nothing to say: "slow failed on
+agent-2 at 23:07:55." with the reason and how many more tasks failed; "flaky waits." with why and when it retries;
+"slow runs on agent-1, for 32 s."; "Waiting for agent-1 to stop slow."; "Took 1 min 31 s." The words are in `ink`,
+the time and what follows it in `ink-2`, and the task's name is a link to its row, which keeps its own remark. While
+the page is stale or paused, the line of an unfinished run ends "As of HH:MM:SS.", the time of its answer.
+
 ### Buttons
 
 Compact and plain: 32px high, 12px side padding, 3px corners, a 1px border, 0.875rem at weight 600.
 
 - **Default:** sheet with a `rule-2` border that darkens to `ink-3` on hover; `ground` while pressed.
-- **Primary:** carriage blue with white text, one to a place: "Trigger run".
+- **Primary:** the action fill, one to a place: "Trigger run".
 - **Danger:** a default button with red text and a red border on hover: "Cancel run". It is never filled red.
 - **Bar:** a 32px icon button on the top bar.
 - **Unavailable or waiting:** 60% opacity with `aria-disabled`, so focus is not lost. The label says what is
@@ -328,18 +376,60 @@ Colour, background and border change over 150ms.
 
 ### Segmented control
 
-A framed row of 30px choices with one pressed, filled carriage blue. It orders the board and sets the clock's span.
+A framed row of 30px choices, on the ground in `ink-2`. The pressed one is on a sheet in `ink` at weight 650 with a
+2px `ink` line along its foot, as the top bar marks the current page; the focus ring is the ordinary one, drawn
+inside and clear of that line. Under forced colours, which draw no shadow, the line is a border in the system's colour
+for what is selected. It orders the board and sets the clock's span.
 
 ### State mark
 
-The 12px mark, an 8px gap, then the word at weight 600. Tones are run, wait, fail, done and off.
+The 12px mark, an 8px gap, then the word at weight 600. Tones are run, wait, fail, done and off. A mark stands without
+its word in two places, and in both it has words as its tooltip and the same words are there for a screen reader. On a
+run's clock the mark before a task's name is hidden from screen readers, and the name of the task's lane begins with the
+task and its state. Under "Latest ended" on the list of flows the marks stand 4px apart, one for each of up to five
+runs, the latest at the right, each with its run's key and state; the latest one's word and time are written beside
+them.
 
 ### Board and tables
 
 A sheet holding a ruled table in the semi-condensed face. The unfinished runs' board has Run, State, Since, Tasks
-ended, On task, Agent and Remark. A run is named by its flow (weight 650) and its key (`ink-2`), and the flow is
-underlined on hover. The remark wraps, and its follow-on ("Retries at ...") is in `ink-2`. Pointing at or focusing a
-run lights its row on the board and its lane on the clock.
+ended, On task, Agent and Remark. A run is named by its flow (weight 650) and its key (`ink-2`). The remark wraps,
+and its follow-on ("Retries at ...") is in `ink-2`. A sentence that names tasks names three at most; of more it names
+two, then "and 16 more", and its title has them all. Pointing at or focusing a run lights its row on the board and its
+lane on the clock.
+
+The columns beside the remark are kept narrow for its sake: a time with how long takes a second line where it must,
+broken before "for" or "took". From 1101px, where "On task" stands beside "Tasks ended", a wider gap parts the two
+headings, at no cost to the remark.
+
+"Latest ended" is a table of fixed columns: Run (30%), Ended (130px), At (96px), Took (96px, right-aligned) and the
+remark, which takes the rest. The overview shows ten and then one row, "All 24 that server-1 lists", which leads to
+the list of runs; a flow's page shows all of its own and names a run by its key alone, as its board does. The note under
+it says which server's list it is and that older runs are not kept. On the list of runs an ended row says "Ended
+23:08:18, took 1 min 31 s".
+
+The list of runs has a 220px field, "Key or run number", before its two filters. It narrows the rows as it is typed, by
+any part of a key whatever its case, is kept in the address and is emptied by Esc. "/" focuses it from any page, unless
+a field, a menu or a dialog has the focus. While it holds something the count is "among the runs listed", and digits
+that match no listed row offer "Open run" with that number. A space at either end of what is typed or pasted does not
+count. What narrowing gave is read out once, half a second after the last choice, and not when an answer of the servers
+changes it; five seconds on it is taken away, so that it does not stand beside other rows. "Show all runs" leaves the
+focus in the field.
+
+The list of flows has "Latest ended" after the flow's name, the whole of it a link to the flow's ended runs, and "none
+listed" where there is none. Its column keeps one width (228px of content), so that a run that ends moves no column;
+a date takes a second line in it. "Active" is a plain word; "Not active" keeps its mark.
+
+"Tasks as declared" has Task, Kind, Waits for, Attempts, Timeout, Limits (name and weight) and Entrypoint, and no run or
+state: those are on the graph. A rule for starting is written only where it is not the usual one ("after all ended: a
+and b", "if any failed: a").
+
+A row that leads somewhere opens it on a plain click anywhere on it, on the board, the lists of runs and flows, the
+ended runs and the clock's lanes. It shows the pointing hand and the wash, and the flow's name is underlined while the
+row is pointed at. The click is left alone if text is selected, a modifier key is held, or it was on another link or a
+button. The row itself is no stop for the keyboard, which goes to its links, and a tab is opened from a link. A task's
+row in a table leads nowhere and takes no wash, unless it lights its lane; a task's lane on a run's clock does lead to
+its row. The lane of what is due by schedule opens nothing and takes no wash.
 
 ### The clock
 
@@ -350,30 +440,71 @@ fades in from the left, and a pointed or focused lane has a light blue wash. The
 Spans are 10 min, 40 min and 2 h, plus "Whole run" on a run's page.
 Each lane is read out as one sentence, and a note below says what is not drawn.
 
+On the overview, under the lanes of unfinished runs and after a stronger line, stand up to eight of the runs that ended
+within the time shown, the latest end first, whatever the order of the board; their names are in `ink-2`, their bars in
+full colour, and the note counts the rest, as "at least" that many where the list of the latest may end within the time
+shown. With no unfinished run and none that ended in that time, one lane of 32px says "Nothing ran between 22:46 and
+now.", and offers the next longer time if a run ended within it. On an answer that is old or paused the sentence ends
+with the answer's time, not "now". On a narrow page a key
+that would take a third line of a lane is cut in the middle, and keeps its whole name for a screen reader.
+
+"Whole run" of a run that has ended goes from its start to its end and 4% on, 5 s at the least, without the tint of
+time to come, in steps of 1, 2 or 5 s upward; near the right edge the tag of the end stands left of its line. A run
+that ends while it is watched keeps its axis, so that nothing jumps, until the page is visited again or "Whole run" is
+pressed. On a run's clock each task's 12px state mark stands 8px before its name, and a lane with nothing to draw says
+why in `ink-2`, over the grid's lines: right of the line of now; where less than 160px is free there, ending just before
+the line; at the start of the axis once all is over. Where neither side has 160px it is left out and kept in the title,
+and a longer sentence is cut with an ellipsis. A task cancelled before it started says "Cancelled before it started.",
+there and in its row. A lane with nothing to draw and no reason recorded says the state in a word, on either clock
+("Cancelled", for a task cancelled after an attempt that the servers no longer keep), so that no lane is silent. Of two
+labels of what falls due that would run into each other, the second is left out. How long something took between two
+recorded times has one decimal under ten seconds ("0.4 s", "under 0.1 s"); a time counted up to now, and the age on the
+top bar, stay in whole seconds.
+
 ### Limits, pools and agents
 
 Ruled lists on a sheet: a name, a figure at the right ("4 of 4 held") and a line of explanation in `ink-2`. Agents
-are indented under their pool. Under a limit, a measure shows one cell per unit up to 24 and a single bar above that;
-held cells are blue, amber when the limit is full. The figures always stand beside it.
+are indented under their pool. Under a limit, and under an agent's slots on the page of pools, a measure shows one cell
+per unit up to 24 and a single bar above that; held cells are blue, amber when all is held. The figures always stand
+beside it.
 
 ### Facts
 
-A sheet of short names (0.8125rem, `ink-3`) over their values, wrapping in a row.
+A sheet of short names (0.8125rem, `ink-3`) over their values, wrapping in a row. A run's number and key have a button
+that copies them; where the browser gives no clipboard there is none.
 
 ### Flow graph
 
-Tasks are 212 by 60px plates laid out left to right, on a sheet 180 to 560px high. A plate carries the task's id,
-cut in the middle when long, then its kind or state mark, the attempt, and the state's band along its foot. The plates
-of a running task, a failed one and one whose agent is not connected have a light tint of their tone. A solid line
-passes a value; dots are order only. A line is green from a task that succeeded, faint from one that ended otherwise
-and blue into a running task. The foot holds the legend, the keys (arrows move, + and - zoom, 0 fits) and zoom and
-fit buttons. The wheel scrolls the page. The same dependencies are always given in words as well.
+Tasks are 212 by 60px plates laid out left to right, on a sheet 180 to 560px high, on a run's page the drawing 320px at
+most, its frame and foot on top of that, so that a large flow does not push the clock away. The sheet takes the height
+of the laid out drawing, its passing lines included. Until the graph's code arrives a placeholder holds the room of the
+most tasks in one column; where the layout needs more (a line that passes a column, tasks joined unevenly) what is below
+moves once, when the code has arrived. A graph too large to be read whole opens on the task the page is about, or else
+the first that is not over. At the left and the right edge, where plates are out of sight, a tag stands on the sheet's
+edge, centred on its height: "2 more" and a small arrow, 28px high with a touch area of 44px, which moves the view by
+one screen; it counts only what lies beyond that edge, not above or below. When a press leaves nothing there the tag
+goes, and a focus that was on it moves to the graph. A plate carries the task's id, cut in the middle when long, then
+its kind or state mark, the attempt, and the state's band along its foot. The plates of a running task, a failed one and
+one whose agent is not connected have a light tint of their tone. A solid line passes a value; dots are order only. A
+line is green from a task that succeeded, faint from one that ended otherwise and blue into a running task. The foot
+holds a legend of the kinds of line that are drawn, and zoom and fit buttons. The keys (arrows move, + and - zoom, 0
+fits) are said only while they work, with the focus on the graph and not on a tag; where the pointer is coarse, "Drag to
+move" stands in their place. The wheel scrolls the page. The same dependencies are always given in words as well.
 
 ### Fields and dialogs
 
 Fields are 32px sheets with an `ink-3` border that turns `ink` on hover and red when invalid. The label is weight 600
 with "required" after it, the hint below in `ink-2`, the error under that in red. A text field shows its default as a
 placeholder and leaves an empty value to the server.
+
+A date field's hint ends with the form the date is sent in ("Sent as 2026-12-24."), since a browser shows it in the
+reader's own order.
+
+"Trigger another run" on a run's page opens filled in from that run, and says so under the title in `ink-2`. The key
+is left empty and focused, with the old key as its placeholder. A value equal to the flow's present default stays
+empty. What is not carried over is named under it: a parameter the flow declares no more, and a value its field cannot
+hold (a choice not offered now, none or empty text where an empty field sends something else, several lines, no date for
+a date). These lines describe the dialog, so a screen reader says them as it opens.
 
 Dialogs are native modal dialogs, at most 520px wide. The title names what will happen to what, the fields scroll
 and the buttons stay at the foot, right-aligned under a rule. A refusal is shown in the server's words, at its field

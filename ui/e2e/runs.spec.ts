@@ -32,13 +32,13 @@ test("a run of orders succeeds, on the board and on its own page", async ({ page
   const key = newKey("orders");
   const board = await context.newPage();
   await board.goto(ANY);
-  await expect(board.getByRole("heading", { name: /^Latest ended runs that \S+ remembers \d+$/ })).toBeVisible();
+  await expect(board.getByRole("heading", { name: /^Latest ended \d+$/ })).toBeVisible();
   // `n` is left empty, so that its default applies.
   await trigger(page, ANY, "orders", key, { day: "2026-12-24" });
   await expect(page.getByRole("region", { name: "Run", exact: true })).toContainText("n = 1000");
   await expect(runState(page, "Succeeded")).toBeVisible({ timeout: 30_000 });
   for (const task of ["extract_orders", "order_total"]) await expect(taskRow(page, task)).toContainText("Succeeded");
-  await expect(listedRun(board, /^Latest ended runs/, key)).toContainText("Succeeded");
+  await expect(listedRun(board, /^Latest ended/, key)).toContainText("Succeeded");
 });
 
 test("a trigger without a required parameter is refused, and no run is made", async ({ page }) => {
@@ -82,5 +82,5 @@ test("a run that is cancelled reads Cancelled", async ({ page }) => {
   await expect(runState(page, "Cancelled")).toBeVisible({ timeout: 30_000 });
   await expect(taskRow(page, "slow")).toContainText("Cancelled");
   await page.goto(ANY);
-  await expect(listedRun(page, /^Latest ended runs/, key)).toContainText("Cancelled");
+  await expect(listedRun(page, /^Latest ended/, key)).toContainText("Cancelled");
 });

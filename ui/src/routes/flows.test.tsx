@@ -23,9 +23,14 @@ import { node, resetNode } from "../test/transport";
 
 vi.mock("@connectrpc/connect-web", () => import("../test/transport"));
 // The picture has tests of its own; here it says what it was given.
+type Given = { tasks: { id: string; state?: TaskState }[]; run?: string; frozen?: boolean };
 vi.mock("../components/FlowGraph", () => ({
-  FlowGraph: ({ tasks, run, frozen }: { tasks: { id: string }[]; run?: string; frozen?: boolean }) => (
-    <p data-testid="graph" data-frozen={frozen}>
+  FlowGraph: ({ tasks, run, frozen }: Given) => (
+    <p
+      data-testid="graph"
+      data-frozen={frozen}
+      data-states={tasks.flatMap(({ state }) => (state === undefined ? [] : [TaskState[state]])).join(" ")}
+    >
       {run ?? "no run"}: {tasks.map(({ id }) => id).join(" ")}
     </p>
   ),
@@ -35,15 +40,21 @@ const NOW = BigInt(Date.UTC(2026, 11, 24, 3, 12, 30));
 const head = create(HeadSchema, { node: "server-1", leader: "server-3", nowMs: NOW, asOfMs: NOW });
 const { queryClient, overviewQuery, flowQuery, runQuery } = client;
 
+// The router's own: the one it gets when it is mounted cannot finish a load after it is gone.
+const { startTransition } = router;
+
 async function show(path: string, heading: string) {
   noteAnswer(head);
+  // At the address before anything is drawn: the router keeps the page it drew last, and would draw that one first,
+  // whose questions to the node would count as this test's.
+  router.startTransition = startTransition;
+  router.history.push(path);
+  await router.load();
   render(
     <QueryClientProvider client={queryClient}>
       <RouterProvider router={router} />
     </QueryClientProvider>,
   );
-  // Once it is mounted: only then does the router follow the address.
-  act(() => router.history.push(path));
   await screen.findByRole("heading", { level: 1, name: heading });
 }
 
@@ -51,8 +62,8 @@ const type = (kind: string) => JSON.stringify({ kind });
 const chain: MessageInitShape<typeof FlowPageSchema> = {
   flow: { id: "chain", active: true, version: "f4017147ad3d5c0b", pool: "default", maxActiveRuns: 2 },
   tasks: [
-    { id: "double", kind: "python" },
-    { id: "total", kind: "container" },
+    { id: "double", kind: "python", entrypoint: "chain:double", attempts: 1 },
+    { id: "total", kind: "container", entrypoint: "chain:total", attempts: 2 },
   ],
   edges: [
     { from: "double", to: "total" },
@@ -93,8 +104,10 @@ function giveRun(id: string, key: string, more: MessageInitShape<typeof RunPageS
   page.head = head;
   queryClient.setQueryData(runQuery(id).queryKey, page);
 }
+// The states that the graph was given.
+const graphStates = () => screen.getByTestId("graph").getAttribute("data-states");
 const taskRows = () =>
-  within(within(screen.getByRole("region", { name: /^Tasks/ })).getByRole("table"))
+  within(within(screen.getByRole("region", { name: /^Tasks as declared/ })).getByRole("table"))
     .getAllByRole("row")
     .map((row) =>
       [...row.children]
@@ -119,6 +132,7 @@ beforeEach(() => {
   changeSettings({ updates: 0, times: "utc", motion: "full" });
 });
 afterEach(() => {
+  vi.useRealTimers();
   cleanup();
   queryClient.clear();
   vi.unstubAllGlobals();
@@ -156,21 +170,74 @@ test("the list says of each flow when it runs, where, and how much is unfinished
     .map((row) => within(row).getAllByRole("cell"))
     .map((row) => row.map((cell) => cell.textContent));
   expect(cells).toStrictEqual([
-    ["chain", "Active", "every 15 min", "03:25:00", "default", "f4017147ad3d", "1", "2 of 2"],
-    ["old", "Not active", "none", "none", "default", "none activated", "0", "0 of 1"],
+    ["chain", "none listed", "Active", "every 15 min", "03:25:00", "default", "f4017147ad3d", "1", "2 of 2"],
+    ["old", "none listed", "Not active", "none", "none", "default", "none activated", "0", "0 of 1"],
     // Planned times that are all past leave nothing due; an interval always has a next time.
-    ["past", "Active", "2 planned times", "none", "none", "none activated", "0", "0 of 0"],
-    ["timed", "Active", "every 1 s", "not recorded", "none", "none activated", "0", "0 of 0"],
+    ["past", "none listed", "Active", "2 planned times", "none", "none", "none activated", "0", "0 of 0"],
+    ["timed", "none listed", "Active", "every 1 s", "not recorded", "none", "none activated", "0", "0 of 0"],
   ]);
+  // Active is a setting and no success: a plain word. Not active keeps its mark.
+  const state = (name: string) => screen.getAllByRole("cell", { name })[0].querySelector("svg");
+  expect(state("Active")).toBeNull();
+  expect(state("Not active")).not.toBeNull();
   expect(screen.getByRole("link", { name: "chain" })).toHaveAttribute("href", "/flows/chain");
   expect(screen.getByText("1 more flow is not listed here.")).toBeVisible();
 });
 
-test("without an unfinished run the graph and its table have no states", async () => {
+const over = (run: string, flow: string, key: string, state: RunState, minute: number) => ({
+  ...{ run, flow, key, state },
+  endedMs: BigInt(Date.UTC(2026, 11, 24, 3, minute)),
+});
+
+test("the list says how each flow's latest runs ended, the latest at the right, and leads to them", async () => {
+  const { SUCCEEDED, FAILED, CANCELLED } = RunState;
+  queryClient.setQueryData(
+    overviewQuery().queryKey,
+    create(OverviewSchema, {
+      head,
+      flows: [{ id: "chain" }, { id: "orders" }, { id: "idle" }],
+      // Six of chain, of which five are drawn.
+      ended: [
+        over("6", "chain", "f", FAILED, 9),
+        over("5", "chain", "e", SUCCEEDED, 8),
+        over("9", "orders", "z", CANCELLED, 7),
+        over("4", "chain", "d", CANCELLED, 6),
+        over("3", "chain", "c", SUCCEEDED, 5),
+        over("2", "chain", "b", SUCCEEDED, 4),
+        over("1", "chain", "a", SUCCEEDED, 3),
+      ],
+    }),
+  );
+  await show("/flows", "Flows");
+  const headers = screen.getAllByRole("columnheader").map((column) => column.textContent);
+  expect(headers.slice(0, 3)).toStrictEqual(["Flow", "Latest ended", "State"]);
+  const latest = (flow: string) =>
+    within(screen.getByRole("link", { name: flow }).closest("tr") as HTMLElement).getAllByRole("cell")[1];
+  const marks = [...latest("chain").querySelectorAll(".state[title]")].map((mark) => mark.getAttribute("title"));
+  expect(marks).toStrictEqual(["b Succeeded", "c Succeeded", "d Cancelled", "e Succeeded", "f Failed"]);
+  const link = within(latest("chain")).getByRole("link", {
+    name: "b Succeeded, c Succeeded, d Cancelled, e Succeeded, f Failed, Failed 03:09:00",
+  });
+  expect(link).toHaveAttribute("href", "/runs?flow=chain&state=ended");
+  expect(within(latest("orders")).getByRole("link")).toHaveTextContent("Cancelled 03:07:00");
+  expect(latest("idle")).toHaveTextContent(/^none listed$/);
+  expect(screen.getByText("Latest ended: among the runs that server-1 lists.")).toBeVisible();
+  await userEvent.click(link);
+  await waitFor(() => expect(router.state.location.pathname).toBe("/runs"));
+});
+
+const declared = [
+  "Task | Kind | Waits for | Attempts | Timeout | Limits | Entrypoint",
+  "double | python | none | 1 | none | none | chain:double",
+  "total | container | double | 2 | none | none | chain:total",
+];
+
+test("without any run the graph has no states, and the table says what is declared", async () => {
   giveFlow();
   await show("/flows/chain", "chain");
   expect(await screen.findByTestId("graph")).toHaveTextContent("no run: double total");
-  expect(taskRows()).toStrictEqual(["Task | Kind | Upstream", "double | python | none", "total | container | double"]);
+  expect(graphStates()).toBe("");
+  expect(taskRows()).toStrictEqual(declared);
   expect(screen.queryByRole("combobox")).toBeNull();
   const params = screen.getByRole("region", { name: /^Parameters/ });
   expect(params).toHaveTextContent("nrequiredwhole number");
@@ -190,12 +257,9 @@ test("the newest unfinished run is shown, another can be chosen, and a run that 
   giveRun("2", "second");
   await show("/flows/chain", "chain");
   expect(await screen.findByTestId("graph")).toHaveTextContent("2: double total");
-  expect(taskRows()).toStrictEqual([
-    "Task | State | Attempt | Kind | Upstream",
-    "double | Succeeded | 1 | python | none",
-    "total | Waiting | none | container | double",
-  ]);
-  expect(screen.getByRole("link", { name: "double" })).toHaveAttribute("href", "/runs/2#task-double");
+  expect(graphStates()).toBe("SUCCEEDED PENDING");
+  // The table says what is declared, whatever run is shown.
+  expect(taskRows()).toStrictEqual(declared);
   // It ends while another begins: it stays, with its last states.
   const newer = run("3", "third", 3n);
   act(() =>
@@ -207,10 +271,13 @@ test("the newest unfinished run is shown, another can be chosen, and a run that 
       ],
     }),
   );
-  giveFlow({ runs: { runs: [runs[0], newer], ended: [runs[1]] } });
-  await waitFor(() => expect(taskRows()[2]).toBe("total | Succeeded | 1 | container | double"));
+  giveFlow({ runs: { runs: [runs[0], newer], ended: [{ ...runs[1], state: RunState.SUCCEEDED }] } });
+  await waitFor(() => expect(graphStates()).toBe("SUCCEEDED SUCCEEDED"));
   expect(screen.getByTestId("graph")).toHaveTextContent("2: double total");
-  expect(options()).toStrictEqual(["second, ended", "third, running", "first, running"]);
+  await waitFor(() =>
+    expect(options()).toStrictEqual(["No run", "third, running", "first, running", "second, succeeded"]),
+  );
+  expect(screen.getByRole("combobox", { name: "As in run" })).toHaveValue("2");
   await userEvent.selectOptions(screen.getByRole("combobox", { name: "As in run" }), "first, running");
   // A run of an earlier version has the tasks of that version.
   expect(screen.getByTestId("graph")).toHaveTextContent("1: earlier");
@@ -228,12 +295,12 @@ test("a page that shows no run takes the first that starts, and then stays with 
   giveFlow({ runs: { runs: runs.slice(0, 1) } });
   await waitFor(() => expect(screen.getByTestId("graph")).toHaveTextContent("1: double total"));
   giveFlow({ runs: { runs } });
-  await waitFor(() => expect(options()).toStrictEqual(["second, running", "first, running"]));
+  await waitFor(() => expect(options()).toStrictEqual(["No run", "second, running", "first, running"]));
   expect(screen.getByRole("combobox", { name: "As in run" })).toHaveValue("1");
   expect(screen.getByTestId("graph")).toHaveTextContent("1: double total");
   // It ends, and the other goes on.
-  giveFlow({ runs: { runs: runs.slice(1), ended: runs.slice(0, 1) } });
-  await waitFor(() => expect(options()).toStrictEqual(["first, ended", "second, running"]));
+  giveFlow({ runs: { runs: runs.slice(1), ended: [{ ...runs[0], state: RunState.FAILED }] } });
+  await waitFor(() => expect(options()).toStrictEqual(["No run", "second, running", "first, failed"]));
   expect(screen.getByTestId("graph")).toHaveTextContent("1: double total");
 });
 
@@ -247,8 +314,7 @@ test("one run's states are never shown as another's, whether its answer is late 
   await userEvent.selectOptions(screen.getByRole("combobox", { name: "As in run" }), "first, running");
   const isPlain = () => {
     expect(screen.getByTestId("graph")).toHaveTextContent("no run: double total");
-    expect(taskRows()[0]).toBe("Task | Kind | Upstream");
-    expect(screen.queryByRole("link", { name: "double" })).toBeNull();
+    expect(graphStates()).toBe("");
   };
   expect(screen.getByText("Waiting for this run's tasks.")).toBeVisible();
   isPlain();
@@ -259,6 +325,139 @@ test("one run's states are never shown as another's, whether its answer is late 
   await waitFor(() => expect(node.calls.filter((call) => call === "getRun 1")).toHaveLength(2));
   expect(screen.getByText("This run's tasks could not be read.")).toBeVisible();
   isPlain();
+});
+
+const picker = () => screen.getByRole("combobox", { name: "As in run" });
+const endedRun = (id: string, key: string, minute: number, state = RunState.SUCCEEDED) => ({
+  ...run(id, key, 1n, state),
+  endedMs: BigInt(Date.UTC(2026, 11, 24, 3, minute)),
+});
+
+test("an idle flow's graph is drawn as in its latest ended run, or as in none", async () => {
+  // As the server lists them: the latest end first.
+  const ended = [endedRun("2", "second", 7, RunState.FAILED), endedRun("1", "first", 3)];
+  giveFlow({ runs: { ended } });
+  giveRun("2", "second", { tasks: [{ id: "double", state: TaskState.FAILED, attempt: 1 }], edges: [] });
+  await show("/flows/chain", "chain");
+  await waitFor(() => expect(screen.getByTestId("graph")).toHaveTextContent("2: double"));
+  expect(graphStates()).toBe("FAILED");
+  expect(options()).toStrictEqual(["No run", "second, failed", "first, succeeded"]);
+  const group = within(picker()).getByRole("group", { name: "Ended" });
+  expect(within(group).getAllByRole("option")).toHaveLength(2);
+  await userEvent.selectOptions(picker(), "No run");
+  expect(screen.getByTestId("graph")).toHaveTextContent("no run: double total");
+  expect(graphStates()).toBe("");
+  // It was chosen: a run that starts changes nothing.
+  giveFlow({ runs: { ended, runs: [run("3", "third", 3n)] } });
+  await waitFor(() => expect(options()).toHaveLength(4));
+  expect(picker()).toHaveValue("");
+});
+
+test("a latest ended run that cannot be read, or has no tasks kept, leaves the graph without states", async () => {
+  node.fails.getRun = Code.Unavailable;
+  const ended = [endedRun("1", "first", 3)];
+  giveFlow({ runs: { ended } });
+  await show("/flows/chain", "chain");
+  expect(await screen.findByText("This run's tasks could not be read.", {}, { timeout: 5000 })).toBeVisible();
+  expect(screen.getByTestId("graph")).toHaveTextContent("no run: double total");
+  expect(picker()).toHaveValue("1");
+  node.fails.getRun = undefined;
+  cleanup();
+  queryClient.clear();
+  giveFlow({ runs: { ended } });
+  giveRun("1", "first", { tasksKept: false, tasks: [], edges: [] });
+  await show("/flows/chain", "chain");
+  expect(await screen.findByText("This run ended. Its tasks are not kept yet, so no states are shown.")).toBeVisible();
+  expect(screen.getByTestId("graph")).toHaveTextContent("no run: double total");
+  expect(graphStates()).toBe("");
+});
+
+test("until one is chosen, a run that starts takes the place of the latest ended one", async () => {
+  const ended = [endedRun("1", "first", 3)];
+  giveFlow({ runs: { ended } });
+  giveRun("1", "first");
+  giveRun("2", "second");
+  await show("/flows/chain", "chain");
+  await waitFor(() => expect(screen.getByTestId("graph")).toHaveTextContent("1: double total"));
+  giveFlow({ runs: { ended, runs: [run("2", "second", 2n)] } });
+  await waitFor(() => expect(screen.getByTestId("graph")).toHaveTextContent("2: double total"));
+  expect(picker()).toHaveValue("2");
+});
+
+test("the table of declared tasks says how each may start, how often, how long and at what limits", async () => {
+  const task = { kind: "python", attempts: 1, entrypoint: "f:t" };
+  giveFlow({
+    tasks: [
+      { ...task, id: "a", timeoutMs: 90_000n, limits: [{ name: "db", weight: 1 }] },
+      { ...task, id: "b", rule: "all_done", attempts: 3, timeoutMs: 3_600_000n },
+      {
+        ...task,
+        id: "c",
+        rule: "any_failed",
+        limits: [
+          { name: "db", weight: 2 },
+          { name: "api", weight: 1 },
+        ],
+      },
+      { ...task, id: "d", rule: "all_success" },
+    ],
+    edges: [
+      { from: "a", to: "b" },
+      { from: "b", to: "c", orderOnly: true },
+      { from: "c", to: "d" },
+      { from: "a", to: "d" },
+    ],
+  });
+  await show("/flows/chain", "chain");
+  expect(taskRows().slice(1)).toStrictEqual([
+    "a | python | none | 1 | 90 s | db (weight 1) | f:t",
+    "b | python | after all ended: a | 3 | 1 h | none | f:t",
+    "c | python | if any failed: b (order only) | 1 | none | db (weight 2), api (weight 1) | f:t",
+    "d | python | c and a | 1 | none | none | f:t",
+  ]);
+  // On a narrow page a cell says itself what it holds.
+  const region = screen.getByRole("region", { name: "Tasks as declared 4" });
+  const labels = [...region.querySelectorAll("tbody tr:first-child td")].map((cell) => cell.getAttribute("data-label"));
+  expect(labels).toStrictEqual([null, "Kind", "Waits for", "Attempts", "Timeout", "Limits", "Entrypoint"]);
+});
+
+test("a flow's page has its runs before its tasks, and names them by their keys alone", async () => {
+  giveFlow({ runs: { runs: [run("1", "first", 1n)], ended: [endedRun("2", "second", 3)] } });
+  giveRun("1", "first");
+  await show("/flows/chain", "chain");
+  const headings = screen.getAllByRole("heading", { level: 2 }).map((heading) => heading.textContent);
+  expect(headings).toStrictEqual([
+    "Graph",
+    "Unfinished runs 1",
+    "Latest ended 1",
+    "Parameters 2",
+    "Versions 1",
+    "Tasks as declared 2",
+  ]);
+  const unfinished = screen.getByRole("region", { name: "Unfinished runs 1" });
+  expect(within(unfinished).getByRole("link")).toHaveTextContent(/^first$/);
+  const over = screen.getByRole("region", { name: "Latest ended 1" });
+  expect(within(over).getByRole("link")).toHaveTextContent(/^second$/);
+});
+
+test("the lines of another version's run are said, as the table has the current version's", async () => {
+  giveFlow({ runs: { runs: [run("1", "first", 1n)] } });
+  giveRun("1", "first", {
+    version: "09be33c1a7742f80",
+    tasks: [
+      { id: "earlier", state: TaskState.SUCCEEDED },
+      { id: "later", state: TaskState.RUNNING },
+    ],
+    edges: [{ from: "earlier", to: "later" }],
+  });
+  await show("/flows/chain", "chain");
+  const list = await screen.findByRole("list", { name: "What each task of this run waits for" });
+  expect(
+    within(list)
+      .getAllByRole("listitem")
+      .map((item) => item.textContent),
+  ).toStrictEqual(["earlier: waits for no task", "later: after earlier"]);
+  expect(taskRows()).toStrictEqual(declared);
 });
 
 const askAgain = (id: string) => act(() => queryClient.refetchQueries({ queryKey: runQuery(id).queryKey }));
@@ -273,9 +472,9 @@ test("a run that the server no longer knows is not drawn from its last answer", 
   const isPlain = () => {
     expect(screen.getByText(words)).toBeVisible();
     expect(screen.getByTestId("graph")).toHaveTextContent("no run: double total");
-    expect(taskRows()[0]).toBe("Task | Kind | Upstream");
+    expect(graphStates()).toBe("");
     expect(screen.getByRole("combobox", { name: "As in run" })).toHaveValue("2");
-    expect(options()).toStrictEqual(["second, no longer known", "first, running"]);
+    expect(options()).toStrictEqual(["No run", "second, no longer known", "first, running"]);
   };
   node.fails.getRun = Code.NotFound;
   await askAgain("2");
@@ -300,21 +499,21 @@ test("after a request that fails the last states stay, frozen and with their tim
   giveRun("2", "second");
   await show("/flows/chain", "chain");
   const graph = await screen.findByTestId("graph");
-  const tasks = within(screen.getByRole("region", { name: /^Tasks/ }));
-  const line = tasks.getByRole("status");
+  const section = within(screen.getByRole("region", { name: "Graph" }));
+  const line = section.getByRole("status");
   expect(line).toBeEmptyDOMElement();
-  const states = taskRows();
+  const states = graphStates();
   const isFrozen = () => {
     expect(line).toHaveTextContent(/^These states have not been refreshed since 03:12:30\.$/);
     expect(graph).toHaveTextContent("2: double total");
     expect(graph).toHaveAttribute("data-frozen", "true");
-    expect(taskRows()).toStrictEqual(states);
+    expect(graphStates()).toBe(states);
   };
   node.fails.getRun = Code.Unavailable;
   await askAgain("2");
   await waitFor(() => expect(line).not.toBeEmptyDOMElement());
   isFrozen();
-  expect(options()).toStrictEqual(["second, running", "first, running"]);
+  expect(options()).toStrictEqual(["No run", "second, running", "first, running"]);
   // The same while the page asks again.
   node.delay = 50;
   const asked = askAgain("2");
@@ -323,11 +522,11 @@ test("after a request that fails the last states stay, frozen and with their tim
   await asked;
   // The flow's page no longer lists it either: nothing says that it still runs.
   giveFlow({ runs: { runs: runs.slice(0, 1) } });
-  await waitFor(() => expect(options()).toStrictEqual(["second, state not known", "first, running"]));
+  await waitFor(() => expect(options()).toStrictEqual(["No run", "second, state not known", "first, running"]));
   act(() => giveRun("2", "second"));
   await waitFor(() => expect(line).toBeEmptyDOMElement());
   // The line and the graph are the same elements all along.
-  expect(tasks.getByRole("status")).toBe(line);
+  expect(section.getByRole("status")).toBe(line);
   expect(screen.getByTestId("graph")).toBe(graph);
   expect(graph).toHaveAttribute("data-frozen", "false");
 });
@@ -337,7 +536,7 @@ test("a run that is not known from the first answer on says so", async () => {
   node.fails.getRun = Code.NotFound;
   await show("/flows/chain", "chain");
   expect(await screen.findByText(/no longer knows this run/)).toBeVisible();
-  expect(options()).toStrictEqual(["first, no longer known"]);
+  expect(options()).toStrictEqual(["No run", "first, no longer known"]);
   // Asked again, the words stay while the request is out.
   node.delay = 50;
   const asked = askAgain("1");
@@ -354,6 +553,81 @@ test("while updates are paused the graph of a run stands still, and nothing says
   expect(graph).toHaveTextContent("1: double total");
   expect(graph).toHaveAttribute("data-frozen", "true");
   expect(screen.queryByText(/not been refreshed/)).toBeNull();
+});
+
+test("a flow's page offers no trigger while its data is old, and does while updates are only paused", async () => {
+  giveFlow();
+  await show("/flows/chain", "chain");
+  const trigger = screen.getByRole("button", { name: "Trigger run" });
+  expect(trigger).toHaveAttribute("aria-disabled", "false");
+  node.fails.getFlow = Code.Unavailable;
+  await act(() => queryClient.refetchQueries({ queryKey: flowQuery("chain").queryKey }));
+  await waitFor(() => expect(trigger).toHaveAttribute("aria-disabled", "true"));
+  await userEvent.click(trigger);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  // The next answer gives it back.
+  giveFlow();
+  await waitFor(() => expect(trigger).toHaveAttribute("aria-disabled", "false"));
+});
+
+const pass = (milliseconds: number) => act(() => vi.advanceTimersByTimeAsync(milliseconds));
+const runCalls = () => node.calls.filter((call) => call.startsWith("getRun"));
+// What the node answers for a run of the chain, its tasks kept.
+const answered = (row: ReturnType<typeof run>, task: TaskState) => ({
+  run: row,
+  version: "f4017147ad3d5c0b",
+  tasksKept: true,
+  tasks: [{ id: "double", state: task, attempt: 1 }],
+});
+
+// A run that has ended does not change, so asking for it again only costs.
+test("an idle page asks for its latest ended run once, follows a newer one, and stays live", async () => {
+  vi.useFakeTimers({ now: Number(NOW), shouldAdvanceTime: true });
+  changeSettings({ updates: 1000 });
+  const listed = (ended: ReturnType<typeof endedRun>[]) => ({ ...chain, runs: { ended } });
+  node.answers.getFlow = listed([endedRun("1", "first", 3)]);
+  node.answers.getRun = answered(endedRun("1", "first", 3), TaskState.SUCCEEDED);
+  await show("/flows/chain", "chain");
+  const graph = await screen.findByTestId("graph");
+  await waitFor(() => expect(graph).toHaveTextContent("1: double"));
+  // Longer than the three intervals after which an answer is old.
+  await pass(5000);
+  expect(runCalls()).toStrictEqual(["getRun 1"]);
+  expect(screen.getByTestId("graph")).toHaveAttribute("data-frozen", "false");
+  expect(screen.queryByText(/not been refreshed/)).toBeNull();
+  expect(screen.getByRole("banner")).toHaveTextContent("Live from server-1");
+  // A newer run ends, and the flow's answer names it.
+  node.answers.getFlow = listed([endedRun("2", "second", 7), endedRun("1", "first", 3)]);
+  node.answers.getRun = answered(endedRun("2", "second", 7), TaskState.FAILED);
+  await pass(3000);
+  await waitFor(() => expect(screen.getByTestId("graph")).toHaveTextContent("2: double"));
+  expect(runCalls()).toStrictEqual(["getRun 1", "getRun 2"]);
+  // Another is chosen.
+  node.answers.getRun = answered(endedRun("1", "first", 3), TaskState.SUCCEEDED);
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "As in run" }), "first, succeeded");
+  await pass(3000);
+  expect(runCalls()).toStrictEqual(["getRun 1", "getRun 2", "getRun 1"]);
+});
+
+test("a shown run is asked for until its own answer says that it ended", async () => {
+  vi.useFakeTimers({ now: Number(NOW), shouldAdvanceTime: true });
+  changeSettings({ updates: 1000 });
+  node.answers.getFlow = { ...chain, runs: { runs: [run("1", "first", 1n)] } };
+  node.answers.getRun = answered(run("1", "first", 1n), TaskState.RUNNING);
+  await show("/flows/chain", "chain");
+  await screen.findByTestId("graph");
+  await pass(2500);
+  expect(runCalls().length).toBeGreaterThanOrEqual(3);
+  // The flow's page lists it as ended first: the states on screen are still the running ones.
+  node.answers.getFlow = { ...chain, runs: { ended: [endedRun("1", "first", 3)] } };
+  await pass(2000);
+  expect(graphStates()).toBe("RUNNING");
+  node.answers.getRun = answered(endedRun("1", "first", 3), TaskState.SUCCEEDED);
+  await pass(1500);
+  await waitFor(() => expect(graphStates()).toBe("SUCCEEDED"));
+  const calls = runCalls().length;
+  await pass(3000);
+  expect(runCalls()).toHaveLength(calls);
 });
 
 test("a flow that the server knows no more is not shown as it was", async () => {
@@ -503,8 +777,8 @@ test("a flow counts its unfinished runs by its row, and never says that none of 
   await show("/flows/chain", "chain");
   const unfinished = screen.getByRole("region", { name: "Unfinished runs 5" });
   expect(unfinished).toHaveTextContent("4 more unfinished runs are not listed here.");
-  expect(screen.getByRole("region", { name: /^Latest ended runs that server-1 remembers/ })).toHaveTextContent(
-    "None of the ended runs that server-1 still remembers is of this flow.",
+  expect(screen.getByRole("region", { name: /^Latest ended/ })).toHaveTextContent(
+    "None of the ended runs that server-1 lists is of this flow.",
   );
   expect(within(screen.getByRole("navigation", { name: "Breadcrumb" })).getByRole("link")).toHaveAttribute(
     "href",
@@ -537,4 +811,26 @@ test("a schema that cannot be read gets one JSON field", async () => {
   await userEvent.type(field, '{{"n": 1}');
   await userEvent.click(dialog.getByRole("button", { name: "Trigger run" }));
   await waitFor(() => expect(node.calls).toContain('trigger chain today {"n": 1}'));
+});
+
+test("a click anywhere on a flow's row opens the flow", async () => {
+  queryClient.setQueryData(
+    overviewQuery().queryKey,
+    create(OverviewSchema, { head, flows: [{ id: "chain", active: true, pool: "default", maxActiveRuns: 2 }] }),
+  );
+  await show("/flows", "Flows");
+  await userEvent.click(screen.getByRole("cell", { name: "default" }));
+  await waitFor(() => expect(router.state.location.pathname).toBe("/flows/chain"));
+});
+
+test("on a flow's page an ended run's row opens the run, and a task's row leads nowhere", async () => {
+  giveFlow({ runs: { ended: [{ ...run("2", "second", 2n, RunState.SUCCEEDED), endedMs: NOW }] } });
+  await show("/flows/chain", "chain");
+  const task = within(screen.getByRole("region", { name: /^Tasks/ })).getByRole("cell", { name: "python" });
+  expect(task.closest("tr")).not.toHaveAttribute("data-opens");
+  await userEvent.click(task);
+  expect(router.state.location.pathname).toBe("/flows/chain");
+  const ended = screen.getByRole("region", { name: /^Latest ended/ });
+  await userEvent.click(within(ended).getByRole("cell", { name: "Succeeded" }));
+  await waitFor(() => expect(router.state.location.pathname).toBe("/runs/2"));
 });

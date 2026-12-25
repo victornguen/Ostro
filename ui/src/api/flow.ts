@@ -11,6 +11,12 @@ const UNITS = [
   [1, "ms"],
 ] as const;
 
+// A length of time in the largest unit that says it exactly.
+export function exactWords(length: number): string {
+  const [unit, name] = UNITS.find(([unit]) => length % unit === 0) ?? UNITS[4];
+  return `${length / unit} ${length === UNITS[0][0] ? "day" : name}`;
+}
+
 export function scheduleWords(schedule: Schedule | undefined): string {
   const kind = schedule?.kind ?? { case: undefined };
   switch (kind.case) {
@@ -18,9 +24,7 @@ export function scheduleWords(schedule: Schedule | undefined): string {
       return "";
     case "everyMs": {
       const every = ms(kind.value);
-      // The largest unit that says it exactly.
-      const [length, unit] = UNITS.find(([length]) => every % length === 0) ?? UNITS[4];
-      return every === UNITS[0][0] ? "every day" : `every ${every / length} ${unit}`;
+      return every === UNITS[0][0] ? "every day" : `every ${exactWords(every)}`;
     }
     case "cron":
       return `${kind.value.expression}, ${kind.value.tz}`;

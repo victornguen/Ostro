@@ -177,37 +177,51 @@
     opacity: 0;
   }
 
-  .graph-foot {
+  .graph-view {
+    position: relative;
+  }
+  /* Plates out of sight: how many, on the edge they are past. */
+  .graph-more {
+    position: absolute;
+    z-index: 4;
+    top: 50%;
+    transform: translateY(-50%);
     display: flex;
-    flex-wrap: wrap;
     align-items: center;
-    gap: 6px 24px;
-    padding: 8px 14px;
-    border-top: 1px solid var(--rule);
+    gap: 5px;
+    height: 28px;
+    padding: 0 8px;
+    border: 1px solid var(--rule-2);
+    border-radius: 3px;
+    background: var(--sheet);
     color: var(--ink-2);
     font-family: var(--font-table);
     font-size: 0.8125rem;
-  }
-  .graph-legend {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 4px 18px;
-    span {
-      display: inline-flex;
-      align-items: center;
-      gap: 7px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    cursor: pointer;
+    /* A finger's height, around a lower tag. */
+    &::after {
+      content: "";
+      position: absolute;
+      inset: -9px 0;
+    }
+    &:hover {
+      color: var(--ink);
+      border-color: var(--ink-3);
     }
     svg {
-      width: 34px;
+      width: 8px;
       height: 10px;
     }
+    &.is-left {
+      left: 6px;
+    }
+    &.is-right {
+      right: 6px;
+      flex-direction: row-reverse;
+    }
   }
-  .graph-tools {
-    display: flex;
-    gap: 6px;
-    margin-left: auto;
-  }
-
   /* Without motion the line into a running task has dashes of its own, so that it is not told by colour alone. One of
      order only keeps its dots, and they are larger. */
   :is(:root:not([data-motion="full"]), .is-frozen) .is-flowing {

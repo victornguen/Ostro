@@ -32,6 +32,10 @@
   --shell-hover: #153a61;
   /* The warning on the top bar, which is dark in both themes: the amber of the dark one. */
   --shell-wait: #f0be55;
+  /* The main action of a place: the shell's blue by day, its pale partner by night, where the blue would be lost. */
+  --action: light-dark(#0b2a4a, #c9d8ea);
+  --action-ink: light-dark(#ffffff, #0b2a4a);
+  --action-hover: light-dark(#153a61, #e7ecf2);
 
   --run: light-dark(#1f6feb, #5b9bff);
   --run-ink: light-dark(#1557c0, #8db8ff);
@@ -64,10 +68,12 @@
   --color-ink-3: var(--ink-3);
   --color-rule: var(--rule);
   --color-rule-2: var(--rule-2);
-  --color-shell: var(--shell);
   --color-shell-ink: var(--shell-ink);
   --color-shell-ink-2: var(--shell-ink-2);
   --color-shell-hover: var(--shell-hover);
+  --color-action: var(--action);
+  --color-action-ink: var(--action-ink);
+  --color-action-hover: var(--action-hover);
   --color-run: var(--run);
   --color-run-ink: var(--run-ink);
   --color-wait: var(--wait);

@@ -8,7 +8,7 @@ const variants = cva(
     variants: {
       variant: {
         default: "h-8 border-rule-2 bg-sheet px-3 text-ink hover:border-ink-3 active:bg-ground",
-        primary: "h-8 border-shell bg-shell px-3 text-white hover:border-shell-hover hover:bg-shell-hover",
+        primary: "h-8 border-action bg-action px-3 text-action-ink hover:border-action-hover hover:bg-action-hover",
         danger: "h-8 border-rule-2 bg-sheet px-3 text-fail-ink hover:border-fail active:bg-ground",
         // An icon on the top bar.
         shell:

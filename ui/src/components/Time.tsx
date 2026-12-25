@@ -1,4 +1,4 @@
-import { formatDuration, formatTime, ms } from "../api/clock";
+import { formatDuration, formatLasted, formatTime, ms } from "../api/clock";
 
 // An absent value is quieter than a recorded one.
 export const Time = ({ at }: { at?: bigint }) => (
@@ -12,12 +12,17 @@ export function Since({ at, now }: { at?: bigint; now?: bigint }) {
   return (
     <>
       <Time at={at} />
-      {known && `, for ${formatDuration(ms(now) - ms(at))}`}
+      {/* Where the column is narrow the line breaks before "for", and not within how long it has been. */}
+      {known && (
+        <>
+          , <span className="whitespace-nowrap">for {formatDuration(ms(now) - ms(at))}</span>
+        </>
+      )}
     </>
   );
 }
 
 export function Took({ from, to }: { from?: bigint; to?: bigint }) {
   const known = from !== undefined && to !== undefined;
-  return <span className={known ? undefined : "muted"}>{formatDuration(known ? ms(to) - ms(from) : undefined)}</span>;
+  return <span className={known ? undefined : "muted"}>{formatLasted(known ? ms(to) - ms(from) : undefined)}</span>;
 }

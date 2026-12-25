@@ -41,19 +41,103 @@
       }
     }
   }
+  /* The name is underlined wherever its row is pointed at, as the click goes where it leads. */
+  [data-opens]:hover .flow-name a {
+    text-decoration: underline;
+    text-decoration-thickness: 1px;
+  }
   .board .count {
     text-align: right;
   }
-  .board .upstream {
-    width: 50%;
+  /* How a flow's latest runs ended: a mark each, the latest at the right, then the word and time of the latest. */
+  .latest {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0 6px;
+    text-decoration: none;
+    &:hover {
+      text-decoration: underline;
+      text-decoration-thickness: 1px;
+    }
+    .marks {
+      display: inline-flex;
+      gap: 4px;
+      margin-right: 6px;
+    }
+    /* Small, so in the middle of the line and not at its top as a mark beside a word is. */
+    .marks .state {
+      vertical-align: middle;
+    }
+  }
+  /* Its marks, word and time change as runs end, and the columns after it must not move: what every cell holds has
+     one width, which takes a time of today on one line and a date on a second. */
+  @media (min-width: 721px) {
+    .board.flows .latest-ended > * {
+      width: 228px;
+    }
+    .board.flows .latest-ended > .muted {
+      display: inline-block;
+    }
+  }
+  /* What is declared: the names of what a task waits for, of its limits and of its code wrap where they must. */
+  .board :is(.upstream, .limits, .entrypoint) {
     white-space: normal;
     overflow-wrap: anywhere;
   }
-  .task-table {
-    margin-top: 14px;
+  .board .upstream {
+    width: 24%;
   }
-  .graph-wait {
-    min-height: 220px;
+  /* A graph's foot: here and not with the graph's styles, for the placeholder takes its height. */
+  /* The keys are said while they work: while the graph has the focus, and not a tag beside it. The line keeps its place. */
+  #graph-keys {
+    .by-keys {
+      visibility: hidden;
+    }
+    .by-touch {
+      display: none;
+    }
+    @media (pointer: coarse) {
+      .by-keys {
+        display: none;
+      }
+      .by-touch {
+        display: inline;
+      }
+    }
+  }
+  .graph-view:has(.graph:focus-within) + .graph-foot #graph-keys .by-keys {
+    visibility: visible;
+  }
+  .graph-foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 24px;
+    padding: 8px 14px;
+    border-top: 1px solid var(--rule);
+    color: var(--ink-2);
+    font-family: var(--font-table);
+    font-size: 0.8125rem;
+  }
+  .graph-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 18px;
+    span {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+    }
+    svg {
+      width: 34px;
+      height: 10px;
+    }
+  }
+  .graph-tools {
+    display: flex;
+    gap: 6px;
+    margin-left: auto;
   }
   .pick {
     display: flex;
@@ -70,6 +154,17 @@
       max-width: 34ch;
       text-overflow: ellipsis;
     }
+    /* The field that finds a run by its key. */
+    input {
+      width: 220px;
+      min-width: 0;
+    }
+  }
+  /* What a narrowed count is a count of. */
+  .section-head .scope {
+    margin-left: -8px;
+    color: var(--ink-3);
+    font-size: 0.875rem;
   }
   .versions {
     display: flex;
@@ -81,7 +176,7 @@
   }
 
   /* Fields */
-  .pick select,
+  .pick :is(input, select),
   .field :is(input, select, textarea) {
     height: 32px;
     padding: 0 10px;
@@ -164,6 +259,18 @@
       padding: 18px 20px 14px;
       overflow-wrap: anywhere;
     }
+    h2:has(+ .from) {
+      padding-bottom: 6px;
+    }
+    /* What the fields were filled from. */
+    .from {
+      padding: 0 20px 12px;
+      color: var(--ink-2);
+      overflow-wrap: anywhere;
+      strong {
+        font-weight: 600;
+      }
+    }
     /* A flow may declare many parameters: the fields scroll, the buttons stay. */
     .fields {
       display: grid;
@@ -200,13 +307,28 @@
     .board .count {
       text-align: left;
     }
-    .board :is(.upstream, .flow-name, .task-name) {
+    .board :is(.upstream, .limits, .entrypoint, .flow-name, .task-name) {
       width: auto;
       min-width: 0;
       overflow-wrap: anywhere;
     }
-    .board .upstream {
+    .board :is(.upstream, .limits, .entrypoint) {
       grid-column: 1 / -1;
+    }
+    /* Halves, so that the second column starts at one place in every block; the latest ended have a line of their own. */
+    .board.flows tbody tr {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .board .latest-ended {
+      grid-row: 2;
+      grid-column: 1 / -1;
+    }
+    /* A line of its own, as wide as the page. */
+    .pick.find {
+      flex: 1 0 100%;
+      input {
+        flex: 1;
+      }
     }
   }
 }

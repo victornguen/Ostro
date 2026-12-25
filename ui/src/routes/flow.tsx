@@ -1,4 +1,4 @@
-// One flow: its graph with the states of a run, what it declares, its runs, and "Trigger run".
+// One flow: its graph with the states of a run, its runs, what it declares, and "Trigger run".
 import { create } from "@bufbuild/protobuf";
 import { Code } from "@connectrpc/connect";
 import { useQuery } from "@tanstack/react-query";
@@ -8,9 +8,9 @@ import { flowQuery, runQuery } from "../api/client";
 import { formatTime, nodeName } from "../api/clock";
 import { useFailure } from "../api/failure";
 import { scheduleWords, shortVersion } from "../api/flow";
-import { useLive } from "../api/live";
+import { type Live, useLive } from "../api/live";
 import { onlySchema, paramField, typeWords } from "../api/params";
-import { ordered, runState } from "../api/run";
+import { isUnfinished, ordered, runState } from "../api/run";
 import { useSettings } from "../api/settings";
 import { Board } from "../components/Board";
 import { EndedTable } from "../components/EndedTable";
@@ -21,7 +21,7 @@ import { useLinked } from "../components/linked";
 import { NextDue } from "../components/NextDue";
 import { PageHead } from "../components/PageHead";
 import { Said } from "../components/Said";
-import { TaskTable } from "../components/TaskTable";
+import { TaskTable, Waits } from "../components/TaskTable";
 import { TriggerDialog } from "../components/TriggerDialog";
 import { Unanswered } from "../components/Unanswered";
 import { Button } from "../components/ui/button";
@@ -77,14 +77,21 @@ function OneFlow({ id }: { id: string }) {
       <PageHead title={id} live={live}>
         <Active flow={flow} />
         <div className="actions">
-          <Button ref={opener} variant="primary" onClick={() => setTriggering(true)}>
+          {/* As on a run's page: nothing is started from data that is old. */}
+          <Button
+            ref={opener}
+            variant="primary"
+            aria-disabled={live.stale}
+            className="aria-disabled:opacity-60"
+            onClick={() => live.stale || setTriggering(true)}
+          >
             Trigger run
           </Button>
         </div>
       </PageHead>
       {triggering && <TriggerDialog flow={flow} page={data} onClose={onClose} />}
       <FlowFacts page={data} flow={flow} />
-      <Tasks page={data} flow={flow} old={live.stale} />
+      <Graph page={data} flow={flow} own={live} />
       <div className="columns">
         <Runs page={data} flow={flow} head={head} />
         <div className="stack">
@@ -92,6 +99,7 @@ function OneFlow({ id }: { id: string }) {
           <Versions page={data} current={flow.version} />
         </div>
       </div>
+      <Declared page={data} />
     </>
   );
 }
@@ -111,34 +119,50 @@ const FlowFacts = ({ page, flow }: { page: FlowPage; flow: FlowRow }) => (
   </Facts>
 );
 
-// `old`: the page itself is, and says so.
-function Tasks({ page, flow, old }: { page: FlowPage; flow: FlowRow; old: boolean }) {
-  const { runs = [], ended = [] } = page.runs ?? {};
+// A run that has ended does not change.
+const isOver = (page: RunPage | undefined) => page?.run !== undefined && !isUnfinished(page.run);
+
+// `own`: how old the flow's page is, which says so itself.
+function Graph({ page, flow, own }: { page: FlowPage; flow: FlowRow; own: Live }) {
+  const { runs = [], ended: over = [] } = page.runs ?? {};
   const unfinished = ordered(runs, "newest");
-  // The newest when the page opens, or the first to start after that. From then on only the person changes it: not a
-  // newer run, nor the end of this one.
-  const [chosen, setShown] = useState<RunRow>();
-  const shown = chosen ?? unfinished.at(0);
-  if (shown && !chosen) setShown(shown);
-  const answer = useQuery({ ...runQuery(shown?.run ?? ""), enabled: shown !== undefined });
+  // The newest unfinished when the page opens, or the first to start after that. From then on only the person changes
+  // it: not a newer run, nor the end of this one. Until there is one, the latest that ended. `null`: no run was chosen.
+  const [chosen, setShown] = useState<RunRow | null>();
+  const shown = chosen === null ? undefined : (chosen ?? unfinished.at(0) ?? over.at(0));
+  if (chosen === undefined && unfinished.length > 0) setShown(unfinished[0]);
+  // An answer that says the run is over is the last one: it is not asked for again, and so never counts as old, here or
+  // in the top bar. Until the run's own answer says so it is asked for, whatever the flow's page lists.
+  const answer = useQuery({
+    ...runQuery(shown?.run ?? ""),
+    enabled: ({ state }) => shown !== undefined && !isOver(state.data),
+  });
   const failure = useFailure(answer, shown?.run ?? "");
-  const live = useLive(answer);
+  const asked = useLive(answer);
+  const live = isOver(answer.data) ? own : asked;
   // The query keeps its last data when a later answer is an error. A run that the server does not know is not drawn from
   // it; after any other failure it is, standing still and with the time it is from.
   const run = failure === Code.NotFound ? undefined : answer.data;
-  const listed = unfinished.some((each) => each.run === shown?.run);
-  const choices = shown && !listed ? [shown, ...unfinished] : unfinished;
+  const listed = [...unfinished, ...over].some((each) => each.run === shown?.run);
+  const going = shown && !listed ? [shown, ...unfinished] : unfinished;
   const words = (each: RunRow) => {
     const isShown = each.run === shown?.run;
     if (isShown && failure === Code.NotFound) return `${each.key}, no longer known`;
     const last = isShown ? run?.run : undefined;
-    const over = last?.endedMs !== undefined || ended.some((other) => other.run === each.run);
-    if (over) return `${each.key}, ended`;
+    const kept = over.find((other) => other.run === each.run);
+    if (kept) return `${each.key}, ${runState(kept).word.toLowerCase()}`;
+    // It ended, and the flow's page does not list it so yet.
+    if (last?.endedMs !== undefined) return `${each.key}, ended`;
     // Neither the flow's page nor the run's own answer says how it is now.
     if (isShown && !listed && (failure !== undefined || !run)) return `${each.key}, state not known`;
     return `${each.key}, ${runState(failure === undefined && last ? last : each).word.toLowerCase()}`;
   };
   const select = useId();
+  const option = (each: RunRow) => (
+    <option key={each.run} value={each.run}>
+      {words(each)}
+    </option>
+  );
   const waiting = shown && !run && failure === undefined;
   let line: string | undefined;
   if (failure === Code.NotFound)
@@ -146,27 +170,25 @@ function Tasks({ page, flow, old }: { page: FlowPage; flow: FlowRow; old: boolea
       "This server no longer knows this run: it ended before this server started, or this server no longer remembers it.";
   else if (waiting) line = "Waiting for this run's tasks.";
   else if (shown && !run) line = "This run's tasks could not be read.";
-  else if (live.stale && !old && run?.tasksKept)
+  else if (live.stale && !own.stale && run?.tasksKept)
     line = `These states have not been refreshed since ${formatTime(live.since)}.`;
   return (
-    <section aria-labelledby="tasks">
+    <section aria-labelledby="graph">
       <div className="section-head mb-0">
-        <h2 id="tasks">
-          Tasks <span className="count">{(run?.tasksKept ? run : page).tasks.length}</span>
-        </h2>
-        {choices.length > 0 && (
+        <h2 id="graph">Graph</h2>
+        {(going.length > 0 || over.length > 0) && (
           <div className="right pick">
             <label htmlFor={select}>As in run</label>
             <select
               id={select}
-              value={shown?.run}
-              onChange={(event) => setShown(choices.find((each) => each.run === event.target.value))}
+              value={shown?.run ?? ""}
+              onChange={(event) =>
+                setShown([...going, ...over].find((each) => each.run === event.target.value) ?? null)
+              }
             >
-              {choices.map((each) => (
-                <option key={each.run} value={each.run}>
-                  {words(each)}
-                </option>
-              ))}
+              <option value="">No run</option>
+              {going.map(option)}
+              {over.length > 0 && <optgroup label="Ended">{over.map(option)}</optgroup>}
             </select>
           </div>
         )}
@@ -174,7 +196,7 @@ function Tasks({ page, flow, old }: { page: FlowPage; flow: FlowRow; old: boolea
       <Said reserved warn={!waiting}>
         {line}
       </Said>
-      <Picture page={page} flow={flow} run={run} answeredAt={answer.dataUpdatedAt} frozen={live.still || old} />
+      <Picture page={page} flow={flow} run={run} answeredAt={answer.dataUpdatedAt} frozen={live.still || own.stale} />
     </section>
   );
 }
@@ -211,17 +233,30 @@ function Picture({ page, flow, run, answeredAt, frozen }: PictureProps) {
         <p className="note">This run ended. Its tasks are not kept yet, so no states are shown.</p>
       )}
       {other && (
-        <p className="note">
-          This run is of version {shortVersion(ofRun.version)} and not of the flow's current one, so the kinds of its
-          tasks are not known here.
-        </p>
+        <>
+          <p className="note">
+            This run is of version {shortVersion(ofRun.version)} and not of the flow's current one, so the kinds of its
+            tasks are not known here.
+          </p>
+          {/* The table of declared tasks is the current version's: the lines of this run's picture, in words. */}
+          <Waits label="What each task of this run waits for" tasks={tasks} edges={edges} />
+        </>
       )}
-      <div className="task-table">
-        <TaskTable tasks={tasks} edges={edges} run={id} />
-      </div>
     </>
   );
 }
+
+const Declared = ({ page: { tasks, edges } }: { page: FlowPage }) =>
+  tasks.length > 0 && (
+    <section aria-labelledby="declared">
+      <div className="section-head">
+        <h2 id="declared">
+          Tasks as declared <span className="count">{tasks.length}</span>
+        </h2>
+      </div>
+      <TaskTable tasks={tasks} edges={edges} />
+    </section>
+  );
 
 function Runs({ page, flow, head }: { page: FlowPage; flow: FlowRow; head: Head }) {
   const { runs = [], ended = [] } = page.runs ?? {};
@@ -244,6 +279,7 @@ function Runs({ page, flow, head }: { page: FlowPage; flow: FlowRow; head: Head 
             rows={ordered(runs, "attention")}
             linked={linked}
             where="here"
+            ofFlow
           />
         ) : (
           <p className="sheet empty">No run of this flow is unfinished.</p>
@@ -252,7 +288,9 @@ function Runs({ page, flow, head }: { page: FlowPage; flow: FlowRow; head: Head 
       <EndedTable
         rows={ended}
         node={head.node}
-        none={`None of the ended runs that ${nodeName(head.node)} still remembers is of this flow.`}
+        linked={linked}
+        ofFlow
+        none={`None of the ended runs that ${nodeName(head.node)} lists is of this flow.`}
       />
     </div>
   );

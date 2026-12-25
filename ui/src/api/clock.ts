@@ -1,4 +1,5 @@
 // What the calls have told of the servers: the top bar, the servers' clock and the age of the data all read it.
+import { focusManager } from "@tanstack/react-query";
 import { useSyncExternalStore } from "react";
 import type { Head } from "../gen/console_pb";
 import { settings } from "./settings";
@@ -71,8 +72,16 @@ export function age(head = record.head): number | undefined {
   return head && now !== undefined ? now - ms(head.asOfMs) : undefined;
 }
 
+// A hidden tab is asked for only so that its title can go on telling, so seldom.
+const HIDDEN_MS = 15_000;
+
+// How often the page in view asks now, by the chosen interval: 0 while updates are paused.
+export function pace(updates: number): number {
+  return updates === 0 || focusManager.isFocused() ? updates : Math.max(updates, HIDDEN_MS);
+}
+
 export function isStale(ageMs: number, updates: number): boolean {
-  return updates === 0 || ageMs > 3 * updates;
+  return updates === 0 || ageMs > 3 * pace(updates);
 }
 
 // A server's address as a person needs it.
@@ -103,4 +112,12 @@ export function formatDuration(duration: number | undefined): string {
   if (minutes === 0) return `${seconds} s`;
   if (minutes < 60) return `${minutes} min ${seconds % 60} s`;
   return `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+}
+
+// Between two recorded times the milliseconds are known, so under ten seconds the tenth is written. Not for a time
+// counted up to now, which the page does not know so well.
+export function formatLasted(duration: number | undefined): string {
+  if (duration === undefined || duration >= 10_000) return formatDuration(duration);
+  if (duration < 100) return "under 0.1 s";
+  return `${(Math.floor(duration / 100) / 10).toFixed(1)} s`;
 }

@@ -20,8 +20,10 @@ type TaskInit = MessageInitShape<typeof TaskRowSchema>;
 const NOT_KEPT = "4294967290";
 const REFUSING = "4294967303";
 const SILENT = "4294967305";
-// Their tasks advance by themselves, for the graph; every other run stays as its bars say.
+// With `?moving` in the first address the tasks of these advance by themselves, for the graph, and the heading and the
+// clock do not follow. Without it every run's tasks are as its bars say.
 const MOVING = new Set(["4294967304", "4294967307", "4294967308", "4294967309"]);
+const MOVES = new URLSearchParams(location.search).has("moving");
 
 const STATES: Partial<Record<SpanKind, TaskState>> = {
   [SpanKind.RUNNING]: TaskState.RUNNING,
@@ -34,24 +36,41 @@ const STATES: Partial<Record<SpanKind, TaskState>> = {
 };
 const UNTRIED: Partial<Record<RunState, TaskInit>> = {
   [RunState.SUCCEEDED]: { state: TaskState.SUCCEEDED, attempt: 1 },
-  [RunState.FAILED]: { state: TaskState.UPSTREAM_FAILED },
+  // A cancel settles at once what nothing works on.
+  [RunState.CANCELLING]: { state: TaskState.CANCELLED },
   [RunState.CANCELLED]: { state: TaskState.CANCELLED },
 };
 
 function resting(run: RunInit, id: string, upstream: string[]): TaskInit {
-  const spans = (run.spans ?? []).filter(({ task }) => task === id);
+  const spansOf = (task: string) => (run.spans ?? []).filter((span) => span.task === task);
+  const spans = spansOf(id);
   const last = spans.at(-1);
   if (!last) {
+    // As the servers send it: what a task waits for has not ended, and what kept it from running did not succeed.
+    const ends = [SpanKind.SUCCEEDED, SpanKind.FAILED, SpanKind.CANCELLED];
+    const going = upstream.filter((task) => !ends.includes(spansOf(task).at(-1)?.kind ?? 0));
     const remark: TaskInit["remark"] =
-      upstream.length > 0 ? { why: { case: "upstream", value: { tasks: upstream } } } : undefined;
+      going.length > 0 ? { why: { case: "upstream", value: { tasks: going } } } : undefined;
+    if (run.state === RunState.FAILED) {
+      const tasks = upstream.filter((task) => spansOf(task).at(-1)?.kind !== SpanKind.SUCCEEDED);
+      const why: TaskInit["remark"] = { why: { case: "upstreamFailed", value: { tasks } } };
+      return { id, most: 3, state: TaskState.UPSTREAM_FAILED, remark: why };
+    }
+    // One that waits for no task is ready as soon as its run runs: it is held back as the task the run names is.
+    if (run.state === RunState.RUNNING && upstream.length === 0)
+      return { id, most: 3, state: TaskState.READY, remark: run.remark };
     return { id, most: 3, ...(UNTRIED[run.state ?? 0] ?? { state: TaskState.PENDING, remark }) };
   }
   const failures = spans.filter(({ kind }) => kind === SpanKind.FAILED);
   const platformFailures = failures.filter(({ agent }) => agent === "agent-1").length;
+  // A wait with a time to end is a retry's; a cancel settles any wait.
+  const waits = last.kind === SpanKind.WAITING;
+  const cancelled = run.state === RunState.CANCELLING || run.state === RunState.CANCELLED;
+  const retries = waits && last.dueMs !== undefined;
   return {
     id,
     most: 3,
-    state: STATES[last.kind ?? 0],
+    state: waits && cancelled ? TaskState.CANCELLED : retries ? TaskState.RETRY_WAIT : STATES[last.kind ?? 0],
     attempt: Math.max(...spans.map(({ attempt = 0 }) => attempt)),
     agent: last.agent,
     sinceMs: last.toMs ?? last.fromMs,
@@ -79,10 +98,16 @@ export function onePage(
   const upstream = (task?: string) => edges.filter(({ to }) => to === task).map(({ from = "" }) => from);
   return {
     ...page,
-    paramsJson: run.flow === "chain" ? '{"n":3,"seconds":20}' : "{}",
+    // One value that is the flow's default, one that is not, and a name that the flow declares no more.
+    paramsJson:
+      run.flow === "chain"
+        ? '{"n":3,"region":"north","seconds":20}'
+        : run.flow === "orders"
+          ? '{"day":"2026-12-23","mode":"exact","n":1000,"dry_run":true}'
+          : "{}",
     trigger: run.key?.startsWith("2026") ? "schedule" : "manual",
     tasks:
-      MOVING.has(id) && run.state === RunState.RUNNING
+      MOVES && MOVING.has(id) && run.state === RunState.RUNNING
         ? tasks.map((task) => ({
             ...task,
             most: 3,

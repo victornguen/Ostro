@@ -1,7 +1,7 @@
 import { create, type MessageInitShape } from "@bufbuild/protobuf";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { RemarkSchema, TaskRowSchema, TaskState } from "../gen/console_pb";
-import { remarkText, retriedText } from "./remark";
+import { FailedBy, RemarkSchema, TaskRowSchema, TaskState } from "../gen/console_pb";
+import { remarkText, retriedText, taskRemark } from "./remark";
 import { changeSettings } from "./settings";
 
 const at = (hour: number, minute: number, second: number) => BigInt(Date.UTC(2026, 11, 24, hour, minute, second));
@@ -39,7 +39,7 @@ const rows: [string, Why, string, string?][] = [
     { case: "runFull", value: { active: 1, most: 3 } },
     "The run works on 3 tasks at a time and 1 is active.",
   ],
-  ["upstream", { case: "upstream", value: { tasks: ["a", "b"] } }, "Waiting for a, b."],
+  ["upstream", { case: "upstream", value: { tasks: ["a", "b"] } }, "Waiting for a and b."],
   [
     "run_full",
     { case: "runFull", value: { active: 3, most: 3 } },
@@ -125,7 +125,7 @@ const rows: [string, Why, string, string?][] = [
   ["stopping", { case: "stopping", value: { agent: "agent-2", task: "slow" } }, "Waiting for agent-2 to stop slow."],
   ["failed", { case: "failed", value: { reason: "exit code 1" } }, "exit code 1"],
   ["failed, reason not recorded", { case: "failed", value: {} }, "Failed; the reason was not recorded."],
-  ["upstream_failed", { case: "upstreamFailed", value: { tasks: ["a", "b"] } }, "a, b failed, so this was not run."],
+  ["upstream_failed", { case: "upstreamFailed", value: { tasks: ["a", "b"] } }, "a and b failed, so this was not run."],
   ["not_taken", { case: "notTaken", value: {} }, "On a branch that was not taken."],
 ];
 
@@ -148,12 +148,12 @@ test.each<[string, MessageInitShape<typeof TaskRowSchema>, string]>([
   [
     "failed once and went on",
     { state: TaskState.SUCCEEDED, attempt: 2, userFailures: 1 },
-    "Attempt 2. 1 earlier attempt failed in the task's own code.",
+    "1 earlier attempt failed in the task's own code.",
   ],
   [
     "failed in both ways",
     { state: TaskState.RUNNING, attempt: 4, userFailures: 1, platformFailures: 2 },
-    "Attempt 4. 1 earlier attempt failed in the task's own code. 2 earlier attempts failed through the platform.",
+    "1 earlier attempt failed in the task's own code. 2 earlier attempts failed through the platform.",
   ],
   // The latest attempt is the one that failed: another has not begun.
   ["ready again", { state: TaskState.READY, attempt: 1, userFailures: 1 }, "1 attempt failed in the task's own code."],
@@ -162,4 +162,56 @@ test.each<[string, MessageInitShape<typeof TaskRowSchema>, string]>([
   ["failed for good", { state: TaskState.FAILED, attempt: 3, userFailures: 3 }, ""],
 ])("a task that was tried again says what the counts say: %s", (_name, task, text) => {
   expect(retriedText(create(TaskRowSchema, task))).toBe(text);
+});
+
+// Where no reason was recorded, what the servers know of who failed the attempt is said instead.
+test.each<[FailedBy, string, string]>([
+  [
+    FailedBy.LOST,
+    "Attempt 2 was lost: its agent stopped answering.",
+    "Attempt 2 was lost: its agent stopped answering.",
+  ],
+  [
+    FailedBy.PLATFORM,
+    "Attempt 2 failed outside the task's own code; the reason was not recorded.",
+    "Attempt 2 failed outside the task's own code; the reason was not recorded.",
+  ],
+  [FailedBy.TASK, "Attempt 2 failed; the reason was not recorded.", "Failed; the reason was not recorded."],
+  [FailedBy.UNKNOWN, "Attempt 2 failed; the reason was not recorded.", "Failed; the reason was not recorded."],
+])("a failure without a reason, by cause %s", (latest, waits, failed) => {
+  const text = (why: Why) => remarkText(create(RemarkSchema, { why }));
+  const retry = { case: "retryWait" as const, value: { attempt: 2, latest, retryMs: at(3, 13, 40) } };
+  expect(text(retry)).toStrictEqual({ text: waits, when: "Retries at 03:13:40." });
+  expect(text({ case: "failed", value: { attempts: 2, latest } })).toStrictEqual({ text: failed });
+  // A recorded reason is shown as it was, whoever failed the attempt.
+  expect(text({ case: "failed", value: { reason: "exit code 1", attempts: 2, latest } })).toStrictEqual({
+    text: "exit code 1",
+  });
+});
+
+// A sentence names at most three tasks; where it leaves some out, `full` says it with every name.
+const many = Array.from({ length: 18 }, (_, index) => `t${index + 1}`);
+
+test.each<[string[], string, string?]>([
+  [["a"], "a"],
+  [["a", "b", "c"], "a, b, and c"],
+  [["a", "b", "c", "d"], "a, b, and 2 more", "a, b, c, and d"],
+  [many, "t1, t2, and 16 more", `${many.slice(0, -1).join(", ")}, and t18`],
+])("the tasks of a sentence: %s", (tasks, names, every) => {
+  const text = (why: Why) => remarkText(create(RemarkSchema, { why }));
+  const both = (sentence: (of: string) => string) =>
+    every ? { text: sentence(names), full: sentence(every) } : { text: sentence(names) };
+  expect(text({ case: "upstream", value: { tasks } })).toStrictEqual(both((of) => `Waiting for ${of}.`));
+  expect(text({ case: "upstreamFailed", value: { tasks } })).toStrictEqual(
+    both((of) => `${of} failed, so this was not run.`),
+  );
+});
+
+test("a task cancelled before it started says so; one that had an attempt says what was sent", () => {
+  const said = (task: MessageInitShape<typeof TaskRowSchema>) => taskRemark(create(TaskRowSchema, task));
+  expect(said({ state: TaskState.CANCELLED })).toStrictEqual({ text: "Cancelled before it started." });
+  expect(said({ state: TaskState.CANCELLED, attempt: 1 })).toStrictEqual({ text: "" });
+  expect(
+    said({ state: TaskState.PENDING, remark: { why: { case: "upstream", value: { tasks: ["a"] } } } }),
+  ).toStrictEqual({ text: "Waiting for a." });
 });

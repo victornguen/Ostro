@@ -1,4 +1,4 @@
-import { createRootRoute, createRoute, createRouter, redirect } from "@tanstack/react-router";
+import { createRootRoute, createRoute, createRouter, parseSearchWith, redirect } from "@tanstack/react-router";
 import { isRunId, type RunFilter } from "./api/run";
 import { PageHead } from "./components/PageHead";
 import { Shell } from "./components/Shell";
@@ -23,10 +23,12 @@ const getParentRoute = () => root;
 // The router reads `flow=7` as a number; a filter is text.
 function runFilter(search: Record<string, unknown>): RunFilter {
   const text = (value: unknown) => (value === undefined || value === "" ? undefined : String(value));
-  return { flow: text(search.flow), state: text(search.state) };
+  return { flow: text(search.flow), state: text(search.state), key: text(search.key) };
 }
 
 export const router = createRouter({
+  // Sixteen digits and more would be read as a number and lose some: a key of them stays text.
+  parseSearch: parseSearchWith((text) => (/^\d{16,}$/.test(text) ? text : JSON.parse(text))),
   routeTree: root.addChildren([
     createRoute({ getParentRoute, path: "/", component: Overview }),
     createRoute({ getParentRoute, path: "/flows", component: Flows }),

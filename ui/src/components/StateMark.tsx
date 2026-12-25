@@ -55,17 +55,20 @@ export function StateMark({
   mark,
   word,
   tone = mark === "end" ? "off" : mark,
+  bare,
 }: {
   mark: Mark;
   word: string;
   tone?: Tone;
+  // The shape alone, for a place where the word is said beside it: the word is then its title.
+  bare?: boolean;
 }) {
   return (
-    <span className={`state is-${tone}`}>
+    <span className={`state is-${tone}`} title={bare ? word : undefined} aria-hidden={bare || undefined}>
       <svg className="mark" viewBox="0 0 12 12" aria-hidden="true">
         {MARKS[mark]}
       </svg>
-      {word}
+      {!bare && word}
     </span>
   );
 }

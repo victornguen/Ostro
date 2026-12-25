@@ -1,7 +1,7 @@
 import { create } from "@bufbuild/protobuf";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { HeadSchema } from "../gen/console_pb";
-import { age, formatDuration, formatTime, isStale, ms, noteAnswer, serverNow } from "./clock";
+import { age, formatDuration, formatLasted, formatTime, isStale, ms, noteAnswer, serverNow } from "./clock";
 import { changeSettings } from "./settings";
 
 beforeEach(() => {
@@ -17,12 +17,14 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-// First in the file: the module has heard of no answer yet.
-test("nothing is known before an answer", () => {
-  expect(serverNow()).toBeUndefined();
-  expect(age()).toBeUndefined();
-  noteAnswer(undefined);
-  expect(age()).toBeUndefined();
+// The module keeps the latest answer for as long as the page lives, so this asks one that has heard of none.
+test("nothing is known before an answer", async () => {
+  vi.resetModules();
+  const fresh = await import("./clock");
+  expect(fresh.serverNow()).toBeUndefined();
+  expect(fresh.age()).toBeUndefined();
+  fresh.noteAnswer(undefined);
+  expect(fresh.age()).toBeUndefined();
 });
 
 test("ms is the one conversion, and keeps an absent time absent", () => {
@@ -94,4 +96,20 @@ test.each([
   [undefined, "not recorded"],
 ])("a duration of %s ms", (duration, text) => {
   expect(formatDuration(duration)).toBe(text);
+});
+
+// Between two recorded times the milliseconds are known, so a short one has its tenth.
+test.each([
+  [0, "under 0.1 s"],
+  [99, "under 0.1 s"],
+  [-5000, "under 0.1 s"],
+  [100, "0.1 s"],
+  [499, "0.4 s"],
+  [1000, "1.0 s"],
+  [9999, "9.9 s"],
+  [10_000, "10 s"],
+  [151_000, "2 min 31 s"],
+  [undefined, "not recorded"],
+])("how long something of %s ms lasted", (duration, text) => {
+  expect(formatLasted(duration)).toBe(text);
 });

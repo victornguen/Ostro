@@ -1,5 +1,5 @@
 // Whether what a page shows is live: the one rule, for the pages and for the top bar.
-import { type QueryState, useQueryClient } from "@tanstack/react-query";
+import { focusManager, type QueryState, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useSyncExternalStore } from "react";
 import type { Head } from "../gen/console_pb";
 import { isRefusal } from "./client";
@@ -18,9 +18,15 @@ export type Live = {
   since?: number;
 };
 
-function everySecond(listener: () => void) {
+// When the age of what is shown is judged anew: each second, and as soon as the tab is shown again, when an answer that
+// the hidden tab's slow pace allowed may be old.
+export function everySecond(listener: () => void) {
   const timer = setInterval(listener, 1000);
-  return () => clearInterval(timer);
+  const unsubscribe = focusManager.subscribe(listener);
+  return () => {
+    clearInterval(timer);
+    unsubscribe();
+  };
 }
 
 export function useLive({ data, error }: Answer): Live {

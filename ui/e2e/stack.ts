@@ -82,7 +82,7 @@ export async function fillTrigger(page: Page, server: string, flow: string, key:
 export async function trigger(page: Page, server: string, flow: string, key: string, fields: object) {
   const dialog = await fillTrigger(page, server, flow, key, fields);
   await dialog.getByRole("button", { name: "Trigger run" }).click();
-  await expect(page.getByRole("heading", { level: 1, name: `${flow}, run ${key}` })).toBeVisible();
+  await expect(page.getByRole("heading", { level: 1, name: `${flow} ${key}` })).toBeVisible();
 }
 
 // The calls to `Trigger` that this page makes from now on.

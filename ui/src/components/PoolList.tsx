@@ -1,6 +1,7 @@
 import { Fragment } from "react";
 import { formatTime, ms, nodeName } from "../api/clock";
 import type { AgentRow, Head, PoolRow } from "../gen/console_pb";
+import { Measure } from "./Measure";
 import { StateMark } from "./StateMark";
 
 function Ready({ pool: { ready, agents }, agentsKnown }: { pool: PoolRow; agentsKnown: boolean }) {
@@ -56,6 +57,8 @@ function Agent({ agent, agentsKnown, detailed }: AgentProps) {
           )}
         </span>
       </div>
+      {/* Drawn where the capacity is written too. */}
+      {detailed && agentsKnown && known && <Measure held={held} capacity={capacity} />}
       {text && <p className="why">{text}</p>}
     </li>
   );

@@ -1,13 +1,16 @@
 // Development only: a node with a made-up overview, so the pages can be looked at without servers. `vite.config.ts`
 // puts this in place of the gRPC-web transport when the dev server is started with `VITE_FIXTURE=1`.
 //
-// `?runs=500` in the first address repeats the unfinished runs up to that many. `localStorage.down = "words"` makes
-// every read fail as a server that says these words; `localStorage.down = ""` as one that is silent.
+// `?runs=500` in the first address repeats the unfinished runs up to that many, and `?moving` there lets the tasks of
+// some runs advance, for the graph. `?ended=none` leaves no run that ended, and `?quiet` no run that is unfinished or
+// ended lately. `localStorage.down = "words"` makes every read fail as a server that says these words;
+// `localStorage.down = ""` as one that is silent.
 import type { MessageInitShape } from "@bufbuild/protobuf";
 import { Code, ConnectError, createRouterTransport, type Interceptor } from "@connectrpc/connect";
 import {
   type AgentRowSchema,
   Console,
+  FailedBy,
   type OverviewSchema,
   Rank,
   type RunRowSchema,
@@ -25,7 +28,7 @@ const NOW = 3 * 3600 + 12 * 60 + 30;
 
 function at(clock: string): bigint {
   const [hours, minutes, seconds] = clock.split(":").map(Number);
-  return BigInt(LOADED + (hours * 3600 + minutes * 60 + seconds - NOW) * 1000);
+  return BigInt(LOADED + Math.round((hours * 3600 + minutes * 60 + seconds - NOW) * 1000));
 }
 
 type SpanInit = MessageInitShape<typeof SpanSchema>;
@@ -37,6 +40,8 @@ function span(task: string, kind: SpanKind, from?: string, to?: string, more: Sp
 const { WAITING, RUNNING, SUCCEEDED, FAILED, CANCELLING, CANCELLED, AGENT_SILENT } = SpanKind;
 const agent = "agent-2";
 const first = { attempt: 1, agent };
+
+const lost1 = { attempt: 1, agent: "agent-1" };
 
 const runs: MessageInitShape<typeof RunRowSchema>[] = [
   {
@@ -120,7 +125,7 @@ const runs: MessageInitShape<typeof RunRowSchema>[] = [
     createdMs: at("02:58:00"),
     startedMs: at("02:58:01"),
     tasks: 8,
-    tasksDone: 4,
+    tasksDone: 5,
     task: "north",
     sinceMs: at("03:10:20"),
     rank: Rank.RETRY_WAIT,
@@ -223,13 +228,58 @@ const runs: MessageInitShape<typeof RunRowSchema>[] = [
   },
 ];
 
+// A retry after an agent stopped answering, and a flow too large for its graph to be seen whole.
+runs.push(
+  {
+    run: "4294967310",
+    flow: "chain",
+    key: "lost-and-waiting",
+    state: RunState.RUNNING,
+    createdMs: at("03:10:00"),
+    startedMs: at("03:10:00"),
+    tasks: 4,
+    tasksDone: 1,
+    task: "flaky",
+    sinceMs: at("03:11:40"),
+    rank: Rank.RETRY_WAIT,
+    remark: {
+      why: { case: "retryWait", value: { attempt: 1, most: 3, latest: FailedBy.LOST, retryMs: at("03:13:10") } },
+    },
+    spans: [
+      span("double", SUCCEEDED, "03:10:01", "03:10:07", first),
+      span("flaky", FAILED, "03:10:08", "03:11:40", lost1),
+      span("flaky", WAITING, "03:11:40", undefined, { dueMs: at("03:13:10") }),
+    ],
+  },
+  {
+    run: "4294967311",
+    flow: "wide_checks",
+    key: "2026-12-24",
+    state: RunState.RUNNING,
+    createdMs: at("03:08:00"),
+    startedMs: at("03:08:00"),
+    tasks: 33,
+    tasksDone: 8,
+    task: "step_09",
+    agent,
+    sinceMs: at("03:11:58"),
+    rank: Rank.RUNNING,
+    spans: [
+      ...Array.from({ length: 8 }, (_, index) =>
+        span(`step_0${index + 1}`, SUCCEEDED, `03:08:${10 + index * 4}`, `03:08:${13 + index * 4}`, first),
+      ),
+      span("step_09", RUNNING, "03:11:58", undefined, first),
+    ],
+  },
+);
+
 const own = runs.length;
 for (let index = own; index < Number(new URLSearchParams(location.search).get("runs")); index += 1) {
   const row = runs[index % own];
   runs.push({ ...row, run: `${BigInt(row.run ?? 0) + BigInt(1000 * index)}`, key: `${row.key}-${index}` });
 }
 
-const lost = { attempt: 1, agent: "agent-1" };
+const lost = lost1;
 const failure = "ValueError: 14 products of the stock file have no price; see match_products for the list";
 // What some of the runs that ended left behind; of the others the attempts are not kept.
 const ENDINGS: Record<string, MessageInitShape<typeof RunRowSchema>> = {
@@ -238,6 +288,36 @@ const ENDINGS: Record<string, MessageInitShape<typeof RunRowSchema>> = {
     spans: [
       span("extract_orders", SUCCEEDED, "03:02:21", "03:03:50", first),
       span("order_total", SUCCEEDED, "03:03:51", "03:04:50", first),
+    ],
+  },
+  // Over in about a second.
+  "4294967295": {
+    tasksDone: 2,
+    spans: [
+      span("extract_orders", SUCCEEDED, "03:12:00.100", "03:12:00.500", first),
+      span("order_total", SUCCEEDED, "03:12:00.600", "03:12:01.050", first),
+    ],
+  },
+  // An idle flow whose latest run failed.
+  "4294967289": {
+    tasksDone: 1,
+    task: "load_prices",
+    agent,
+    remark: { why: { case: "failed", value: { reason: "HTTPError: the price service answered 503", attempts: 3 } } },
+    spans: [
+      span("fetch_prices", SUCCEEDED, "03:08:01", "03:08:20", first),
+      span("load_prices", FAILED, "03:08:21", "03:09:40", { attempt: 3, agent }),
+    ],
+  },
+  // Failed for good because an agent stopped answering, twice.
+  "4294967294": {
+    task: "double",
+    agent: "agent-1",
+    remark: { why: { case: "failed", value: { attempts: 2, latest: FailedBy.LOST } } },
+    spans: [
+      span("double", FAILED, "03:05:01", "03:05:40", lost1),
+      span("double", WAITING, "03:05:40", "03:06:10"),
+      span("double", FAILED, "03:06:10", "03:07:00", { attempt: 2, agent: "agent-1" }),
     ],
   },
   "4294967298": {
@@ -259,10 +339,28 @@ const ENDINGS: Record<string, MessageInitShape<typeof RunRowSchema>> = {
 
 const ended: MessageInitShape<typeof RunRowSchema>[] = (
   [
+    ["4294967295", "orders", "a-second", RunState.SUCCEEDED, "03:12:00", "03:12:01.100"],
+    ["4294967289", "price_feed", "2026-12-24T03", RunState.FAILED, "03:08:00", "03:09:40"],
+    [
+      "4294967288",
+      "orders",
+      "scheduled__2026-12-24T02:00:00+00:00_backfill",
+      RunState.SUCCEEDED,
+      "03:06:00",
+      "03:08:05",
+    ],
+    ["4294967294", "chain", "lost-twice", RunState.FAILED, "03:05:00", "03:07:00"],
     ["4294967300", "orders", "2026-12-23", RunState.SUCCEEDED, "03:02:20", "03:04:51"],
     ["4294967299", "chain", "nightly-0245", RunState.SUCCEEDED, "02:45:00", "02:56:02"],
     ["4294967298", "inventory_sync", "2026-12-24T02:45", RunState.FAILED, "02:45:00", "02:51:40"],
     ["4294967297", "inventory_sync", "2026-12-24T02:30", RunState.CANCELLED, "02:30:00", "02:44:09"],
+    ["4294967287", "price_feed", "2026-12-24T02", RunState.SUCCEEDED, "02:30:00", "02:33:10"],
+    ["4294967286", "chain", "nightly-0230", RunState.SUCCEEDED, "02:30:00", "02:31:40"],
+    ["4294967285", "chain", "nightly-0215", RunState.FAILED, "02:15:00", "02:19:02"],
+    ["4294967284", "orders", "2026-12-22", RunState.SUCCEEDED, "02:02:00", "02:03:30"],
+    ["4294967283", "chain", "nightly-0200", RunState.SUCCEEDED, "02:00:00", "02:01:12"],
+    ["4294967281", "chain", "nightly-0145", RunState.SUCCEEDED, "01:45:00", "01:46:12"],
+    ["4294967282", "price_feed", "2026-12-24T01", RunState.SUCCEEDED, "01:30:00", "01:33:00"],
   ] as const
 ).map(([run, flow, key, state, from, to]) => ({
   run,
@@ -273,9 +371,18 @@ const ended: MessageInitShape<typeof RunRowSchema>[] = (
   startedMs: at(from),
   endedMs: at(to),
   rank: Rank.ENDED,
-  tasks: flow === "orders" ? 2 : flow === "chain" ? 4 : 6,
+  tasks: flow === "orders" ? 2 : flow === "chain" ? 4 : flow === "price_feed" ? 3 : 6,
+  tasksDone: flow === "orders" ? 2 : flow === "chain" ? 4 : flow === "price_feed" ? 3 : 6,
+  ...(state === RunState.FAILED ? { sinceMs: at(to) } : {}),
   ...ENDINGS[run],
 }));
+
+const query = new URLSearchParams(location.search);
+if (query.get("ended") === "none") ended.length = 0;
+if (query.has("quiet")) {
+  runs.length = 0;
+  ended.splice(0, ended.length, ...ended.filter(({ endedMs }) => (endedMs ?? 0n) < at("02:50:00")));
+}
 
 const connected = (name: string, held: number, capacity: number): MessageInitShape<typeof AgentRowSchema> => ({
   name,

@@ -1,7 +1,17 @@
 import { create, type MessageInitShape } from "@bufbuild/protobuf";
 import { beforeEach, expect, test, vi } from "vitest";
-import { OverviewSchema, RunRowSchema, RunState, SpanKind, SpanSchema } from "../gen/console_pb";
-import { emptyBoard, ordered, paramWords, runState, spanText, summary } from "./run";
+import { FailedBy, OverviewSchema, Rank, RunRowSchema, RunState, SpanKind, SpanSchema } from "../gen/console_pb";
+import {
+  emptyBoard,
+  filtered,
+  ordered,
+  paramWords,
+  type RunFilter,
+  reasonLine,
+  runState,
+  spanText,
+  summary,
+} from "./run";
 import { changeSettings } from "./settings";
 
 const at = (hour: number, minute: number, second: number) => BigInt(Date.UTC(2026, 11, 24, hour, minute, second));
@@ -73,6 +83,21 @@ test("the two orders of the board", () => {
   expect(rows.map(({ run }) => run)).toStrictEqual(["1", "2", "3", "4"]);
 });
 
+test("a run is found by any part of its key, whatever its case, among what the other filters leave", () => {
+  const rows = [
+    { run: "1", flow: "a", key: "nightly-2026-12-23", state: RunState.RUNNING },
+    { run: "2", flow: "a", key: "Manual-Night", state: RunState.SUCCEEDED },
+    { run: "3", flow: "b", key: "night", state: RunState.SUCCEEDED },
+    { run: "4", flow: "b", key: "day", state: RunState.SUCCEEDED },
+  ].map((row) => create(RunRowSchema, row));
+  const found = (filter: RunFilter) => filtered(rows, filter).map(({ run }) => run);
+  expect(found({ key: "night" })).toStrictEqual(["1", "2", "3"]);
+  expect(found({ key: "NIGHT-2026" })).toStrictEqual([]);
+  expect(found({ key: "12-23" })).toStrictEqual(["1"]);
+  expect(found({ key: "night", flow: "a", state: "ended" })).toStrictEqual(["2"]);
+  expect(found({})).toStrictEqual(["1", "2", "3", "4"]);
+});
+
 const cron = { kind: { case: "everyMs" as const, value: 60_000n } };
 
 test.each<[string, MessageInitShape<typeof OverviewSchema>, string]>([
@@ -131,6 +156,11 @@ test.each<[MessageInitShape<typeof SpanSchema>, string]>([
     { task: "t", agent: "a", kind: SpanKind.AGENT_SILENT, fromMs: at(3, 9, 12), dueMs: at(3, 14, 12) },
     "t on a: running, agent not connected since 03:09:12, presumed gone 03:14:12",
   ],
+  // Between two recorded times a short one has its tenth.
+  [
+    { task: "t", attempt: 1, kind: SpanKind.SUCCEEDED, fromMs: at(3, 0, 10), toMs: at(3, 0, 10) + 400n },
+    "t, attempt 1: succeeded at 03:00:10, after 0.4 s",
+  ],
 ])("a span in words: %#", (span, text) => {
   expect(spanText(create(SpanSchema, span))).toBe(text);
 });
@@ -143,4 +173,110 @@ test.each([
   ['{"n":9007199254740993}', '{"n":9007199254740993}'],
 ])("the parameters of a run: %s", (json, words) => {
   expect(paramWords(json)).toBe(words);
+});
+
+// The line under a run's heading: the task it is about, what that does or did, and in the quieter ink the time and
+// what follows it.
+const reason = "ValueError: sleep length must be non-negative";
+type Times = { sinceMs?: bigint; startedMs?: bigint; endedMs?: bigint };
+const failedRow = (why?: Why, more: Times & { task?: string; agent?: string } = {}): Row => ({
+  state: RunState.FAILED,
+  task: "slow",
+  agent: "agent-2",
+  sinceMs: at(3, 5, 0),
+  remark: { why: why ?? { case: "failed", value: { reason, attempts: 2 } } },
+  ...more,
+});
+const lost: Why = { case: "failed", value: { attempts: 2, latest: FailedBy.LOST } };
+const took = { startedMs: at(3, 0, 0), endedMs: at(3, 1, 31) };
+const retrying: Why = { case: "retryWait", value: { attempt: 1, reason: "RuntimeError: no", retryMs: at(3, 13, 40) } };
+
+test.each<[string, Row, number, object]>([
+  ["failed", failedRow(), 0, { task: "slow", after: " failed on agent-2 at ", rest: `03:05:00. ${reason}` }],
+  [
+    "failed, and two more",
+    failedRow(),
+    2,
+    { task: "slow", after: " failed on agent-2 at ", rest: `03:05:00. ${reason}. 2 more tasks failed.` },
+  ],
+  [
+    "failed, lost, and one more",
+    failedRow(lost),
+    1,
+    {
+      task: "slow",
+      after: " failed on agent-2 at ",
+      rest: "03:05:00. Attempt 2 was lost: its agent stopped answering. 1 more task failed.",
+    },
+  ],
+  [
+    "failed, with no agent and no time",
+    failedRow(undefined, { agent: "", sinceMs: undefined }),
+    0,
+    { task: "slow", after: " failed at ", rest: `a time that was not recorded. ${reason}` },
+  ],
+  ["failed, and no task named", failedRow(undefined, { task: "", ...took }), 0, { rest: "Took 1 min 31 s." }],
+  [
+    "waiting to retry",
+    { state: RunState.RUNNING, task: "flaky", remark: { why: retrying } },
+    0,
+    { task: "flaky", after: " waits.", rest: " Attempt 1 failed: RuntimeError: no. Retries at 03:13:40." },
+  ],
+  [
+    "running",
+    { state: RunState.RUNNING, task: "slow", rank: Rank.RUNNING, agent: "agent-1", sinceMs: at(3, 11, 58) },
+    0,
+    { task: "slow", after: " runs on agent-1, ", rest: "for 32 s." },
+  ],
+  [
+    "running, since when not recorded",
+    { state: RunState.RUNNING, task: "slow", rank: Rank.RUNNING, agent: "agent-1" },
+    0,
+    { task: "slow", after: " runs on agent-1." },
+  ],
+  [
+    // It became ready after the servers last worked out why things wait: they send no reason of it yet.
+    "ready, with no reason yet",
+    { state: RunState.RUNNING, task: "b", rank: Rank.READY, sinceMs: at(3, 12, 30) },
+    0,
+    { task: "b", after: " waits." },
+  ],
+  [
+    "on an agent that is not connected",
+    {
+      state: RunState.RUNNING,
+      task: "post",
+      agent: "agent-1",
+      remark: { why: { case: "agentSilent", value: { agent: "agent-1", sinceMs: at(3, 9, 12) } } },
+    },
+    0,
+    { task: "post", after: ":", rest: " agent-1 has not been connected since 03:09:12." },
+  ],
+  ["running, with no task to name", { state: RunState.RUNNING }, 0, {}],
+  [
+    "cancelling",
+    {
+      state: RunState.CANCELLING,
+      task: "slow",
+      remark: { why: { case: "stopping", value: { agent: "agent-1", task: "slow" } } },
+    },
+    0,
+    { before: "Waiting for agent-1 to stop ", task: "slow", after: "." },
+  ],
+  [
+    "queued",
+    { state: RunState.QUEUED, remark: { why: { case: "flowFull", value: { running: 1, most: 1 } } } },
+    0,
+    { after: "The flow runs 1 at a time and 1 is running." },
+  ],
+  ["succeeded", { state: RunState.SUCCEEDED, ...took }, 0, { rest: "Took 1 min 31 s." }],
+  [
+    "cancelled after less than a second",
+    { state: RunState.CANCELLED, startedMs: at(3, 0, 0), endedMs: at(3, 0, 0) + 400n },
+    0,
+    { rest: "Took 0.4 s." },
+  ],
+  ["cancelled before it started", { state: RunState.CANCELLED, endedMs: at(3, 1, 0) }, 0, {}],
+])("the line under a run's heading: %s", (_name, row, more, line) => {
+  expect(reasonLine(create(RunRowSchema, row), Number(at(3, 12, 30)), more)).toStrictEqual(line);
 });

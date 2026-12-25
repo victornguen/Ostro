@@ -14,6 +14,8 @@ export const node = {
   // What a call that fails says, as a server's own words. Absent: nobody that could speak was reached.
   says: undefined as string | undefined,
   epoch: 2n as bigint | undefined,
+  // What a read of this kind answers beside the head. Absent: the head alone.
+  answers: {} as Partial<Record<Method, object>>,
   // Every call, as "method argument".
   calls: [] as string[],
 };
@@ -21,7 +23,7 @@ export const node = {
 const START = { ...node };
 
 export function resetNode() {
-  Object.assign(node, START, { fails: {}, calls: [] });
+  Object.assign(node, START, { fails: {}, answers: {}, calls: [] });
 }
 
 function head() {
@@ -47,11 +49,11 @@ export function createGrpcWebTransport(options: { interceptors?: Interceptor[]; 
         },
         async getFlow({ flow }) {
           await hear("getFlow", `getFlow ${flow}`);
-          return { head: head() };
+          return { head: head(), ...node.answers.getFlow };
         },
         async getRun({ run }) {
           await hear("getRun", `getRun ${run}`);
-          return { head: head() };
+          return { head: head(), ...node.answers.getRun };
         },
         async trigger({ flow, key, paramsJson }) {
           await hear("trigger", `trigger ${flow} ${key} ${paramsJson}`);

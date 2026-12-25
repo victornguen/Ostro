@@ -1,5 +1,5 @@
-// Development only: the flows behind the fixture's overview, runs whose tasks advance so that the graph can be seen
-// moving, and a trigger that one flow refuses.
+// Development only: the flows behind the fixture's overview, tasks that advance so that the graph can be seen moving,
+// and a trigger that one flow refuses.
 import type { MessageInitShape } from "@bufbuild/protobuf";
 import { Code, ConnectError } from "@connectrpc/connect";
 import {
@@ -11,12 +11,25 @@ import {
   type RunRowSchema,
   RunState,
   type TaskRowSchema,
+  type TaskSpecSchema,
   TaskState,
 } from "../gen/console_pb";
 
 type RunInit = MessageInitShape<typeof RunRowSchema>;
 type FlowInit = MessageInitShape<typeof FlowRowSchema>;
 type Graph = Record<string, string[]>;
+
+// Too large to be seen whole: a long chain, then a wide fan-out.
+function wide(): Graph {
+  const two = (index: number) => String(index + 1).padStart(2, "0");
+  const chain = Array.from({ length: 14 }, (_, index) => `step_${two(index)}`);
+  const fan = Array.from({ length: 18 }, (_, index) => `check_region_${two(index)}`);
+  return Object.fromEntries([
+    ...chain.map((id, index) => [id, index ? [chain[index - 1]] : []]),
+    ...fan.map((id) => [id, [chain[chain.length - 1]]]),
+    ["report", fan],
+  ]);
+}
 
 // Each task with what it takes values from; a name that begins with `~` is order only.
 const GRAPHS: Record<string, Graph> = {
@@ -31,6 +44,8 @@ const GRAPHS: Record<string, Graph> = {
   },
   ledger_close: { open_period: [], post_entries: ["open_period"], close_period: ["post_entries"] },
   orders: { extract_orders: [], order_total: ["extract_orders"] },
+  price_feed: { fetch_prices: [], load_prices: ["fetch_prices"], report_failure: ["load_prices"] },
+  wide_checks: wide(),
   refresh_marts: {
     load_dims: [],
     load_rates: ["~load_dims"],
@@ -81,6 +96,21 @@ const PARAMS: Record<string, MessageInitShape<typeof ParamSchema>[]> = {
 };
 const REFUSING = "ledger_close";
 
+// What a few tasks declare beyond the usual.
+const DECLARED: Record<string, MessageInitShape<typeof TaskSpecSchema>> = {
+  post_entries: { limits: [{ name: "warehouse", weight: 2 }], timeoutMs: 3_600_000n },
+  order_total: { limits: [{ name: "warehouse", weight: 1 }], timeoutMs: 90_000n },
+  match_products: {
+    limits: [
+      { name: "warehouse", weight: 1 },
+      { name: "reports", weight: 1 },
+    ],
+  },
+  report_failure: { rule: "any_failed" },
+  load_prices: { attempts: 3 },
+  combine: { rule: "all_done", timeoutMs: 600_000n },
+};
+
 const EVERY = 60_000n;
 export function flowRows(at: (clock: string) => bigint, runs: RunInit[]): FlowInit[] {
   const count = (id: string, queued: boolean) =>
@@ -107,8 +137,10 @@ export function flowRows(at: (clock: string) => bigint, runs: RunInit[]): FlowIn
     }),
     row(REFUSING, { maxActiveRuns: 1 }),
     row("orders"),
+    row("price_feed", { schedule: { kind: { case: "everyMs", value: 60n * EVERY } }, nextDueMs: at("04:00:00") }),
     row("refresh_marts", { schedule: { kind: { case: "dates", value: 12 } }, nextDueMs: at("04:00:00") }),
     row("region_reports"),
+    row("wide_checks"),
     row("yearly_archive", { active: false, version: "" }),
   ];
 }
@@ -131,7 +163,13 @@ export function flowPage(
   return {
     head,
     flow,
-    tasks: Object.keys(graph).map((task) => ({ id: task, kind: task === "publish" ? "container" : "python" })),
+    tasks: Object.keys(graph).map((task) => ({
+      id: task,
+      kind: task === "publish" ? "container" : "python",
+      entrypoint: task === "publish" ? "registry/publish" : `${id}.tasks:${task}`,
+      attempts: task === "flaky" ? 3 : 1,
+      ...DECLARED[task],
+    })),
     edges: edgesOf(graph),
     params: PARAMS[id] ?? [],
     paramsJson: "{}",
@@ -208,6 +246,6 @@ export async function trigger({ flow, key }: { flow: string; key: string }, runs
   await new Promise((resolve) => setTimeout(resolve, 700));
   if (flow === REFUSING) throw new ConnectError("key: this form is reserved for scheduled runs", Code.InvalidArgument);
   const existing = runs.find((run) => run.flow === flow && run.key === key);
-  // A new one is stood in for by a run that moves.
+  // A new one is stood in for by one that runs.
   return { run: existing?.run ?? "4294967304", existed: existing !== undefined };
 }

@@ -17,18 +17,76 @@
   .board .more {
     display: block;
   }
+  h1 {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    .key {
+      color: var(--ink-2);
+      font-weight: 400;
+    }
+  }
+  /* What failed, or what the run waits for. Its line is there while there is nothing to say. */
+  .why-line {
+    min-height: 1.45em;
+    max-width: 75ch;
+    margin-top: 6px;
+    overflow-wrap: anywhere;
+    a {
+      font-weight: 600;
+    }
+    .rest {
+      color: var(--ink-2);
+    }
+  }
+  .facts .copy {
+    margin: -2px 0 -2px 6px;
+    vertical-align: middle;
+  }
+  .copy-failed {
+    margin-left: 6px;
+    color: var(--fail-ink);
+    font-size: 0.8125rem;
+  }
   .filters {
     display: flex;
     flex-wrap: wrap;
     gap: 8px 20px;
   }
+  /* Why a lane has nothing to draw: at the start of the axis, or past or before the line of now. The words are on a
+     patch as wide as they are, over the grid's lines, of what is under it: the sheet or the tint, and the wash of a row
+     that is pointed at. */
   .lane-note {
     position: absolute;
-    left: 10px;
+    left: 6px;
+    right: 4px;
     top: 50%;
     transform: translateY(-50%);
+    display: flex;
     color: var(--ink-2);
     font-size: 0.8125rem;
+    span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      padding: 0 4px;
+      background: color-mix(in srgb, var(--run) var(--washed, 0%), var(--paper, var(--sheet)));
+      /* As the row's, or the patch is the darker or the lighter one while the wash fades. */
+      transition: background-color 150ms;
+    }
+    &.is-right {
+      left: calc(var(--now) * 100% + 6px);
+    }
+    /* Neither runs into the line. */
+    &.is-left,
+    &.is-before {
+      right: calc((1 - var(--now)) * 100% + 6px);
+    }
+    &.is-before {
+      justify-content: flex-end;
+    }
+  }
+  .diagram:not(.is-ended) .lane-note.is-right {
+    --paper: var(--tint);
   }
 
   /* A page that is one list: a figure stays near the name it belongs to. */

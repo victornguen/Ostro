@@ -3,7 +3,7 @@ import { focusManager, type QueryKey, QueryObserver, type QueryObserverOptions }
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { node, resetNode } from "../test/transport";
 import { cancel, flowQuery, overviewQuery, queryClient, runQuery, trigger } from "./client";
-import { age, heard, serverNow } from "./clock";
+import { age, heard, isStale, pace, serverNow } from "./clock";
 import { changeSettings } from "./settings";
 
 vi.mock("@connectrpc/connect-web", () => import("../test/transport"));
@@ -70,22 +70,59 @@ test("asks as often as the settings say, not while paused, and again after", asy
   expect(asked()).toBe(resumed + 1);
 });
 
-test("does not ask while the tab is hidden, and asks on its return unless paused", async () => {
+test("a hidden tab keeps asking, slowly, and is not old by the chosen interval", async () => {
   watch();
   await pass(0);
   focusManager.setFocused(false);
-  await pass(10_000);
-  expect(asked()).toBe(1);
+  // The timer that was running brings one more answer, and from then on the slow pace holds.
+  await pass(1000);
+  expect(asked()).toBe(2);
+  await pass(14_999);
+  expect(asked()).toBe(2);
+  expect(isStale(age() ?? 0, 1000)).toBe(false);
+  await pass(1);
+  expect(asked()).toBe(3);
+});
+
+test("a hidden tab is old after three slow intervals, and a shown one after three chosen ones", () => {
+  focusManager.setFocused(false);
+  expect(isStale(45_000, 1000)).toBe(false);
+  expect(isStale(45_001, 5000)).toBe(true);
+  expect(isStale(0, 0)).toBe(true);
+  focusManager.setFocused(true);
+  expect(isStale(3001, 1000)).toBe(true);
+});
+
+test("an interval longer than the hidden pace holds while the tab is hidden", () => {
+  focusManager.setFocused(false);
+  expect(pace(20_000)).toBe(20_000);
+  expect(isStale(60_000, 20_000)).toBe(false);
+  expect(isStale(60_001, 20_000)).toBe(true);
+});
+
+test("on its return a tab asks at once, and then at the chosen interval", async () => {
+  watch();
+  await pass(0);
+  focusManager.setFocused(false);
+  await pass(6000);
+  const hidden = asked();
   focusManager.setFocused(true);
   await pass(0);
-  expect(asked()).toBe(2);
+  expect(asked()).toBe(hidden + 1);
+  await pass(1000);
+  expect(asked()).toBe(hidden + 2);
+});
 
+test("while updates are paused nothing is asked, hidden or shown", async () => {
+  watch();
+  await pass(0);
   changeSettings({ updates: 0 });
   await pass(0);
   const paused = asked();
   focusManager.setFocused(false);
+  await pass(60_000);
   focusManager.setFocused(true);
-  await pass(0);
+  await pass(60_000);
   expect(asked()).toBe(paused);
 });
 

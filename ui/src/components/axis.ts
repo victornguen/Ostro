@@ -25,18 +25,33 @@ export function axisAt(now: number, minutes: Minutes, ofRun = false): Axis {
 }
 
 // Seconds between two ticks on an axis as long as a run. Past the last, whole days.
-const RUN_STEPS = [15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 21_600, 43_200, 86_400];
+const RUN_STEPS = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 21_600, 43_200, 86_400];
 const DAY = 1440 * MINUTE;
 const LEAST = 2 * MINUTE;
+const LEAST_ENDED = 5000;
+
+// The first step of at least an eighth of what is shown, so that the ticks do not crowd.
+function stepFor(eighth: number): number {
+  const seconds = RUN_STEPS.find((each) => each * 1000 >= eighth);
+  return seconds ? seconds * 1000 : Math.ceil(eighth / DAY) * DAY;
+}
 
 // From the start of a run to now, with a step or two after it.
 export function wholeAxis(from: number, now: number): Axis {
-  const eighth = Math.max(LEAST, now - from) / 8;
-  const seconds = RUN_STEPS.find((each) => each * 1000 >= eighth);
-  const step = seconds ? seconds * 1000 : Math.ceil(eighth / DAY) * DAY;
+  const step = stepFor(Math.max(LEAST, now - from) / 8);
   const start = Math.floor(from / step) * step;
   return { start, end: Math.max((Math.floor(now / step) + 2) * step, start + LEAST), step };
 }
+
+// Of a run that is over nothing more comes: from its start to a little past its end, so that a short one fills the
+// lane. It starts between two ticks, and they stay at round times.
+export function endedAxis(from: number, to: number): Axis {
+  const length = Math.max((to - from) * 1.04, LEAST_ENDED);
+  return { start: from, end: from + length, step: stepFor(length / 8) };
+}
+
+// Where the first line of the ticks is drawn, as CSS's `background-position` counts it; the others follow a step apart.
+export const gridFrom = ({ start, end, step }: Axis) => (Math.ceil(start / step) * step - start) / (end - start - step);
 
 export const at = ({ start, end }: Range, time: number) => (time - start) / (end - start);
 
@@ -67,7 +82,7 @@ const ROOMY = 72;
 // place, so its line is not drawn either.
 export function ticks(axis: Axis, now: number, width: number) {
   const marks: { time: number; left: number; hidden: boolean; bare: boolean }[] = [];
-  for (let time = axis.start + axis.step; time < axis.end; time += axis.step) {
+  for (let time = (Math.floor(axis.start / axis.step) + 1) * axis.step; time < axis.end; time += axis.step) {
     marks.push({ time, left: at(axis, time), hidden: false, bare: false });
   }
   if (width === 0) return marks;
@@ -75,7 +90,10 @@ export function ticks(axis: Axis, now: number, width: number) {
   const clear = seconds ? CLEAR_SECONDS : width < NARROW ? CLEAR_NARROW : CLEAR;
   const between = seconds ? APART_SECONDS : APART;
   const away = ({ left }: { left: number }) => Math.abs(left - at(axis, now)) * width;
-  const free = marks.filter((mark) => away(mark) >= clear);
+  // An axis that does not begin and end on ticks may have one so near an edge that its label would run over it.
+  const cut = axis.start % axis.step !== 0 || axis.end % axis.step !== 0;
+  const inside = ({ left }: { left: number }) => !cut || Math.min(left, 1 - left) * width >= (seconds ? 28 : 16);
+  const free = marks.filter((mark) => away(mark) >= clear && inside(mark));
   const nearest = marks.reduce((near, mark) => (away(mark) < away(near) ? mark : near), marks[0]);
   const apart = at(axis, axis.start + axis.step) * width;
   // By the time and not by the place in the row: a tick keeps its label when the axis moves on.
@@ -96,7 +114,35 @@ export function ticks(axis: Axis, now: number, width: number) {
 // Whether a label has room to the right of its mark, up to `end`; without room it is left out, and the mark's title
 // says it. An estimate from the face's usual advance: measuring each would cost layout work.
 export const fits = (text: string, left: number, end: number, width: number) =>
-  width === 0 || (end - left) * width >= text.length * 6.4 + 14;
+  width === 0 || (end - left) * width >= labelWidth(text);
+const labelWidth = (text: string) => text.length * 6.4 + 14;
+
+// Which pins of one lane have room for their label, from the left: each label begins past the one before it.
+export function spaced(pins: { left: number; label: string }[], width: number): boolean[] {
+  const shown = pins.map(() => width === 0);
+  let taken = 0;
+  for (const [index, { left, label }] of [...pins.entries()].sort(([, a], [, b]) => a.left - b.left)) {
+    if (left * width < taken || !fits(label, left, 1, width)) continue;
+    shown[index] = true;
+    taken = left * width + labelWidth(label);
+  }
+  return shown;
+}
+
+// Where a lane with nothing to draw says why: past the line of now, before it where there is no room past it, and at
+// the lane's start when all is over. Undefined: nowhere, for lack of room.
+export type Side = "left" | "right" | "before" | undefined;
+// Less than this is too little for a lane's words, in pixels, past the 10 between them and the line.
+const LEAST_ROOM = 160;
+
+export function noteSide(position: number, width: number, over: boolean): Side {
+  // Not measured yet.
+  if (width === 0) return over ? "left" : "right";
+  const before = position * width - 10 >= LEAST_ROOM;
+  const after = (1 - position) * width - 10 >= LEAST_ROOM;
+  if (over) return before ? "left" : after ? "right" : undefined;
+  return after ? "right" : before ? "before" : undefined;
+}
 
 export type DueMark = { time: number; left: number; flows: string[]; label?: string };
 

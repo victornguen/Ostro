@@ -1,15 +1,14 @@
-// The graph in words: the same tasks and what they wait for, for who cannot use the picture.
-import { Link } from "@tanstack/react-router";
-import { taskState } from "../api/flow";
-import type { Edge } from "../gen/console_pb";
-import type { GraphTask } from "./FlowGraph";
-import { StateMark } from "./StateMark";
+// The tasks of a flow as its current version declares them: the graph in words too, for who cannot use the picture.
+import { ms } from "../api/clock";
+import { exactWords } from "../api/flow";
+import { list } from "../api/remark";
+import type { Edge, TaskSpec } from "../gen/console_pb";
 import { Body, Cell, ColumnHead, Head, Row, Table } from "./ui/table";
 
-const None = ({ children = "none" }: { children?: string }) => <span className="muted">{children}</span>;
+const None = () => <span className="muted">none</span>;
 
 // What each task waits for, in words.
-export function upstreamWords(edges: Edge[]): Map<string, string> {
+function upstreamWords(edges: Edge[]): Map<string, string> {
   // The same two tasks may be joined more than once: by each value that passes, and by order.
   const before = new Map<string, Map<string, boolean>>();
   for (const { from, to, orderOnly } of edges) {
@@ -18,50 +17,64 @@ export function upstreamWords(edges: Edge[]): Map<string, string> {
     before.set(to, upstream);
   }
   const words = (upstream: Map<string, boolean>) =>
-    [...upstream].map(([id, orderOnly]) => (orderOnly ? `${id} (order only)` : id)).join(", ");
+    list([...upstream].map(([id, orderOnly]) => (orderOnly ? `${id} (order only)` : id)));
   return new Map([...before].map(([to, upstream]) => [to, words(upstream)]));
 }
 
-export function TaskTable({ tasks, edges, run }: { tasks: GraphTask[]; edges: Edge[]; run?: string }) {
+// The lines of a picture in words, for who does not see it.
+export function Waits({ tasks, edges, label }: { tasks: { id: string }[]; edges: Edge[]; label: string }) {
+  const upstream = upstreamWords(edges);
+  return (
+    <ul className="sr-only" aria-label={label}>
+      {tasks.map(({ id }) => (
+        <li key={id}>
+          {id}: {upstream.get(id) ? `after ${upstream.get(id)}` : "waits for no task"}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+// The rule by which a task starts is said only where it is not the usual one.
+const RULES: Record<string, string> = { all_done: "after all ended: ", any_failed: "if any failed: " };
+
+export function TaskTable({ tasks, edges }: { tasks: TaskSpec[]; edges: Edge[] }) {
   const upstream = upstreamWords(edges);
   return (
     <div className="sheet">
-      <Table className={run ? "board steady" : "board"}>
+      <Table className="board">
         <Head>
           <Row>
             <ColumnHead>Task</ColumnHead>
-            {run && <ColumnHead className="of-state">State</ColumnHead>}
-            {run && <ColumnHead className="of-count">Attempt</ColumnHead>}
-            <ColumnHead className="of-agent">Kind</ColumnHead>
-            <ColumnHead>Upstream</ColumnHead>
+            <ColumnHead>Kind</ColumnHead>
+            <ColumnHead>Waits for</ColumnHead>
+            <ColumnHead>Attempts</ColumnHead>
+            <ColumnHead>Timeout</ColumnHead>
+            <ColumnHead>Limits</ColumnHead>
+            <ColumnHead>Entrypoint</ColumnHead>
           </Row>
         </Head>
         <Body>
-          {tasks.map((task) => (
-            <Row key={task.id}>
-              <Cell className="task-name">
-                {run ? (
-                  <Link to="/runs/$run" params={{ run }} hash={`task-${task.id}`}>
-                    {task.id}
-                  </Link>
-                ) : (
-                  task.id
-                )}
-              </Cell>
-              {run && (
-                <Cell>
-                  {task.state === undefined ? null : (
-                    <StateMark {...taskState({ state: task.state, remark: task.remark })} />
-                  )}
+          {tasks.map(({ id, kind, rule, attempts, timeoutMs, limits, entrypoint }) => {
+            const before = upstream.get(id);
+            return (
+              <Row key={id}>
+                <Cell className="task-name">{id}</Cell>
+                <Cell data-label="Kind">{kind}</Cell>
+                <Cell className="upstream" data-label="Waits for">
+                  {before ? `${RULES[rule] ?? ""}${before}` : <None />}
                 </Cell>
-              )}
-              {run && <Cell data-label="Attempt">{task.attempt || <None />}</Cell>}
-              <Cell data-label="Kind">{task.kind || <None>not known</None>}</Cell>
-              <Cell className="upstream" data-label="Upstream">
-                {upstream.get(task.id) || <None />}
-              </Cell>
-            </Row>
-          ))}
+                <Cell data-label="Attempts">{attempts}</Cell>
+                <Cell data-label="Timeout">{timeoutMs === undefined ? <None /> : exactWords(ms(timeoutMs))}</Cell>
+                <Cell className="limits" data-label="Limits">
+                  {limits.map(({ name, weight }) => `${name} (weight ${weight})`).join(", ") || <None />}
+                </Cell>
+                <Cell className="entrypoint" data-label="Entrypoint">
+                  {entrypoint || <None />}
+                </Cell>
+              </Row>
+            );
+          })}
         </Body>
       </Table>
     </div>

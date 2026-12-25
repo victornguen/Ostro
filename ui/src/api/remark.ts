@@ -1,14 +1,35 @@
 // The only place a `Remark` becomes words. The servers decide why something waits; this only says it.
-import { type Remark, type TaskRow, TaskState } from "../gen/console_pb";
+import { FailedBy, type Remark, type TaskRow, TaskState } from "../gen/console_pb";
 import { formatTime, ms } from "./clock";
 
-export type RemarkText = { text: string; when?: string };
+// `full`: the sentence with every name, where `text` leaves some out.
+export type RemarkText = { text: string; when?: string; full?: string };
 
 // A recorded reason is shown as it was recorded; it gets a full stop only if it ends no sentence itself
 // and was not cut short.
 export const sentence = (text: string) => (/[.!?…]$/.test(text) ? text : `${text}.`);
 
 const is = (count: number) => (count === 1 ? "is" : "are");
+
+export function list(parts: string[]): string {
+  if (parts.length < 3) return parts.join(" and ");
+  return `${parts.slice(0, -1).join(", ")}, and ${parts.at(-1)}`;
+}
+
+// A sentence over tasks. Of more than three it names two, so that a wide fan-in stays short.
+function over(tasks: string[], say: (names: string) => string): RemarkText {
+  if (tasks.length <= 3) return { text: say(list(tasks)) };
+  return { text: say(list([...tasks.slice(0, 2), `${tasks.length - 2} more`])), full: say(list(tasks)) };
+}
+
+// What is said of a failure with no recorded reason where the servers know who caused it. Undefined: they do not, or it
+// was the task's own code, and then the usual words stand.
+function caused(attempt: number, latest: FailedBy): string | undefined {
+  if (latest === FailedBy.LOST) return `Attempt ${attempt} was lost: its agent stopped answering.`;
+  if (latest === FailedBy.PLATFORM)
+    return `Attempt ${attempt} failed outside the task's own code; the reason was not recorded.`;
+  return undefined;
+}
 
 export function remarkText(remark: Remark | undefined): RemarkText {
   const why = remark?.why ?? { case: undefined };
@@ -20,7 +41,7 @@ export function remarkText(remark: Remark | undefined): RemarkText {
       return { text: `The flow runs ${most} at a time and ${running} ${is(running)} running.` };
     }
     case "upstream":
-      return { text: `Waiting for ${why.value.tasks.join(", ")}.` };
+      return over(why.value.tasks, (names) => `Waiting for ${names}.`);
     case "runFull": {
       const { most, active } = why.value;
       const tasks = most === 1 ? "task" : "tasks";
@@ -50,11 +71,11 @@ export function remarkText(remark: Remark | undefined): RemarkText {
     case "sent":
       return { text: `Sent to ${why.value.agent}, which has not accepted it yet.` };
     case "retryWait": {
-      const { attempt, reason, retryMs } = why.value;
+      const { attempt, reason, retryMs, latest } = why.value;
       return {
         text: reason
           ? sentence(`Attempt ${attempt} failed: ${reason}`)
-          : `Attempt ${attempt} failed; the reason was not recorded.`,
+          : (caused(attempt, latest) ?? `Attempt ${attempt} failed; the reason was not recorded.`),
         when: `Retries at ${formatTime(ms(retryMs))}.`,
       };
     }
@@ -72,13 +93,22 @@ export function remarkText(remark: Remark | undefined): RemarkText {
     }
     case "stopping":
       return { text: `Waiting for ${why.value.agent} to stop ${why.value.task}.` };
-    case "failed":
-      return { text: why.value.reason || "Failed; the reason was not recorded." };
+    case "failed": {
+      const { reason, attempts, latest } = why.value;
+      return { text: reason || (caused(attempts, latest) ?? "Failed; the reason was not recorded.") };
+    }
     case "upstreamFailed":
-      return { text: `${why.value.tasks.join(", ")} failed, so this was not run.` };
+      return over(why.value.tasks, (names) => `${names} failed, so this was not run.`);
     case "notTaken":
       return { text: "On a branch that was not taken." };
   }
+}
+
+// What a task's lane and its row say. The servers send no remark of a cancelled task, and one that never had an
+// attempt was cancelled before it started.
+export function taskRemark({ state, attempt, remark }: TaskRow): RemarkText {
+  if (state === TaskState.CANCELLED && attempt === 0) return { text: "Cancelled before it started." };
+  return remarkText(remark);
 }
 
 // A task that failed before and went on. The servers count its failures and do not say which attempt each was, so
@@ -89,11 +119,7 @@ export function retriedText({ state, attempt, userFailures, platformFailures }: 
   const later = attempt > count;
   const failed = (failures: number, how: string) =>
     failures > 0 && `${failures} ${later ? "earlier " : ""}${failures === 1 ? "attempt" : "attempts"} failed ${how}.`;
-  return [
-    later && `Attempt ${attempt}.`,
-    failed(userFailures, "in the task's own code"),
-    failed(platformFailures, "through the platform"),
-  ]
+  return [failed(userFailures, "in the task's own code"), failed(platformFailures, "through the platform")]
     .filter(Boolean)
     .join(" ");
 }

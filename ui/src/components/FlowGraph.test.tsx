@@ -12,7 +12,15 @@ const edges = [
   { from: "a", to: "b", orderOnly: false },
   { from: "a", to: "c", orderOnly: true },
 ];
-type Props = { tasks: GraphTask[]; edges?: typeof edges; run?: string; answeredAt?: number; frozen?: boolean };
+type Props = {
+  tasks: GraphTask[];
+  edges?: typeof edges;
+  run?: string;
+  answeredAt?: number;
+  frozen?: boolean;
+  most?: number;
+  named?: string;
+};
 const states = (a: TaskState, b: TaskState, c: TaskState, run = "7"): Props => ({
   tasks: [
     { id: "c", state: c, attempt: 0 },
@@ -270,4 +278,99 @@ describe("what happened unseen is not played", () => {
     change(at(shownAt + 2 * MINUTE, SUCCEEDED));
     expect(count(".way-pulse, .is-changed")).toBe(0);
   });
+});
+
+const legend = () => [...document.querySelectorAll(".graph-legend span")].map((entry) => entry.textContent);
+
+test("the legend lists only the kinds of line that are drawn", async () => {
+  await show(states(SUCCEEDED, RUNNING, PENDING));
+  expect(legend()).toStrictEqual([
+    "Passes a value",
+    "Order only",
+    "Work flows into a running task",
+    "From a task that succeeded",
+  ]);
+  cleanup();
+  await show({ tasks: [{ id: "a" }, { id: "b" }], edges: [{ from: "a", to: "b", orderOnly: false }] });
+  expect(legend()).toStrictEqual(["Passes a value"]);
+});
+
+const long = Array.from({ length: 8 }, (_, index) => `t${index}`);
+const chain = {
+  tasks: long.map((id) => ({ id })),
+  edges: long.slice(1).map((to, i) => ({ from: long[i], to, orderOnly: false })),
+};
+const more = (side: "left" | "right") => screen.queryByRole("button", { name: new RegExp(`more to the ${side}$`) });
+
+test("a graph wider than its sheet says how many plates are at either side, and a press moves there", async () => {
+  changeSettings({ motion: "simple" });
+  await show(chain);
+  await vi.waitFor(() => expect(more("right")).toHaveTextContent(/^\d more/));
+  expect(more("left")).toBeNull();
+  const count = () => Number.parseInt(more("right")?.textContent ?? "0", 10);
+  const before = count();
+  fireEvent.click(more("right") as HTMLElement);
+  await vi.waitFor(() => expect(more("left")).not.toBeNull());
+  expect(count()).toBeLessThan(before);
+});
+
+test("the last press on a tag leaves the focus on the graph", async () => {
+  changeSettings({ motion: "simple" });
+  await show(chain);
+  for (const side of ["right", "left"] as const) {
+    await vi.waitFor(() => expect(more(side)).not.toBeNull());
+    const tag = more(side) as HTMLElement;
+    act(() => tag.focus());
+    for (let press = 0; press < long.length && more(side); press++) fireEvent.click(tag);
+    expect(more(side)).toBeNull();
+    expect(screen.getByRole("application")).toHaveFocus();
+  }
+});
+
+test("the graph opens on the task that the page is about", async () => {
+  await show({ ...chain, named: "t6" });
+  await vi.waitFor(() => expect(more("left")).toHaveTextContent("6 more"));
+});
+
+test("a page may keep the graph lower than the library's page does", async () => {
+  const fan = {
+    tasks: long.map((id) => ({ id })),
+    edges: long.slice(1).map((to) => ({ from: "t0", to, orderOnly: false })),
+  };
+  await show({ ...fan, most: 320 });
+  expect((screen.getByRole("application").parentElement as HTMLElement).style.height).toBe("320px");
+});
+
+const link = (from: string, to: string) => ({ from, to, orderOnly: false });
+const sheetOfDrawing = () => (screen.getByRole("application").parentElement as HTMLElement).style.height;
+
+// Ten tasks in a chain, the first of which feeds every later one too: the lines that pass a column take room of their own.
+test("the sheet of a graph with passing lines is as tall as its drawing needs, up to the page's limit", async () => {
+  const ids = Array.from({ length: 10 }, (_, index) => `t${index}`);
+  const skipping = {
+    tasks: ids.map((id) => ({ id })),
+    edges: [...ids.slice(1).map((to, i) => link(ids[i], to)), ...ids.slice(2).map((to) => link("t0", to))],
+  };
+  await show(skipping);
+  // The plates take 268px and the lowest passing line goes on to 327px; the sheet has 72px around the drawing.
+  expect(sheetOfDrawing()).toBe("403px");
+  cleanup();
+  await show({ ...skipping, most: 320 });
+  expect(sheetOfDrawing()).toBe("320px");
+});
+
+// The placeholder stands only until the library is here, so each case takes the module afresh.
+test.each([
+  ["a plain chain", chain],
+  [
+    "a plain fan-out",
+    { tasks: ["a", "b", "c", "d"].map((id) => ({ id })), edges: ["b", "c", "d"].map((to) => link("a", to)) },
+  ],
+])("the placeholder is as high as the sheet then drawn: %s", async (_name, graph) => {
+  vi.resetModules();
+  const { LazyGraph } = await import("./LazyGraph");
+  render(<LazyGraph {...graph} />);
+  const reserved = screen.getByText("Drawing the graph.").style.height;
+  await screen.findByRole("application", {}, { timeout: 5000 });
+  expect(sheetOfDrawing()).toBe(reserved);
 });

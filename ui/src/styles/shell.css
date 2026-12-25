@@ -56,6 +56,14 @@
     font-size: 0.875rem;
     font-variant-numeric: tabular-nums;
   }
+  /* A long warning takes none of the button's 32px. */
+  .cluster > button {
+    flex: none;
+  }
+  /* No box of its own where the bar has room: the leader and the age are the cluster's own items. */
+  .who {
+    display: contents;
+  }
   .cluster b {
     color: var(--shell-ink);
     font-weight: 600;
@@ -134,12 +142,42 @@
     }
   }
 
-  @media (max-width: 720px) {
+  /* One line, which needs about 910px with short names. Longer ones give way, before the bar is wider than the page. */
+  @media (min-width: 961px) {
+    .cluster,
+    .cluster .age {
+      min-width: 0;
+    }
+    /* Whole beside a long warning, which wraps; a long name is cut only where the page is narrow for it. The name
+       alone is cut, so that the epoch after it stays in view. */
+    .cluster .leader {
+      display: flex;
+      flex: none;
+      max-width: calc(100vw - 720px);
+      white-space: pre;
+    }
+    .cluster .leader b {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .cluster .leader .epoch {
+      flex: none;
+    }
+    .cluster .age:not(.is-warn) > span:last-child {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+  }
+
+  /* Two lines. */
+  @media (max-width: 960px) {
     .shell {
       height: auto;
       flex-wrap: wrap;
       gap: 0 16px;
-      padding: 0 14px;
     }
     .brand {
       height: 44px;
@@ -151,14 +189,59 @@
       min-width: 0;
       gap: 12px;
     }
-    .cluster .leader:not(.is-warn) {
+    /* The age over the leader, in the height that the row has anyway. */
+    .who {
+      display: flex;
+      flex-direction: column-reverse;
+      align-items: flex-end;
+      min-width: 0;
+      font-size: 0.8125rem;
+      line-height: 18px;
+      > * {
+        max-width: 100%;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .age > span:last-child {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+    }
+    .epoch {
       display: none;
+    }
+    /* A warning about the answer takes both lines: the leader gives way, unless there is none. */
+    .who:has(.age.is-warn) {
+      flex-direction: row;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 12px;
+      font-size: inherit;
+      line-height: inherit;
+      /* Short, and not to be cut by the long words beside it. */
+      .leader.is-warn {
+        flex: none;
+      }
+      .leader:not(.is-warn) {
+        display: none;
+      }
+      .age > span:last-child {
+        white-space: normal;
+      }
     }
     .areas {
       order: 3;
       width: 100%;
       overflow-x: auto;
       height: 40px;
+    }
+  }
+  /* The side gutter narrows where the page's does. */
+  @media (max-width: 720px) {
+    .shell {
+      padding: 0 14px;
     }
   }
 }
