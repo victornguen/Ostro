@@ -1,8 +1,8 @@
 # What a page of the console costs a node
 
 **Result: the overview of 5,000 unfinished runs of 20 tasks is 990,700 bytes before compression and takes 11.4 ms to
-build at the median, 12.0 ms at the slowest of 21.** Three later rounds had 12.7, 12.1 and 12.2 ms at the slowest; in
-the last of them every case is two bytes larger (990,702 for this one). The measurement asserts two bounds for this
+build at the median, 12.0 ms at the slowest of 21.** Four later rounds had 12.7, 12.1, 12.2 and 13.2 ms at the slowest;
+since the fourth every case is two bytes larger (990,702 for this one). The measurement asserts two bounds for this
 case, 1 MiB and 50 ms. The build is time in the node's main loop, which also folds the journal and, on the leader,
 decides ([0015](../adr/0015-console.md)). The largest case measured, with task ids and agent names of 250 bytes, the
 longest reasons and 24 spans on every row, is 8,554,850 bytes (8.5 MB); it is printed, not asserted. The size with long
@@ -42,12 +42,20 @@ overview (median, slowest):
 | `0c2f735` | 11.3 ms, 12.7 ms | 29.5 ms, 31.0 ms | not kept | not kept |
 | `e95bc66` | 11.9 ms, 12.1 ms | 30.2 ms, 30.4 ms | 12.4 ms, 13.0 ms | 14.1 ms, 14.6 ms |
 | the commit that adds this row | 11.8 ms, 12.2 ms | 30.2 ms, 31.3 ms | 12.3 ms, 12.6 ms | 14.2 ms, 15.6 ms |
+| `04b76a2` | 12.1 ms, 13.2 ms | 29.6 ms, 30.6 ms | 12.7 ms, 13.3 ms | 14.3 ms, 14.8 ms |
 
 In that fourth round the sizes are 990,702, 804,875, 1,304,602 and 8,554,852 bytes: two more each. A page now gives
 the time since when its node has followed the journal where it gave none before, and in this made-up state that is a
 small number; that this accounts for the two bytes was reasoned, not checked. Its other pages, medians: a run's page
 5.0 ms, then 0.007 ms, in (i), and 19.1 ms, then 0.007 ms, with every task ready and held back; a flow's page 7.7 ms,
 then 2.4 ms, and 24.0 ms, then 4.7 ms.
+
+The fifth round, on `04b76a2`, is the code that also says who caused a task's latest failure. Its sizes are those of
+the fourth: a cause that is not known takes no bytes, and the made-up state does not enable `failure-cause`, so none
+is known. With it a row that failed or waits to be tried again would be two bytes larger; that is reasoned from the
+encoding, not measured. Other work ran on the machine during it. Its other pages, medians: a run's page 4.8 ms, then
+0.007 ms, in (i), and 18.4 ms, then 0.007 ms, with every task ready and held back; a flow's page 7.6 ms, then 2.5 ms,
+and 23.5 ms, then 4.7 ms.
 
 The other pages of the round on `e95bc66`, medians: a run's page 4.8 ms, then 0.007 ms, in (i), and 18.8 ms, then
 0.007 ms, with every task ready and held back; a flow's page 7.7 ms, then 2.7 ms, and 24.1 ms, then 5.0 ms.
@@ -164,6 +172,10 @@ line of now. Median and most of 20 seconds, beginning 6 s after the page was ope
 The answers are the same from one second to the next but for their times, so this is the cost of a page that is left
 open, and not that of an answer in which many runs changed, nor of the first drawing.
 
+These numbers are of the console as it was on 2026-12-24. Since then the overview also draws up to eight ended runs on
+its clock, a click anywhere on a row opens its run, and a tab in the background asks every 15 s. The cost was not
+measured again.
+
 Method: Apple M4 Pro, 14 cores, 24 GB, headless Chromium 159, a window of 1440 by 900, 2026-12-24, load average about
 6. The app was built for production with the development fixture (`ui/src/dev/fixture.ts`, `?runs=500`) in the place of
 the servers, by a temporary configuration that was not kept. So the time in which the fixture makes and encodes the
@@ -200,6 +212,8 @@ Apple M4 Pro, 14 cores, rustc 1.100.0, 2026-12-24.
 - The third round was measured by the author of the listener on the code committed as `e95bc66`, at a load of about 4.
 - The fourth round was measured by the author of this file on the code of the commit that adds it, at a load average
   of about 5 and falling (other work had ended a few minutes before).
+- The fifth round was measured by the author of this file on the code committed as `04b76a2`, on 2026-12-25, while
+  other work ran on the machine (load average 6 to 10).
 - The numbers from the running stack were measured by the author of this file, with the commands given there.
 
 The raw output of the measurement is the lines the test prints. They are quoted here as they were kept (`µ` written as
@@ -302,6 +316,35 @@ Of the fourth round, whole:
   a run's page: (4.966541ms, 5.151958ms) alone, (6.792us, 14.875us) after
   its flow's page: (7.718542ms, 7.916ms) alone, (2.41825ms, 2.811375ms) after
   an ended run's page: (7.25us, 18.5us)
+```
+
+Of the fifth round, whole:
+
+```text
+(ii) every row at the cap of spans: 1304602 bytes, Some(24) to Some(24) spans a row
+  median and slowest of 21, the overview: (12.72875ms, 13.312291ms)
+  what holds tasks back, alone: (4.806792ms, 5.001875ms)
+  a run's page: (4.937125ms, 5.160625ms) alone, (8.625us, 12.916us) after
+  its flow's page: (8.157875ms, 8.605709ms) alone, (3.033542ms, 3.268417ms) after
+  an ended run's page: (8.875us, 18.25us)
+(iii) and the longest names and reasons: 8554852 bytes, Some(24) to Some(24) spans a row
+  median and slowest of 21, the overview: (14.28025ms, 14.843959ms)
+  what holds tasks back, alone: (4.77275ms, 4.950209ms)
+  a run's page: (4.80775ms, 5.055916ms) alone, (12.875us, 19.375us) after
+  its flow's page: (10.0185ms, 10.812916ms) alone, (4.516458ms, 5.313208ms) after
+  an ended run's page: (14.084us, 30.416us)
+(i), but every task is ready and held back: 804875 bytes, Some(20) to Some(20) spans a row
+  median and slowest of 21, the overview: (29.568042ms, 30.598417ms)
+  what holds tasks back, alone: (18.774708ms, 19.483083ms)
+  a run's page: (18.400666ms, 19.462583ms) alone, (6.75us, 11.792us) after
+  its flow's page: (23.472459ms, 23.812ms) alone, (4.73225ms, 4.981625ms) after
+  an ended run's page: (7.541us, 15.542us)
+(i) 5,000 runs of 20 tasks: 990702 bytes, Some(17) to Some(20) spans a row
+  median and slowest of 21, the overview: (12.149417ms, 13.239375ms)
+  what holds tasks back, alone: (4.842667ms, 5.001625ms)
+  a run's page: (4.816ms, 5.146625ms) alone, (7.041us, 12.584us) after
+  its flow's page: (7.64375ms, 8.119291ms) alone, (2.5255ms, 2.817666ms) after
+  an ended run's page: (7.625us, 16.375us)
 ```
 
 ## What this does not show

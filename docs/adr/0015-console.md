@@ -31,10 +31,12 @@ was lost.
 
 **Old data is never shown as live.** One rule decides it for every page and for the top bar. A page is stale when its
 latest call failed or when the answer on screen is older than three intervals. It then says since when it has not been
-refreshed, its clock and its graph stand still, and a run's page offers neither to trigger nor to cancel. While updates
-are paused the same stands still, without that line unless the latest call failed. A page left behind is asked for
-anew and not shown again as it was. A server that answers and says why it cannot serve the page is quoted in its own
-words; "not answering" is said only when no server's words arrived.
+refreshed, its clock and its graph stand still, what it says of an unfinished run is dated, and neither a run's page
+nor a flow's offers to trigger or to cancel. While updates are paused the same stands still, without that line unless
+the latest call failed, and the actions stay. A page left behind is asked for anew and not shown again as it was. A tab
+in the background keeps asking, every 15 s or at the chosen interval if that is longer, and is judged against that
+pace, so that its title follows the run; shown again, it is judged and asks at once. A server that answers and says
+why it cannot serve the page is quoted in its own words; "not answering" is said only when no server's words arrived.
 
 **Changes go to the leader.** The browser talks only to the node its page came from. A standby passes `Trigger` and
 `Cancel` on to the leader, once, with a deadline of 5 s, and a refusal comes back with its code and in its words. If no
@@ -67,6 +69,14 @@ dispatch pass and fails when a task was left waiting without a reason or was han
 became ready after the reasons were worked out gets no reason, not a guessed one. A time that was not recorded is shown
 as not recorded; the times of attempts are in the state only with the feature `attempt-times` (0012).
 
+**Who caused a failure is typed too, and unknown is an answer.** A task that failed or waits to be tried again carries
+who caused its latest failure: the task's own code, the platform (its agent reported the failure, or was confirmed
+gone), or nobody (the agent stopped answering and the attempt was given up). The page words it only where no reason was
+recorded. A node says unknown instead of guessing: when the journal did not tell the kinds apart at the time (before the
+feature `failure-cause`, 0012, a platform failure is recorded as the task's), when it keeps no attempt of the task, and
+when the state it started from cannot tell (failures of both kinds, or only the task's own and no reason). So the same
+failure may read as the task's on a node that folded it and as unknown on one that started later.
+
 **What a node remembers beyond the state is in memory, and bounded.** How and when the latest 10,000 runs ended; of
 the latest 200 of them also their tasks, 20,000 tasks in all; and the earlier attempts of those runs and of unfinished
 ones, 200 a run. It is filled from the facts the node folds and is lost when the node restarts. So two nodes may list
@@ -94,7 +104,7 @@ light or dark among what it can decide (see "Limits known").
 ## Limits known
 
 - **Size.** An overview of 5,000 unfinished runs of 20 tasks is 990,702 bytes (0.99 MB) before compression and took 12.0
-  to 12.7 ms to build at the slowest, in four rounds; with every task ready and held back, 804,875 bytes and 30.4 to
+  to 13.2 ms to build at the slowest, in five rounds; with every task ready and held back, 804,875 bytes and 30.4 to
   31.8 ms. Spans repeat the names of their task and agent, and a task's id has no length limit of its own. The largest
   case measured is 8,554,852 bytes (8.5 MB): task ids and agent names of 250 bytes, the longest reasons, and 24 spans on
   every row, all at once. The size with long task ids alone was not measured. Two ways out if such a size is met: a
@@ -113,6 +123,13 @@ light or dark among what it can decide (see "Limits known").
   s older. Who leads is read before a page waits for its turn, so it may be up to 5 s old on a busy node. A standby is
   also behind by the time the journal takes to reach it. The top bar gives the age of the data once it passes three
   times the interval, or as soon as a call fails.
+- **A tab in the background.** A browser may hold back the timers of a tab that has been hidden for long; its title
+  then falls behind until the tab is shown. How far was not measured.
+- **A run by its key.** A run is found by key or number among the runs the node lists, which is every unfinished run up
+  to the cap and the latest 200 that ended. A run the node remembers and does not list opens by its number. Older runs
+  are not kept.
+- **The graph's first load.** The graph's code is fetched when first needed. Until then its place is held by an
+  estimate, so what is below may move once.
 - **Spans left out.** What a cap or the 2 hours takes from the clock is missing there without a count (above).
 - **Clocks that differ.** A page's time of answering is the wall clock of the node that answered, while the journal's
   times and the times since when an agent is connected or not follow the database's clock. A row's "for 1 min 34 s" is
