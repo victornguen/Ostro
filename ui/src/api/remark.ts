@@ -119,7 +119,7 @@ export function retriedText({ state, attempt, userFailures, platformFailures }: 
   const later = attempt > count;
   const failed = (failures: number, how: string) =>
     failures > 0 && `${failures} ${later ? "earlier " : ""}${failures === 1 ? "attempt" : "attempts"} failed ${how}.`;
-  return [failed(userFailures, "in the task's own code"), failed(platformFailures, "through the platform")]
+  return [failed(userFailures, "in the task's own code"), failed(platformFailures, "outside the task's own code")]
     .filter(Boolean)
     .join(" ");
 }

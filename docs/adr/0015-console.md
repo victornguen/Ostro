@@ -76,6 +76,8 @@ recorded. A node says unknown instead of guessing: when the journal did not tell
 feature `failure-cause`, 0012, a platform failure is recorded as the task's), when it keeps no attempt of the task, and
 when the state it started from cannot tell (failures of both kinds, or only the task's own and no reason). So the same
 failure may read as the task's on a node that folded it and as unknown on one that started later.
+Earlier attempts are told apart only by the state's two counts, so one that was lost reads, once the task is tried
+again, as failed outside the task's own code.
 
 **What a node remembers beyond the state is in memory, and bounded.** How and when the latest 10,000 runs ended; of
 the latest 200 of them also their tasks, 20,000 tasks in all; and the earlier attempts of those runs and of unfinished

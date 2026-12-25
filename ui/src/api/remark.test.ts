@@ -153,7 +153,7 @@ test.each<[string, MessageInitShape<typeof TaskRowSchema>, string]>([
   [
     "failed in both ways",
     { state: TaskState.RUNNING, attempt: 4, userFailures: 1, platformFailures: 2 },
-    "1 earlier attempt failed in the task's own code. 2 earlier attempts failed through the platform.",
+    "1 earlier attempt failed in the task's own code. 2 earlier attempts failed outside the task's own code.",
   ],
   // The latest attempt is the one that failed: another has not begun.
   ["ready again", { state: TaskState.READY, attempt: 1, userFailures: 1 }, "1 attempt failed in the task's own code."],
