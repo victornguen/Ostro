@@ -3,16 +3,27 @@ import type { ComponentProps } from "react";
 import { cn } from "./cn";
 
 const variants = cva(
-  "inline-flex cursor-pointer items-center justify-center gap-2 rounded-[3px] border font-semibold text-sm transition-[color,background-color,border-color] duration-150 disabled:cursor-default disabled:opacity-60 [&_svg]:size-3.5",
+  [
+    "inline-flex cursor-pointer select-none items-center justify-center gap-1.5 rounded-control border",
+    "font-medium text-[0.8125rem] [&_svg]:size-3.5 disabled:cursor-default disabled:opacity-60",
+    "transition-[color,background-color,border-color,box-shadow,translate] duration-150 ease-(--ease)",
+    "not-disabled:not-aria-disabled:active:translate-y-px",
+  ],
   {
     variants: {
       variant: {
-        default: "h-8 border-rule-2 bg-sheet px-3 text-ink hover:border-ink-3 active:bg-ground",
-        primary: "h-8 border-action bg-action px-3 text-action-ink hover:border-action-hover hover:bg-action-hover",
-        danger: "h-8 border-rule-2 bg-sheet px-3 text-fail-ink hover:border-fail active:bg-ground",
+        default: "h-8 border-rule-2 bg-sheet px-3 text-ink shadow-chip hover:border-edge hover:bg-layer",
+        primary: [
+          "h-8 border-action bg-action px-3 text-action-ink shadow-chip",
+          "hover:border-action-hover hover:bg-action-hover",
+        ],
+        danger: "h-8 border-rule-2 bg-sheet px-3 text-fail-ink shadow-chip hover:border-fail hover:bg-fail-soft",
         // An icon on the top bar.
-        shell:
-          "size-8 border-transparent bg-transparent text-shell-ink-2 hover:bg-shell-hover hover:text-shell-ink [&_svg]:size-4",
+        shell: [
+          "size-8 border-transparent bg-transparent text-shell-ink-2 [&_svg]:size-4",
+          "hover:bg-shell-hover hover:text-shell-ink",
+          "data-[state=open]:bg-shell-hover data-[state=open]:text-shell-ink",
+        ],
       },
     },
     defaultVariants: { variant: "default" },

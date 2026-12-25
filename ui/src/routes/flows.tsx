@@ -30,7 +30,6 @@ const MARKS = 5;
 function Latest({ flow, ended }: { flow: string; ended?: RunRow[] }) {
   if (!ended) return <None>none listed</None>;
   const [latest] = ended;
-  const { word, tone } = runState(latest);
   return (
     <Link className="latest" to="/runs" search={{ flow, state: "ended" }}>
       <span className="marks">
@@ -46,7 +45,7 @@ function Latest({ flow, ended }: { flow: string; ended?: RunRow[] }) {
           );
         })}
       </span>
-      <span className={`state is-${tone}`}>{word}</span> <Time at={latest.endedMs} />
+      <StateMark {...runState(latest)} /> <Time at={latest.endedMs} />
     </Link>
   );
 }
@@ -103,7 +102,11 @@ function FlowTable({ overview: { flows, flowsLeftOut, ended }, node }: { overvie
                 </Cell>
                 <Cell data-label="Pool">{flow.pool || <None>none</None>}</Cell>
                 <Cell data-label="Version" title={flow.version || undefined}>
-                  {shortVersion(flow.version) || <None>none activated</None>}
+                  {flow.version ? (
+                    <span className="mono">{shortVersion(flow.version)}</span>
+                  ) : (
+                    <None>none activated</None>
+                  )}
                 </Cell>
                 <Cell data-label="Queued" className="count">
                   {flow.queued}

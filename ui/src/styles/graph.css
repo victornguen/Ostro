@@ -5,7 +5,9 @@
   .graph {
     /* Not drawn while it is off the screen. */
     content-visibility: auto;
-    border-radius: 3px 3px 0 0;
+    border-radius: var(--r-sheet) var(--r-sheet) 0 0;
+    /* Behind the cards in both themes: the second layer by day, the page itself by night. */
+    background: light-dark(var(--layer), var(--ground));
     &:focus-visible {
       outline-offset: -2px;
     }
@@ -19,33 +21,43 @@
     }
   }
 
+  /* A card on the canvas. Its fill says that the task runs, waits or failed; the mark and the word on it say which. */
   .plate {
-    --tone: var(--rule-2);
     position: relative;
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     align-content: center;
+    gap: 3px;
     width: 100%;
     height: 100%;
-    padding: 0 12px 7px;
-    border: 1px solid var(--tone);
-    border-radius: 3px;
-    background-color: var(--sheet);
+    padding: 0 10px;
+    border: 1px solid var(--plate-edge, var(--sheet-edge));
+    border-radius: 10px;
+    box-shadow: var(--lift);
+    background-color: var(--plate-fill, var(--sheet));
     color: var(--ink);
-    font-family: var(--font-table);
     text-decoration: none;
     overflow: hidden;
     transition:
-      background-color 200ms,
-      border-color 200ms;
+      background-color 200ms var(--ease),
+      border-color 200ms var(--ease);
     .state,
     .mark {
-      transition: color 200ms;
+      transition: color 200ms var(--ease);
+    }
+    /* The card is the tint that the state stands on. */
+    .state:has(> .mark) {
+      gap: 4px;
+      padding: 0;
+      background: none;
+      font-size: 0.71875rem;
+      white-space: nowrap;
     }
   }
   .plate-id {
-    font-weight: 650;
-    font-size: 0.9375rem;
-    line-height: 1.3;
+    font-weight: 600;
+    font-size: 0.84375rem;
+    line-height: 1.35;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -53,8 +65,8 @@
   .plate-line {
     display: flex;
     align-items: center;
-    gap: 8px;
-    font-size: 0.8125rem;
+    gap: 6px;
+    font-size: 0.71875rem;
     line-height: 1.35;
     color: var(--ink-2);
     white-space: nowrap;
@@ -64,78 +76,25 @@
     font-variant-numeric: tabular-nums;
   }
   .plate[data-look="run"] {
-    --tone: var(--run);
-    background-color: color-mix(in srgb, var(--run) 7%, var(--sheet));
+    --plate-fill: var(--run-soft);
+    --plate-edge: color-mix(in srgb, var(--run) 45%, var(--run-soft));
   }
-  .plate[data-look="silent"] {
-    --tone: var(--wait);
-    background-color: color-mix(in srgb, var(--wait) 7%, var(--sheet));
-  }
-  .plate[data-look="stopping"] {
-    --tone: var(--off);
-  }
-  .plate[data-look="done"] {
-    --tone: color-mix(in srgb, var(--done) 55%, var(--sheet));
+  .plate:is([data-look="silent"], [data-look="wait"]) {
+    --plate-fill: var(--wait-soft);
+    --plate-edge: color-mix(in srgb, var(--wait) 35%, var(--wait-soft));
   }
   .plate[data-look="fail"] {
-    --tone: var(--fail);
-    background-color: color-mix(in srgb, var(--fail) 7%, var(--sheet));
+    --plate-fill: var(--fail-soft);
+    --plate-edge: color-mix(in srgb, var(--fail) 40%, var(--fail-soft));
   }
 
   a.plate:hover {
-    background-color: var(--select);
+    border-color: var(--accent);
     .plate-id {
       text-decoration: underline;
       text-decoration-thickness: 1px;
-      text-underline-offset: 0.18em;
+      text-underline-offset: 0.22em;
     }
-  }
-
-  /* The state again as the bar it has on the clock: solid, hatched, dotted or struck. Its shape is drawn by `::before`,
-     one stripe wider than the plate, so that a drift by one stripe has no seam. */
-  .plate-band {
-    --hatch: var(--tone);
-    --slant: 135deg;
-    position: absolute;
-    inset: auto 0 0;
-    height: 6px;
-    overflow: hidden;
-    transition: background-color 200ms;
-    &::before {
-      content: "";
-      position: absolute;
-      inset: 0 0 0 -8.485px;
-    }
-  }
-  [data-look="done"] .plate-band {
-    background-color: var(--done);
-  }
-  [data-look="fail"] .plate-band {
-    background-color: var(--fail);
-  }
-  [data-look="run"],
-  [data-look="silent"],
-  [data-look="stopping"] {
-    .plate-band {
-      background-color: color-mix(in srgb, var(--hatch) 35%, var(--sheet));
-      &::before {
-        background: repeating-linear-gradient(var(--slant), var(--hatch) 0 3px, transparent 3px 6px);
-      }
-    }
-  }
-  [data-look="silent"] .plate-band {
-    --slant: 90deg;
-  }
-  [data-look="stopping"] .plate-band {
-    --slant: 45deg;
-  }
-  [data-look="wait"] .plate-band::before {
-    inset: 1px 10px auto;
-    border-top: 2px dotted var(--wait);
-  }
-  [data-look="end"] .plate-band::before {
-    inset: 1px 12px auto;
-    border-top: 1.5px solid var(--off);
   }
 
   /* The lines. Solid passes a value, dots are order only. */
@@ -161,7 +120,7 @@
     stroke: var(--done);
   }
   .is-quiet :is(.way, .way-head) {
-    stroke: var(--rule-2);
+    stroke: var(--edge);
   }
   .is-flowing :is(.way, .way-head) {
     stroke: var(--run);
@@ -192,11 +151,11 @@
     height: 28px;
     padding: 0 8px;
     border: 1px solid var(--rule-2);
-    border-radius: 3px;
-    background: var(--sheet);
+    border-radius: var(--r-control);
+    box-shadow: var(--lift-chip);
+    background: var(--raised);
     color: var(--ink-2);
-    font-family: var(--font-table);
-    font-size: 0.8125rem;
+    font-size: 0.75rem;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
     cursor: pointer;
@@ -208,7 +167,7 @@
     }
     &:hover {
       color: var(--ink);
-      border-color: var(--ink-3);
+      border-color: var(--edge);
     }
     svg {
       width: 8px;
@@ -235,26 +194,23 @@
     }
   }
 
-  /* Old states, or none asked for: amber around the sheet, a word on its edge, and a running task's band without its
-     hatch, which looks like work even when it stands. */
+  /* Old states, or none asked for: amber around the sheet and a word on its edge. */
   .sheet:has(.is-frozen) {
     position: relative;
-    border-color: var(--wait);
+    box-shadow: 0 0 0 1.5px var(--wait);
   }
   .graph-old {
     position: absolute;
     z-index: 5;
     top: 0;
     left: 14px;
-    padding: 0 7px;
+    padding: 0 8px;
     transform: translateY(-50%);
-    border-radius: 3px;
+    border: 1px solid var(--wait);
+    border-radius: var(--r-small);
     background: var(--sheet);
-    font-size: 0.8125rem;
-    line-height: 18px;
-  }
-  .is-frozen [data-look="run"] .plate-band::before {
-    background: none;
+    font-size: 0.75rem;
+    line-height: 20px;
   }
 
   /* Everything that moves is here, only when full animation is chosen and only on states that are being refreshed. */
@@ -266,14 +222,11 @@
     .is-moved .react-flow__edges {
       animation: ways-return 480ms ease-out;
     }
-    [data-look="run"] .plate-band::before {
-      animation: hatch-drift 900ms linear infinite;
-    }
     .is-changed .mark path {
       stroke-dasharray: 14;
       animation: mark-draw 200ms ease-out;
     }
-    .is-changed .mark rect {
+    .is-changed .mark circle {
       animation: mark-appear 200ms ease-out;
     }
     .is-flowing .way {
@@ -303,11 +256,6 @@
     .graph.is-hidden *::before {
       /* biome-ignore lint/complexity/noImportantStyles: each motion's own rule names its elements more closely */
       animation-play-state: paused !important;
-    }
-  }
-  @keyframes hatch-drift {
-    to {
-      transform: translateX(8.485px);
     }
   }
   @keyframes mark-draw {

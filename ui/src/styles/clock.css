@@ -1,15 +1,14 @@
 @layer components {
   /* Time from left to right, one lane per run. `--now` is where now lies, from 0 to 1. */
   .diagram {
-    --label: 232px;
-    padding-bottom: 6px;
-    font-family: var(--font-table);
-    font-size: 0.875rem;
+    --label: 264px;
+    --head: 36px;
+    font-size: 0.8125rem;
     font-variant-numeric: tabular-nums;
   }
   /* A task has a name and no key. */
   .diagram.of-tasks {
-    --label: 160px;
+    --label: 188px;
   }
   .axis,
   .lane-row {
@@ -23,11 +22,18 @@
     }
   }
   .axis {
-    height: 32px;
-    border-bottom: 1px solid var(--rule-2);
-    color: var(--ink-2);
-    font-size: 0.8125rem;
-    font-weight: 600;
+    height: var(--head);
+    border-radius: var(--r-sheet) var(--r-sheet) 0 0;
+    border-bottom: 1px solid var(--rule);
+    background: var(--layer);
+    color: var(--ink-3);
+    font-size: 0.75rem;
+    font-weight: 500;
+  }
+  .ticks {
+    font-family: var(--mono);
+    font-size: 0.71875rem;
+    letter-spacing: -0.03em;
   }
   .ticks,
   .lane {
@@ -45,17 +51,21 @@
     position: relative;
     /* What has not come yet is tinted behind the bars, so nothing drawn there loses contrast. */
     --at: calc(var(--label) + (100% - var(--label)) * var(--now));
-    --tint: color-mix(in srgb, var(--ground) 80%, var(--sheet));
+    --tint: color-mix(in srgb, var(--layer) 70%, var(--sheet));
     background: linear-gradient(to right, transparent var(--at), var(--tint) var(--at));
+    &:last-child {
+      border-radius: 0 0 var(--r-sheet) var(--r-sheet);
+    }
   }
   /* All is over: nothing is still to come. */
   .diagram.is-ended .lanes {
     background: none;
   }
   .lane-row {
-    min-height: 32px;
-    border-bottom: 1px solid var(--rule);
-    transition: background-color 150ms;
+    min-height: 36px;
+    /* Fainter than a table's: the lines of time are the ones to read by. */
+    border-bottom: 1px solid color-mix(in srgb, var(--rule) 60%, transparent);
+    transition: background-color 150ms var(--ease);
     &:has(+ .overlay) {
       border-bottom: 0;
     }
@@ -95,7 +105,7 @@
     gap: 4px 12px;
     width: fit-content;
     max-width: 100%;
-    min-height: 32px;
+    min-height: 36px;
     padding: 0 8px;
     color: var(--ink-2);
     background: var(--sheet);
@@ -117,7 +127,7 @@
   .lane-row[class~="is-linked"],
   .lane-row[data-opens]:hover {
     /* How much of `run` lies over the row. The patch under a lane's words takes as much, and fades with it. */
-    --washed: 12%;
+    --washed: 8%;
     background: color-mix(in srgb, var(--run) var(--washed), transparent);
   }
   /* Runs that ended, under those that have not: a stronger line between, and their names quieter. */
@@ -129,9 +139,8 @@
   }
   .lane {
     /* Bars that share the lane are thinner; their rows are centred in it. */
-    --bar: 14px;
-    --cross: 10px;
-    --rise: 4px;
+    --bar: 12px;
+    --cross: 14px;
     isolation: isolate;
     overflow: hidden;
     /* The lines of the ticks, without those of the ticks whose place on the axis the label of now has taken. */
@@ -139,7 +148,11 @@
       content: "";
       position: absolute;
       inset: 0;
-      background-image: linear-gradient(to right, var(--rule) 1px, transparent 1px);
+      background-image: linear-gradient(
+        to right,
+        color-mix(in srgb, var(--rule) 80%, transparent) 1px,
+        transparent 1px
+      );
       background-size: var(--grid) 100%;
       /* An axis that fits an ended run does not begin on a step. */
       background-position-x: var(--grid-from, 0);
@@ -159,27 +172,26 @@
 
   .lane.of-2 {
     --bar: 10px;
-    --rise: 3px;
+    --cross: 12px;
   }
   .lane.of-3 {
     --bar: 7px;
-    --cross: 9px;
-    --rise: 1px;
+    --cross: 10px;
   }
 
-  /* Every kind has a shape of its own, so that colour is never the only cue. The shape is drawn by `::before`: a fade
-     at the start then leaves the cross of a failed attempt whole. */
+  /* Every kind has a shape or a texture of its own, so that colour is never the only cue. The fill is drawn by
+     `::before`: a fade at the start then leaves the cross of a failed attempt whole. */
   .bar {
     --pitch: calc(var(--bar) + 3px);
     position: absolute;
     top: calc(50% + (var(--subrow) - var(--subrows) / 2) * var(--pitch) + 1.5px);
     height: var(--bar);
-    min-width: 3px;
+    min-width: 4px;
     &::before {
       content: "";
       position: absolute;
       inset: 0;
-      border-radius: 2px;
+      border-radius: 4px;
     }
   }
   .bar-done::before {
@@ -189,44 +201,65 @@
     &::before {
       background: var(--fail);
     }
-    /* A cross on the bar's end, higher than the bar, so that it also marks an attempt a few pixels wide. Only where the
-       failure still stands: one that a later attempt followed is a short piece of red. */
+    /* A cross in a disc on the bar's end, higher than the bar, so that it also marks an attempt a few pixels wide. Only
+       where the failure still stands: one that a later attempt followed is a short piece of red. */
     &.is-last-word::after {
       content: "";
       position: absolute;
       right: calc(var(--cross) / -2);
-      top: calc(var(--rise) * -1);
+      top: calc((var(--bar) - var(--cross)) / 2);
       width: var(--cross);
       height: var(--cross);
-      border-radius: 2px;
+      border-radius: 50%;
+      box-shadow: 0 0 0 1.5px var(--sheet);
+      --stroke: transparent calc(50% - 0.8px), var(--sheet) 0 calc(50% + 0.8px), transparent 0;
       background:
-        linear-gradient(45deg, transparent calc(50% - 1px), var(--fail) 0 calc(50% + 1px), transparent 0),
-        linear-gradient(-45deg, transparent calc(50% - 1px), var(--fail) 0 calc(50% + 1px), transparent 0), var(--sheet);
+        linear-gradient(45deg, var(--stroke)) center / 50% 50% no-repeat,
+        linear-gradient(-45deg, var(--stroke)) center / 50% 50% no-repeat,
+        var(--fail);
     }
   }
+  /* Work that has not ended, by its texture: a slant while it runs, the other slant while it is being stopped, upright
+     where nobody can say. Quiet: two tones of one colour, close to each other. */
   .bar-run,
   .bar-off,
   .bar-risk {
+    --stripe: light-dark(rgb(255 255 255 / 15%), rgb(10 17 30 / 14%));
     &::before {
-      background: repeating-linear-gradient(
-        var(--slant),
-        var(--hatch) 0 3px,
-        color-mix(in srgb, var(--hatch) 35%, var(--sheet)) 3px 6px
-      );
-      border: 1px solid var(--hatch);
+      background: repeating-linear-gradient(var(--slant), var(--stripe) 0 4px, transparent 4px 8px) var(--fill);
     }
   }
   .bar-run {
-    --hatch: var(--run);
+    --fill: var(--run);
     --slant: 135deg;
   }
   .bar-off {
-    --hatch: var(--off);
+    --fill: var(--off);
     --slant: 45deg;
   }
   .bar-risk {
-    --hatch: var(--wait);
+    --fill: var(--wait);
     --slant: 90deg;
+  }
+  /* A light that passes over work under way. Only with full animation, and only while the page is live. */
+  :root[data-motion="full"] .diagram:not(.is-still) .lane .bar-run {
+    overflow: hidden;
+    &::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(100deg, transparent 30%, rgb(255 255 255 / 20%) 50%, transparent 70%);
+      animation: sheen 2800ms linear infinite;
+    }
+  }
+  @keyframes sheen {
+    from {
+      transform: translateX(-100%);
+    }
+    80%,
+    to {
+      transform: translateX(100%);
+    }
   }
   .bar-end::before {
     border: 1.5px solid var(--off);
@@ -234,8 +267,9 @@
   }
   .bar-wait::before {
     inset: calc(50% - 1px) 0 auto;
-    border-top: 2px dotted var(--wait);
+    height: 2px;
     border-radius: 0;
+    background: repeating-linear-gradient(90deg, var(--wait) 0 5px, transparent 5px 9px);
   }
   /* A kind this page does not know: that something was there, and no more. */
   .bar-unknown::before {
@@ -268,7 +302,7 @@
     position: absolute;
     top: 4px;
     bottom: 4px;
-    border-left: 1px dashed var(--ink-3);
+    border-left: 1px dashed var(--edge);
     &::after {
       content: attr(data-label);
       position: absolute;
@@ -277,7 +311,7 @@
       transform: translateY(-50%);
       white-space: nowrap;
       color: var(--ink-2);
-      font-size: 0.8125rem;
+      font-size: 0.75rem;
     }
   }
   .due {
@@ -286,10 +320,11 @@
     &::before {
       content: "";
       position: absolute;
-      width: 10px;
-      height: 10px;
+      width: 9px;
+      height: 9px;
       transform: translate(-50%, -50%) rotate(45deg);
-      border: 1.5px solid var(--ink-2);
+      border: 1.5px solid var(--accent);
+      border-radius: 2px;
       background: var(--sheet);
     }
   }
@@ -298,7 +333,7 @@
     left: 12px;
     transform: translateY(-50%);
     color: var(--ink-2);
-    font-size: 0.8125rem;
+    font-size: 0.75rem;
     white-space: nowrap;
   }
 
@@ -310,20 +345,25 @@
   .now {
     position: absolute;
     left: calc(var(--now) * 100%);
-    top: -32px;
+    top: calc(var(--head) * -1);
     bottom: 0;
-    border-left: 1.5px solid var(--ink);
+    margin-left: -1px;
+    border-left: 2px solid var(--accent);
     b {
       position: absolute;
-      top: 5px;
+      top: 7px;
       transform: translateX(-50%);
-      background: var(--ink);
-      color: var(--sheet);
-      font-size: 0.75rem;
-      font-weight: 700;
+      background: var(--action);
+      color: var(--action-ink);
+      font-family: var(--mono);
+      /* No wider than 64px with seconds and 39px without: the axis leaves out only the ticks that such a label would
+         touch. */
+      font-size: 0.71875rem;
+      font-weight: 500;
+      letter-spacing: -0.03em;
       line-height: 1;
-      padding: 4px 6px;
-      border-radius: 2px;
+      padding: 5px 3px;
+      border-radius: var(--r-small);
     }
     /* So near the edge that the label stands left of its line. */
     &.at-edge b {
@@ -334,23 +374,26 @@
   .legend {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px 18px;
-    padding: 10px 14px 4px;
+    gap: 6px;
+    padding: 12px 14px;
     color: var(--ink-2);
-    font-size: 0.8125rem;
+    font-size: 0.75rem;
     border-top: 1px solid var(--rule);
     span {
       display: inline-flex;
       align-items: center;
       gap: 7px;
+      height: 24px;
+      padding: 0 9px 0 8px;
+      border-radius: var(--r-small);
+      background: var(--layer);
     }
     .swatch {
-      --bar: 10px;
-      --cross: 10px;
-      --rise: 4px;
+      --bar: 8px;
+      --cross: 12px;
       position: relative;
       top: 0;
-      width: 22px;
+      width: 20px;
     }
     /* Room for the cross. */
     .swatch.bar-fail {

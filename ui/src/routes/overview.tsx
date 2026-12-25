@@ -86,11 +86,11 @@ function Failures({ overview, head, stale }: { overview: OverviewMessage; head: 
     const upTo = upToWords(history, stale ? undefined : head, { last, ended: overview.ended });
     const title = [upTo, gapWords(gaps)].filter(Boolean).join(" ");
     count = failed > 0 && (
-      <span className="flex flex-wrap items-center gap-x-3" title={title}>
+      <span className="flex flex-wrap items-center gap-x-2" title={title}>
         <StateMark mark="fail" word={`${gaps.length > 0 ? "At least " : ""}${failed} failed in the last 24 hours.`} />
         {/* Apart from the count: it opens every run that failed, not only those counted. It has the count's title
             too, or a screen reader would not have the time and the reason for "At least". */}
-        <Link className="underline" to="/runs" search={{ state: "Failed" }} title={title}>
+        <Link className="quiet-link" to="/runs" search={{ state: "Failed" }} title={title}>
           All failed runs, latest first
         </Link>
       </span>

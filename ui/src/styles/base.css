@@ -3,46 +3,55 @@
     margin: 0;
     background: var(--ground);
     color: var(--ink);
-    font: 400 0.9375rem / 1.45 var(--font);
+    font: 400 0.875rem / 1.5 var(--font);
     -webkit-font-smoothing: antialiased;
-    accent-color: var(--run);
-    caret-color: var(--run);
+    accent-color: var(--action);
+    caret-color: var(--accent);
   }
   ::selection {
-    background: var(--run);
-    color: #fff;
+    background: var(--action);
+    color: var(--action-ink);
   }
+  /* One ring for everything. It follows the corners of what it is around; a link has none of its own. */
   :focus-visible {
     outline: 2px solid var(--focus);
     outline-offset: 2px;
-    border-radius: 2px;
+  }
+  /* What scrolls inside the page has a bar as quiet as its rules. */
+  :is(.sheet, .strip-scroll, .areas, .fields, textarea, [role="menu"]) {
+    scrollbar-width: thin;
+    scrollbar-color: var(--rule-2) transparent;
   }
   a {
     color: inherit;
     text-decoration-thickness: 1px;
-    text-underline-offset: 0.18em;
+    text-underline-offset: 0.22em;
   }
   /* A link inside a sentence shows that it is one. Elsewhere its place says so. */
   p a {
+    color: var(--accent);
     text-decoration-line: underline;
   }
+  a:focus-visible {
+    border-radius: 4px;
+  }
   main {
-    padding: 28px 24px 56px;
-    max-width: 1680px;
+    padding: 28px 24px 64px;
+    max-width: 1440px;
     margin: 0 auto;
   }
   h1 {
     font-size: 1.5rem;
-    line-height: 1.2;
-    font-weight: 700;
-    letter-spacing: -0.02em;
+    line-height: 1.25;
+    font-weight: 600;
+    letter-spacing: -0.022em;
     text-wrap: balance;
   }
   h2 {
-    font-size: 1.0625rem;
-    line-height: 1.3;
-    font-weight: 700;
-    letter-spacing: -0.01em;
+    font-size: 1rem;
+    line-height: 1.4;
+    font-weight: 600;
+    letter-spacing: -0.011em;
   }
 
   /* Simple animation: state and colour still change, nothing moves by itself. */
@@ -70,22 +79,56 @@
 @layer components {
   .page-head {
     display: flex;
-    align-items: baseline;
-    gap: 20px;
+    align-items: center;
+    gap: 6px 16px;
     flex-wrap: wrap;
   }
   /* The line under a page's heading, or a section's, which keeps its place while it is empty. */
   .said {
-    min-height: 28px;
-    padding: 4px 0 6px;
+    min-height: 36px;
+    padding: 6px 0 12px;
     line-height: 18px;
     color: var(--ink-2);
-    font-size: 0.875rem;
+    font-size: 0.8125rem;
+  }
+  /* What is read digit by digit. Set a little smaller, as this face is the wider one. */
+  .mono,
+  .time {
+    font-family: var(--mono);
+    font-size: 0.94em;
+    letter-spacing: -0.02em;
+  }
+  /* As high with its tint as without: the margin takes what the padding gives. */
+  .said.is-warned {
+    width: fit-content;
+    min-height: 0;
+    margin-block: 4px 6px;
+    padding: 4px 10px;
+    border-radius: var(--r-small);
+    background: var(--wait-soft);
+  }
+  /* Beside a summary the line stands in the head's own rows, with the badges, and keeps no place: the space below the
+     head is the same with it as without. */
+  .page-top:has(.page-head > .summary) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 16px;
+    padding-bottom: 36px;
+    .page-head {
+      display: contents;
+    }
+    .said:empty {
+      position: absolute;
+    }
+    .said.is-warned {
+      margin: 0;
+    }
   }
   /* What is old, or not as it should be: the amber and the ring of the top bar's warning. */
   .is-warned {
     color: var(--wait-ink);
-    font-weight: 600;
+    font-weight: 500;
     &::before {
       content: "";
       display: inline-block;

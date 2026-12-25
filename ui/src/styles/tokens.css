@@ -1,56 +1,90 @@
-/* The approved look's faces and tokens: keep the names and values. Only the Latin files are shipped. */
+/* The look's faces, colours, corners and depths. The names are used by every page and by Tailwind's classes below;
+   `tokens.test.ts` holds the contrasts that every value must keep. Only the Latin files of the faces are shipped. */
 @font-face {
-  font-family: "Sofia Sans";
-  src: url("@fontsource-variable/sofia-sans/files/sofia-sans-latin-wght-normal.woff2") format("woff2");
-  font-weight: 1 1000;
+  font-family: "Geist";
+  src: url("@fontsource-variable/geist/files/geist-latin-wght-normal.woff2") format("woff2");
+  font-weight: 100 900;
   font-display: swap;
 }
 @font-face {
-  font-family: "Sofia Sans Semi Condensed";
-  src: url("@fontsource-variable/sofia-sans-semi-condensed/files/sofia-sans-semi-condensed-latin-wght-normal.woff2")
-    format("woff2");
-  font-weight: 1 1000;
+  font-family: "Geist Mono";
+  src: url("@fontsource-variable/geist-mono/files/geist-mono-latin-wght-normal.woff2") format("woff2");
+  font-weight: 100 900;
   font-display: swap;
 }
 
 :root {
   color-scheme: light dark;
-  --font: "Sofia Sans", system-ui, sans-serif;
-  --font-table: "Sofia Sans Semi Condensed", "Sofia Sans", system-ui, sans-serif;
+  --font: "Geist", system-ui, sans-serif;
+  /* What is compared letter by letter or copied: keys, numbers of runs, versions, clock times. */
+  --mono: "Geist Mono", ui-monospace, monospace;
 
-  --ground: light-dark(#f3f5f7, #0a1422);
-  --sheet: light-dark(#ffffff, #0f1c2e);
-  --ink: light-dark(#0f1720, #e7ecf2);
-  --ink-2: light-dark(#47525e, #a9b6c6);
-  --ink-3: light-dark(#626c78, #8794a6);
-  --rule: light-dark(#dde2e8, #1c2b42);
-  --rule-2: light-dark(#b9c1cb, #30425e);
+  /* From the back to the front: the page, a sheet on it, the second layer inside a sheet (a table's head, the canvas of
+     a graph), what is sunk into either (a track, a measure), a chip raised off them, and what lies over
+     all (a menu). */
+  --ground: light-dark(#eef1f6, #0a111e);
+  --sheet: light-dark(#ffffff, #121b2c);
+  --layer: light-dark(#f7f9fc, #19243a);
+  --track: light-dark(#e2e7ef, #1d2940);
+  --raised: light-dark(#ffffff, #2a3a57);
+  --over: light-dark(#ffffff, #1b2740);
+  --ink: light-dark(#111a28, #e8edf5);
+  --ink-2: light-dark(#455164, #b0bccd);
+  --ink-3: light-dark(#596577, #99a7bc);
+  --rule: light-dark(#e5e9ef, #223048);
+  --rule-2: light-dark(#ccd3dd, #3b4c68);
+  /* The frame of a field, and a faint line that still says something: 3:1 on every surface it stands on. */
+  --edge: light-dark(#7f8a9a, #6d7e98);
   --shell: #0b2a4a;
   --shell-rule: light-dark(#0b2a4a, #1f3a5c);
   --shell-ink: #ffffff;
   --shell-ink-2: #b9c9dc;
   --shell-hover: #153a61;
+  /* The current page, and the two chips at the bar's right end. */
+  --shell-chip: #1b3d61;
   /* The warning on the top bar, which is dark in both themes: the amber of the dark one. */
   --shell-wait: #f0be55;
-  /* The main action of a place: the shell's blue by day, its pale partner by night, where the blue would be lost. */
-  --action: light-dark(#0b2a4a, #c9d8ea);
-  --action-ink: light-dark(#ffffff, #0b2a4a);
-  --action-hover: light-dark(#153a61, #e7ecf2);
+  /* The one accent. As a fill it carries white in both themes; as text and as a line the dark theme needs it paler. */
+  --action: light-dark(#1d5fd6, #2e6be6);
+  --action-ink: light-dark(#ffffff, #ffffff);
+  --action-hover: light-dark(#174fb6, #2460d8);
+  --accent: light-dark(#1a58c9, #8fb8ff);
 
-  --run: light-dark(#1f6feb, #5b9bff);
-  --run-ink: light-dark(#1557c0, #8db8ff);
-  --wait: light-dark(#b97a00, #e0a526);
-  --wait-ink: light-dark(#7f5300, #f0be55);
-  --fail: light-dark(#c8281e, #ff6a5c);
-  --fail-ink: light-dark(#a51d14, #ff8d82);
-  --done: light-dark(#1b8a4b, #3fbf77);
-  --done-ink: light-dark(#136b39, #6fd79b);
-  --off: light-dark(#7a8491, #7f8c9e);
-  --off-ink: light-dark(#56606c, #a9b6c6);
+  /* A state: its shape and fill, its words, and the tint that they stand on. */
+  --run: light-dark(#2467e3, #5b96ff);
+  --run-ink: light-dark(#1a50b4, #a9c8ff);
+  --run-soft: light-dark(#e7effd, #1a2f55);
+  --wait: light-dark(#b07000, #e0a526);
+  --wait-ink: light-dark(#7a4d00, #f3c766);
+  --wait-soft: light-dark(#fcf1da, #392c14);
+  --fail: light-dark(#d6302a, #ff7365);
+  --fail-ink: light-dark(#a81f18, #ffaba2);
+  --fail-soft: light-dark(#fdebe9, #43211f);
+  --done: light-dark(#1a8a4d, #3fbf77);
+  --done-ink: light-dark(#11633a, #84dfa9);
+  --done-soft: light-dark(#e3f4ea, #143527);
+  --off: light-dark(#6e7988, #8996a9);
+  --off-ink: light-dark(#4c5766, #b7c2d1);
+  --off-soft: light-dark(#ebeef3, #263248);
 
-  --select: light-dark(#e8f0fe, #13294a);
+  --select: light-dark(#ecf2fd, #1a2946);
   --focus: light-dark(#0b57d0, #9cc2ff);
-  --row: 36px;
+
+  /* Depth, once for each theme: by day a sheet is lifted by its shadow, by night by its lighter fill and an outline.
+     Each is transparent in the other theme. */
+  --sheet-edge: light-dark(transparent, #243350);
+  --lift:
+    0 1px 2px light-dark(rgb(22 42 74 / 10%), transparent), 0 3px 12px light-dark(rgb(22 42 74 / 7%), transparent);
+  --lift-chip: 0 1px 2px light-dark(rgb(22 42 74 / 18%), rgb(0 0 0 / 35%));
+  --lift-over:
+    0 2px 6px light-dark(rgb(22 42 74 / 10%), rgb(0 0 0 / 35%)),
+    0 14px 36px light-dark(rgb(22 42 74 / 20%), rgb(0 0 0 / 55%));
+
+  --r-sheet: 12px;
+  --r-control: 8px;
+  --r-small: 6px;
+  --row: 44px;
+  --ease: cubic-bezier(0.16, 1, 0.3, 1);
 }
 :root[data-theme="light"] {
   color-scheme: light;
@@ -59,33 +93,34 @@
   color-scheme: dark;
 }
 
-/* The same tokens as Tailwind's colours and faces. */
+/* The same tokens as Tailwind's colours, faces, corners and shadows. */
 @theme inline {
   --color-ground: var(--ground);
   --color-sheet: var(--sheet);
+  --color-layer: var(--layer);
+  --color-over: var(--over);
   --color-ink: var(--ink);
   --color-ink-2: var(--ink-2);
   --color-ink-3: var(--ink-3);
   --color-rule: var(--rule);
   --color-rule-2: var(--rule-2);
+  --color-edge: var(--edge);
   --color-shell-ink: var(--shell-ink);
   --color-shell-ink-2: var(--shell-ink-2);
   --color-shell-hover: var(--shell-hover);
   --color-action: var(--action);
   --color-action-ink: var(--action-ink);
   --color-action-hover: var(--action-hover);
-  --color-run: var(--run);
-  --color-run-ink: var(--run-ink);
-  --color-wait: var(--wait);
-  --color-wait-ink: var(--wait-ink);
+  --color-accent: var(--accent);
   --color-fail: var(--fail);
   --color-fail-ink: var(--fail-ink);
-  --color-done: var(--done);
-  --color-done-ink: var(--done-ink);
-  --color-off: var(--off);
-  --color-off-ink: var(--off-ink);
+  --color-fail-soft: var(--fail-soft);
   --color-select: var(--select);
-  --color-focus: var(--focus);
   --font-sans: var(--font);
-  --font-condensed: var(--font-table);
+  --font-mono: var(--mono);
+  --radius-sheet: var(--r-sheet);
+  --radius-control: var(--r-control);
+  --radius-small: var(--r-small);
+  --shadow-chip: var(--lift-chip);
+  --shadow-over: var(--lift-over);
 }

@@ -81,7 +81,7 @@ export function EndedTable({ rows, node, none, linked, most = rows.length, ofFlo
               {rows.length > most && (
                 <Row {...rowLink}>
                   <Cell className="all" colSpan={5}>
-                    <Link className="underline" to="/runs" search={{ state: "ended" }}>
+                    <Link className="text-accent underline" to="/runs" search={{ state: "ended" }}>
                       All {rows.length} that {nodeName(node)} lists
                     </Link>
                   </Cell>

@@ -1,6 +1,6 @@
 // @vitest-environment node
-// The contrasts of the tokens that carry the main action and a pressed choice, in both themes, the tab's icon, and the
-// rules by which the top bar cuts a long name.
+// The contrasts of the tokens in both themes: of text on every surface it stands on, of what carries a state, and of
+// the controls. Then the tab's icon, and the rules by which the top bar cuts a long name.
 import { readFileSync } from "node:fs";
 import { expect, test } from "vitest";
 
@@ -30,24 +30,67 @@ function contrast(one: string, other: string, theme: number): number {
   return (bright + 0.05) / (dim + 0.05);
 }
 
-test.each([
+const THEMES: [string, number][] = [
   ["light", LIGHT],
   ["dark", DARK],
-])("in %s the main action and the segmented control can be seen and read", (_name, theme) => {
-  // The button's fill against the page and a sheet, and the pressed choice's line on its sheet.
-  for (const ground of ["ground", "sheet"]) expect(contrast("action", ground, theme)).toBeGreaterThanOrEqual(3);
-  expect(contrast("ink", "sheet", theme)).toBeGreaterThanOrEqual(4.5);
-  expect(contrast("ink-2", "ground", theme)).toBeGreaterThanOrEqual(4.5);
-  for (const fill of ["action", "action-hover"])
-    expect(contrast("action-ink", fill, theme)).toBeGreaterThanOrEqual(4.5);
+];
+
+// The pairs that miss the floor, so that a failure names them all.
+const below = (floor: number, theme: number, pairs: string[][]) =>
+  pairs
+    .map(([one, other]) => ({ pair: `${one} on ${other}`, ratio: contrast(one, other, theme) }))
+    .filter(({ ratio }) => ratio < floor)
+    .map(({ pair, ratio }) => `${pair}: ${ratio.toFixed(2)}`);
+
+test.each(THEMES)("in %s the main action and the segmented control can be seen and read", (_name, theme) => {
+  const text = [
+    ["action-ink", "action"],
+    ["action-ink", "action-hover"],
+    // The chosen chip's words, and those of the others on the track.
+    ["ink", "raised"],
+    ["ink-2", "track"],
+  ];
+  expect(below(4.5, theme, text)).toStrictEqual([]);
+  // The button's fill against the page and a sheet, and a field's frame.
+  const shapes = [
+    ["action", "ground"],
+    ["action", "sheet"],
+    ["edge", "sheet"],
+  ];
+  expect(below(3, theme, shapes)).toStrictEqual([]);
 });
+
+test.each(THEMES)("in %s every ink can be read on every surface", (_name, theme) => {
+  const surfaces = ["ground", "sheet", "layer", "track", "raised", "over", "select"];
+  const inks = ["ink", "ink-2", "ink-3", "accent"];
+  expect(
+    below(
+      4.5,
+      theme,
+      inks.flatMap((ink) => surfaces.map((surface) => [ink, surface])),
+    ),
+  ).toStrictEqual([]);
+});
+
+test.each(THEMES)(
+  "in %s a state's words can be read and its shape can be seen, on its tint and off it",
+  (_name, theme) => {
+    const tones = ["run", "wait", "fail", "done", "off"];
+    const words = tones.flatMap((tone) =>
+      [`${tone}-soft`, "ground", "sheet", "layer", "select"].map((surface) => [`${tone}-ink`, surface]),
+    );
+    expect(below(4.5, theme, words)).toStrictEqual([]);
+    const shapes = tones.flatMap((tone) => [`${tone}-soft`, "sheet", "layer"].map((surface) => [tone, surface]));
+    expect(below(3, theme, shapes)).toStrictEqual([]);
+  },
+);
 
 test("the dark main action has the contrasts it was chosen for", () => {
   expect(
     [contrast("action", "ground", DARK), contrast("action", "sheet", DARK), contrast("action-ink", "action", DARK)].map(
       (ratio) => ratio.toFixed(2),
     ),
-  ).toStrictEqual(["12.76", "11.82", "10.04"]);
+  ).toStrictEqual(["3.92", "3.58", "4.81"]);
 });
 
 test("the page links its own icon, drawn in the shell's blue", () => {

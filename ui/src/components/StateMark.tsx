@@ -1,53 +1,55 @@
 // State as a shape, a colour and a word: the word is required, so it always sits next to the mark.
 
-const cross = { stroke: "#fff", strokeWidth: 1.6, strokeLinecap: "round" } as const;
-const frame = { x: 0.75, y: 0.75, width: 10.5, height: 10.5, rx: 1.5, fill: "none", stroke: "currentColor" } as const;
-const solid = <rect x="0.5" y="0.5" width="11" height="11" rx="1.5" fill="currentColor" />;
+const ring = <circle cx="7" cy="7" r="5.75" />;
 
 const MARKS = {
   done: (
     <>
-      {solid}
-      <path d="M3.1 6.3l1.9 1.9 3.9-4.2" fill="none" strokeLinejoin="round" {...cross} />
+      {ring}
+      <path d="M4.6 7.2l1.7 1.7 3.2-3.6" />
     </>
   ),
   fail: (
     <>
-      {solid}
-      <path d="M3.6 3.6l4.8 4.8M8.4 3.6L3.6 8.4" {...cross} />
+      {ring}
+      <path d="M5.1 5.1l3.8 3.8M8.9 5.1L5.1 8.9" />
     </>
   ),
-  // The hatch is drawn to the square's edges, so that no clip path and no document-wide id are needed.
   run: (
     <>
-      <path d="M1 3l2-2M1 7l6-6M3 11l8-8M7 11l4-4" stroke="currentColor" strokeWidth="1.7" />
-      <rect {...frame} strokeWidth="1.5" />
+      <circle cx="7" cy="7" r="5.75" opacity="0.3" />
+      <path d="M7 1.25a5.75 5.75 0 0 1 5.75 5.75" />
     </>
   ),
   wait: (
-    <rect
-      x="1"
-      y="1"
-      width="10"
-      height="10"
-      rx="1.5"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.7"
-      strokeDasharray="1.7 2.3"
-      strokeLinecap="round"
-    />
+    <>
+      {ring}
+      <path d="M7 3.9V7l2.1 1.3" />
+    </>
   ),
   end: (
     <>
-      <rect {...frame} strokeWidth="1.5" />
-      <path d="M2.5 9.5l7-7" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+      {ring}
+      <path d="M2.95 11.05l8.1-8.1" />
     </>
   ),
 };
 
 export type Mark = keyof typeof MARKS;
 export type Tone = "run" | "wait" | "fail" | "done" | "off";
+
+// Work under way that is not simply running: told by its tone, and drawn apart from it so that the colour is not the
+// only difference. Amber is an agent that is not connected, a link that is broken; grey is a run being cancelled, the
+// ring of a cancelled one that has not closed yet.
+const RUNS: Partial<Record<Tone, typeof MARKS.run>> = {
+  wait: <path d="M5.4 4H4.2a3 3 0 0 0 0 6h1.2M8.6 4h1.2a3 3 0 0 1 0 6H8.6M8.1 2.2L5.9 11.8" />,
+  off: (
+    <>
+      <circle cx="7" cy="7" r="5.75" strokeDasharray="2.6 2.42" />
+      <path d="M2.95 11.05l8.1-8.1" />
+    </>
+  ),
+};
 
 // The colour usually follows the shape; a run that waits for a silent agent, for one, has the shape of running in the
 // colour of waiting.
@@ -65,8 +67,17 @@ export function StateMark({
 }) {
   return (
     <span className={`state is-${tone}`} title={bare ? word : undefined} aria-hidden={bare || undefined}>
-      <svg className="mark" viewBox="0 0 12 12" aria-hidden="true">
-        {MARKS[mark]}
+      <svg
+        className="mark"
+        viewBox="0 0 14 14"
+        aria-hidden="true"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      >
+        {(mark === "run" && RUNS[tone]) || MARKS[mark]}
       </svg>
       {!bare && word}
     </span>

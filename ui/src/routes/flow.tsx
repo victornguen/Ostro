@@ -122,7 +122,7 @@ const FlowFacts = ({ page, flow }: { page: FlowPage; flow: FlowRow }) => (
     <Fact name="Pool">{flow.pool || "none"}</Fact>
     <Fact name="Runs at a time">{flow.maxActiveRuns}</Fact>
     <Fact name="Tasks at a time in a run">{page.maxActiveTasks}</Fact>
-    <Fact name="Version" title={flow.version || undefined}>
+    <Fact name="Version" title={flow.version || undefined} mono={flow.version !== ""}>
       {shortVersion(flow.version) || "none activated"}
     </Fact>
   </Facts>

@@ -26,7 +26,7 @@ export function PageHead({ title, heading, under, live, tab, children }: PageHea
     document.title = `${told} - ${PROJECT}`;
   }, [told]);
   return (
-    <>
+    <div className="page-top">
       <div className="page-head">
         {/* It takes the focus of a button beside it that is gone, and of a link that led to this page. */}
         <h1 tabIndex={-1}>{heading ?? title}</h1>
@@ -36,7 +36,7 @@ export function PageHead({ title, heading, under, live, tab, children }: PageHea
       <Said reserved warn>
         {live?.stale && `This page has not been refreshed since ${formatTime(live.since)}.`}
       </Said>
-    </>
+    </div>
   );
 }
 

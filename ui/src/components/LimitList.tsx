@@ -44,7 +44,7 @@ const Holders = ({ limit: { holders, holdersLeftOut } }: { limit: LimitRow }) =>
   </>
 );
 
-// `detailed`: with who holds each limit.
+// `detailed`: with who holds each limit, and a sheet to each.
 export function LimitList({ limits, detailed = false }: { limits: LimitRow[]; detailed?: boolean }) {
   if (limits.length === 0) {
     return (
@@ -55,12 +55,12 @@ export function LimitList({ limits, detailed = false }: { limits: LimitRow[]; de
     );
   }
   return (
-    <ul className="sheet list">
+    <ul className={detailed ? "list cards" : "sheet list"}>
       {limits.map((limit) => {
         const { name, exists, held, capacity } = limit;
         const text = why(limit);
         return (
-          <li key={name}>
+          <li key={name} className={detailed ? "sheet" : undefined}>
             <div className="line">
               <span className="name">{name}</span>
               {exists ? (

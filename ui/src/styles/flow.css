@@ -10,19 +10,18 @@
   .facts {
     display: flex;
     flex-wrap: wrap;
-    gap: 10px 36px;
-    padding: 14px;
-    font-family: var(--font-table);
+    gap: 14px 40px;
+    padding: 16px 20px;
     div {
       min-width: 0;
     }
     dt {
       color: var(--ink-3);
-      font-size: 0.8125rem;
-      font-weight: 600;
+      font-size: 0.75rem;
+      font-weight: 500;
     }
     dd {
-      margin-top: 1px;
+      margin-top: 2px;
       font-weight: 500;
       font-variant-numeric: tabular-nums;
       overflow-wrap: anywhere;
@@ -31,7 +30,7 @@
 
   .flow-name,
   .task-name {
-    font-weight: 650;
+    font-weight: 600;
     font-variant-numeric: normal;
     a {
       text-decoration: none;
@@ -65,19 +64,28 @@
       gap: 4px;
       margin-right: 6px;
     }
-    /* Small, so in the middle of the line and not at its top as a mark beside a word is. */
-    .marks .state {
-      vertical-align: middle;
-    }
   }
   /* Its marks, word and time change as runs end, and the columns after it must not move: what every cell holds has
-     one width, which takes a time of today on one line and a date on a second. */
+     one width, which takes a time of today on one line. A date has room beside it on a wide page, and else the time has
+     a second line. */
   @media (min-width: 721px) {
     .board.flows .latest-ended > * {
-      width: 228px;
+      width: 262px;
+    }
+    /* A page of few rows: they are taller, and the name is what they are found by. */
+    .board.flows td {
+      height: 52px;
+    }
+    .board.flows .flow-name {
+      font-size: 0.9375rem;
     }
     .board.flows .latest-ended > .muted {
       display: inline-block;
+    }
+  }
+  @media (min-width: 1400px) {
+    .board.flows .latest-ended > * {
+      width: 342px;
     }
   }
   /* What is declared: the names of what a task waits for, of its limits and of its code wrap where they must. */
@@ -114,11 +122,10 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 6px 24px;
-    padding: 8px 14px;
+    padding: 10px 14px;
     border-top: 1px solid var(--rule);
     color: var(--ink-2);
-    font-family: var(--font-table);
-    font-size: 0.8125rem;
+    font-size: 0.75rem;
   }
   .graph-legend {
     display: flex;
@@ -144,7 +151,7 @@
     align-items: center;
     gap: 8px;
     min-width: 0;
-    font-size: 0.875rem;
+    font-size: 0.8125rem;
     label {
       color: var(--ink-2);
       white-space: nowrap;
@@ -171,41 +178,64 @@
     display: flex;
     flex-wrap: wrap;
     gap: 6px 18px;
-    padding: 12px 14px;
-    font-family: var(--font-table);
-    font-variant-numeric: tabular-nums;
+    padding: 14px 16px;
+    font-family: var(--mono);
+    font-size: 0.8125rem;
+    letter-spacing: -0.02em;
+    b {
+      font-family: var(--font);
+      font-weight: 500;
+      letter-spacing: 0;
+    }
   }
 
-  /* Fields */
+  /* Fields: the browser's own elements, in the console's frame. A tick box stays the browser's. */
   .pick :is(input, select),
-  .field :is(input, select, textarea) {
+  .field :is(input:not([type="checkbox"]), select, textarea) {
     height: 32px;
     padding: 0 10px;
-    border: 1px solid var(--ink-3);
-    border-radius: 3px;
+    border: 1px solid var(--edge);
+    border-radius: var(--r-control);
     background-color: var(--sheet);
     color: var(--ink);
-    transition: border-color 150ms;
+    font-size: 0.8125rem;
+    appearance: none;
+    transition: border-color 150ms var(--ease);
     &:hover {
-      border-color: var(--ink);
+      border-color: var(--ink-3);
+    }
+    &:focus-visible {
+      border-color: var(--focus);
+      outline-offset: 0;
     }
     &::placeholder {
       color: var(--ink-3);
       opacity: 1;
     }
   }
+  /* The arrow's grey has 3:1 on the sheet of either theme. */
+  :is(.pick, .field) select {
+    padding-right: 30px;
+    background-image: url("./chevron.svg");
+    background-position: right 9px center;
+    background-repeat: no-repeat;
+    background-size: 12px;
+    cursor: pointer;
+  }
   .field {
     display: grid;
-    gap: 4px;
+    gap: 5px;
     justify-items: start;
     label {
-      font-weight: 600;
+      font-size: 0.8125rem;
+      font-weight: 500;
       overflow-wrap: anywhere;
     }
     .required {
-      color: var(--ink-2);
+      margin-left: 2px;
+      color: var(--ink-3);
       font-weight: 400;
-      font-size: 0.875rem;
+      font-size: 0.75rem;
     }
     :is(input, select, textarea) {
       width: 100%;
@@ -227,15 +257,15 @@
       border-color: var(--fail);
     }
     .hint {
-      color: var(--ink-2);
-      font-size: 0.875rem;
-      line-height: 1.35;
+      color: var(--ink-3);
+      font-size: 0.8125rem;
+      line-height: 1.4;
       overflow-wrap: anywhere;
     }
     .wrong {
       color: var(--fail-ink);
-      font-size: 0.875rem;
-      font-weight: 600;
+      font-size: 0.8125rem;
+      font-weight: 500;
     }
   }
 
@@ -247,12 +277,13 @@
     width: min(520px, calc(100vw - 28px));
     max-height: calc(100dvh - 48px);
     padding: 0;
-    border: 1px solid var(--rule-2);
-    border-radius: 3px;
+    border: 1px solid var(--sheet-edge);
+    border-radius: var(--r-sheet);
+    box-shadow: var(--lift-over);
     background: var(--sheet);
     color: var(--ink);
     &::backdrop {
-      background: rgb(10 20 34 / 55%);
+      background: rgb(10 20 34 / 50%);
     }
     form {
       display: flex;
@@ -302,8 +333,9 @@
       display: flex;
       justify-content: flex-end;
       gap: 8px;
-      padding: 14px 20px;
+      padding: 12px 20px;
       border-top: 1px solid var(--rule);
+      background: var(--layer);
     }
   }
 
@@ -347,7 +379,7 @@
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     gap: 6px;
-    padding: 10px 14px;
+    padding: 12px 16px;
   }
   /* Where not all fit, the strip scrolls by itself and not the page. Reversed, it begins at its right end, so that the
      latest is in view, while the list in it reads from the oldest. */
@@ -372,9 +404,12 @@
       width: 24px;
       height: 64px;
       padding: 4px 0;
-      border-radius: 2px;
-      &:hover {
-        background: var(--select);
+      border-radius: var(--r-small);
+      /* The line that the bars stand on, over the mark. */
+      background: linear-gradient(var(--rule-2)) 0 calc(100% - 19px) / 100% 1px no-repeat;
+      transition: background-color 150ms var(--ease);
+      &:is(:hover, :focus-visible) {
+        background-color: var(--select);
       }
       /* Inside, since the scroller would cut it. */
       &:focus-visible {
@@ -385,18 +420,26 @@
     .state {
       pointer-events: none;
     }
+    .mark {
+      width: 12px;
+      height: 12px;
+    }
   }
   /* The clock's fill for the state, stood upright. */
   .strip-bar {
     position: relative;
     flex: none;
     width: 12px;
+    transition: transform 150ms var(--ease);
     &::before {
       content: "";
       position: absolute;
       inset: 0;
-      border-radius: 2px;
+      border-radius: 3px 3px 0 0;
     }
+  }
+  .strip-scroll a:is(:hover, :focus-visible) .strip-bar {
+    transform: scaleX(1.5);
   }
   /* Forced colours draw no background, and the height would be gone with it. */
   @media (forced-colors: active) {
@@ -406,7 +449,7 @@
   }
   .strip-words {
     color: var(--ink-2);
-    font-size: 0.875rem;
+    font-size: 0.8125rem;
     font-variant-numeric: tabular-nums;
   }
   /* Narrow, the words of a full strip take two lines: two are held, so that waiting is as high. */

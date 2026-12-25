@@ -136,12 +136,20 @@ export function Shell() {
     <>
       <a
         href="#content"
-        className="sr-only focus:not-sr-only focus:absolute focus:top-2 focus:left-2 focus:z-10 focus:rounded-[3px] focus:bg-sheet focus:px-3 focus:py-1.5 focus:text-ink"
+        className={cn(
+          "sr-only focus:not-sr-only focus:absolute focus:top-2 focus:left-2 focus:z-10",
+          "focus:rounded-control focus:bg-sheet focus:px-3 focus:py-1.5 focus:text-ink",
+        )}
       >
         Skip to content
       </a>
       <header className="shell">
         <Link to="/" activeOptions={{ exact: true }} className="brand">
+          {/* Runs on a clock: three lanes, each begun later than the one above. */}
+          <svg viewBox="0 0 22 22" aria-hidden="true">
+            <rect width="22" height="22" rx="6" fill="var(--action)" />
+            <path d="M5 6.75h7M7.5 11h7M11 15.25h6" stroke="#fff" strokeWidth="2.25" strokeLinecap="round" />
+          </svg>
           {PROJECT}
         </Link>
         <nav className="areas" aria-label="Areas">

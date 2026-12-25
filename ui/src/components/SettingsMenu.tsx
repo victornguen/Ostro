@@ -4,6 +4,7 @@ import { nodeName } from "../api/clock";
 import { CHOICES, changeSettings, type Settings, useSettings } from "../api/settings";
 import type { Head } from "../gen/console_pb";
 import { Button } from "./ui/button";
+import { cn } from "./ui/cn";
 
 // A setting's name, the words of its choices, and, where the name does not tell it, what it is about.
 const WORDS: { [K in keyof Settings]: [string, Record<Settings[K], string>, string?] } = {
@@ -33,12 +34,15 @@ export function SettingsMenu({ head }: { head?: Head }) {
       <DropdownMenu.Portal>
         <DropdownMenu.Content
           align="end"
-          sideOffset={4}
-          className="z-10 max-h-(--radix-dropdown-menu-content-available-height) min-w-44 overflow-y-auto rounded-[3px] border border-rule-2 bg-sheet p-1 text-ink"
+          sideOffset={8}
+          className={cn(
+            "z-10 max-h-(--radix-dropdown-menu-content-available-height) min-w-52 overflow-y-auto p-1.5",
+            "rounded-sheet border border-rule bg-over text-ink shadow-over",
+          )}
         >
           {/* Where the top bar has no room for it. */}
           {head && (
-            <DropdownMenu.Label className="max-w-64 px-2 pt-2 pb-1 text-ink-2 text-sm min-[961px]:hidden">
+            <DropdownMenu.Label className="max-w-64 px-2 pt-2 pb-1 text-ink-2 text-[0.8125rem] min-[961px]:hidden">
               {head.epoch === undefined ? (
                 "No leader"
               ) : (
@@ -60,7 +64,7 @@ export function SettingsMenu({ head }: { head?: Head }) {
                   changeSettings({ [name]: CHOICES[name].find((choice) => String(choice) === picked) })
                 }
               >
-                <DropdownMenu.Label id={`${id}${name}`} className="px-2 pt-2 pb-1 font-semibold text-ink-3 text-xs">
+                <DropdownMenu.Label id={`${id}${name}`} className="px-2 pt-2.5 pb-1 font-medium text-ink-3 text-xs">
                   {title}
                 </DropdownMenu.Label>
                 {about && (
@@ -72,9 +76,13 @@ export function SettingsMenu({ head }: { head?: Head }) {
                   <DropdownMenu.RadioItem
                     key={choice}
                     value={String(choice)}
-                    className="relative flex cursor-pointer select-none items-center rounded-[3px] py-1 pr-3 pl-7 text-sm -outline-offset-2 data-highlighted:bg-select"
+                    className={cn(
+                      "relative flex cursor-pointer select-none items-center rounded-small py-1 pr-3 pl-7",
+                      "text-[0.8125rem] -outline-offset-2 data-[state=checked]:font-medium",
+                      "data-highlighted:bg-[light-dark(var(--select),var(--raised))]",
+                    )}
                   >
-                    <DropdownMenu.ItemIndicator className="absolute left-2">
+                    <DropdownMenu.ItemIndicator className="absolute left-2 text-accent">
                       <svg viewBox="0 0 12 12" className="size-3" aria-hidden="true" fill="none" stroke="currentColor">
                         <path
                           d="M2 6.5l2.5 2.5L10 3.5"

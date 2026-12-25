@@ -7,6 +7,7 @@ import { RunLink } from "./RunLink";
 import { rowLink } from "./rowLink";
 import { StateMark } from "./StateMark";
 import { Since, Time, Took } from "./Time";
+import { cn } from "./ui/cn";
 import { Body, Cell, ColumnHead, Head, Row, Table } from "./ui/table";
 
 const None = () => <span className="muted">none</span>;
@@ -44,7 +45,7 @@ function BoardRow({ row, now, linked, ofFlow }: BoardRowProps) {
           {row.startedMs !== undefined && row.endedMs !== undefined && (
             <>
               ,{" "}
-              <span className="whitespace-nowrap">
+              <span className="lasted">
                 took <Took from={row.startedMs} to={row.endedMs} />
               </span>
             </>
@@ -68,10 +69,11 @@ function BoardRow({ row, now, linked, ofFlow }: BoardRowProps) {
   );
 }
 
-type RunTableProps = { rows: RunRow[]; now: bigint; linked: Linked; ofFlow?: boolean };
-export const RunTable = ({ rows, now, linked, ofFlow }: RunTableProps) => (
+// `mixed`: with runs that ended among them, whose times are longer. Its columns are as wide as what stands in them.
+type RunTableProps = { rows: RunRow[]; now: bigint; linked: Linked; ofFlow?: boolean; mixed?: boolean };
+export const RunTable = ({ rows, now, linked, ofFlow, mixed }: RunTableProps) => (
   <div className="sheet">
-    <Table className="board steady">
+    <Table className={cn("board", mixed ? "of-runs" : "steady")}>
       <Head>
         <Row>
           <ColumnHead>Run</ColumnHead>

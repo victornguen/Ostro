@@ -78,31 +78,38 @@ function PoolText({ pool, agentsKnown }: { pool: PoolRow; agentsKnown: boolean }
 
 type PoolListProps = { pools: PoolRow[]; head: Head; detailed?: boolean };
 
-// `detailed`: with since when tasks wait and agents are connected.
+// `detailed`: with since when tasks wait and agents are connected, and a sheet to each pool.
 export function PoolList({ pools, head: { agentsKnown, leader }, detailed = false }: PoolListProps) {
+  const items = pools.map((pool) => (
+    <Fragment key={pool.name}>
+      <li>
+        <div className="line">
+          <span className="name">{pool.name}</span>
+          <span className="figure">
+            <Ready pool={pool} agentsKnown={agentsKnown} />
+          </span>
+        </div>
+        {detailed && <PoolText pool={pool} agentsKnown={agentsKnown} />}
+      </li>
+      {pool.agents.map((agent) => (
+        <Agent key={agent.name} agent={agent} agentsKnown={agentsKnown} detailed={detailed} />
+      ))}
+    </Fragment>
+  ));
   return (
     <>
       {pools.length === 0 ? (
         <p className="sheet empty">There are no pools.</p>
-      ) : (
-        <ul className="sheet list">
-          {pools.map((pool) => (
-            <Fragment key={pool.name}>
-              <li>
-                <div className="line">
-                  <span className="name">{pool.name}</span>
-                  <span className="figure">
-                    <Ready pool={pool} agentsKnown={agentsKnown} />
-                  </span>
-                </div>
-                {detailed && <PoolText pool={pool} agentsKnown={agentsKnown} />}
-              </li>
-              {pool.agents.map((agent) => (
-                <Agent key={agent.name} agent={agent} agentsKnown={agentsKnown} detailed={detailed} />
-              ))}
-            </Fragment>
+      ) : detailed ? (
+        <div className="cards">
+          {items.map((item) => (
+            <ul key={item.key} className="sheet list">
+              {item}
+            </ul>
           ))}
-        </ul>
+        </div>
+      ) : (
+        <ul className="sheet list">{items}</ul>
       )}
       <p className="note">
         {agentsKnown

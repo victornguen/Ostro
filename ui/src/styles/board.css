@@ -5,7 +5,19 @@
     max-width: 75ch;
     strong {
       color: var(--ink);
-      font-weight: 600;
+      font-weight: 500;
+    }
+  }
+  /* A link that stands beside something and acts for it: a button without a frame. */
+  .quiet-link {
+    padding: 4px 8px;
+    border-radius: var(--r-control);
+    color: var(--accent);
+    font-size: 0.8125rem;
+    font-weight: 500;
+    transition: background-color 150ms var(--ease);
+    &:hover {
+      background: var(--select);
     }
   }
   section + section,
@@ -16,10 +28,19 @@
     display: flex;
     align-items: center;
     gap: 16px;
+    min-height: 32px;
     margin-bottom: 10px;
     .count {
-      color: var(--ink-3);
-      font-weight: 400;
+      margin-left: 4px;
+      padding: 2px 7px;
+      border-radius: var(--r-small);
+      background: var(--track);
+      color: var(--ink-2);
+      font-size: 0.75rem;
+      font-weight: 500;
+      letter-spacing: 0;
+      font-variant-numeric: tabular-nums;
+      vertical-align: 1px;
     }
     .right {
       margin-left: auto;
@@ -27,8 +48,8 @@
   }
   .note {
     color: var(--ink-3);
-    font-size: 0.875rem;
-    margin-top: 10px;
+    font-size: 0.8125rem;
+    margin-top: 12px;
     max-width: 110ch;
   }
   .columns {
@@ -65,63 +86,95 @@
   }
   .sheet {
     background: var(--sheet);
-    border: 1px solid var(--rule);
-    border-radius: 3px;
+    border-radius: var(--r-sheet);
+    /* The outline is a ring and not a border: by day, when it is clear, a head's fill still meets the sheet's edge. */
+    box-shadow:
+      0 0 0 1px var(--sheet-edge),
+      var(--lift);
     /* Names too long for the page scroll inside their sheet. */
     &:has(> .board) {
       overflow-x: auto;
+      /* A shade at an edge says that there is more beyond it: the two patches scroll along and cover it at the end. */
+      --shade: light-dark(rgb(22 42 74 / 16%), rgb(0 0 0 / 55%));
+      background:
+        linear-gradient(to right, var(--sheet) 40%, transparent) left / 40px 100% no-repeat local,
+        linear-gradient(to left, var(--sheet) 40%, transparent) right / 40px 100% no-repeat local,
+        linear-gradient(to right, var(--shade), transparent) left / 12px 100% no-repeat scroll,
+        linear-gradient(to left, var(--shade), transparent) right / 12px 100% no-repeat scroll,
+        var(--sheet);
     }
   }
+  /* Forced colours draw no shadow, and a sheet would have no edge. */
+  @media (forced-colors: active) {
+    .sheet {
+      border: 1px solid CanvasText;
+    }
+  }
+  /* Nothing to show, and why: the sentence in the middle of its sheet, under a tray that is empty. The drawing's grey
+     has 3:1 on the sheet of either theme. */
   .empty {
-    padding: 14px;
+    padding: 32px 24px 36px;
     color: var(--ink-2);
+    text-align: center;
+    text-wrap: balance;
+    &::before {
+      content: "";
+      display: block;
+      width: 28px;
+      height: 28px;
+      margin: 0 auto 10px;
+      background: url("./empty.svg") center / contain no-repeat;
+    }
     strong {
       color: var(--ink);
       font-weight: 600;
     }
+    > div {
+      justify-content: center;
+    }
+  }
+  /* No answer is not the same as nothing to show: a link that is broken. */
+  .empty.is-silent::before {
+    background-image: url("./silent.svg");
   }
   .muted {
     color: var(--ink-3);
   }
 
+  /* A track, and the taken choice as a chip raised off it. */
   .seg {
     display: inline-flex;
-    border: 1px solid var(--rule-2);
-    border-radius: 3px;
-    overflow: hidden;
-    background: var(--ground);
+    gap: 2px;
+    padding: 3px;
+    border-radius: var(--r-control);
+    background: var(--track);
     button {
-      height: 30px;
-      padding: 0 12px;
-      font-size: 0.875rem;
+      height: 26px;
+      padding: 0 11px;
+      border-radius: var(--r-small);
+      font-size: 0.8125rem;
       font-weight: 500;
       color: var(--ink-2);
       cursor: pointer;
       transition:
-        background-color 150ms,
-        color 150ms;
-    }
-    button + button {
-      border-left: 1px solid var(--rule-2);
+        background-color 180ms var(--ease),
+        box-shadow 180ms var(--ease),
+        color 180ms var(--ease);
     }
     button:hover {
       color: var(--ink);
     }
-    /* The line along the foot, as on the top bar's current page: inside, so that it moves no word. */
     button[aria-pressed="true"] {
-      background: var(--sheet);
+      background: var(--raised);
       color: var(--ink);
-      font-weight: 650;
-      box-shadow: inset 0 -2px 0 var(--ink);
+      box-shadow: var(--lift-chip);
     }
-    /* Inside, since the frame would cut it, and a pixel clear of the line along the foot: under forced colours both are
-       drawn in one colour. */
     button:focus-visible {
-      outline-offset: -5px;
+      outline-offset: -1px;
     }
   }
-  /* Forced colours draw no shadow, and weight alone does not tell the pressed choice: the foot line is a border in the
-     system's colour for what is selected, with as much above it, so that no word moves. */
+  /* Forced colours draw neither fill nor shadow, and nothing would tell the pressed choice: it gets a line along its
+     foot in the system's colour for what is selected, with as much above it, so that no word moves. */
   @media (forced-colors: active) {
     .seg button[aria-pressed="true"] {
       padding-top: 2px;
@@ -133,8 +186,7 @@
   .board {
     width: 100%;
     border-collapse: collapse;
-    font-family: var(--font-table);
-    font-size: 0.9375rem;
+    font-size: 0.84375rem;
     th,
     td {
       text-align: left;
@@ -147,15 +199,16 @@
       font-variant-numeric: tabular-nums;
     }
     thead th {
-      height: 32px;
-      font-size: 0.8125rem;
-      font-weight: 600;
-      color: var(--ink-2);
-      border-bottom: 1px solid var(--rule-2);
+      height: 36px;
+      background: var(--layer);
+      font-size: 0.75rem;
+      font-weight: 500;
+      color: var(--ink-3);
+      border-bottom: 1px solid var(--rule);
     }
     tbody tr {
       border-bottom: 1px solid var(--rule);
-      transition: background-color 150ms;
+      transition: background-color 150ms var(--ease);
     }
     tbody tr:last-child {
       border-bottom: 0;
@@ -168,21 +221,27 @@
     .num {
       text-align: right;
     }
-    /* The word on the line of its row's text: a flex box would otherwise sit on the mark. */
     .state {
-      vertical-align: top;
+      vertical-align: middle;
     }
     .remark {
       white-space: normal;
       overflow-wrap: anywhere;
       min-width: 260px;
       width: 44%;
-      padding-top: 7px;
-      padding-bottom: 7px;
-      line-height: 1.35;
+      padding-top: 8px;
+      padding-bottom: 8px;
+      line-height: 1.4;
       font-variant-numeric: normal;
     }
     .when {
+      color: var(--ink-2);
+    }
+    /* A date and its clock are one word, and so is how long something took. */
+    :is(.time, .lasted) {
+      white-space: nowrap;
+    }
+    .day {
       color: var(--ink-2);
     }
   }
@@ -193,7 +252,7 @@
       width: 20%;
     }
     .of-state {
-      width: 162px;
+      width: 184px;
     }
     .of-since {
       width: 206px;
@@ -205,7 +264,7 @@
       width: 132px;
     }
     .of-agent {
-      width: 100px;
+      width: 104px;
     }
     /* Narrow padding: a time of an hour and more stands on one line in 84px. */
     .of-took {
@@ -215,8 +274,8 @@
       white-space: nowrap;
     }
     td {
-      padding-block: 6px;
-      line-height: 1.35;
+      padding-block: 8px;
+      line-height: 1.4;
       white-space: normal;
       overflow-wrap: anywhere;
     }
@@ -232,15 +291,18 @@
       width: 30%;
     }
     .of-state {
-      width: 130px;
+      width: 140px;
     }
-    .of-at,
+    /* A time of another day, with its date, on one line. */
+    .of-at {
+      width: 152px;
+    }
     th.took {
       width: 96px;
     }
     td {
-      padding-block: 6px;
-      line-height: 1.35;
+      padding-block: 8px;
+      line-height: 1.4;
       white-space: normal;
       overflow-wrap: anywhere;
     }
@@ -256,15 +318,19 @@
     text-decoration: none;
     font-variant-numeric: normal;
     .flow {
-      font-weight: 650;
+      font-weight: 600;
     }
-    .key {
+    .key,
+    .key-cut {
       color: var(--ink-2);
+      font-family: var(--mono);
+      font-size: 0.92em;
+      letter-spacing: -0.02em;
     }
     /* On one flow's page the key alone names the run. */
     .key.is-name {
       color: var(--ink);
-      font-weight: 650;
+      font-weight: 500;
     }
   }
   /* Only a narrow page's lane writes a key cut: see the clock's styles. */
@@ -279,11 +345,12 @@
   [data-opens]:hover .run-link :is(.flow, .is-name) {
     text-decoration: underline;
     text-decoration-thickness: 1px;
-    text-underline-offset: 0.18em;
+    text-underline-offset: 0.22em;
   }
   .board .run-link {
     display: inline-flex;
     flex-wrap: wrap;
+    align-items: baseline;
     max-width: 100%;
     gap: 0 8px;
     .key {
@@ -292,19 +359,56 @@
       text-overflow: ellipsis;
     }
   }
+  @media (min-width: 721px) {
+    /* Every run, those that ended among them. A column grows with what stands in it and the reasons take the rest, so
+       that a run that ended has one line. */
+    .board.of-runs {
+      .of-state {
+        width: 184px;
+      }
+      .of-since {
+        width: 206px;
+      }
+      .of-task {
+        width: 120px;
+      }
+      .of-agent {
+        width: 80px;
+      }
+      td {
+        line-height: 1.4;
+      }
+      .state {
+        width: max-content;
+        max-width: 156px;
+      }
+      .remark {
+        width: 100%;
+        min-width: 200px;
+      }
+      .run-link {
+        flex-wrap: nowrap;
+      }
+      .key {
+        width: max-content;
+        white-space: normal;
+        overflow-wrap: anywhere;
+      }
+    }
+  }
 
   /* Limits, pools and agents */
   .list {
-    font-family: var(--font-table);
+    font-size: 0.84375rem;
     li {
-      padding: 10px 14px;
+      padding: 12px 16px;
       border-bottom: 1px solid var(--rule);
     }
     li:last-child {
       border-bottom: 0;
     }
     li.child {
-      padding-left: 30px;
+      padding-left: 32px;
     }
     .line {
       display: flex;
@@ -313,7 +417,7 @@
       gap: 0 10px;
     }
     .name {
-      font-weight: 650;
+      font-weight: 600;
       min-width: 0;
       overflow-wrap: anywhere;
     }
@@ -325,24 +429,27 @@
     }
     .figure b {
       color: var(--ink);
-      font-weight: 650;
+      font-weight: 600;
     }
     .why {
-      margin-top: 3px;
-      font-size: 0.875rem;
-      line-height: 1.35;
-      color: var(--ink-2);
+      margin-top: 4px;
+      font-size: 0.8125rem;
+      line-height: 1.45;
+      color: var(--ink-3);
     }
+  }
+  .measure + .why {
+    margin-top: 8px;
   }
   .measure {
     display: flex;
     gap: 2px;
-    margin-top: 7px;
+    margin-top: 8px;
     i {
       flex: 1;
-      height: 8px;
-      background: var(--rule);
-      border-radius: 1px;
+      height: 6px;
+      background: var(--track);
+      border-radius: 3px;
     }
     i.held {
       display: block;
@@ -350,6 +457,41 @@
     }
     &.is-full i.held {
       background: var(--wait);
+    }
+  }
+  /* A page that is one list of such things: a sheet to each, side by side where there is room for two. */
+  .cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 416px), 1fr));
+    gap: 20px;
+    align-items: start;
+    &.list > li {
+      padding: 16px 20px 18px;
+      border-bottom: 0;
+    }
+    /* A pool heads the list of its agents, as a table's head does its rows. */
+    > .list > li {
+      padding: 14px 20px 16px;
+      &:first-child {
+        border-radius: var(--r-sheet) var(--r-sheet) 0 0;
+        background: var(--layer);
+      }
+      &:only-child {
+        border-radius: var(--r-sheet);
+      }
+    }
+    > li > .line > .name,
+    > .list > li:first-child > .line > .name {
+      font-size: 0.9375rem;
+      letter-spacing: -0.011em;
+    }
+    .measure {
+      gap: 3px;
+      margin-top: 10px;
+      i {
+        height: 8px;
+        border-radius: 4px;
+      }
     }
   }
 
@@ -360,13 +502,20 @@
     .board .optional {
       display: none;
     }
+    /* The heading and three fields do not fit on one line. */
+    .section-head:has(.filters) {
+      flex-wrap: wrap;
+      .filters {
+        width: 100%;
+        margin-left: 0;
+      }
+    }
   }
   /* Narrower than this the reasons would have no room: the sheet scrolls. */
   @media (min-width: 721px) {
     .board.of-ended {
       min-width: 680px;
-      /* Tighter than elsewhere: a date, which a time of another day has before it, and a time of an hour and more
-         have 96px. */
+      /* Tighter than elsewhere, for the reasons' sake. */
       th:is(.of-at, .took),
       td:is([data-label="At"], .took) {
         padding-inline: 4px;
@@ -380,6 +529,18 @@
       min-width: 960px;
     }
   }
+  @media (min-width: 721px) and (max-width: 1399px) {
+    /* Not enough for both parts of an ended run's time in one line: then every such run has two. */
+    .board.of-runs {
+      .lasted {
+        display: block;
+      }
+      th,
+      td {
+        padding-inline: 10px;
+      }
+    }
+  }
   @media (min-width: 1101px) {
     /* Room between the headings "Tasks ended" and "On task", which would read as one: from here on both stand. The
        agent's column gives what it takes, so that the reasons keep theirs. */
@@ -391,7 +552,7 @@
         padding-right: 28px;
       }
       .of-agent {
-        width: 86px;
+        width: 94px;
       }
     }
     /* Beside a column of other things, as on a flow's page: the times break into two lines, for the reasons' sake.
@@ -401,26 +562,37 @@
         width: 14%;
       }
       .of-state {
-        width: 150px;
+        width: 166px;
       }
+      /* The date of another day stays beside its clock. */
       .of-since {
-        width: 130px;
+        width: 160px;
       }
-      .of-count {
-        width: 112px;
+      td:nth-child(3) {
+        padding-right: 4px;
+      }
+      .of-count.num {
+        width: 100px;
+      }
+      .num {
+        padding-left: 0;
       }
       .of-task {
-        width: 110px;
+        width: 100px;
       }
       /* With its element, so that it outweighs the width above by its selector and not by coming later. */
       th.of-agent {
-        width: 88px;
+        width: 80px;
       }
     }
   }
   @media (max-width: 720px) {
     .section-head {
       flex-wrap: wrap;
+    }
+    /* Under other lines its words begin where theirs do. */
+    .quiet-link {
+      margin-left: -8px;
     }
     .board {
       &,
@@ -439,7 +611,7 @@
         display: grid;
         grid-template-columns: 1fr auto;
         gap: 2px 12px;
-        padding: 10px 14px;
+        padding: 12px 16px;
       }
       &,
       &.steady {
@@ -491,6 +663,18 @@
         width: auto;
         padding: 0;
         text-align: left;
+      }
+      /* No comma begins a line. */
+      td:has(.time) {
+        overflow-wrap: normal;
+      }
+      &:not(.flows) td:has(> .state),
+      .took {
+        justify-self: end;
+      }
+      /* A date, its clock and how long it has been: one line where the page has room for it. */
+      &:not(.of-run, .of-ended, .flows) td:nth-child(3) {
+        grid-column: 1 / -1;
       }
       .remark:empty,
       .of-took:empty {

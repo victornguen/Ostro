@@ -1,8 +1,8 @@
 // The flow as a picture: tasks on plates, work moving along the lines between them. Loaded only where it is shown.
 //
-// What moves, and why: dashes run into a task that runs, the hatch of a running task drifts, a task that has succeeded
-// hands over with one pulse along each line out of it, and a task that changes state has its mark drawn again. The
-// motion itself is in `graph.css`; this file only says what has changed since the answer before.
+// What moves, and why: dashes run into a task that runs, a task that has succeeded hands over with one pulse along each
+// line out of it, and a task that changes state has its mark drawn again. The motion itself is in `graph.css`; this
+// file only says what has changed since the answer before.
 import { Link } from "@tanstack/react-router";
 import {
   type Edge as FlowEdge,
@@ -138,7 +138,6 @@ function TaskPlate({ id, data: { task, run, changed }, positionAbsoluteX, positi
         {view ? <StateMark {...view} /> : task.kind}{" "}
         {task.attempt ? <span className="plate-attempt">attempt {task.attempt}</span> : null}
       </span>
-      {view && <i className="plate-band" aria-hidden="true" />}
       <Handle type="target" position={Position.Left} isConnectable={false} />
       <Handle type="source" position={Position.Right} isConnectable={false} />
     </>

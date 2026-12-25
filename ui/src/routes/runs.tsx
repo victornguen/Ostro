@@ -442,7 +442,7 @@ function List({ overview, head, stale, place, onHeard }: ListProps) {
   // Of digits that no listed key has, a server may still know the run: the latest to end are far more than it lists.
   const number = key !== undefined && isRunId(key) ? String(BigInt(key)) : undefined;
   const open = number !== undefined && (
-    <Link className="underline" to="/runs/$run" params={{ run: number }}>
+    <Link className="text-accent underline" to="/runs/$run" params={{ run: number }}>
       Open run {number}
     </Link>
   );
@@ -499,9 +499,9 @@ function List({ overview, head, stale, place, onHeard }: ListProps) {
           />
         </div>
       </div>
-      {above && <p className="note mt-0 mb-2.5">{above}</p>}
+      {above && <p className="note mt-0 mb-2.5 text-ink-2">{above}</p>}
       {rows.length > 0 ? (
-        <RunTable rows={rows} now={head.nowMs} linked={linked} />
+        <RunTable rows={rows} now={head.nowMs} linked={linked} mixed />
       ) : awaited ? (
         <p className="sheet empty">Waiting for history. {open}</p>
       ) : blamed ? (

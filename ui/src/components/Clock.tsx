@@ -148,7 +148,7 @@ const stands = ({ task, attempt }: Span, spans: Span[]) =>
 
 function barClass(span: Span, spans: Span[]): string {
   const sameTask = spans.filter(({ task }) => task === span.task);
-  // One attempt in two pieces, such as running and then told to stop: drawn as one bar whose hatch changes.
+  // One attempt in two pieces, such as running and then told to stop: drawn as one bar whose texture changes.
   const meets = (one: Span, next: Span) =>
     one.attempt === next.attempt && one.toMs === next.fromMs && one.toMs !== undefined;
   return cn(
@@ -511,7 +511,13 @@ export function LaneClock(props: LaneClockProps) {
       </div>
       <p className="sr-only">{about}</p>
       <div
-        className={cn("sheet diagram", !flows && "of-tasks", fitted && "is-ended")}
+        // Still: nothing in it is at work now, so nothing in it moves by itself.
+        className={cn(
+          "sheet diagram",
+          !flows && "of-tasks",
+          fitted && "is-ended",
+          (frozen || endedAt !== undefined) && "is-still",
+        )}
         style={
           {
             "--grid": percent(axis.step / (end - start)),

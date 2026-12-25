@@ -14,9 +14,7 @@ export function Pools() {
   return (
     <>
       <PageHead title="Pools" live={useLive(answer)} />
-      <div className="reading">
-        {data?.head ? <PoolList pools={data.pools} head={data.head} detailed /> : <Unanswered />}
-      </div>
+      {data?.head ? <PoolList pools={data.pools} head={data.head} detailed /> : <Unanswered />}
     </>
   );
 }

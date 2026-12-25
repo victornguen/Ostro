@@ -1,14 +1,8 @@
 @layer components {
-  .crumbs {
-    color: var(--ink-2);
-    font-size: 0.875rem;
-    margin-bottom: 8px;
-    overflow-wrap: anywhere;
-  }
   /* The task that the address names */
   .board tbody tr[aria-current] {
     background: var(--select);
-    box-shadow: inset 3px 0 0 var(--ink-2);
+    box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 55%, transparent);
   }
   .board tbody tr:focus-visible {
     outline-offset: -2px;
@@ -34,20 +28,32 @@
     overflow-wrap: anywhere;
     .key {
       color: var(--ink-2);
+      font-family: var(--mono);
+      font-size: 0.875em;
       font-weight: 400;
+      letter-spacing: -0.04em;
     }
   }
   /* What failed, or what the run waits for. Its line is there while there is nothing to say. */
   .why-line {
-    min-height: 1.45em;
+    min-height: 1.5em;
     max-width: 75ch;
-    margin-top: 6px;
+    margin-top: 8px;
     overflow-wrap: anywhere;
     a {
-      font-weight: 600;
+      font-weight: 500;
     }
     .rest {
       color: var(--ink-2);
+    }
+  }
+  .crumbs {
+    color: var(--ink-2);
+    font-size: 0.8125rem;
+    margin-bottom: 6px;
+    overflow-wrap: anywhere;
+    a:not(:hover) {
+      text-decoration: none;
     }
   }
   .facts .copy {
@@ -75,7 +81,7 @@
     transform: translateY(-50%);
     display: flex;
     color: var(--ink-2);
-    font-size: 0.8125rem;
+    font-size: 0.75rem;
     span {
       overflow: hidden;
       text-overflow: ellipsis;
@@ -101,15 +107,14 @@
     --paper: var(--tint);
   }
 
-  /* A page that is one list: a figure stays near the name it belongs to. */
-  .reading {
-    max-width: 860px;
-  }
   .list .holders {
-    margin-top: 8px;
+    margin-top: 12px;
     border-top: 1px solid var(--rule);
     li {
-      padding: 6px 0 6px 16px;
+      padding: 6px 0;
+    }
+    li:first-child {
+      padding-top: 10px;
     }
     li:not(:last-child) {
       border-bottom: 0;

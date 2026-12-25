@@ -29,7 +29,7 @@ export function Unanswered({ unknown }: { unknown?: ReactNode }) {
   if (unknown) return <Unknown>{unknown}</Unknown>;
   if (!failed) return <p className="note">Waiting for the first answer.</p>;
   return (
-    <p className="note">
+    <p className="sheet empty is-silent">
       {words ? sentence(`The server cannot answer: ${words}`) : "No server has answered yet."}{" "}
       {updates ? "The page keeps asking." : "Updates are paused, so the page does not ask again."}
     </p>

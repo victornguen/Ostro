@@ -2,11 +2,12 @@
   /* The top bar */
   .shell {
     display: flex;
-    align-items: stretch;
-    gap: 28px;
+    align-items: center;
+    gap: 24px;
     white-space: nowrap;
-    height: 48px;
-    padding: 0 24px;
+    height: 52px;
+    /* On a wide screen the bar's content stands over the page's. */
+    padding: 0 max(24px, calc((100% - 1440px) / 2 + 24px));
     background: var(--shell);
     color: var(--shell-ink);
     border-bottom: 1px solid var(--shell-rule);
@@ -18,25 +19,33 @@
     display: flex;
     align-items: center;
     gap: 9px;
-    font-weight: 800;
-    font-size: 1.125rem;
+    font-weight: 600;
+    font-size: 1rem;
     letter-spacing: -0.02em;
     text-decoration: none;
+    svg {
+      flex: none;
+      width: 22px;
+      height: 22px;
+    }
   }
   .areas {
     display: flex;
-    align-items: stretch;
+    align-items: center;
     gap: 2px;
   }
   .areas a {
     display: flex;
     align-items: center;
-    padding: 0 12px;
+    height: 32px;
+    padding: 0 11px;
+    border-radius: var(--r-control);
     color: var(--shell-ink-2);
     text-decoration: none;
     font-weight: 500;
-    border-bottom: 2px solid transparent;
-    border-top: 2px solid transparent;
+    transition:
+      background-color 150ms var(--ease),
+      color 150ms var(--ease);
   }
   .areas a:hover {
     color: var(--shell-ink);
@@ -44,16 +53,22 @@
   }
   .areas a[aria-current="page"] {
     color: var(--shell-ink);
-    border-bottom-color: var(--shell-ink);
-    font-weight: 600;
+    background: var(--shell-chip);
+  }
+  /* Forced colours draw no fill, and the current page would be told from the others by nothing. */
+  @media (forced-colors: active) {
+    .areas a[aria-current="page"] {
+      outline: 2px solid Highlight;
+      outline-offset: -2px;
+    }
   }
   .cluster {
     margin-left: auto;
     display: flex;
     align-items: center;
-    gap: 20px;
+    gap: 8px;
     color: var(--shell-ink-2);
-    font-size: 0.875rem;
+    font-size: 0.8125rem;
     font-variant-numeric: tabular-nums;
   }
   /* A long warning takes none of the button's 32px. */
@@ -66,7 +81,7 @@
   }
   .cluster b {
     color: var(--shell-ink);
-    font-weight: 600;
+    font-weight: 500;
   }
   .cluster .age {
     white-space: normal;
@@ -76,7 +91,7 @@
   }
   .cluster .is-warn {
     color: var(--shell-wait);
-    font-weight: 600;
+    font-weight: 500;
   }
   /* A server's own words may be long: two lines, and the title has them whole. */
   .cluster .age.is-warn span:last-child {
@@ -85,7 +100,7 @@
     -webkit-line-clamp: 2;
     overflow: hidden;
     max-width: 60ch;
-    line-height: 1.25;
+    line-height: 1.2;
   }
   .pulse {
     flex: none;
@@ -99,47 +114,53 @@
     border: 2px solid currentColor;
   }
 
-  /* A state: its mark and, always, its word */
+  /* A state: its mark and, always, its word, on a tint of its colour */
   .state {
+    --tone: var(--off);
+    --tone-ink: var(--off-ink);
+    --soft: var(--off-soft);
     display: inline-flex;
     align-items: center;
-    gap: 8px;
-    font-weight: 600;
+    gap: 5px;
+    color: var(--tone-ink);
+    font-size: 0.78125rem;
+    line-height: 16px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    white-space: normal;
+    text-wrap: balance;
+  }
+  /* A shape that stands alone has no tint, and neither has a word whose shape stands elsewhere. */
+  .state:not([aria-hidden]):has(> .mark) {
+    padding: 3px 8px 3px 6px;
+    border-radius: var(--r-small);
+    background: var(--soft);
   }
   .mark {
-    width: 12px;
-    height: 12px;
     flex: none;
+    width: 14px;
+    height: 14px;
+    color: var(--tone);
   }
   .is-run {
-    color: var(--run-ink);
-    .mark {
-      color: var(--run);
-    }
+    --tone: var(--run);
+    --tone-ink: var(--run-ink);
+    --soft: var(--run-soft);
   }
   .is-wait {
-    color: var(--wait-ink);
-    .mark {
-      color: var(--wait);
-    }
+    --tone: var(--wait);
+    --tone-ink: var(--wait-ink);
+    --soft: var(--wait-soft);
   }
   .is-fail {
-    color: var(--fail-ink);
-    .mark {
-      color: var(--fail);
-    }
+    --tone: var(--fail);
+    --tone-ink: var(--fail-ink);
+    --soft: var(--fail-soft);
   }
   .is-done {
-    color: var(--done-ink);
-    .mark {
-      color: var(--done);
-    }
-  }
-  .is-off {
-    color: var(--off-ink);
-    .mark {
-      color: var(--off);
-    }
+    --tone: var(--done);
+    --tone-ink: var(--done-ink);
+    --soft: var(--done-soft);
   }
 
   /* One line, which needs about 910px with short names. Longer ones give way, before the bar is wider than the page. */
@@ -147,6 +168,12 @@
     .cluster,
     .cluster .age {
       min-width: 0;
+    }
+    .who > * {
+      padding: 5px 10px;
+      border-radius: var(--r-control);
+      background: var(--shell-chip);
+      line-height: 18px;
     }
     /* Whole beside a long warning, which wraps; a long name is cut only where the page is narrow for it. The name
        alone is cut, so that the epoch after it stays in view. */
@@ -231,11 +258,14 @@
         white-space: normal;
       }
     }
+    /* Tall enough for the focus ring, which the scroller would cut. */
     .areas {
       order: 3;
       width: 100%;
       overflow-x: auto;
-      height: 40px;
+      height: 44px;
+      padding: 0 4px 6px;
+      margin: 0 -4px;
     }
   }
   /* The side gutter narrows where the page's does. */

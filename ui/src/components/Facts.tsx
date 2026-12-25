@@ -7,9 +7,14 @@ export const Facts = ({ label, children }: { label: string; children: ReactNode 
   </section>
 );
 
-export const Fact = ({ name, children, title }: { name: string; children: ReactNode; title?: string }) => (
+// `mono`: a value that is compared letter by letter, or copied.
+type FactProps = { name: string; children: ReactNode; title?: string; mono?: boolean };
+
+export const Fact = ({ name, children, title, mono }: FactProps) => (
   <div>
     <dt>{name}</dt>
-    <dd title={title}>{children}</dd>
+    <dd className={mono ? "mono" : undefined} title={title}>
+      {children}
+    </dd>
   </div>
 );

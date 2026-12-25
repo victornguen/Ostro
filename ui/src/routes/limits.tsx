@@ -14,7 +14,7 @@ export function Limits() {
   return (
     <>
       <PageHead title="Limits" live={useLive(answer)} />
-      <div className="reading">{data?.head ? <LimitList limits={data.limits} detailed /> : <Unanswered />}</div>
+      {data?.head ? <LimitList limits={data.limits} detailed /> : <Unanswered />}
     </>
   );
 }

@@ -206,7 +206,7 @@ function OneRun({ id }: { id: string }) {
       ) : shown ? (
         <>
           <Facts label="Run">
-            <Fact name="Run">
+            <Fact name="Run" mono>
               {id}
               <Copy text={id} what="the run's number" />
             </Fact>
@@ -340,15 +340,15 @@ function RunFacts({ page, row }: { page: RunPage; row: RunRow }) {
     <Facts label="Run">
       {/* They tell two runs of a flow apart, so they come first. */}
       <Fact name="Parameters">{paramWords(page.paramsJson) || <span className="muted">none</span>}</Fact>
-      <Fact name="Run">
+      <Fact name="Run" mono>
         {row.run}
         <Copy text={row.run} what="the run's number" />
       </Fact>
-      <Fact name="Key">
+      <Fact name="Key" mono>
         {row.key}
         <Copy text={row.key} what="the key" />
       </Fact>
-      <Fact name="Version" title={page.version}>
+      <Fact name="Version" title={page.version} mono>
         {shortVersion(page.version)}
       </Fact>
       <Fact name="Triggered">{TRIGGERS[page.trigger] ?? page.trigger}</Fact>
