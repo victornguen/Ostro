@@ -512,8 +512,9 @@ key.", and of its gaps "Runs that ended or were under way between ... and ... ma
 them.", with "before ..." for a gap without a start. Above the table stands what says that ended runs may be missing
 from it for want of history: that none are kept, that history does not answer, or that it has not been read up to now.
 The words of its gaps stand under the table, as does the count of unfinished runs that are not listed. Where no history
-is kept the page is headed "Unfinished and latest ended" and says there "Older runs are not kept yet." Until history has
-answered the filter on screen it says "Waiting for history.", in the note or, where there is no row, in the empty sheet.
+is kept the page is headed "Unfinished and latest ended" and says above the table "Older runs are not kept yet." Until
+history has answered the filter on screen it says "Waiting for history.", in the note or, where there is no row, in the
+empty sheet.
 When history does not answer it says above the table "History does not answer, so older runs are missing." or, over the
 rows that it gave before for the same filter, "History does not answer. Its runs are as of ...". A call that no server
 answered is not history's silence, and is not told of the node either, whose other calls may be answered: "The call for
