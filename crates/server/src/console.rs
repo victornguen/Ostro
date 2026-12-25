@@ -64,6 +64,8 @@ const HISTORY: Duration = Duration::from_secs(3);
 const PAST_PAGES: usize = 2;
 /// Ended runs in one answer.
 const ENDED: usize = 50;
+/// The period whose failed runs are counted.
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 const POLICY: HeaderValue = HeaderValue::from_static(
     "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
@@ -507,6 +509,26 @@ impl Console for Pages {
         Ok(Response::new(console::EndedRuns { history: Some(self.history_head(reach)), runs, more }))
     }
 
+    async fn get_recent_runs(&self, request: Request<console::GetRecentRunsRequest>) -> Answered<console::RecentRuns> {
+        let history = self.history()?;
+        let console::GetRecentRunsRequest { flow, most } = request.into_inner();
+        if most as usize > ENDED {
+            return Err(Status::invalid_argument(format!("most: {ENDED} runs at most")));
+        }
+        let flow = asked_name("flow", &flow)?;
+        // Read once, so that the period counted from is exactly the day before the time that the answer gives.
+        let now_ms = clock::wall();
+        let since = now_ms - DAY_MS;
+        let read = history.recent(flow, i64::from(most), since);
+        let (reach, runs, failed) = self.recall(Instant::now() + HISTORY, read).await?;
+        Ok(Response::new(console::RecentRuns {
+            history: Some(console::HistoryHead { now_ms, ..self.history_head(reach) }),
+            runs: runs.into_iter().map(past::row).collect(),
+            failed: u32::try_from(failed).unwrap_or(u32::MAX),
+            failed_since_ms: since,
+        }))
+    }
+
     async fn get_past_run(&self, request: Request<console::GetPastRunRequest>) -> Answered<console::PastRun> {
         let history = self.history()?;
         let run = request.into_inner().run;
@@ -637,6 +659,11 @@ mod tests {
         }
 
         async fn get_past_run(&self, _: Request<console::GetPastRunRequest>) -> Answered<console::PastRun> {
+            self.called();
+            Ok(Response::new(Default::default()))
+        }
+
+        async fn get_recent_runs(&self, _: Request<console::GetRecentRunsRequest>) -> Answered<console::RecentRuns> {
             self.called();
             Ok(Response::new(Default::default()))
         }
@@ -1125,10 +1152,11 @@ mod tests {
             let _turns = pages.turns.acquire_many(TURNS as u32).await.unwrap();
             let listed = pages.list_ended_runs(Request::new(Default::default()));
             let shown = pages.get_past_run(Request::new(console::GetPastRunRequest { run: 1 }));
+            let latest = pages.get_recent_runs(Request::new(Default::default()));
             let start = Instant::now();
-            let answers = timeout(2 * HISTORY, async { tokio::join!(listed, shown) }).await;
-            let (listed, shown) = answers.expect("it was never given up");
-            for refused in [listed.unwrap_err(), shown.unwrap_err()] {
+            let answers = timeout(2 * HISTORY, async { tokio::join!(listed, shown, latest) }).await;
+            let (listed, shown, latest) = answers.expect("it was never given up");
+            for refused in [listed.unwrap_err(), shown.unwrap_err(), latest.unwrap_err()] {
                 assert_eq!((refused.code(), refused.message()), (tonic::Code::Unavailable, "history did not answer"));
             }
             assert!(start.elapsed() >= at_least, "{:?}", start.elapsed());
@@ -1207,7 +1235,12 @@ mod tests {
             node.fail(1, 0, retry.then_some(node.at), None);
         }
         node.finish(1, RunEnd::Failed);
-        let (scratch, history) = kept(&node, name).await?;
+        of_history(&node, name).await
+    }
+
+    /// Pages of a node whose history holds what `node` wrote.
+    async fn of_history(node: &Node, name: &str) -> Option<(Scratch, sqlx::PgPool, super::Pages)> {
+        let (scratch, history) = kept(node, name).await?;
         let db = sqlx::PgPool::connect(&scratch.url).await.unwrap();
         let (reads, _) = tokio::sync::mpsc::channel(1);
         let gateway = Gateway { store: scratch.store().await, hub: Arc::new(crate::hub::Hub::new(reads)) };
@@ -1250,6 +1283,31 @@ mod tests {
         // As history answers for a run with more attempts than it reads at once: fewer than its task's row counts.
         sqlx::query("delete from history.attempt where number = 1").execute(&db).await.unwrap();
         assert_eq!(shown().await, (1, vec![2, 3]));
+        scratch.drop().await;
+    }
+
+    /// The count's period is the day before the time that the answer gives, by the answering node's clock: of two runs
+    /// that failed five minutes to either side of its start, one is counted. Both are listed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_failed_runs_counted_are_those_of_the_last_24_hours() {
+        const DAY: i64 = 86_400_000;
+        let mut node = Node::new(flow("f", &[task("a", serde_json::json!({}))], serde_json::json!({})));
+        let now = clock::wall();
+        for (run, ended) in [(1, now - DAY - 300_000), (2, now - DAY + 300_000)] {
+            node.at = ended;
+            node.start(run);
+            node.run(run, 0, "w");
+            node.fail(run, 0, None, None);
+            node.finish(run, RunEnd::Failed);
+        }
+        let Some((scratch, _, pages)) = of_history(&node, "recent_day").await else { return };
+        let request = console::GetRecentRunsRequest { flow: String::new(), most: 2 };
+        let recent = pages.get_recent_runs(Request::new(request)).await.unwrap().into_inner();
+        let runs: Vec<_> = recent.runs.iter().map(|row| row.run).collect();
+        assert_eq!((runs, recent.failed), (vec![2, 1], 1));
+        let answered = recent.history.unwrap().now_ms;
+        assert!(answered >= now);
+        assert_eq!(recent.failed_since_ms, answered - DAY);
         scratch.drop().await;
     }
 

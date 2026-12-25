@@ -1,9 +1,15 @@
 # What run history costs
 
 **Result: history projects about 91,000 to 96,000 facts a second, and over 1,000,000 runs a page of ended runs or one
-run's page is answered in 9.5 ms at the slowest of 20, unless a key's start has to be searched for through the runs.
-Then it took up to 45 ms at the median and 363 ms at the slowest. That time grows with the history, so none of these
-figures is a bound; the reads' limit of 3 s on a statement is.** Nothing here is a target.
+run's page is answered in 9.5 ms at the slowest of 20 in the first run and 11 ms in the second, unless a key's start has
+to be searched for through the runs. Then it took up to 45 ms at the median in both runs, and at the slowest 363 ms in
+the first and 492 ms in the second. At 200,000 runs such a search took 18.54 ms at the slowest in the first run and
+73.35 ms in the second; the cause is not known. Counting 50,000 failed runs, in the second run, took 5.7 ms at the
+median and 35 ms at the slowest. A search for a key's start takes longer as history grows, and a count as the failures
+of the period grow, so none of these figures is a bound; the reads' limit of 3 s on a statement is.** That the count's
+time does not grow with the number of runs is read from its plan, not from the timings: the made-up data fails one run
+in twenty throughout. Nothing here is a target. The test was run twice: the tables under "Projecting" and "Reading" are
+of the first run, and the one under "Counting the failed runs" of the second.
 
 ## Projecting
 
@@ -79,6 +85,41 @@ The slowest answer for `k-001` over 1,000,000 runs, 363 ms, is eight times its m
 pass over that much of the index, so reading it into memory may be why; the single answers' times were not kept, and
 this was not checked. The machine was also busier then, as said below.
 
+## Counting the failed runs
+
+The latest ended runs with the number of those that failed since a moment: in one transaction how far history has got, a
+page as above of as many runs as are asked for, none included, and the count. Each question was asked 20 times, one
+after another. The times of the made-up journal are the numbers of its facts, so all of its history is within a few
+hours: "all of history" is what a count of the last 24 hours would read of it. "The latest tenth" counts from the end of
+the run that was created when nine tenths of the runs had been.
+
+| Question | 200,000 runs: failures counted | median, slowest | 1,000,000 runs: failures counted | median, slowest |
+| --- | --- | --- | --- | --- |
+| all flows, the count alone, all of history | 10,000 | 2.37 ms, 11.91 ms | 50,000 | 5.70 ms, 35.20 ms |
+| all flows, the count alone, the latest tenth | 1,001 | 1.65 ms, 1.73 ms | 5,001 | 1.95 ms, 2.35 ms |
+| one flow, 50 runs and the count, all of history | 500 | 1.85 ms, 2.11 ms | 2,500 | 2.09 ms, 3.33 ms |
+| one flow, 50 runs and the count, the latest tenth | 50 | 1.74 ms, 1.85 ms | 250 | 1.62 ms, 1.81 ms |
+
+- **The indexes are those of the lists.** The count of all flows is read through `run_by_end`, that of one flow through
+  `run_of_flow`. The shard, the flow if one is asked for, the state and the end's time are all in the index's condition,
+  so no run of another end, of another flow or from before the moment is passed over. No index was added for it.
+- **The time grows with the failures counted**: over 1,000,000 runs, 50,000 of them took longer than 5,001. That it
+  does not grow with the number of runs is read from the plan, not from the timings: the made-up data fails one run in
+  twenty throughout, so both grow together there. It was not measured for more than 50,000 failures.
+- **The plans** were index-only scans but for one: all flows over all of 200,000 runs was a bitmap scan of `run_by_end`.
+  Postgres answers from an index alone only for pages that are marked as seen by all. By `pg_class`, as the `analyze`
+  before the reads left it, 31 of 8,664 pages of `run` were marked at 200,000 runs and 12,332 of 29,401 at 1,000,000.
+  How many rows of the table the counts fetched was not measured, nor what a count takes once all pages are marked.
+
+The medians of the second run's other reads came out close to the first's. Some of its slowest answers were longer:
+over 1,000,000 runs 10.94 ms for any flow, every end, and 492 ms for the start `k-001`, and over 200,000 runs 73.35 ms
+for that start, against 18.54 ms in the first run; the cause is not known. It projected 92,607 to 96,195 facts a second
+after the first 200,000 runs, and its database had 1,863,980,723 bytes with 1,000,000 runs.
+
+It ran on the machine, the software and the Postgres described below, on 2026-12-25, with a load average of 2.7 to 4.1
+and 58 to 56 GiB of disk free. Other containers were running on the machine, a local stack of this system and its test
+services; what they did during the run was not looked at.
+
 ## Method
 
 ```sh
@@ -116,7 +157,7 @@ The raw output, with the plan of every question that asks for a list, is in [raw
 
 ## What this does not show
 
-- More than 1,000,000 runs.
+- More than 1,000,000 runs, or a count of more than 50,000 failed runs.
 - Reads while facts are being projected, or several reads at once.
 - A database that was restarted or has not been read for a while.
 - A database over a network, or on another machine.

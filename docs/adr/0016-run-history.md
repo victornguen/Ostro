@@ -13,7 +13,7 @@ from committed facts and read by people. Nothing decides from it and nothing tha
 database that is away, slow or broken leaves scheduling as it is.
 
 - Provisional: it is kept in the database that `OSTRO_HISTORY_URL` names. Unset, there is no history: no server writes
-  any, the console answers as before, and the two calls below say that this server keeps none.
+  any, the console answers as before, and the three calls below say that this server keeps none.
 - Provisional: that may be the journal's own database, because history has a schema of its own, `history`, with its own
   table of migrations. In one schema the two sets of migrations would share a table, each refusing the other's
   versions.
@@ -38,16 +38,19 @@ over later facts of runs it does not hold, and takes the flow versions registere
 **Nothing else is deleted from history.** Provisional: nobody has asked for a policy of deletion, and history is small
 for what it keeps, a row for each run, task and attempt (the sizes are under "What it costs").
 
-**Two calls of the console, which any node answers from the history database.** `ListEndedRuns` gives ended runs, 50 a
-page, the latest end first, by flow, by end and by the start of a key. `GetPastRun` gives one run with every attempt
-that ran, up to the limits below, who caused each failure and why. Both say how far history has got, which may be behind
-the node that answers. They take no turn of the node's loop and read no lease. Each read has 3 s, the wait for a
-connection included: the read pool of 4 connections does not bound a whole call, since a database that has gone silent
-is waited for. What went wrong goes to the log, and the browser is told one of two things, neither with the store's
-words. A stored flow, task state or trigger that this binary cannot read, as a newer server may write them, gives "this
-server cannot read what history holds of this run". An outcome or a cause of failure that it does not know fails the
-read itself and comes out as "history did not answer"; `ListEndedRuns` then fails for the whole page if that is the
-cause of a listed run's failed task.
+**Three calls of the console, which any node answers from the history database.** `ListEndedRuns` gives ended runs, 50
+a page, the latest end first, by flow, by end and by the start of a key. `GetPastRun` gives one run with every attempt
+that ran, up to the limits below, who caused each failure and why. `GetRecentRuns` gives the latest runs that ended, of
+one flow or of all, as many as asked from none to 50, and how many failed: the runs of that flow, or of all, that ended
+as failed no earlier than 24 hours before the answering node's clock. Cancelled runs are not counted, and a run that
+history lacks for a gap is not counted either. All three say how far history has got, which may be behind the node that
+answers. They take no turn of the node's loop and read no lease. Each read has 3 s, the wait for a connection included:
+the read pool of 4 connections does not bound a whole call, since a database that has gone silent is waited for. What
+went wrong goes to the log, and the browser is told one of two things, neither with the store's words. A stored flow,
+task state or trigger that this binary cannot read, as a newer server may write them, gives "this server cannot read
+what history holds of this run". An outcome or a cause of failure that it does not know fails the read itself and comes
+out as "history did not answer"; `ListEndedRuns` and `GetRecentRuns` then fail for the whole answer if that is the cause
+of a listed run's failed task.
 
 - A past run's page is built by the code that builds a node's page, from the same shapes, made of the rows. With both
   features of 0012 on, it is the page that a server which saw the whole run showed at its end, with every attempt whose
@@ -94,8 +97,13 @@ console:
 - What it costs the start of tasks was not resolved at 2,000 tasks a second. One of six runs with history had a p99 of
   438 ms and a slowest start of 1,282 ms; the cause is not known.
 - History projects about 91,000 to 96,000 facts a second. 1,000,000 runs of three tasks take 1,848,227,507 bytes.
-- Over 1,000,000 runs a page of ended runs or one run's page is read in 9.5 ms at the slowest of 20, unless a key's
-  start has to be searched for through the runs. Then it took up to 45 ms at the median and 363 ms at the slowest.
+- Over 1,000,000 runs a page of ended runs or one run's page is read in 9.5 ms at the slowest of 20 in the first of two
+  runs of the measurement and 11 ms in the second, unless a key's start has to be searched for through the runs. Then it
+  took up to 45 ms at the median in both, and at the slowest 363 ms in the first and 492 ms in the second. At 200,000
+  runs such a search took 18.54 ms at the slowest in the first and 73.35 ms in the second; the cause is not known.
+- The count of failed runs is read through the indexes of the lists. Over 1,000,000 runs, in the second run, counting
+  50,000 failed runs of all flows took 5.7 ms at the median and 35 ms at the slowest of 20, and the latest 50 runs of
+  one flow with its count of 2,500 took 2.1 ms at the median and 3.3 ms at the slowest.
 
 ## Limits known
 
@@ -108,6 +116,8 @@ console:
 - **Shards that share one journal database** also share its partitions by day, so one of them may keep old facts around
   a hole. That reads as a loss and stops the shard's history. Shards are not built.
 - **A key's start that very many old runs have** is slow, and slower as history grows. Only the 3 s of a read bound it.
+- **The failed runs are counted anew by each `GetRecentRuns`**, which takes longer the more of them the period has.
+  Only the 3 s of a read bound it.
 - **A server that froze** and is still there keeps the lock until it wakes, and history waits.
 - **A page of the journal that takes more than 60 s to write** is begun again for ever, with one warning.
 - **Calls of history are not limited in number**, only the past pages that are built at once. The pool and the 3 s bound

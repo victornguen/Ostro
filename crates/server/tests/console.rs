@@ -11,8 +11,8 @@ use ostro_core::fact::Fact;
 use ostro_core::model::RunId;
 use ostro_proto::console::console_client::ConsoleClient;
 use ostro_proto::console::{
-    self, CancelRequest, GetFlowRequest, GetOverviewRequest, GetPastRunRequest, GetRunRequest, ListEndedRunsRequest,
-    RunState, TriggerRequest,
+    self, CancelRequest, GetFlowRequest, GetOverviewRequest, GetPastRunRequest, GetRecentRunsRequest, GetRunRequest,
+    ListEndedRunsRequest, RunState, TriggerRequest,
 };
 use ostro_proto::v2::{self as proto, AgentInfo, GetAgentsRequest};
 use tokio::time::{Duration, Instant, sleep};
@@ -343,13 +343,15 @@ async fn history_answers_for_a_run_no_server_remembers() {
     std::fs::remove_dir_all(&app).unwrap();
 }
 
-/// What the two calls of history answer each node, with the time each of them took.
-async fn past_calls(browser: &mut Browser) -> [(Status, Duration); 2] {
+/// What the three calls of history answer each node, with the time each of them took.
+async fn past_calls(browser: &mut Browser) -> [(Status, Duration); 3] {
     let start = Instant::now();
     let listed = browser.list_ended_runs(ListEndedRunsRequest::default()).await.unwrap_err();
     let (listed, start) = ((listed, start.elapsed()), Instant::now());
     let shown = browser.get_past_run(GetPastRunRequest { run: 1 }).await.unwrap_err();
-    [listed, (shown, start.elapsed())]
+    let (shown, start) = ((shown, start.elapsed()), Instant::now());
+    let latest = browser.get_recent_runs(GetRecentRunsRequest::default()).await.unwrap_err();
+    [listed, shown, (latest, start.elapsed())]
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -429,6 +431,66 @@ async fn a_page_of_ended_runs_goes_on_after_its_last_row() {
     assert_eq!(ask(asked("f", RunState::Cancelled, "q5")).await.0.len(), 2);
     assert_eq!(ask(asked("f", RunState::Succeeded, "q5")).await.0, []);
     assert_eq!(ask(asked("g", RunState::Cancelled, "q5")).await.0, []);
+    std::fs::remove_dir_all(&cluster.directory).unwrap();
+    std::fs::remove_dir_all(&app).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recent_runs_are_those_of_the_flow() {
+    let app = app("recent");
+    let Some(history) = HistoryDatabase::make("recent").await else { return };
+    let env = [("OSTRO_CONSOLE_DIR", app.to_str().unwrap()), ("OSTRO_HISTORY_URL", history.url.as_str())];
+    let Some(cluster) = Cluster::start("recent", &env).await else { return };
+    let addresses = cluster.addresses();
+    for id in ["f", "g"] {
+        put_flow(&addresses, flow(id, &[("a", &[])], None)).await;
+    }
+    let mut browser = browser(&cluster.consoles()[0], false);
+    // One of `f` is cancelled while no agent is there; then an agent fails every task it is given.
+    let run = trigger(&addresses, "f", "cancelled").await.run;
+    browser.cancel(CancelRequest { run }).await.unwrap();
+    let _agent = TestAgent::start_failing("agent", 2, addresses.clone(), ran, |_| true, cluster.db.clone());
+    for (flow, key) in [("f", "first"), ("f", "second"), ("g", "other")] {
+        trigger(&addresses, flow, key).await;
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let finished = |(_, fact): &&(i64, Fact)| matches!(fact, Fact::RunFinished { .. });
+    while cluster.journal().await.iter().filter(finished).count() < 4 {
+        assert!(Instant::now() < deadline, "the runs never ended");
+        sleep(Duration::from_millis(20)).await;
+    }
+    history.reaches(cluster.last_seq().await).await;
+
+    for (flow, failed, mut keys) in [
+        ("f", 2, vec!["cancelled", "first", "second"]),
+        ("g", 1, vec!["other"]),
+        ("", 3, vec!["cancelled", "first", "other", "second"]),
+        ("nobody", 0, vec![]),
+    ] {
+        let request = ListEndedRunsRequest { flow: flow.into(), ..Default::default() };
+        let listed = browser.list_ended_runs(request).await.unwrap().into_inner().runs;
+        // All there are, as many as fit, and none of them for the count alone.
+        for most in [50, 2, 0] {
+            let request = GetRecentRunsRequest { flow: flow.into(), most };
+            let recent = browser.get_recent_runs(request).await.unwrap().into_inner();
+            let rows = &listed[..listed.len().min(most as usize)];
+            assert_eq!((&recent.runs[..], recent.failed), (rows, failed), "{flow:?}, {most} at most");
+            let head = recent.history.unwrap();
+            assert_eq!(recent.failed_since_ms, head.now_ms - 24 * 60 * 60 * 1000);
+            assert!(head.seq > 0 && head.node == addresses[0], "{head:?}");
+        }
+        let mut found: Vec<_> = listed.iter().map(|row| row.key.as_str()).collect();
+        found.sort_unstable();
+        keys.sort_unstable();
+        assert_eq!(found, keys, "{flow:?}");
+        assert!(listed.iter().all(|row| row.spans.is_empty()));
+    }
+
+    for (flow, most) in [("", 51), ("", u32::MAX), ("a\0", 1)] {
+        let request = GetRecentRunsRequest { flow: flow.into(), most };
+        let refused = browser.get_recent_runs(request).await.unwrap_err();
+        assert_eq!(refused.code(), Code::InvalidArgument, "{flow:?}, {most}: {refused}");
+    }
     std::fs::remove_dir_all(&cluster.directory).unwrap();
     std::fs::remove_dir_all(&app).unwrap();
 }

@@ -73,6 +73,12 @@ const ENDED: &str = ended_runs!(
 const ONE_ENDED: &str =
     ended_runs!("select * from run where shard = $1 and run = $2 and state in ('succeeded', 'failed', 'cancelled')");
 
+/// How many runs ended as failed from the moment `$2` on, of the flow `$3` if one is asked for. What is not asked for
+/// is folded away, as in [`ENDED`], and all the rest is the condition of `run_by_end`, or of `run_of_flow` with a flow:
+/// the count passes over the failures it counts and no other run.
+const FAILED_SINCE: &str = "select count(*) from run
+    where shard = $1 and state = 'failed' and ended_at_ms >= $2 and ($3::text is null or flow = $3)";
+
 /// Facts that were gone before history read them. `from` is the time of the last fact before them, none if history
 /// held nothing, and `to` that of the first after them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,6 +231,24 @@ impl History {
         Ok((reach, rows.into_iter().map(EndedRow::read).collect::<Result<_, _>>()?))
     }
 
+    /// The latest `most` runs that ended, of one flow or of all, and how many of those failed that ended from `since`
+    /// on, however many rows are asked for.
+    pub async fn recent(
+        &self,
+        flow: Option<&str>,
+        most: i64,
+        since: Ms,
+    ) -> Result<(Reach, Vec<EndedRun>, i64), StoreError> {
+        let mut read = self.pool.begin_with(READ).await?;
+        let reach = self.reach(&mut read).await?;
+        let wanted = Wanted { flow, most, ..Wanted::default() };
+        let rows: Vec<EndedRow> = self.asked(sqlx::query_as(ENDED), &wanted).fetch_all(&mut *read).await?;
+        let failed = sqlx::query_scalar(FAILED_SINCE).bind(self.shard).bind(since).bind(flow);
+        let failed: i64 = failed.fetch_one(&mut *read).await?;
+        read.commit().await?;
+        Ok((reach, rows.into_iter().map(EndedRow::read).collect::<Result<_, _>>()?, failed))
+    }
+
     /// `None`: history has no such run that ended.
     pub async fn past(&self, run: RunId) -> Result<(Reach, Option<PastRun>), StoreError> {
         let mut read = self.pool.begin_with(READ).await?;
@@ -276,6 +300,14 @@ impl History {
     pub async fn plan(&self, wanted: &Wanted<'_>) -> Result<Vec<String>, StoreError> {
         let query = sqlx::query_as(AssertSqlSafe(format!("explain (costs off) {ENDED}")));
         let lines: Vec<(String,)> = self.asked(query, wanted).fetch_all(&self.pool).await?;
+        Ok(lines.into_iter().map(|line| line.0).collect())
+    }
+
+    /// As [`History::plan`], of the count that [`History::recent`] makes.
+    #[doc(hidden)]
+    pub async fn count_plan(&self, flow: Option<&str>, since: Ms) -> Result<Vec<String>, StoreError> {
+        let query = sqlx::query_as(AssertSqlSafe(format!("explain (costs off) {FAILED_SINCE}")));
+        let lines: Vec<(String,)> = query.bind(self.shard).bind(since).bind(flow).fetch_all(&self.pool).await?;
         Ok(lines.into_iter().map(|line| line.0).collect())
     }
 

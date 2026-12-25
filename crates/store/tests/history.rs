@@ -817,6 +817,45 @@ async fn each_filter_alone_and_together() {
 }
 
 #[tokio::test]
+async fn recent_counts_failures_from_the_moment_on() {
+    use RunEnd::{Cancelled, Failed, Succeeded};
+    let Some(scratch) = Scratch::new("recent").await else { return };
+    let mut script = Script::default();
+    script.registered(flow_of("f", "0", &[])).registered(flow_of("g", "0", &[]));
+    // They end in the order of their numbers, each at a time of its own.
+    let runs = [("f", Failed), ("f", Failed), ("f", Failed), ("f", Cancelled), ("g", Failed), ("f", Succeeded)];
+    for (run, (flow, end)) in (1..).zip(runs) {
+        script.created_as(run, flow, "0", &format!("k{run}")).started(run).finished(run, end);
+    }
+    let history = held(&scratch, &script.facts).await;
+    let (reach, rows) = history.ended(&all()).await.unwrap();
+    let second = rows.iter().find(|row| row.run == 2).unwrap().ended_at;
+
+    // Failed one before the moment, one at it and one after it in `f`, one after it in `g`.
+    for (flow, since, failed) in [
+        (Some("f"), second, 2),
+        (None, second, 3),
+        (Some("f"), second + 1, 1),
+        (Some("g"), second, 1),
+        (None, 0, 4),
+        (Some("h"), 0, 0),
+    ] {
+        let (of, none, counted) = history.recent(flow, 0, since).await.unwrap();
+        assert_eq!((of, none, counted), (reach.clone(), vec![], failed), "{flow:?} since {since}");
+    }
+    // The rows are those that `ended` lists, whenever they ended.
+    for (flow, most, expected) in [(Some("f"), 3, vec![6, 4, 3]), (None, 50, vec![6, 5, 4, 3, 2, 1])] {
+        let (_, latest, failed) = history.recent(flow, most, second).await.unwrap();
+        assert_eq!(latest, history.ended(&Wanted { flow, most, ..Wanted::default() }).await.unwrap().1);
+        assert_eq!(latest.iter().map(|run| run.run).collect::<Vec<_>>(), expected);
+        assert_eq!(failed, if flow.is_some() { 2 } else { 3 });
+    }
+    let other = History::new(&scratch.url, 1).unwrap().recent(None, 50, 0).await.unwrap();
+    assert_eq!((other.1, other.2), (vec![], 0), "another shard's");
+    scratch.drop().await;
+}
+
+#[tokio::test]
 async fn an_unfinished_run_is_neither_listed_nor_returned() {
     let Some(scratch) = Scratch::new("unfinished").await else { return };
     let mut script = Script::default();
@@ -1168,6 +1207,17 @@ async fn each_question_uses_its_index() {
     // By a key's start that few runs have: a range of the keys, sorted after.
     let (_, found) = scan(&history, Wanted { key_start: Some("key-000012"), ..page }, "run_by_key").await;
     assert!(found.contains("Index Cond") && found.contains("(key >= 'key-000012'"), "a key's start: {found}");
+    // The count of the failed runs since a moment: what it asks for is all in the index's condition, so no run of
+    // another end, of another flow or from before the moment is read.
+    for (flow, index, of_flow) in [(None, "run_by_end", ""), (Some("flow-0"), "run_of_flow", "flow = 'flow-0'")] {
+        let plan = history.count_plan(flow, 19_000).await.unwrap();
+        let text = plan.join("\n");
+        let at = plan.iter().position(|line| line.contains(index) && line.contains("Index"));
+        let at = at.unwrap_or_else(|| panic!("{index} is not used:\n{text}"));
+        let found = &plan[at + 1];
+        let asked = ["Index Cond", "state = 'failed'", "ended_at_ms >= '19000'", of_flow];
+        assert!(asked.iter().all(|part| found.contains(part)), "{text}");
+    }
     scratch.drop().await;
 }
 
@@ -1372,6 +1422,24 @@ async fn answers(scratch: &Scratch, runs: RunId) {
         twenty(what, async |_| history.ended(&wanted).await, |(_, rows)| rows.len()).await;
         for line in history.plan(&wanted).await.unwrap() {
             println!("      | {line}");
+        }
+    }
+    // The latest runs with the failures since a moment. The made-up journal's times are the numbers of its facts, so
+    // all of it is within a day, and a day's count is that of all of history. An index alone answers only for pages
+    // that are marked as seen by all: how many were, as the `analyze` above found it.
+    let sql = "select relallvisible, relpages from pg_class where oid = 'history.run'::regclass";
+    let (visible, pages): (i32, i32) = sqlx::query_as(sql).fetch_one(&scratch.pool).await.unwrap();
+    println!("  pages of history.run marked all visible: {visible} of {pages}");
+    let sql = "select ended_at_ms from history.run where run = $1";
+    let tenth: i64 = sqlx::query_scalar(sql).bind(runs - runs / 10).fetch_one(&scratch.pool).await.unwrap();
+    for (what, flow, most) in [("any flow, the count alone", None, 0), ("one flow, 50 runs", Some("flow-07"), 50)] {
+        for (period, since) in [("all of history", 0), ("the latest tenth", tenth)] {
+            let what = format!("recent: {what}, failures of {period}");
+            twenty(&what, async |_| history.recent(flow, most, since).await, |(_, rows, _)| rows.len()).await;
+            println!("    failures counted: {}", history.recent(flow, most, since).await.unwrap().2);
+            for line in history.count_plan(flow, since).await.unwrap() {
+                println!("      | {line}");
+            }
         }
     }
     // Runs spread over the whole of history, a different one each time: the 5th of a flow's twenty succeeded, the
