@@ -500,6 +500,10 @@ message GetPastRunRequest { int64 run = 1 [jstype = JS_STRING]; }
 
 message PastRun {
   HistoryHead history = 1;
-  RunPage page = 2;              // without a head; `tasks_kept` is true; `spans` has every attempt that ran
-  uint32 attempts_left_out = 3;  // of a run with more than 10,000
+  // Without a head; `tasks_kept` is true; `spans` has the attempts that ran, but for those that `attempts_left_out`
+  // counts.
+  RunPage page = 2;
+  // Not in `spans`: beyond the 10,000 that are read, or over 8 MiB of spans. A task's latest can be one, so a task
+  // without a span may still have run.
+  uint32 attempts_left_out = 3;
 }

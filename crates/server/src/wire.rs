@@ -49,6 +49,14 @@ pub fn flow(ir_json: &str) -> Result<Flow, Status> {
     check_name("flow id", &ir.id)?;
     check_name("version", &ir.version)?;
     check_name("pool", &ir.pool)?;
+    // A task's id goes into pages, logs and history as a name does. This holds for what is registered from now on: a
+    // flow already in the journal is folded from its facts, which do not pass through here again. Airflow counts 250
+    // characters where this counts bytes, which differs for an id that is not ASCII.
+    for (number, task) in (1..).zip(&ir.tasks) {
+        let start: String = task.id.chars().take(40).collect();
+        let more = if start.len() < task.id.len() { "..." } else { "" };
+        check_name(&format!("task {number}, id {start:?}{more}"), &task.id)?;
+    }
     // Every run gets a copy, and every task one more for each input bound to a parameter: what a run is given when
     // a trigger names none of them, names included, is bounded like the params a trigger gives.
     let defaults: serde_json::Map<String, Json> =
@@ -244,6 +252,24 @@ pub fn state_name(state: impl serde::Serialize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_task_id_is_held_to_the_limit_of_names() {
+        let registered = |id: &str| {
+            let task = crate::views::tests::task(id, serde_json::json!({}));
+            let made = crate::views::tests::flow("f", &[task], serde_json::json!({}));
+            flow(&serde_json::to_string(made.ir()).unwrap())
+        };
+        assert!(registered(&"t".repeat(LONGEST_NAME)).is_ok());
+        // Bytes, not characters: 126 of these are 252.
+        for id in [&"t".repeat(LONGEST_NAME + 1), &"t".repeat(100_000), &"é".repeat(126), "a\0b", ""] {
+            let refused = registered(id).unwrap_err();
+            assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+            let named = format!("task 1, id {:?}", id.chars().take(40).collect::<String>());
+            assert!(refused.message().contains(&named), "{refused}");
+            assert!(refused.message().len() < 300, "an error goes in a header: {}", refused.message().len());
+        }
+    }
 
     fn result(outcome: Option<proto::result::Outcome>) -> from_agent::Message {
         let token = proto::Token { run: 1, task: 2, attempt: 3, nonce: 4 };

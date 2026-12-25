@@ -1,7 +1,8 @@
 //! Runs that ended, as the console shows them from the rows of history. They are put together as what a node holds of
 //! an ended run, so that the pages of both are built by the same code.
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::Context as _;
@@ -9,10 +10,17 @@ use ostro_core::fact::{Fact, RunEnd};
 use ostro_core::ir::Flow;
 use ostro_core::state::{Run, RunState, State, Task, TaskState};
 use ostro_proto::console::{self, FailedBy, Rank, Remark, SpanKind, remark::Why};
-use ostro_store::{Blame, EndedRun, MOST_ATTEMPTS, Outcome, PastRun};
+use ostro_store::{Blame, EndedRun, MOST_ATTEMPTS, Outcome, PastAttempt, PastRun};
 
 use crate::standby::{Attempt, Attempts, Recent};
 use crate::views::{self, Source};
+
+/// The most bytes of spans a past run's page holds, both copies of each counted. No run's page was measured for size;
+/// the largest page the console was measured to make is an overview of 8,554,852 bytes (0015). Of a run history has up
+/// to 10,000 attempts to draw, which without a limit can come to several times that.
+const SPAN_BYTES: usize = 8 * 1024 * 1024;
+/// No less than a span takes besides its names and reason: its times, its numbers and the protocol's own bytes.
+const SPAN_REST: usize = 64;
 
 /// A run as a list of ended runs has it: its row in an overview, without spans.
 pub fn row(run: EndedRun) -> console::RunRow {
@@ -48,8 +56,9 @@ pub fn row(run: EndedRun) -> console::RunRow {
     row
 }
 
-/// A run's page as a server showed it when the run ended, without a head, which is of a server and not of a run.
-pub fn page(past: PastRun) -> anyhow::Result<console::RunPage> {
+/// A run's page as a server showed it when the run ended, without a head, which is of a server and not of a run; and
+/// how many attempts it leaves out, those that history did not read and those whose spans do not fit.
+pub fn page(past: PastRun) -> anyhow::Result<(console::RunPage, u32)> {
     let PastRun { run: ended, version, partition, generation, trigger, params_json, graph_json, .. } = past;
     let run = ended.run;
     let flow: Flow = serde_json::from_str(&graph_json).context("the graph of its version")?;
@@ -81,11 +90,17 @@ pub fn page(past: PastRun) -> anyhow::Result<console::RunPage> {
         task.ended_at = kept.ended_at;
     }
 
+    let over = over_budget(&flow, &tasks, &past.attempts);
+
+    // Attempts that the page has no room for: at first those that history did not read.
+    let mut left_out = past.attempts_left_out;
+
     // What a node remembers of the attempts, and what only history tells of those that failed.
     let mut seen = Attempts::default();
     let mut told = HashMap::new();
     for kept in past.attempts {
         let (position, number) = (u16::try_from(kept.position)?, count(kept.number));
+        let drawn = !over.contains(&(kept.position, kept.number));
         let failed = kept.outcome == Some(Outcome::Failed);
         let by = failed_by(kept.failed_by);
         let attempt = Attempt {
@@ -98,17 +113,20 @@ pub fn page(past: PastRun) -> anyhow::Result<console::RunPage> {
             no_reason: kept.reason.is_none(),
             failed_by: by,
         };
-        if failed {
+        if failed && drawn {
             told.insert((position, number), (by, kept.reason.clone().unwrap_or_default()));
         }
         let task =
             tasks.get_mut(usize::from(position)).context("an attempt of a task that its version does not have")?;
+        // The task's row is of its latest attempt, whether or not that has a span.
         if task.attempts == number {
             (task.assigned_at, task.started_at) = (Some(kept.assigned_at), kept.started_at);
             task.reason = kept.reason;
             seen.latest.insert(position, attempt);
-        } else if failed {
+        } else if failed && drawn {
             seen.earlier.push((position, attempt));
+        } else if failed {
+            left_out += 1;
         }
     }
 
@@ -141,7 +159,41 @@ pub fn page(past: PastRun) -> anyhow::Result<console::RunPage> {
             (span.failed_by, span.reason) = ((*by).into(), reason.clone());
         }
     }
-    Ok(page)
+    // A task's latest attempt is drawn from the task's row, so the span of one that does not fit is taken out here.
+    // Only a span that was there counts: an attempt that no agent had accepted when its task was cancelled has none.
+    let mut cut = HashSet::new();
+    let mut fits = |span: &console::Span| {
+        let Some(position) = flow.position(&span.task) else { return true };
+        let attempt = (i32::from(position), i64::from(span.attempt));
+        let over = over.contains(&attempt);
+        if over {
+            cut.insert(attempt);
+        }
+        !over
+    };
+    page.run.iter_mut().for_each(|row| row.spans.retain(&mut fits));
+    page.tasks.iter_mut().for_each(|task| task.spans.retain(&mut fits));
+    Ok((page, count(left_out.saturating_add(cut.len() as i64))))
+}
+
+/// The attempts, by task and number, whose spans do not fit in [`SPAN_BYTES`]. What stays is in the order in which
+/// history keeps a run's attempts: the latest of every task before any other, then the latest assigned.
+fn over_budget(flow: &Flow, tasks: &[Task], attempts: &[PastAttempt]) -> HashSet<(i32, i64)> {
+    let at = |kept: &PastAttempt| usize::try_from(kept.position).unwrap_or(usize::MAX);
+    let latest = |kept: &PastAttempt| tasks.get(at(kept)).is_some_and(|task| i64::from(task.attempts) == kept.number);
+    // Each span is in the page twice: in the run's row and in its task's.
+    let bytes = |kept: &PastAttempt| {
+        let id = flow.tasks().get(at(kept)).map_or(0, |spec| spec.id.len());
+        2 * (SPAN_REST + id + kept.agent.len() + kept.reason.as_ref().map_or(0, String::len))
+    };
+    // Of the others only those that failed have a span at all.
+    let drawable = attempts.iter().filter(|kept| latest(kept) || kept.outcome == Some(Outcome::Failed));
+    let mut order: Vec<_> = drawable.collect();
+    order.sort_unstable_by_key(|kept| (!latest(kept), Reverse(kept.assigned_at), kept.position, Reverse(kept.number)));
+    let mut left = SPAN_BYTES;
+    let over =
+        order.into_iter().skip_while(|kept| left.checked_sub(bytes(kept)).inspect(|&rest| left = rest).is_some());
+    over.map(|kept| (kept.position, kept.number)).collect()
 }
 
 /// Every span of a page: those of the run and those of its tasks, which say the same twice.
@@ -170,7 +222,8 @@ pub mod tests {
     use ostro_core::fact::{Cause, Fact, RunEnd, SkipReason, Trigger};
     use ostro_core::model::RunId;
     use ostro_proto::console::{FailedBy, SpanKind};
-    use ostro_store::{History, Wanted};
+    use ostro_proto::prost::Message;
+    use ostro_store::{History, PastAttempt, PastTask, Wanted};
     use serde_json::json;
 
     use super::*;
@@ -354,7 +407,7 @@ pub mod tests {
         let Some((scratch, history)) = kept(&node, "past_page").await else { return };
         for run in runs {
             let (_, past) = history.past(run).await.unwrap();
-            let mut shown = page(past.unwrap()).unwrap();
+            let mut shown = page(past.unwrap()).unwrap().0;
             // What only history tells.
             spans(&mut shown).for_each(|span| (span.failed_by, span.reason) = (0, String::new()));
             let mut live = node.page(run);
@@ -411,7 +464,7 @@ pub mod tests {
 
         let past = history.past(1).await.unwrap().1.unwrap();
         assert_eq!(past.attempts_left_out, 0);
-        let shown = page(past).unwrap();
+        let shown = page(past).unwrap().0;
         for spans in [&shown.run.as_ref().unwrap().spans, &shown.tasks[0].spans] {
             assert!(spans.iter().all(|span| span.kind() == SpanKind::Failed), "{spans:?}");
             let shown: Vec<_> =
@@ -420,5 +473,130 @@ pub mod tests {
         }
         assert_eq!(node.page(1).tasks[0].spans.len(), 200, "a server keeps the latest");
         scratch.drop().await;
+    }
+
+    /// A run of history made by hand. Every task failed for good, task `n` after `attempts[n]` attempts, each with
+    /// `reason`. The higher its number the later an attempt was assigned, and of one number the further on its task.
+    fn long_run(ids: &[String], attempts: &[i64], agent: &str, reason: &str) -> PastRun {
+        let tasks: Vec<_> = ids.iter().map(|id| task(id, json!({}))).collect();
+        let graph = flow("f", &tasks, json!({}));
+        let run = EndedRun {
+            run: 1,
+            flow: "f".into(),
+            key: "k".into(),
+            end: RunEnd::Failed,
+            created_at: 0,
+            started_at: Some(0),
+            ended_at: 1 << 40,
+            tasks: ids.len() as i64,
+            tasks_done: ids.len() as i64,
+            failed: None,
+        };
+        let kept = (0..).zip(attempts).map(|(position, &attempts)| PastTask {
+            position,
+            state: "failed".into(),
+            attempts,
+            user_failures: attempts,
+            infra_failures: 0,
+            ended_at: Some(1 << 40),
+        });
+        let made = (0..).zip(attempts).flat_map(|(position, &attempts)| {
+            (1..=attempts).map(move |number| {
+                let at = number * 100_000 + i64::from(position);
+                PastAttempt {
+                    position,
+                    number,
+                    agent: agent.into(),
+                    assigned_at: at,
+                    started_at: Some(at),
+                    ended_at: Some(at + 1),
+                    outcome: Some(Outcome::Failed),
+                    failed_by: Some(Blame::Task),
+                    reason: Some(reason.into()),
+                }
+            })
+        });
+        PastRun {
+            run,
+            version: graph.ir().version.clone(),
+            partition: None,
+            generation: 0,
+            trigger: "manual".into(),
+            params_json: "{}".into(),
+            graph_json: serde_json::to_string(graph.ir()).unwrap(),
+            tasks: kept.collect(),
+            attempts: made.collect(),
+            attempts_left_out: 0,
+        }
+    }
+
+    /// Of both copies of every span of a page, as they are sent.
+    fn span_bytes(page: &console::RunPage) -> usize {
+        let run = page.run.iter().flat_map(|row| &row.spans);
+        run.chain(page.tasks.iter().flat_map(|task| &task.spans)).map(Message::encoded_len).sum()
+    }
+
+    #[test]
+    fn a_past_page_holds_every_tasks_latest_attempt_and_no_more_spans_than_its_bytes() {
+        let ids = ["a", "b", "c"].map(String::from);
+        // The one attempt of `c` is the longest assigned of all but two.
+        let mut past = long_run(&ids, &[4000, 4000, 1], "w", &"r".repeat(1000));
+        past.attempts_left_out = 7; // over what history reads at once
+        let (shown, left_out) = page(past).unwrap();
+
+        let bytes = span_bytes(&shown);
+        assert!(bytes <= SPAN_BYTES, "{bytes}");
+        assert!(bytes > SPAN_BYTES / 10 * 9, "cut further than it had to be: {bytes}");
+        let drawn = |task: usize| shown.tasks[task].spans.iter().map(|span| span.attempt).collect::<Vec<_>>();
+        assert_eq!(drawn(2), [1], "a task's latest attempt stays before any other attempt");
+        for task in [0, 1] {
+            let numbers = drawn(task);
+            assert!(numbers.iter().copied().eq(4001 - numbers.len() as u32..=4000), "not the latest assigned");
+        }
+        assert!(drawn(0).len().abs_diff(drawn(1).len()) <= 1, "not the latest assigned");
+        let spans = shown.run.as_ref().unwrap().spans.len();
+        assert_eq!(spans, drawn(0).len() + drawn(1).len() + 1);
+        assert_eq!(left_out as usize, 8001 - spans + 7);
+    }
+
+    /// Of the attempts that were read, the count is of spans that there is no room for. An attempt that no agent had
+    /// accepted when its task was cancelled never had one.
+    #[test]
+    fn a_latest_attempt_that_never_had_a_span_is_not_counted_as_left_out() {
+        let ids = ["never_accepted", "ran"].map(String::from);
+        let mut past = long_run(&ids, &[1, 1], "w", "");
+        past.tasks.iter_mut().for_each(|task| task.state = "cancelled".into());
+        for attempt in &mut past.attempts {
+            (attempt.outcome, attempt.failed_by, attempt.reason) = (None, None, None);
+        }
+        past.attempts[0].started_at = None;
+        let drawn = |page: &console::RunPage| page.tasks.iter().map(|task| task.spans.len()).collect::<Vec<_>>();
+        let (shown, left_out) = page(past.clone()).unwrap();
+        assert_eq!((drawn(&shown), left_out), (vec![0, 1], 0));
+        // The one assigned later now leaves no room, for itself or for the one before it.
+        past.attempts[1].reason = Some("r".repeat(SPAN_BYTES));
+        let (shown, left_out) = page(past).unwrap();
+        assert_eq!((drawn(&shown), left_out), (vec![0, 0], 1));
+    }
+
+    /// More tasks than the bytes hold one attempt of each. Those assigned last are drawn, and a task without its span
+    /// still says how it ended.
+    #[test]
+    fn a_past_page_too_small_for_every_latest_attempt_leaves_out_the_longest_assigned() {
+        let ids: Vec<String> = (0..4000).map(|number| format!("{number:0>250}")).collect();
+        let past = long_run(&ids, &[1; 4000], &"w".repeat(250), &"r".repeat(1000));
+        let (shown, left_out) = page(past).unwrap();
+
+        let bytes = span_bytes(&shown);
+        assert!(bytes <= SPAN_BYTES, "{bytes}");
+        let drawn = shown.run.as_ref().unwrap().spans.len();
+        assert!(drawn > 0 && drawn < 4000, "{drawn}");
+        assert_eq!(left_out as usize, 4000 - drawn);
+        assert_eq!(shown.tasks.len(), 4000);
+        for (position, task) in shown.tasks.iter().enumerate() {
+            assert_eq!(task.state(), console::TaskState::Failed);
+            assert_eq!((task.attempt, task.agent.len(), task.remark.is_some()), (1, 250, true));
+            assert_eq!(task.spans.len(), usize::from(position >= 4000 - drawn), "task {position}");
+        }
     }
 }

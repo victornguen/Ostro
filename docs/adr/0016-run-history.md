@@ -38,25 +38,36 @@ for what it keeps, a row for each run, task and attempt (the sizes are under "Wh
 
 **Two calls of the console, which any node answers from the history database.** `ListEndedRuns` gives ended runs, 50 a
 page, the latest end first, by flow, by end and by the start of a key. `GetPastRun` gives one run with every attempt
-that ran, who caused each failure and why. Both say how far history has got, which may be behind the node that answers.
-They take no turn of the node's loop and read no lease. Each read has 3 s, the wait for a connection included: the read
-pool of 4 connections does not bound a whole call, since a database that has gone silent is waited for. What went wrong
-goes to the log, and the browser is told one of two things, neither with the store's words. A stored flow, task state or
-trigger that this binary cannot read, as a newer server may write them, gives "this server cannot read what history
-holds of this run". An outcome or a cause of failure that it does not know fails the read itself and comes out as
-"history did not answer"; `ListEndedRuns` then fails for the whole page if that is the cause of a listed run's failed
-task.
+that ran, up to the limits below, who caused each failure and why. Both say how far history has got, which may be behind
+the node that answers. They take no turn of the node's loop and read no lease. Each read has 3 s, the wait for a
+connection included: the read pool of 4 connections does not bound a whole call, since a database that has gone silent
+is waited for. What went wrong goes to the log, and the browser is told one of two things, neither with the store's
+words. A stored flow, task state or trigger that this binary cannot read, as a newer server may write them, gives "this
+server cannot read what history holds of this run". An outcome or a cause of failure that it does not know fails the
+read itself and comes out as "history did not answer"; `ListEndedRuns` then fails for the whole page if that is the
+cause of a listed run's failed task.
 
 - A past run's page is built by the code that builds a node's page, from the same shapes, made of the rows. With both
-  features of 0012 on, it is the page that a server which saw the whole run showed at its end, with every attempt, where
-  a server's page stops at 200. Without `attempt-times` history still has the times, which every fact carries, while a
-  node's state does not.
+  features of 0012 on, it is the page that a server which saw the whole run showed at its end, with every attempt whose
+  span fits (below), where a server's page stops at 200. Without `attempt-times` history still has the times, which
+  every fact carries, while a node's state does not.
 - Provisional: ended runs are ordered and paged by their end, not by their creation: a list by end is what an operator
   reads after something happened, and it is what the indexes serve. A call can ask for those that ended before a time.
 - Provisional: history finds a key by its start and with regard to case, which an index can do. The list of unfinished
   runs goes on finding any part of it.
-- Of a run with more than 10,000 attempts, 10,000 are shown, the latest of every task before any other, and the rest
-  are counted.
+- Of a run with more than 10,000 attempts, 10,000 are read, the latest of every task before any other, and the rest are
+  counted as left out. Fewer than that may be shown (below).
+
+**Building a past run's page is bounded**, because the process that builds it also schedules. Its spans take at most 8
+MiB, both copies of each counted. No run's page was measured for size; the largest page that was is an overview of
+8,554,852 bytes (0015). Which attempts stay is decided as for those beyond 10,000: the latest of every task before any
+other, then the latest assigned. The answer counts both together as left out, and of those that were read, not one
+that never had a span. When not even one attempt of each task fits, as with thousands of failed tasks and long reasons, the tasks whose latest
+attempts were assigned first have no span; their rows still say how each ended and why. Two such pages are built at a
+time. A place is taken before the rows are read, so the rows of no more than two runs are held either, and a third call
+waits for one within the 3 s it has for the wait and the read, then is told that history did not answer. The page is
+built on a thread for blocking work. A browser that gives up while the rows are read frees its place at once; once
+building has begun, the place is free when it ends.
 
 ## What is not recorded
 
@@ -97,7 +108,8 @@ console:
 - **A key's start that very many old runs have** is slow, and slower as history grows. Only the 3 s of a read bound it.
 - **A server that froze** and is still there keeps the lock until it wakes, and history waits.
 - **A page of the journal that takes more than 60 s to write** is begun again for ever, with one warning.
-- **The calls of history are not limited in number.** The pool and the 3 s bound each, not how many ask.
+- **Calls of history are not limited in number**, only the past pages that are built at once. The pool and the 3 s bound
+  each read, not how many ask.
 - **A read that was given up can keep one of the read pool's 4 connections.** sqlx 0.9.1 tests a dropped connection with
   a ping before it takes it back, without a limit, and sets no keepalive on its socket. So when history's database stops
   answering and does not close the connection, a read keeps the connection it had until the database answers or the
@@ -105,8 +117,14 @@ console:
   is not touched. Seen with a stand-in that goes silent after the login: four calls took 3 s each and the next three
   were refused after 2 s. By the code of sqlx, not run: a connection that hangs while it is made, or while it is checked
   before use, is dropped at that wait and keeps nothing.
-- **A past run's page is not capped in bytes:** up to 10,000 attempts, each drawn twice, a failed one with its reason of
-  up to 1,000 bytes. How large it can get was not measured.
+- **Only the spans of a past run's page are capped in bytes.** Its task rows, with their reasons, its edges and params
+  are what a node's own page of the run holds, and the flow and the params bound them; how large edges can get is in
+  0015, "Limits known". The two places bound the pages being built and the runs being read, not the answers that wait to
+  be read (0015). Encoding and compressing a page are still done on the async threads. How long any of this takes for
+  the largest page was not measured.
+- **A queue for past runs' pages can refuse all others.** Places are given in the order they are asked for, so one who
+  keeps more than 3 s of large pages waiting has every other `GetPastRun` refused for as long as that lasts. A share of
+  the places for each caller would close it, which needs the listener to tell callers apart.
 
 ## Not built
 

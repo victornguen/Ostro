@@ -109,10 +109,24 @@ light or dark among what it can decide (see "Limits known").
 
 - **Size.** An overview of 5,000 unfinished runs of 20 tasks is 990,702 bytes (0.99 MB) before compression and took 12.0
   to 13.2 ms to build at the slowest, in five rounds; with every task ready and held back, 804,875 bytes and 30.4 to
-  31.8 ms. Spans repeat the names of their task and agent, and a task's id has no length limit of its own. The largest
-  case measured is 8,554,852 bytes (8.5 MB): task ids and agent names of 250 bytes, the longest reasons, and 24 spans on
-  every row, all at once. The size with long task ids alone was not measured. Two ways out if such a size is met: a
-  length limit on task ids where a flow is registered, or a budget of bytes for the spans of an overview.
+  31.8 ms. Spans repeat the names of their task and agent. A task's id has at most 250 bytes where a flow is registered,
+  as other names have; a flow registered before that limit keeps its ids. The largest case measured is 8,554,852 bytes
+  (8.5 MB): task ids and agent names of 250 bytes, the longest reasons, and 24 spans on every row, all at once. The size
+  with long task ids alone was not measured. A way out if such a size is met: a budget of bytes for the spans of an
+  overview, as a past run's page has (0016).
+- **Answers that are not read.** The listener bounds how many past runs' pages are built at a time and how many runs are
+  read for them (0016), not the memory held by answers that a caller does not read: a call's time limit ends when its
+  answer exists, sending it has none, and neither connections nor the streams of one are limited (read in the code, not
+  run). A caller needs no account. This is older than history: an overview's answer can be as large. Limits on the
+  listener's connections and streams and on the time an answer may take to be read would close it.
+- **Edges have no limit of their own.** A run's page and a flow's page draw one edge for each pair of a task and one it
+  waits for, with both ids, where the IR names the waiting task's id once. So within the IR's 4 MiB a dense flow with
+  long ids makes a page of about 150 MB (reasoned, not measured). It takes someone who may register flows, and `GetRun`,
+  `GetFlow` and `GetPastRun` share it, the first two building it in the node's main loop. A cap on a flow's edges where
+  it is registered would close it for all three.
+- **A task id is limited in bytes,** and Airflow limits it in characters, at 250 too. So an id in a script that takes
+  more than a byte a character can be refused below 250 characters. Counting characters where a flow is registered would
+  close it.
 - **The main loop.** A node answers page reads in the loop that also folds the journal and, on the leader, decides. The
   listener has at most two of them in flight; the others wait up to 5 s and are then told that the node is busy. A
   standby answers one read after each turn of the rest, so reads never hold up the journal or the lease by more than one

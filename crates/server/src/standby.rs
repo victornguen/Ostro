@@ -76,7 +76,8 @@ pub struct Recent {
 pub struct Attempts {
     pub latest: HashMap<u16, Attempt>,
     /// Failed attempts that another one followed. A node keeps the latest `MOST_SPANS`, which is all its page draws of
-    /// a run: a task may go on failing for as long as its flow lets it. A run from history has all that history read.
+    /// a run: a task may go on failing for as long as its flow lets it. A run from history has those that history read
+    /// and whose spans fit.
     pub earlier: Vec<(u16, Attempt)>,
 }
 

@@ -60,6 +60,8 @@ const PACE: Duration = Duration::from_secs(5);
 /// How long a read of history may take, the wait for a connection included. The pool's own limits do not bound it: a
 /// server that has gone silent after connecting is waited for.
 const HISTORY: Duration = Duration::from_secs(3);
+/// Past runs' pages that are built at a time.
+const PAST_PAGES: usize = 2;
 /// Ended runs in one answer.
 const ENDED: usize = 50;
 
@@ -228,31 +230,37 @@ pub struct Pages {
     unanswered: Arc<Paced>,
     /// And for a run of history that this server cannot read, so that the line before does not swallow it.
     unshown: Arc<Paced>,
+    /// The places for building a past run's page. Few: each holds a run's rows and takes CPU from a process that also
+    /// schedules.
+    past_pages: Arc<Semaphore>,
+    /// The log's pace for a call that found no place.
+    crowded: Arc<Paced>,
 }
 
 impl Pages {
     pub fn new(gateway: Gateway, address: String, history: Option<History>) -> Self {
         let turns = Arc::new(Semaphore::new(TURNS));
-        let (told, unread, unanswered, unshown) = Default::default();
-        Self { gateway, address, turns, told, unread, history, unanswered, unshown }
+        let (told, unread, unanswered, unshown, crowded) = Default::default();
+        let past_pages = Arc::new(Semaphore::new(PAST_PAGES));
+        Self { gateway, address, turns, told, unread, history, unanswered, unshown, past_pages, crowded }
     }
 
     fn history(&self) -> Result<&History, Status> {
         self.history.as_ref().ok_or_else(|| Status::failed_precondition("this server keeps no history"))
     }
 
-    /// A read of history, within its limit. It takes no turn, reads no lease and asks the node nothing. What went
+    /// A read of history, given up at `until`. It takes no turn, reads no lease and asks the node nothing. What went
     /// wrong is for the log: the store's own words are not for a browser.
-    async fn recall<T>(&self, read: impl Future<Output = Result<T, StoreError>>) -> Result<T, Status> {
-        let failed = match timeout(HISTORY, read).await {
+    async fn recall<T>(&self, until: Instant, read: impl Future<Output = Result<T, StoreError>>) -> Result<T, Status> {
+        let failed = match timeout_at(until, read).await {
             Ok(Ok(answer)) => return Ok(answer),
             Ok(Err(error)) => error.to_string(),
-            Err(_) => format!("no answer within {} s", HISTORY.as_secs()),
+            Err(_) => format!("no answer before the call's {} s were up", HISTORY.as_secs()),
         };
         if let Some(times) = self.unanswered.happened() {
             warn!(times, "cannot read history: {failed}");
         }
-        Err(Status::unavailable("history did not answer"))
+        Err(did_not_answer())
     }
 
     /// How far history that just answered has got, and who says so.
@@ -492,7 +500,7 @@ impl Console for Pages {
             before: before_ms.map(|ms| (ms, before_run)),
             most: ENDED as i64 + 1, // one more tells that there are older ones
         };
-        let (reach, mut runs) = self.recall(history.ended(&wanted)).await?;
+        let (reach, mut runs) = self.recall(Instant::now() + HISTORY, history.ended(&wanted)).await?;
         let more = runs.len() > ENDED;
         runs.truncate(ENDED);
         let runs = runs.into_iter().map(past::row).collect();
@@ -502,11 +510,30 @@ impl Console for Pages {
     async fn get_past_run(&self, request: Request<console::GetPastRunRequest>) -> Answered<console::PastRun> {
         let history = self.history()?;
         let run = request.into_inner().run;
-        let (reach, found) = self.recall(history.past(run)).await?;
+        // One limit for the wait for a place and for the read.
+        let until = Instant::now() + HISTORY;
+        // Taken before the read, so that the rows of no more runs than these are held either.
+        let Ok(Ok(place)) = timeout_at(until, self.past_pages.clone().acquire_owned()).await else {
+            if let Some(times) = self.crowded.happened() {
+                let waited = HISTORY.as_secs();
+                warn!(
+                    times,
+                    run, "a past run was refused: {waited} s in the queue for {PAST_PAGES} places to build pages"
+                );
+            }
+            return Err(did_not_answer());
+        };
+        let (reach, found) = self.recall(until, history.past(run)).await?;
         let found = found.ok_or_else(|| Status::not_found("history has no such run that ended"))?;
-        let attempts_left_out = u32::try_from(found.attempts_left_out).unwrap_or_default();
+        // Off the threads that schedule. A build that has begun cannot be stopped, so its place goes with it and is free
+        // when it is done, whether or not the browser still waits.
+        let built = tokio::task::spawn_blocking(move || {
+            let _place = place;
+            past::page(found)
+        });
+        let built = built.await.map_err(|_| Status::internal("the page could not be built"))?;
         // As during an upgrade, when a newer server wrote a flow that this one cannot read.
-        let page = past::page(found).map_err(|error| {
+        let (page, attempts_left_out) = built.map_err(|error| {
             if let Some(times) = self.unshown.happened() {
                 warn!(times, run, "cannot read a run of history: {error:#}");
             }
@@ -515,6 +542,10 @@ impl Console for Pages {
         let history = Some(self.history_head(reach));
         Ok(Response::new(console::PastRun { history, page: Some(page), attempts_left_out }))
     }
+}
+
+fn did_not_answer() -> Status {
+    Status::unavailable("history did not answer")
 }
 
 /// Empty asks for any; anything else is held to what a name can be.
@@ -1085,21 +1116,7 @@ mod tests {
         let gateway = Gateway { store: journal.store().await, hub: Arc::new(crate::hub::Hub::new(reads)) };
         journal.drop().await;
 
-        // A Postgres that opens a session and then says nothing.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let silent = format!("postgres://who@{}/d?sslmode=disable", listener.local_addr().unwrap());
-        tokio::spawn(async move {
-            loop {
-                let (mut session, _) = listener.accept().await.unwrap();
-                tokio::spawn(async move {
-                    let length = session.read_u32().await.unwrap();
-                    session.read_exact(&mut vec![0; length as usize - 4]).await.unwrap();
-                    // AuthenticationOk and ReadyForQuery.
-                    session.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").await.unwrap();
-                    tokio::io::copy(&mut session, &mut tokio::io::sink()).await
-                });
-            }
-        });
+        let silent = silent_database().await;
         // And a database in which no server ever wrote history.
         for (url, at_least) in [(&scratch.url, Duration::ZERO), (&silent, HISTORY)] {
             let history = Some(History::new(url, 0).unwrap());
@@ -1117,6 +1134,67 @@ mod tests {
             assert!(start.elapsed() >= at_least, "{:?}", start.elapsed());
         }
         assert!(asked.is_empty());
+        scratch.drop().await;
+    }
+
+    /// The URL of a Postgres that opens a session and then says nothing.
+    async fn silent_database() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("postgres://who@{}/d?sslmode=disable", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (mut session, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let length = session.read_u32().await.unwrap();
+                    session.read_exact(&mut vec![0; length as usize - 4]).await.unwrap();
+                    // AuthenticationOk and ReadyForQuery.
+                    session.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").await.unwrap();
+                    tokio::io::copy(&mut session, &mut tokio::io::sink()).await
+                });
+            }
+        });
+        url
+    }
+
+    /// Two past pages are built at a time, from before their rows are read: a third call waits for a place within the
+    /// limit of a read, and is then told that history did not answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_third_past_page_waits_for_a_place_and_is_then_refused() {
+        let Some((scratch, _, pages)) = with_a_past_run("past_crowded").await else { return };
+        let shown = async || pages.get_past_run(Request::new(console::GetPastRunRequest { run: 1 })).await;
+        assert_eq!(pages.past_pages.available_permits(), 2);
+        // With one place taken there is one.
+        let _first = pages.past_pages.acquire().await.unwrap();
+        shown().await.unwrap();
+        let second = pages.past_pages.acquire().await.unwrap();
+        let start = Instant::now();
+        let refused = timeout(2 * HISTORY, shown()).await.expect("it was never given up").unwrap_err();
+        assert_eq!((refused.code(), refused.message()), (tonic::Code::Unavailable, "history did not answer"));
+        assert!(start.elapsed() >= HISTORY, "{:?}", start.elapsed());
+        drop(second);
+        shown().await.unwrap();
+        scratch.drop().await;
+    }
+
+    /// A browser that gives up while the rows are read frees its place at once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_call_of_a_past_page_gives_its_place_back() {
+        let Some((scratch, _, pages)) = with_a_past_run("past_cancelled").await else { return };
+        let history = Some(History::new(&silent_database().await, 0).unwrap());
+        let pages = super::Pages { history, ..pages };
+        let shown = || pages.get_past_run(Request::new(console::GetPastRunRequest { run: 1 }));
+        let mut both = Box::pin(async { tokio::join!(shown(), shown()) });
+        let taken = async {
+            while pages.past_pages.available_permits() > 0 {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            answered = &mut both => unreachable!("answered before both places were taken: {answered:?}"),
+            () = taken => {}
+        }
+        drop(both);
+        assert_eq!(pages.past_pages.available_permits(), 2);
         scratch.drop().await;
     }
 
