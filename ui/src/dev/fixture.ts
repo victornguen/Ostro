@@ -12,6 +12,7 @@ import {
   type AgentRowSchema,
   Console,
   FailedBy,
+  type GetRecentRunsRequest,
   type ListEndedRunsRequest,
   type OverviewSchema,
   Rank,
@@ -449,13 +450,16 @@ const REACHED = at("03:11:00");
 const older = Array.from({ length: 80 }, (_, index): MessageInitShape<typeof RunRowSchema> => {
   const endedMs = at("01:00:00") - BigInt(index * 17 * 60_000);
   const failed = index % 11 === 3;
+  // Some were cancelled, one of them before it started; the others took various times.
+  const cancelled = index % 17 === 5;
+  const tookMs = BigInt((40 + ((index * 53) % 260)) * 1000);
   return {
     run: String(4294967200 - index),
     flow: index % 3 === 0 ? "orders" : "chain",
     key: `nightly-${String(800 - index).padStart(4, "0")}`,
-    state: failed ? RunState.FAILED : RunState.SUCCEEDED,
-    createdMs: endedMs - 90_000n,
-    startedMs: endedMs - 90_000n,
+    state: failed ? RunState.FAILED : cancelled ? RunState.CANCELLED : RunState.SUCCEEDED,
+    createdMs: endedMs - tookMs,
+    startedMs: index === 22 ? undefined : endedMs - tookMs,
     endedMs,
     rank: Rank.ENDED,
     tasks: 4,
@@ -464,6 +468,12 @@ const older = Array.from({ length: 80 }, (_, index): MessageInitShape<typeof Run
       ? { task: "flaky", sinceMs: endedMs, remark: { why: { case: "failed" as const, value: { attempts: 3 } } } }
       : {}),
   };
+});
+
+// One flow of which history holds a single run.
+older.push({
+  ...{ run: "4294967100", flow: "ledger_close", key: "2026-12-21", state: RunState.SUCCEEDED, rank: Rank.ENDED },
+  ...{ createdMs: at("00:10:00"), startedMs: at("00:10:00"), endedMs: at("00:12:31"), tasks: 3, tasksDone: 3 },
 });
 
 async function listEndedRuns({ flow, states, keyStart, beforeMs, beforeRun }: ListEndedRunsRequest) {
@@ -490,6 +500,20 @@ async function listEndedRuns({ flow, states, keyStart, beforeMs, beforeRun }: Li
     history: { seq: 1n, timeMs: REACHED, nowMs, node, gaps: [{ fromMs: gap, toMs: gap + 3_600_000n }] },
     runs: found.slice(0, 50).map(({ end, ...row }) => row),
     more: found.length > 50,
+  };
+}
+
+// The latest of them, and how many failed in the 24 hours before now.
+async function getRecentRuns({ flow, most }: GetRecentRunsRequest) {
+  const asked = { flow, keyStart: "", beforeRun: "" } as ListEndedRunsRequest;
+  const { history, runs: found } = await listEndedRuns({ ...asked, states: [] });
+  const failed = (await listEndedRuns({ ...asked, states: [RunState.FAILED] })).runs;
+  const failedSinceMs = history.nowMs - 86_400_000n;
+  return {
+    history,
+    runs: found.slice(0, most),
+    failed: failed.filter(({ endedMs = 0n }) => endedMs >= failedSinceMs).length,
+    failedSinceMs,
   };
 }
 
@@ -529,6 +553,7 @@ export function createGrpcWebTransport({ interceptors = [] }: { interceptors?: I
       service(Console, {
         getOverview: () => ({ ...overview, head: head() }),
         listEndedRuns,
+        getRecentRuns,
         getPastRun,
         getFlow: ({ flow }) => flowPage(flow, overview.flows, runs, ended, head()),
         getRun: ({ run }) => onePage(run, runs, ended, head()),

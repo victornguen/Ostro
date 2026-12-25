@@ -10,7 +10,16 @@ import {
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { RunState } from "../gen/console_pb";
 import { node, resetNode } from "../test/transport";
-import { cancel, endedRunsQuery, flowQuery, overviewQuery, queryClient, runQuery, trigger } from "./client";
+import {
+  cancel,
+  endedRunsQuery,
+  flowQuery,
+  overviewQuery,
+  queryClient,
+  recentRunsQuery,
+  runQuery,
+  trigger,
+} from "./client";
 import { age, heard, isStale, pace, serverNow } from "./clock";
 import { changeSettings } from "./settings";
 
@@ -297,5 +306,42 @@ test("a call of history says nothing of the node, whether it is answered, refuse
   expect(heard().failed).toBe(true);
   node.answers.listEndedRuns = { runs: [] };
   await history();
+  expect(heard().failed).toBe(true);
+});
+
+function watchRecent() {
+  node.answers.getRecentRuns = { history: {} };
+  const query = recentRunsQuery("chain", 50) as unknown as QueryObserverOptions<unknown, Error>;
+  stop = new QueryObserver(queryClient, query).subscribe(() => {});
+}
+
+test("the latest runs are asked for no more often than every 5 s, though the pages are every second", async () => {
+  watchRecent();
+  await pass(4999);
+  expect(asked()).toBe(1);
+  await pass(1);
+  expect(asked()).toBe(2);
+});
+
+test("while updates are paused the latest runs are not asked for again", async () => {
+  watchRecent();
+  changeSettings({ updates: 0 });
+  await pass(0);
+  const paused = asked();
+  await pass(30_000);
+  expect(asked()).toBe(paused);
+});
+
+test("what the call for the latest runs meets says nothing of the node", async () => {
+  const recent = () => queryClient.fetchQuery({ ...recentRunsQuery("chain", 50), staleTime: 0 });
+  await queryClient.fetchQuery(overviewQuery());
+  node.fails = { getRecentRuns: Code.Unavailable };
+  await expect(recent()).rejects.toThrow();
+  expect(heard().failed).toBe(false);
+  // Nor does its answer make up for a page that the node could not read.
+  node.fails = { getOverview: Code.Unavailable };
+  await expect(queryClient.fetchQuery(overviewQuery())).rejects.toThrow();
+  node.answers.getRecentRuns = { history: {} };
+  await recent();
   expect(heard().failed).toBe(true);
 });

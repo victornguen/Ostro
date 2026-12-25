@@ -6,7 +6,7 @@ import { RouterProvider } from "@tanstack/react-router";
 import { act, cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { overviewQuery, queryClient } from "../api/client";
+import { overviewQuery, queryClient, recentRunsQuery } from "../api/client";
 import { noteAnswer } from "../api/clock";
 import { PROJECT } from "../api/project";
 import { changeSettings } from "../api/settings";
@@ -770,4 +770,131 @@ test("a long key on the clock has a cut name too, for a narrow page, and keeps i
   cleanup();
   await show({ runs });
   expect(clock().querySelector(".key-cut")).toBeNull();
+});
+
+const DAY = BigInt(24 * 3600 * 1000);
+const SINCE = BigInt(NOW) - DAY;
+// Two that failed among the ended runs that the node lists: today's words, "2 of 2 ended runs failed".
+const failedOnNode: Init = {
+  ended: ["1", "2"].map((run) => ({ run, flow: "f", key: run, state: RunState.FAILED, endedMs: at(1, 0) })),
+};
+const TODAY = "2 of 2 ended runs failed";
+
+// History's time is 03:12:29. The stand-in's journal is at 0, as a page shown without a `seq` is: history that says
+// as much has caught up.
+function giveRecent(failed: number, gaps: { fromMs?: bigint; toMs: bigint }[] = [], seq = 0n) {
+  const history = { seq, node: "server-1", timeMs: at(3, 12, 29), nowMs: BigInt(NOW), gaps };
+  node.answers.getRecentRuns = { history, failed, failedSinceMs: SINCE };
+}
+// Once history has had its say, be it an answer or an error.
+const historySaid = () =>
+  vi.waitFor(() => expect(queryClient.getQueryState(recentRunsQuery("", 0).queryKey)?.status).not.toBe("pending"));
+const failedLink = () => within(screen.getByRole("main")).queryByRole("link", { name: /failed/ });
+// The words that can be seen, then where the link leads.
+const counted = (words: string) => `${words}: the failed runs, latest first`;
+
+test("with history the first line counts the runs that failed in the last 24 hours", async () => {
+  giveRecent(3, [{ toMs: SINCE }]);
+  await show(failedOnNode);
+  const link = await screen.findByRole("link", { name: counted("3 failed in the last 24 hours") });
+  expect(link).toHaveAttribute("href", "/runs?state=Failed");
+  // The answer was built at the node's time, and history had all that the node had.
+  expect(link).toHaveTextContent(/^3 failed in the last 24 hours$/);
+  expect(link).toHaveAttribute("title", "The failed runs, latest first. Ended runs are from history, as of 03:12:30.");
+  expect(screen.queryByText(/ended runs? failed/)).toBeNull();
+  expect(node.calls).toContain("getRecentRuns  0");
+});
+
+test("a gap of history that reaches into the 24 hours makes the count the least there are", async () => {
+  giveRecent(3, [{ fromMs: SINCE - 1000n, toMs: SINCE + 1000n }]);
+  await show(failedOnNode);
+  const link = await screen.findByRole("link", { name: counted("At least 3 failed in the last 24 hours") });
+  expect(link.getAttribute("title")).toMatch(/^The failed runs, .* may be missing: the journal no longer had them\.$/);
+});
+
+test("with history and no run that failed in the 24 hours the first line says nothing of failures", async () => {
+  giveRecent(0);
+  await show(failedOnNode);
+  await historySaid();
+  await vi.waitFor(() => expect(failedLink()).toBeNull());
+});
+
+test.each<[string, () => void]>([
+  ["is not kept", () => {}],
+  [
+    "does not answer",
+    () => {
+      node.fails = { getRecentRuns: Code.Unavailable };
+    },
+  ],
+  [
+    "has not answered",
+    () => {
+      node.delay = 60_000;
+    },
+  ],
+])("where history %s the first line is as without it", async (name, set) => {
+  set();
+  await show(failedOnNode);
+  if (name !== "has not answered") await historySaid();
+  expect(screen.getByRole("link", { name: TODAY })).toHaveAttribute("title", "Among the runs that server-1 lists.");
+  expect(screen.queryByText(/24 hours/)).toBeNull();
+});
+
+const ran = (run: string, state: RunState, endedMs: bigint) => ({ run, flow: "f", key: run, state, endedMs });
+const good = (run: string, endedMs: bigint) => ran(run, RunState.SUCCEEDED, endedMs);
+const bad = (run: string, endedMs: bigint) => ran(run, RunState.FAILED, endedMs);
+// The node lists a run that ended since history's time, and others that ended long before it.
+const lately: Init = { ended: [good("3", at(3, 12, 30)), ...(failedOnNode.ended ?? [])] };
+
+test.each<[string, Init]>([
+  ["with no failure since its time among what the node lists", lately],
+  ["where the node lists no run that ended", {}],
+])("history behind the page %s gives the count", async (_name, listed) => {
+  giveRecent(3, [], 8n);
+  await show(listed, { seq: 9n });
+  const link = await screen.findByRole("link", { name: counted("3 failed in the last 24 hours") });
+  expect(link).toHaveAttribute("title", "The failed runs, latest first. Ended runs are from history, up to 03:12:29.");
+});
+
+test("history behind the page with no failure in the 24 hours or since its time says nothing", async () => {
+  giveRecent(0, [], 8n);
+  await show(lately, { seq: 9n });
+  await historySaid();
+  await vi.waitFor(() => expect(failedLink()).toBeNull());
+});
+
+test.each([0, 3])("a failure the node lists from history's time on keeps the node's words, at %i", async (failed) => {
+  giveRecent(failed, [], 8n);
+  await show({ ended: [bad("1", at(3, 12, 29)), bad("2", at(1, 0))] }, { seq: 9n });
+  await historySaid();
+  // Long enough for the answer to be drawn.
+  await pass(50);
+  expect(screen.getByRole("link", { name: TODAY })).toHaveAttribute("title", "Among the runs that server-1 lists.");
+  expect(screen.queryByText(/24 hours/)).toBeNull();
+});
+
+test("where all that the node lists ended since history's time, it may lack a failure: the node's words", async () => {
+  giveRecent(3, [], 8n);
+  await show({ ended: [good("1", at(3, 12, 30)), good("2", at(3, 12, 29))] }, { seq: 9n });
+  await historySaid();
+  await pass(50);
+  // The node's words at no failure among what it lists: nothing.
+  expect(failedLink()).toBeNull();
+});
+
+test("history that has caught up with the page gives the count, whatever ended at its time", async () => {
+  giveRecent(3, [], 9n);
+  await show({ ended: [bad("1", at(3, 12, 29))] }, { seq: 9n });
+  expect(await screen.findByRole("link", { name: counted("3 failed in the last 24 hours") })).toBeVisible();
+});
+
+test("when history stops answering the first line goes back to the node's words", async () => {
+  giveRecent(3);
+  await show(failedOnNode);
+  await screen.findByRole("link", { name: counted("3 failed in the last 24 hours") });
+  node.fails = { getRecentRuns: Code.Unavailable };
+  await act(() => queryClient.refetchQueries({ queryKey: recentRunsQuery("", 0).queryKey }));
+  expect(await screen.findByRole("link", { name: TODAY })).toBeVisible();
+  expect(screen.queryByText(/24 hours/)).toBeNull();
 });

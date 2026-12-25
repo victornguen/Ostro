@@ -239,6 +239,9 @@
   }
 
   .dialog {
+    /* The top layer draws a modal dialog over the page whatever this says. An accessibility checker goes by z-index and
+       order alone: without it, it reads the page's later content as lying over the dialog and judges no contrast. */
+    z-index: 1;
     margin: auto;
     width: min(520px, calc(100vw - 28px));
     max-height: calc(100dvh - 48px);
@@ -329,6 +332,83 @@
       input {
         flex: 1;
       }
+    }
+  }
+}
+
+@layer components {
+  /* A flow's last runs: a column to a run, its bar over the mark of its state, and what they add up to under them. */
+  /* The words stand under the marks however many those are, so that its height is known before they are. */
+  .strip {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+    padding: 10px 14px;
+  }
+  /* Where not all fit, the strip scrolls by itself and not the page. Reversed, it begins at its right end, so that the
+     latest is in view, while the list in it reads from the oldest. */
+  .strip-scroll {
+    display: flex;
+    flex-direction: row-reverse;
+    justify-self: start;
+    max-width: 100%;
+    /* A mark's height, held before there are marks. */
+    min-height: 64px;
+    overflow-x: auto;
+    ol {
+      display: flex;
+    }
+    /* The whole column is the target, 24px wide whatever its bar. */
+    a {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 4px;
+      width: 24px;
+      height: 64px;
+      padding: 4px 0;
+      border-radius: 2px;
+      &:hover {
+        background: var(--select);
+      }
+      /* Inside, since the scroller would cut it. */
+      &:focus-visible {
+        outline-offset: -2px;
+      }
+    }
+    /* The link's title says it all. */
+    .state {
+      pointer-events: none;
+    }
+  }
+  /* The clock's fill for the state, stood upright. */
+  .strip-bar {
+    position: relative;
+    flex: none;
+    width: 12px;
+    &::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-radius: 2px;
+    }
+  }
+  /* Forced colours draw no background, and the height would be gone with it. */
+  @media (forced-colors: active) {
+    .strip-bar::before {
+      border: 1px solid CanvasText;
+    }
+  }
+  .strip-words {
+    color: var(--ink-2);
+    font-size: 0.875rem;
+    font-variant-numeric: tabular-nums;
+  }
+  /* Narrow, the words of a full strip take two lines: two are held, so that waiting is as high. */
+  @media (max-width: 720px) {
+    .strip-words {
+      min-height: 2lh;
     }
   }
 }

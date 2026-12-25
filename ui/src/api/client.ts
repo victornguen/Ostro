@@ -3,7 +3,7 @@ import type { MessageInitShape } from "@bufbuild/protobuf";
 import { Code, ConnectError, createClient, type Interceptor } from "@connectrpc/connect";
 import { createGrpcWebTransport } from "@connectrpc/connect-web";
 import { infiniteQueryOptions, QueryClient, queryOptions } from "@tanstack/react-query";
-import { Console, type Head, type TriggerRequestSchema } from "../gen/console_pb";
+import { Console, type Head, type HistoryHead, type TriggerRequestSchema } from "../gen/console_pb";
 import { noteAnswer, noteFailure, pace } from "./clock";
 import { noPast, type PastFilter } from "./history";
 import { settings, subscribe } from "./settings";
@@ -23,11 +23,19 @@ const CHANGES: readonly unknown[] = [Console.method.trigger, Console.method.canc
 
 // History's own calls. They say nothing of the node: history that does not answer is no node that does not, and its
 // answer does not make up for a page that the node could not read. The pages' live calls tell.
-const OF_HISTORY: readonly unknown[] = [Console.method.listEndedRuns, Console.method.getPastRun];
+const OF_HISTORY: readonly unknown[] = [
+  Console.method.listEndedRuns,
+  Console.method.getRecentRuns,
+  Console.method.getPastRun,
+];
 
 // Every call passes here, so what the console says of the servers has one source.
 const observe: Interceptor = (next) => async (request) => {
-  if (OF_HISTORY.includes(request.method)) return next(request);
+  if (OF_HISTORY.includes(request.method)) {
+    const response = await next(request);
+    queryClient.setQueryData(HEARD, (response.message as { history?: HistoryHead }).history);
+    return response;
+  }
   try {
     const response = await next(request);
     noteAnswer((response.message as { head?: Head }).head);
@@ -60,6 +68,12 @@ export const queryClient = new QueryClient({
     mutations: { networkMode: "always" },
   },
 });
+
+// What history last said of itself, whichever call it answered; kept while the session lasts, unlike its runs. By it
+// a page that still waits for history knows that history is kept, and how much room its words will take.
+const HEARD = ["history-heard"];
+queryClient.setQueryDefaults(HEARD, { gcTime: Number.POSITIVE_INFINITY });
+export const historyHeard = () => queryClient.getQueryData<HistoryHead>(HEARD);
 
 // More than one page of ended runs is shown: nothing asks for them again, or rows would move under the reader.
 const paged = ({ state }: { state: { data?: unknown } }) =>
@@ -109,6 +123,11 @@ export const runQuery = (run: string) =>
 // History follows the journal and is asked more seldom than the node.
 const HISTORY_MS = 5000;
 
+function historyPace() {
+  const every = pace(settings().updates);
+  return every !== 0 && Math.max(every, HISTORY_MS);
+}
+
 type Before = { beforeMs?: bigint; beforeRun?: string };
 
 // The runs that ended, from history, a page at a time: each next one ended before the last row of the one before it.
@@ -122,12 +141,18 @@ export const endedRunsQuery = (filter: PastFilter) =>
       const last = runs.at(-1);
       return more && last ? { beforeMs: last.endedMs, beforeRun: last.run } : undefined;
     },
-    refetchInterval: (query) => {
-      const every = pace(settings().updates);
-      return every !== 0 && !paged(query) && Math.max(every, HISTORY_MS);
-    },
+    refetchInterval: (query) => !paged(query) && historyPace(),
     refetchOnWindowFocus: (query) => !paged(query) && settings().updates !== 0,
     refetchOnReconnect: (query) => !paged(query) && settings().updates !== 0,
+  });
+
+// The latest runs that ended, of one flow or of all (""), and how many failed in the last 24 hours, from history.
+export const recentRunsQuery = (flow: string, most: number) =>
+  queryOptions({
+    ...polled,
+    queryKey: ["history", "recent", flow, most],
+    queryFn: ({ signal }) => client.getRecentRuns({ flow, most }, { signal }),
+    refetchInterval: historyPace,
   });
 
 // One run that ended, with every attempt, from history. It does not change, so it is asked at the page's interval only

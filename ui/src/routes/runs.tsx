@@ -4,8 +4,8 @@ import { type InfiniteData, useInfiniteQuery, useQuery } from "@tanstack/react-q
 import { Link, useLocation, useNavigate, useRouterState, useSearch } from "@tanstack/react-router";
 import { useEffect, useId, useRef, useState } from "react";
 import { endedRunsQuery, overviewQuery, serverWords } from "../api/client";
-import { formatTime, ms, nodeName } from "../api/clock";
-import { gapWords, kept, merged, type PastFilter, pastFilter, upToWords } from "../api/history";
+import { ms, nodeName } from "../api/clock";
+import { gapWords, kept, merged, type PastFilter, pastFilter, silentWords, upToWords } from "../api/history";
 import { useLive } from "../api/live";
 import { filtered, isRunId, type RunFilter, runState } from "../api/run";
 import { useSettings } from "../api/settings";
@@ -216,13 +216,7 @@ function pastNotes(past: ReturnType<typeof usePast>, head: Head, key?: string) {
   if (status === "silent") {
     // Without a server's words nobody that could answer was reached, so it is not history that is silent. Nor is it
     // told of the node, whose other calls may well be answered: the top bar says of it what they tell.
-    const gone = serverWords(error) === undefined;
-    const who = gone ? "The call for ended runs got no answer" : "History does not answer";
-    // The time of its latest fact: its runs are as new as that for certain.
-    const as = gone ? "The ended runs are" : "Its runs are";
-    return [
-      history?.timeMs ? `${who}. ${as} as of ${formatTime(ms(history.timeMs))}.` : `${who}, so older runs are missing.`,
-    ];
+    return [silentWords(serverWords(error) === undefined, history?.timeMs, "older runs are missing")];
   }
   if (!history) return [];
   return [

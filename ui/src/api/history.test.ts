@@ -3,7 +3,7 @@ import { Code, ConnectError } from "@connectrpc/connect";
 import { beforeEach, expect, test } from "vitest";
 import { GapSchema, HeadSchema, HistoryHeadSchema, RunRowSchema, RunState } from "../gen/console_pb";
 import { noteAnswer } from "./clock";
-import { gapWords, kept, merged, noPast, pastFilter, upToWords } from "./history";
+import { gapWords, kept, median, merged, noPast, pastFilter, stripWords, upToWords } from "./history";
 import type { RunFilter } from "./run";
 import { changeSettings } from "./settings";
 
@@ -137,4 +137,42 @@ test.each<[Code, string, ReturnType<typeof noPast>]>([
   [Code.Internal, "the page could not be built", "unbuilt"],
 ])("a page of a run that history did not give, with code %s and %j, is %s", (code, message, expected) => {
   expect(noPast(new ConnectError(message, code))).toBe(expected);
+});
+
+test("the median of none, of an odd and of an even number", () => {
+  expect(median([])).toBeUndefined();
+  expect(median([30, 10, 20])).toBe(20);
+  expect(median([40, 10, 30, 20])).toBe(25);
+});
+
+test("a strip says how its runs ended, and how long half of those that ran took", () => {
+  const ran = (state: RunState, seconds: number) => row({ state, startedMs: 0n, endedMs: BigInt(seconds * 1000) });
+  const never = row({ state: RunState.CANCELLED, endedMs: 5000n });
+  const succeeded = [ran(RunState.SUCCEEDED, 60), ran(RunState.SUCCEEDED, 151)];
+  expect(stripWords([...succeeded, ran(RunState.FAILED, 200), never])).toBe(
+    "Of the last 4: 2 succeeded, 1 failed, 1 cancelled. Half took 2 min 31 s or less.",
+  );
+  // What did not happen is not counted, and a run that never started is not one that took no time.
+  expect(stripWords([ran(RunState.SUCCEEDED, 3), never])).toBe(
+    "Of the last 2: 1 succeeded, 1 cancelled. Half took 3.0 s or less.",
+  );
+});
+
+test.each<[RunState, number | undefined, string]>([
+  [RunState.SUCCEEDED, 151, "The last run succeeded and took 2 min 31 s."],
+  [RunState.FAILED, 4, "The last run failed and took 4.0 s."],
+  [RunState.CANCELLED, 90, "The last run was cancelled and took 1 min 30 s."],
+  [RunState.CANCELLED, undefined, "The last run was cancelled and never started."],
+  [99 as RunState, 90, "The last run ended in another state and took 1 min 30 s."],
+])("one run is said in a sentence of its own (%s, %s)", (state, seconds, words) => {
+  const startedMs = seconds === undefined ? undefined : 0n;
+  expect(stripWords([row({ state, startedMs, endedMs: BigInt((seconds ?? 5) * 1000) })])).toBe(words);
+});
+
+test("runs in a state the page does not know are counted as such", () => {
+  const unknown = row({ state: 99 as RunState, endedMs: 1n });
+  expect(stripWords([unknown, unknown])).toBe("Of the last 2: 2 in another state.");
+  expect(stripWords([row({ state: RunState.FAILED, endedMs: 1n }), unknown])).toBe(
+    "Of the last 2: 1 failed, 1 in another state.",
+  );
 });

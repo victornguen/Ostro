@@ -4,10 +4,11 @@ import { Code } from "@connectrpc/connect";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useParams } from "@tanstack/react-router";
 import { useId, useRef, useState } from "react";
-import { flowQuery, runQuery } from "../api/client";
+import { flowQuery, historyHeard, recentRunsQuery, runQuery, serverWords } from "../api/client";
 import { formatTime, nodeName } from "../api/clock";
 import { useFailure } from "../api/failure";
 import { scheduleWords, shortVersion } from "../api/flow";
+import { gapWords, kept, silentWords, stripWords, upToWords } from "../api/history";
 import { type Live, useLive } from "../api/live";
 import { onlySchema, paramField, typeWords } from "../api/params";
 import { isUnfinished, ordered, runState } from "../api/run";
@@ -20,6 +21,7 @@ import { LazyGraph } from "../components/LazyGraph";
 import { useLinked } from "../components/linked";
 import { NextDue } from "../components/NextDue";
 import { PageHead } from "../components/PageHead";
+import { RunStrip } from "../components/RunStrip";
 import { Said } from "../components/Said";
 import { TaskTable, Waits } from "../components/TaskTable";
 import { TriggerDialog } from "../components/TriggerDialog";
@@ -91,6 +93,7 @@ function OneFlow({ id }: { id: string }) {
       </PageHead>
       {triggering && <TriggerDialog flow={flow} page={data} onClose={onClose} />}
       <FlowFacts page={data} flow={flow} />
+      <LastRuns flow={flow.id} head={head} />
       <Graph page={data} flow={flow} own={live} />
       <div className="columns">
         <Runs page={data} flow={flow} head={head} />
@@ -118,6 +121,52 @@ const FlowFacts = ({ page, flow }: { page: FlowPage; flow: FlowRow }) => (
     </Fact>
   </Facts>
 );
+
+// The strip shows so many; the servers give no more.
+const LAST = 50;
+
+// The flow's latest ended runs, from history. Where none is kept nothing is said, nor before any call of history has
+// answered in this session; after that the place is held, and says that history is waited for.
+function LastRuns({ flow, head }: { flow: string; head: Head }) {
+  const query = useQuery(recentRunsQuery(flow, LAST));
+  // A call that failed with no answer to show forgets why as soon as it is asked again.
+  const [held, setHeld] = useState<Error>();
+  if (query.error && query.error !== held) setHeld(query.error);
+  const error = query.data ? query.error : (query.error ?? held ?? null);
+  const status = kept({ data: query.data, error });
+  // Before this page's own answer, what another call of history said.
+  const heard = query.data ? undefined : historyHeard();
+  const history = query.data?.history ?? heard;
+  const rows = query.data?.runs ?? [];
+  // The place is kept once history is known to be kept, so that the graph below does not move when the answer comes.
+  if (status === "not kept" || (!query.data && (status === "kept" || (status === "waiting" && !heard)))) return null;
+  const silent =
+    status === "silent"
+      ? silentWords(serverWords(error) === undefined, query.data?.history?.timeMs, "the last runs are not shown")
+      : undefined;
+  let words = silent ?? "Waiting for history.";
+  let time = history && upToWords(history, head);
+  if (query.data) {
+    words = rows.length > 0 ? stripWords(rows) : "No run of this flow has ended, as far as history goes.";
+    // Rows that history gave before it went silent stay, under what it is silent about.
+    time = silent ?? time;
+  }
+  return (
+    <section aria-labelledby="last-runs">
+      <div className="section-head">
+        <h2 id="last-runs">Last runs</h2>
+      </div>
+      <RunStrip
+        labelledby="last-runs"
+        rows={rows}
+        words={words}
+        time={time}
+        gaps={history && gapWords(history.gaps)}
+        unseen={!query.data}
+      />
+    </section>
+  );
+}
 
 // A run that has ended does not change.
 const isOver = (page: RunPage | undefined) => page?.run !== undefined && !isUnfinished(page.run);

@@ -267,8 +267,8 @@ The overview goes from what is unfinished to what is over: the board, full width
 latest ended runs. With two columns the ended runs stand under the clock in the wide one and limits and pools beside
 both in the narrow one; with one column the page is read in that order, which is the document's at every width.
 
-A flow's page goes: the facts; the graph; the flow's runs, unfinished and then ended, beside its parameters and
-versions; and "Tasks as declared".
+A flow's page goes: the facts; where history is kept, "Last runs"; the graph; the flow's runs, unfinished and then
+ended, beside its parameters and versions; and "Tasks as declared".
 
 Table rows are 36px with 14px cell padding, and column heads 32px. The tables that show the state of runs and tasks
 as it changes have fixed column widths, so that a change of state moves no column.
@@ -354,6 +354,21 @@ white, so that it is seen on a dark tab strip.
 
 ### Page heading
 
+On the Overview the summary is followed, where runs have failed, by a link to them with the mark of failed. Where
+history is kept and has answered it reads "3 failed in the last 24 hours", a count that is the servers', by their
+clock. Where a gap of history reaches into those hours it reads "At least 3 failed in the last 24 hours". At none there
+is no link. The link opens every run that failed, latest first, not only those of the 24 hours, and says so: its name
+is "3 failed in the last 24 hours: the failed runs, latest first", and its title "The failed runs, latest first. Ended
+runs are from history, as of 21:47:22.", or "up to" the time of history's latest fact where history is behind the node,
+with the gap's words where there is one.
+
+History may be behind the node, and on a busy node nearly always is by a step, so that alone does not take its count
+away. The count gives way to the node's words where it may miss a failure that the node knows of: history is behind, and
+the node lists a failed run that ended at history's time or after, or the node lists ended runs and all of them ended
+then or after, so that how far back history lacks cannot be told. It comes back with an answer of history that has
+something later than that run, or has caught up. The node's words are also shown where history is not kept, does not
+answer or has not answered yet: "2 of 10 ended runs failed", titled "Among the runs that server-1 lists."
+
 The heading takes focus when the page changes, unless the address names a task, which then takes it. Under it is a
 line whose place is kept while it is empty (at least 28px). When the page is stale it reads, in amber with a ring,
 "This page has not been refreshed since HH:MM:SS."
@@ -406,11 +421,11 @@ for what is selected. It orders the board and sets the clock's span.
 ### State mark
 
 The 12px mark, an 8px gap, then the word at weight 600. Tones are run, wait, fail, done and off. A mark stands without
-its word in two places, and in both it has words as its tooltip and the same words are there for a screen reader. On a
+its word in three places, and in each it has words as its tooltip and the same words are there for a screen reader. On a
 run's clock the mark before a task's name is hidden from screen readers, and the name of the task's lane begins with the
 task and its state. Under "Latest ended" on the list of flows the marks stand 4px apart, one for each of up to five
 runs, the latest at the right, each with its run's key and state; the latest one's word and time are written beside
-them.
+them. In the strip of last runs each mark stands under its run's bar, and the link's name says the state.
 
 ### Board and tables
 
@@ -524,6 +539,52 @@ there and in its row. A lane with nothing to draw and no reason recorded says th
 labels of what falls due that would run into each other, the second is left out. How long something took between two
 recorded times has one decimal under ten seconds ("0.4 s", "under 0.1 s"); a time counted up to now, and the age on the
 top bar, stay in whole seconds.
+
+### The strip of last runs
+
+On a flow's page, under the facts, a section headed "Last runs": the latest 50 runs of the flow that ended, from
+history, the oldest at the left, one mark each. A mark is a column 24px wide and 64px high, the whole of it a link to
+its run: a bar 12px wide, and 4px under it the run's state mark. The bar has the clock's fill for the state (solid for
+succeeded and for failed, a hollow outline for cancelled) and is as high as the run took between its recorded start and
+end: linear, the longest shown 40px, and none under 4px. A run that never started has the 4px. A link is named, and
+titled, "KEY, Succeeded, took 2 min 31 s", or "KEY, Cancelled, never started". Under the pointer the column takes the
+selection wash, and the focus ring is drawn inside it.
+
+The heading names the section and the list of marks. The strip is one stop for the keyboard. That is the latest run
+until another mark has had the focus, and again once that mark's run has left the strip. Left and right arrows, Home
+and End move in it.
+
+Under the marks, in the same sheet: "Of the last 50: 46 succeeded, 3 failed, 1 cancelled. Half took 2 min 31 s or
+less." A state that none of them has is not named; runs in a state the page has no word for are counted as "in another
+state". Runs that never started are not among those the half is of, and where none started the second sentence is left
+out. Of one run it reads "The last run succeeded and took 2 min 31 s.", with "failed", "was cancelled" or "ended in
+another state" in place of "succeeded", and "never started" in place of the time. Under the sheet stands history's
+time, in the words of the list of runs, and where history has gaps their words, as there.
+
+Where the marks do not fit (50 of them are 1200px), the strip scrolls sideways by itself, begins with the latest in
+view and leaves the page as wide as it was; at 390px about 14 are in view. There are no fewer marks, so that they agree
+with the count in words. At narrow widths nothing shows that there are more to the left: the sentence under them gives
+the number.
+
+Of history it shows one of four things.
+
+- **Kept:** the strip, or with no run "No run of this flow has ended, as far as history goes."
+- **Not kept:** no section, and the page is as without it.
+- **Silent:** with marks from an earlier answer, they stay, and history's time gives way to "History does not answer.
+  Its runs are as of 21:47:22.", the time of history's latest fact, or of a call that no server answered "The call for
+  ended runs got no answer. The ended runs are as of 21:47:22." With no answer ever, "History does not answer, so the
+  last runs are not shown.", or "The call for ended runs got no answer, so the last runs are not shown."
+- **Not answered yet:** once any call of history has been answered since the app was opened, the section stands as
+  high as it will be and says "Waiting for history.", so that the graph does not move when the answer comes. History's
+  time and gaps as last heard hold their room unseen. Before any such answer there is no section, and the first page of
+  a session may move once when it comes.
+
+The height held is that of a mark, and at narrow widths of two lines of words: a longer sentence, a gap that history
+has only now met, or a sideways scrollbar that takes room where the marks overflow can still move what is below.
+
+History is asked for it every 5 s, or at the chosen interval if that is longer, and not while updates are paused.
+
+Nothing in it moves. Under forced colours, which draw no background, a border keeps each bar's height.
 
 ### Limits, pools and agents
 

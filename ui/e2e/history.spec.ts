@@ -1,5 +1,6 @@
 // The history of runs: what ended is listed from it, page after page, and a run that a server has forgotten opens from
 // it.
+import AxeBuilder from "@axe-core/playwright";
 import { expect, type Page } from "@playwright/test";
 import { PROJECT } from "../src/api/project";
 import { ANY, compose, forget, newKey, runState, taskRow, test, trigger } from "./stack";
@@ -76,4 +77,58 @@ test("a run its server has forgotten opens from history", async ({ page }) => {
     /^flaky, attempt 2 on agent-\d: succeeded at /,
   ]);
   await expect(page.getByText("Every attempt that ran is drawn, from history.")).toBeVisible();
+});
+
+test("a flow's page shows its last runs as a strip, in which the arrows move", async ({ page }) => {
+  // Two runs, so that there is somewhere to move to.
+  const [before, last] = [newKey("strip-before"), newKey("strip-last")];
+  for (const key of [before, last]) {
+    await trigger(page, ANY, "chain", key, { n: 3, seconds: 0 });
+    await expect(runState(page, "Succeeded")).toBeVisible({ timeout: 60_000 });
+  }
+  await page.goto(`${ANY}/flows/chain`);
+  const strip = page.getByRole("region", { name: "Last runs" });
+  const mark = (key: string) => strip.getByRole("link", { name: new RegExp(`^${key}, Succeeded, took `) });
+  await expect(mark(last)).toBeVisible({ timeout: 30_000 });
+  await expect(mark(before)).toBeAttached();
+  await expect(strip).toContainText(/Of the last \d+: \d+ succeeded.*Half took .+ or less\./);
+  await expect(strip).toContainText(/Ended runs are from history, /);
+  // The one stop of the keyboard is the latest; a run of another test may have ended since.
+  const stop = strip.locator('a[tabindex="0"]');
+  await expect(stop).toHaveCount(1);
+  await mark(last).focus();
+  await page.keyboard.press("ArrowLeft");
+  await expect(stop).toBeFocused();
+  await expect(mark(last)).not.toBeFocused();
+  await page.keyboard.press("ArrowRight");
+  await expect(mark(last)).toBeFocused();
+  await page.keyboard.press("Home");
+  await expect(strip.getByRole("link").first()).toBeFocused();
+  await page.keyboard.press("End");
+  await expect(strip.getByRole("link").last()).toBeFocused();
+  await expect(strip.getByRole("link").last()).toBeInViewport();
+  for (const colorScheme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme });
+    // Colours cross-fade for 150 ms when the theme changes; half way a button's ink and ground are the same grey.
+    await page.evaluate(() =>
+      Promise.all(
+        document
+          .getAnimations()
+          .filter((animation) => animation instanceof CSSTransition)
+          .map((animation) => animation.finished),
+      ),
+    );
+    const { violations, incomplete } = await new AxeBuilder({ page }).analyze();
+    expect(
+      violations.map(({ id, nodes }) => `${id}: ${nodes.map(({ target }) => target.join(" ")).join(", ")}`),
+    ).toEqual([]);
+    // Contrast over the graph's pictures is what axe cannot decide (see the other checks).
+    expect(incomplete.filter(({ id }) => id !== "color-contrast")).toEqual([]);
+  }
+  // Narrower than its marks, the strip scrolls by itself and the page does not.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(mark(last)).toBeAttached();
+  await expect
+    .poll(() => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth))
+    .toBe(0);
 });

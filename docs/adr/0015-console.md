@@ -8,10 +8,10 @@ page and answers it. What it costs is measured in
 
 ## Decision
 
-**A service for the browser, not `Control`.** `ostro.console.v1.Console` (`crates/proto/console.proto`) has seven
-calls: `GetOverview`, `GetFlow`, `GetRun`, `Trigger` and `Cancel`, and `ListEndedRuns` and `GetPastRun` for the runs
-that ended, which are read from history (0016). `Control` stays with agents and the command line: whoever
-can call it can attach as an agent, publish a flow, declare an agent gone or enable a feature, and a page needs none of
+**A service for the browser, not `Control`.** `ostro.console.v1.Console` (`crates/proto/console.proto`) has eight calls:
+`GetOverview`, `GetFlow`, `GetRun`, `Trigger` and `Cancel`, and `ListEndedRuns`, `GetRecentRuns` and `GetPastRun` for
+the runs that ended, which are read from history (0016). `Control` stays with agents and the command line: whoever can
+call it can attach as an agent, publish a flow, declare an agent gone or enable a feature, and a page needs none of
 that. So the console has a port of its own, which offers this one service and the app's files, and a path of `Control`
 on it is refused. The two contracts also change apart: the console's messages are pages made for reading.
 
@@ -19,9 +19,9 @@ on it is refused. The two contracts also change apart: the console's messages ar
 journal, so they work on a standby and through a change of leader. Each says which node answered, how far in the journal
 it is and when it was built, and who holds the lease. That is read from the lease row for each page, so such a page
 needs the journal's database too: when it does not answer within 1 s the call is answered UNAVAILABLE, with a message
-that says so, and the app goes on showing its last answer and how old it is. The two calls of history are answered from
-the history database (0016). In place of the lease they say how far history has got, which node answered, its clock and
-history's gaps, and name no leader.
+that says so, and the app goes on showing its last answer and how old it is. The three calls of history are answered
+from the history database (0016). In place of the lease they say how far history has got, which node answered, its clock
+and history's gaps, and name no leader.
 
 **A page shows agents only of the leader it names.** Only the leader knows which agents are connected: any other node
 asks the one the lease names (`Control.GetAgents`, 1 s deadline, the answer or its absence kept for 1 s). Agents of
@@ -95,10 +95,10 @@ spans left out of these are not counted. Under the clocks of these pages the app
 drawn, and not whether there were more. A past run's page from history has limits of its own and counts what it leaves
 out (0016).
 
-**History in the app.** Two pages read it: Runs, and the page of a run that ended. The calls of history do not count
-towards the rule of old data, and the top bar says nothing of them. Over a page that is history's alone it names no
-leader and no age, and reads "Answering", "Paused" while updates are paused, or that the server is not answering when
-the page's calls fail.
+**History in the app.** Four pages read it: Runs, the page of a run that ended, a flow's page and the Overview. The
+calls of history do not count towards the rule of old data, and the top bar says nothing of them. Over a page that is
+history's alone it names no leader and no age, and reads "Answering", "Paused" while updates are paused, or that the
+server is not answering when the page's calls fail.
 
 Runs shows one of four things of the runs that ended:
 
@@ -125,6 +125,32 @@ history does not answer, or this server cannot read the run or could not make a 
 does not know it says when history does not know it either, with history's gaps. Where none is kept, or history holds no
 such run that the node knows ended, the page is the node's alone.
 
+A flow's page asks for the flow's latest 50 ended runs, at the same pace as the first page of the list, and draws them
+under the heading "Last runs" as a strip: one mark to a run, in the state's shape and tone, with a bar as high as the
+run took, each a link to it, and under them how many ended each way and the time that half of those that started took
+at most. The strip is one stop for the keyboard. Where its marks do not fit it scrolls by itself, the latest in view.
+Under it stand history's time and, where it has gaps, the words Runs has for them. With no run it says that none has
+ended, as far as history goes. Where none is kept the page has nothing of it. When history does not answer, or the call
+gets no answer, the page says which: marks it gave before stay, as of the time of history's latest fact, and with none
+it says that the last runs are not shown. So that the graph does not move when the answer comes, a page that waits
+keeps the section's room once any call of history has been answered since the app was opened; the app remembers for
+that what history last said of itself. Before any such answer the page has nothing of it and may move once.
+
+The Overview asks for the count alone, of all flows: the runs that ended as failed in the 24 hours before the answering
+node's time, counted by the server. The page computes no period of its own: it compares the start of that period, which
+the answer gives, with the ends of history's gaps, and says "At least" where one reaches into it. At none it says
+nothing of failures. History follows the journal and is asked every 5 s, so on a busy node it is nearly always a step
+behind; the count stands unless it may miss a failure that the node knows of. That is where history is behind and the
+node lists a failed run that ended at history's time or after (the test by which Runs adds the node's ended runs to
+history's), or where the node lists ended runs and all of them ended then or after, so that the list does not reach back
+to where history stops. Then, and where history is not kept, does not answer or has not answered yet, the page says what
+it said without history: how many of the ended runs that the node lists failed. A run that ends between two polls of
+history is not in the count until the next. Such a run changes what the page says when it failed, or when all that the
+node lists is that new.
+
+Neither is joined with the node's lists, as Runs is: a run that has just ended is in the node's tables before it is in
+the strip.
+
 **JavaScript licences.** What the console installs, tools included, must be under MIT, ISC, Apache-2.0, BSD-2-Clause,
 BSD-3-Clause, MPL-2.0, MIT-0, Unlicense, PSF-2.0, OFL-1.1 (the typeface), 0BSD, CC-BY-4.0, BlueOak-1.0.0, Zlib or
 Unicode-3.0. `scripts/check_npm_licenses.py` reads the lockfile and fails on anything else, on a package without a
@@ -136,8 +162,9 @@ triggered, refused and cancelled, the leader's container is stopped under a run,
 when and stands still, as does one whose updates are paused, a link gives the focus to the heading of its page, the
 overview fits 390 pixels, no page asks another origin for anything, and axe finds no serious or critical violation in
 light or dark among what it can decide (see "Limits known"). Of history: a run that ended is listed from it by its state
-and key and stays so after a reload, 51 runs come page by page, and a run opens from history when the test answers
-`GetRun` as a node that does not know it.
+and key and stays so after a reload, 51 runs come page by page, a run opens from history when the test answers
+`GetRun` as a node that does not know it, and a flow's page shows the strip with the run just ended, in which the
+arrows move.
 
 ## Limits known
 
@@ -183,6 +210,9 @@ and key and stays so after a reload, 51 runs come page by page, and a run opens 
 - **A run under way at a gap of history** is not in history (0016). Once history has got past its end, the list of Runs
   leaves it out, though the node that answers may still remember it. On Runs the words about the gap are all that tell
   of it.
+- **"At least" and a gap before the 24 hours.** The Overview says "At least" only where a gap of history ends inside
+  them. A run that was under way at an older gap and failed inside them is not in history, and the count neither has it
+  nor says that it may be short.
 - **The page of a run that history lost at a gap** says "This run ended. Its tasks are not kept yet." when the node
   knows that the run ended and no longer has its tasks. It does not say the words about the gap, and history will never
   have those tasks.
@@ -205,17 +235,18 @@ and key and stays so after a reload, 51 runs come page by page, and a run opens 
 - **Memory.** What a node remembers of ended runs is about 60 MB at worst, and about 250 MB if every run carries 64 KiB
   of small parameter values. This was reasoned from the sizes of the types, not measured.
 - **Contrast.** The contrast of the graph's plates and legend and of the clock's labels is not checked by machine: axe
-  cannot tell what is behind them. Each test attaches the list of what axe left undecided, and fails if that is
-  anything but contrast. The tests check the overview, a run's page, Runs with history, a past run's page, and a flow's
-  page with the dialog open, of which axe judges the dialog's contrast and not that of the page behind it. The other
-  pages are not checked.
+  cannot tell what is behind them. A check fails if what axe left undecided is anything but contrast, and all but the
+  strip's attach the list of it. The tests check the overview, a run's page, Runs with history, a past run's page, a
+  flow's page with its strip, and a flow's page with the dialog open, of which axe judges the dialog's contrast and not
+  that of the page behind it. The other pages are not checked.
 - Behind a proxy, or on port 80 or 443, a browser leaves the port out of `Host`, so `OSTRO_CONSOLE_HOSTS` must name the
   host as the browser sends it.
 
 ## Not built
 
 - Sign-in, roles, and a record of who triggered or cancelled.
-- History on the other pages: the Overview, a flow's page, Pools and Limits show what the node knows.
+- History on Pools and Limits, and in the lists and the clocks of the Overview and of a flow's page, which show what
+  the node knows.
 - The output of tasks, which stays on the agent that ran them.
 - Live streams: the page polls.
 - Publishing flows, setting limits, or anything else of `Control`.
