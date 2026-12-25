@@ -26,8 +26,8 @@ use crate::wire::state_name;
 /// How often a standby asks whether the lease is free. A planned hand-off waits for this.
 const ASK: Duration = Duration::from_millis(100);
 /// Notifications can be lost, so the journal is read this often anyway.
-const POLL: Duration = Duration::from_secs(1);
-const PAGE: i64 = 1000;
+pub const POLL: Duration = Duration::from_secs(1);
+pub const PAGE: i64 = 1000;
 /// Finished runs whose end state the node remembers.
 const RECENT: usize = 10_000;
 /// Finished runs whose tasks the node remembers too.

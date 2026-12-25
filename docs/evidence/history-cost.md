@@ -125,3 +125,157 @@ The raw output, with the plan of every question that asks for a list, is in [raw
 - Runs with retries, long keys, long reasons, large parameters or large graphs, and a run with many attempts.
 - Runs of more than three tasks.
 - Other Postgres versions.
+
+## Writing history while tasks are scheduled
+
+**What it costs the start of tasks was not resolved: at 2,000 tasks a second the runs with and without history differ
+by no more than runs of the same kind do, though in no pair was the median, p95 or p99 lower with history. One of the
+six runs with it had a long tail, which was not shown to be history's, nor not to be. What it costs the database is
+plain: with history on the journal's own Postgres, that Postgres wrote 304,000 to 324,000 kB of write-ahead log in the
+time of a run instead of 143,000 kB, more than twice as much.**
+
+The load test of the servers, six times without history and six times with it, in turns, the first of a pair being the
+one without in pairs 1 to 3 and the one with it in pairs 4 to 6. Each run is 60 s of 2,000 empty tasks a second, in
+runs of 1 + 50 tasks: 119,952 tasks and 486,866 facts. Times are in ms.
+
+| From ready to user code running | p50 | p95 | p99 | Slowest |
+| --- | --- | --- | --- | --- |
+| without history, pairs 1 to 6 | 29, 29, 30, 28, 28, 28 | 34, 35, 35, 33, 33, 33 | 38, 41, 37, 35, 36, 35 | 96, 125, 58, 51, 54, 49 |
+| with history, pairs 1 to 6 | 30, 29, 31, 29, 29, 29 | 35, 35, 131, 35, 34, 34 | 40, 43, 438, 36, 36, 36 | 65, 104, 1282, 72, 56, 62 |
+
+- **The median** with history is 1 ms higher in five pairs and the same in one. Runs of one kind differ by 2 ms among
+  themselves, and the figures are rounded to 1 ms. So there may be a cost of about 1 ms, and this does not show it.
+- **The tail.** It was seen once in six runs with history, in pair 3: a p99 of 438 ms and a slowest start of 1,282 ms.
+  None of the six without had it. That run is slow by the core's clock too: from `TaskReady` to `TaskRunning` p95 35,
+  p99 341 and at most 1,240 ms, against 13 to 20, 19 to 24 and 26 to 107 ms in the others. So the delay lies between
+  the core's decision that a task is ready and the agent's report that it runs, and not in the start of user code. The
+  cause is not known. The database's log has no checkpoint in the middle of that run, and nothing else was looked at.
+  It may be the machine, which was not idle, and it may be history.
+- **History kept up.** In every run with history it held the whole journal when the test saw, by looking every 500 ms,
+  that the last run had ended. It then had 2,352 ended runs, no gap, and 69 to 74 MB.
+- **The database** wrote 142,680 to 142,698 kB of write-ahead log in a run without history, and 304,286 to 323,877 kB
+  in one with it, a kB being 1,024 bytes. Dropping a run's database makes a checkpoint, and these are the distances from
+  the one before. They count all that this Postgres wrote in between, whatever the database, and with it the making of
+  the run's own: two with history, one without. Two of them take about 9,100 kB by the last lines of that output.
+
+### Method
+
+```sh
+export TEST_DATABASE_URL='postgres://USER:PASSWORD@HOST:5432/postgres' LOAD_RATE=2000 LOAD_SECONDS=60
+cargo test --release -p ostro-server --locked --test load -- --nocapture
+# with history, in an empty database made before each run and dropped after it:
+OSTRO_HISTORY_URL='postgres://USER:PASSWORD@HOST:5432/DATABASE' \
+    cargo test --release -p ostro-server --locked --test load -- --nocapture
+```
+
+2026-12-25, on the machine and the Postgres described above, with 38 to 45 GiB of disk free. The history database was
+on the same Postgres as the journal's, so both shared its memory, disk and log. Three servers, two agents played by the
+test, and the database ran on one machine. It was not idle: its load average before each run is in the output, and an
+endpoint scanner and other containers were running on it. Tests of another project were seen running six minutes before
+the first run; whether any ran during these was not looked at. At first three pairs were to be made. Three more, in the
+other order, were added because of the tail in pair 3.
+
+Not shown: how far behind history was while the tasks ran, since the test looks only after the last run has ended and
+it has read the whole journal; other rates, real tasks, runs longer than a minute, a first catch-up while tasks are
+scheduled, a history database on another machine, and what history costs the servers in processor time and memory.
+
+### Raw output
+
+The lines of the test, without those of the test runner. The lines that begin with `history:` were read from the history
+database after the run. The times of day are UTC+3.
+
+```text
+$ LOAD_RATE=2000 LOAD_SECONDS=60                        # pair 1, without; 09:17:08, load average 9.25 7.56 8.54
+2352 runs of 1+50 tasks, 119952 tasks; asked for 2000/s, started 2000/s
+ms from TaskReady to TaskRunning, by the core's clock: min 1, p50 11, p95 14, p99 21, max 79
+ms from TaskReady to user code running, by the agent's wall clock: min 15, p50 29, p95 34, p99 38, max 96
+$ LOAD_RATE=2000 LOAD_SECONDS=60 OSTRO_HISTORY_URL=...  # pair 1, with; 09:18:36, load average 6.07 6.96 8.22
+history was 0 of 486866 facts behind once the runs were seen to have ended, and none 6 ms later
+2352 runs of 1+50 tasks, 119952 tasks; asked for 2000/s, started 2000/s
+ms from TaskReady to TaskRunning, by the core's clock: min 1, p50 11, p95 19, p99 22, max 39
+ms from TaskReady to user code running, by the agent's wall clock: min 15, p50 30, p95 35, p99 40, max 65
+history: 486866 facts, 2352 runs ended, 0 gaps, 69744307 bytes
+$ LOAD_RATE=2000 LOAD_SECONDS=60                        # pair 2, without; 09:19:56, load average 5.38 6.57 7.95
+2352 runs of 1+50 tasks, 119952 tasks; asked for 2000/s, started 2000/s
+ms from TaskReady to TaskRunning, by the core's clock: min 2, p50 11, p95 19, p99 22, max 107
+ms from TaskReady to user code running, by the agent's wall clock: min 14, p50 29, p95 35, p99 41, max 125
+$ LOAD_RATE=2000 LOAD_SECONDS=60 OSTRO_HISTORY_URL=...  # pair 2, with; 09:21:07, load average 11.92 7.80 8.27
+history was 0 of 486866 facts behind once the runs were seen to have ended, and none 7 ms later
+2352 runs of 1+50 tasks, 119952 tasks; asked for 2000/s, started 2000/s
+ms from TaskReady to TaskRunning, by the core's clock: min 1, p50 11, p95 20, p99 24, max 68
+ms from TaskReady to user code running, by the agent's wall clock: min 14, p50 29, p95 35, p99 43, max 104
+history: 486866 facts, 2352 runs ended, 0 gaps, 72357555 bytes
+$ LOAD_RATE=2000 LOAD_SECONDS=60                        # pair 3, without; 09:22:18, load average 9.37 7.96 8.30
+2352 runs of 1+50 tasks, 119952 tasks; asked for 2000/s, started 2000/s
+ms from TaskReady to TaskRunning, by the core's clock: min 1, p50 11, p95 14, p99 21, max 40
+ms from TaskReady to user code running, by the agent's wall clock: min 16, p50 30, p95 35, p99 37, max 58
+$ LOAD_RATE=2000 LOAD_SECONDS=60 OSTRO_HISTORY_URL=...  # pair 3, with; 09:23:29, load average 7.09 7.57 8.12
+history was 0 of 486866 facts behind once the runs were seen to have ended, and none 6 ms later
+2352 runs of 1+50 tasks, 119952 tasks; asked for 2000/s, started 2000/s
+ms from TaskReady to TaskRunning, by the core's clock: min 1, p50 12, p95 35, p99 341, max 1240
+ms from TaskReady to user code running, by the agent's wall clock: min 15, p50 31, p95 131, p99 438, max 1282
+history: 486866 facts, 2352 runs ended, 0 gaps, 74405555 bytes
+end: 09:24:48, load average 9.23 8.18 8.30
+$ LOAD_RATE=2000 LOAD_SECONDS=60 OSTRO_HISTORY_URL=...  # pair 4, with; 09:25:49, load average 5.69 7.33 7.97
+history was 0 of 486866 facts behind once the runs were seen to have ended, and none 6 ms later
+2352 runs of 1+50 tasks, 119952 tasks; asked for 2000/s, started 2001/s
+ms from TaskReady to TaskRunning, by the core's clock: min 2, p50 11, p95 14, p99 21, max 51
+ms from TaskReady to user code running, by the agent's wall clock: min 15, p50 29, p95 35, p99 36, max 72
+history: 486866 facts, 2352 runs ended, 0 gaps, 69842611 bytes
+$ LOAD_RATE=2000 LOAD_SECONDS=60                        # pair 4, without; 09:27:03, load average 5.19 6.91 7.77
+2352 runs of 1+50 tasks, 119952 tasks; asked for 2000/s, started 2000/s
+ms from TaskReady to TaskRunning, by the core's clock: min 1, p50 11, p95 13, p99 19, max 31
+ms from TaskReady to user code running, by the agent's wall clock: min 15, p50 28, p95 33, p99 35, max 51
+$ LOAD_RATE=2000 LOAD_SECONDS=60 OSTRO_HISTORY_URL=...  # pair 5, with; 09:28:15, load average 4.21 6.26 7.45
+history was 0 of 486866 facts behind once the runs were seen to have ended, and none 7 ms later
+2352 runs of 1+50 tasks, 119952 tasks; asked for 2000/s, started 2000/s
+ms from TaskReady to TaskRunning, by the core's clock: min 2, p50 11, p95 13, p99 20, max 38
+ms from TaskReady to user code running, by the agent's wall clock: min 14, p50 29, p95 34, p99 36, max 56
+history: 486866 facts, 2352 runs ended, 0 gaps, 68720307 bytes
+$ LOAD_RATE=2000 LOAD_SECONDS=60                        # pair 5, without; 09:29:31, load average 4.29 5.78 7.16
+2352 runs of 1+50 tasks, 119952 tasks; asked for 2000/s, started 2000/s
+ms from TaskReady to TaskRunning, by the core's clock: min 2, p50 11, p95 13, p99 19, max 37
+ms from TaskReady to user code running, by the agent's wall clock: min 14, p50 28, p95 33, p99 36, max 54
+$ LOAD_RATE=2000 LOAD_SECONDS=60 OSTRO_HISTORY_URL=...  # pair 6, with; 09:30:50, load average 4.40 5.47 6.92
+history was 0 of 486866 facts behind once the runs were seen to have ended, and none 5 ms later
+2352 runs of 1+50 tasks, 119952 tasks; asked for 2000/s, started 2000/s
+ms from TaskReady to TaskRunning, by the core's clock: min 1, p50 11, p95 14, p99 20, max 36
+ms from TaskReady to user code running, by the agent's wall clock: min 15, p50 29, p95 34, p99 36, max 62
+history: 486866 facts, 2352 runs ended, 0 gaps, 68933299 bytes
+$ LOAD_RATE=2000 LOAD_SECONDS=60                        # pair 6, without; 09:32:06, load average 6.08 5.81 6.93
+2352 runs of 1+50 tasks, 119952 tasks; asked for 2000/s, started 2000/s
+ms from TaskReady to TaskRunning, by the core's clock: min 1, p50 11, p95 13, p99 20, max 26
+ms from TaskReady to user code running, by the agent's wall clock: min 14, p50 28, p95 33, p99 35, max 49
+end: 09:33:14, load average 5.24 5.60 6.76
+```
+
+The write-ahead log, in the same order as the runs. The times are UTC. The distances of a few kB are those of the
+history databases, dropped right after the run's own. The last four lines are of tests that came after, which make two
+databases each and write little else. Each line is cut to its beginning and its distance.
+
+```text
+$ docker logs --since 2026-12-25T06:16:20Z --until 2026-12-25T06:34:00Z CONTAINER 2>&1 | grep 'checkpoint complete'
+2026-12-25 06:16:20.189 checkpoint complete: wrote 5 buffers (0.0%); 0 WAL file(s) added, 0 removed, 1 recycled; distance=5043 kB
+2026-12-25 06:18:15.510 checkpoint complete: wrote 7 buffers (0.0%); 0 WAL file(s) added, 0 removed, 8 recycled; distance=142684 kB
+2026-12-25 06:19:44.169 checkpoint complete: wrote 5257 buffers (32.1%); 0 WAL file(s) added, 0 removed, 19 recycled; distance=305684 kB
+2026-12-25 06:19:56.844 checkpoint complete: wrote 3 buffers (0.0%); 0 WAL file(s) added, 0 removed, 0 recycled; distance=6 kB
+2026-12-25 06:21:05.066 checkpoint complete: wrote 6 buffers (0.0%); 0 WAL file(s) added, 0 removed, 9 recycled; distance=142697 kB
+2026-12-25 06:22:15.378 checkpoint complete: wrote 5432 buffers (33.2%); 0 WAL file(s) added, 0 removed, 19 recycled; distance=313501 kB
+2026-12-25 06:22:18.760 checkpoint complete: wrote 3 buffers (0.0%); 0 WAL file(s) added, 0 removed, 0 recycled; distance=5 kB
+2026-12-25 06:23:27.057 checkpoint complete: wrote 7 buffers (0.0%); 0 WAL file(s) added, 0 removed, 9 recycled; distance=142685 kB
+2026-12-25 06:24:37.925 checkpoint complete: wrote 5574 buffers (34.0%); 0 WAL file(s) added, 0 removed, 19 recycled; distance=323877 kB
+2026-12-25 06:24:48.868 checkpoint complete: wrote 3 buffers (0.0%); 0 WAL file(s) added, 0 removed, 0 recycled; distance=5 kB
+2026-12-25 06:26:57.945 checkpoint complete: wrote 5228 buffers (31.9%); 0 WAL file(s) added, 0 removed, 19 recycled; distance=305946 kB
+2026-12-25 06:27:03.719 checkpoint complete: wrote 3 buffers (0.0%); 0 WAL file(s) added, 0 removed, 0 recycled; distance=6 kB
+2026-12-25 06:28:11.567 checkpoint complete: wrote 6 buffers (0.0%); 0 WAL file(s) added, 0 removed, 9 recycled; distance=142698 kB
+2026-12-25 06:29:23.182 checkpoint complete: wrote 5310 buffers (32.4%); 0 WAL file(s) added, 0 removed, 18 recycled; distance=304596 kB
+2026-12-25 06:29:31.407 checkpoint complete: wrote 3 buffers (0.0%); 0 WAL file(s) added, 0 removed, 0 recycled; distance=5 kB
+2026-12-25 06:30:39.368 checkpoint complete: wrote 7 buffers (0.0%); 0 WAL file(s) added, 0 removed, 9 recycled; distance=142680 kB
+2026-12-25 06:31:59.463 checkpoint complete: wrote 5382 buffers (32.8%); 0 WAL file(s) added, 0 removed, 19 recycled; distance=304286 kB
+2026-12-25 06:32:06.509 checkpoint complete: wrote 3 buffers (0.0%); 0 WAL file(s) added, 0 removed, 0 recycled; distance=6 kB
+2026-12-25 06:33:14.765 checkpoint complete: wrote 7 buffers (0.0%); 0 WAL file(s) added, 0 removed, 8 recycled; distance=142680 kB
+2026-12-25 06:33:54.869 checkpoint complete: wrote 977 buffers (6.0%); 0 WAL file(s) added, 0 removed, 1 recycled; distance=9136 kB
+2026-12-25 06:33:54.876 checkpoint complete: wrote 2 buffers (0.0%); 0 WAL file(s) added, 0 removed, 0 recycled; distance=5 kB
+2026-12-25 06:33:55.434 checkpoint complete: wrote 959 buffers (5.9%); 0 WAL file(s) added, 0 removed, 0 recycled; distance=9081 kB
+2026-12-25 06:33:55.441 checkpoint complete: wrote 2 buffers (0.0%); 0 WAL file(s) added, 0 removed, 0 recycled; distance=5 kB
+```

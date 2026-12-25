@@ -123,7 +123,7 @@ pub async fn stopped(stop: &mut watch::Receiver<bool>) {
 /// Nodes in this process on a real Postgres, asked without the listener, which has tests of its own.
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
-mod tests {
+pub mod tests {
     use std::sync::Arc;
 
     use ostro_core::fact::{self, Data, Fact, Token, Value};
@@ -143,14 +143,14 @@ mod tests {
     use crate::views::tests::{flow, task};
 
     /// A database of the test's own.
-    struct Scratch {
+    pub struct Scratch {
         admin: PgPool,
         name: String,
-        url: String,
+        pub url: String,
     }
 
     impl Scratch {
-        async fn new(name: &str) -> Option<Self> {
+        pub async fn new(name: &str) -> Option<Self> {
             let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
                 assert!(std::env::var_os("CI").is_none(), "SKIPPED: TEST_DATABASE_URL is not set (and CI is set)");
                 eprintln!("SKIPPED: TEST_DATABASE_URL is not set");
@@ -168,11 +168,11 @@ mod tests {
             sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&self.admin).await.unwrap();
         }
 
-        async fn drop(&self) {
+        pub async fn drop(&self) {
             self.sql(format!("drop database if exists {} with (force)", self.name)).await;
         }
 
-        async fn store(&self) -> Store {
+        pub async fn store(&self) -> Store {
             let store = Store::connect(&self.url, 0, 5).await.unwrap();
             store.create().await.unwrap();
             store

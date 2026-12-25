@@ -94,11 +94,7 @@ impl Cluster {
     /// `start` on the Postgres that `admin_url` names, with servers of `binary`.
     pub async fn start_on(admin_url: &str, binary: &str, name: &str, env: &[(&str, &str)]) -> Self {
         let database = format!("ostro_test_server_{name}_{}", std::process::id());
-        let admin = PgPool::connect(admin_url).await.unwrap();
-        for sql in [format!("drop database if exists {database} with (force)"), format!("create database {database}")] {
-            sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&admin).await.unwrap();
-        }
-        let url = format!("{}/{database}", admin_url.rsplit_once('/').unwrap().0);
+        let url = make_database(admin_url, &database).await;
         let directory = std::env::temp_dir().join(&database);
         drop(std::fs::remove_dir_all(&directory));
         std::fs::create_dir_all(&directory).unwrap();
@@ -128,6 +124,8 @@ impl Cluster {
     /// Server `number` from another build of `ostro-server`, as in an upgrade.
     pub fn server_from(&self, number: usize, binary: &str) -> Process {
         let mut command = Command::new(binary);
+        // One of whoever runs the tests would have every cluster write to one history.
+        command.env_remove("OSTRO_HISTORY_URL");
         command.arg("serve").env("OSTRO_DATABASE_URL", &self.url).envs(self.env.iter().cloned());
         command.env("OSTRO_LISTEN", format!("127.0.0.1:{}", self.ports[number]));
         if self.env.iter().any(|(name, _)| name == "OSTRO_CONSOLE_DIR") {
@@ -201,19 +199,92 @@ impl Drop for Cluster {
         let flavor = tokio::runtime::Handle::current().runtime_flavor();
         assert_eq!(flavor, tokio::runtime::RuntimeFlavor::MultiThread, "a Cluster needs a multi-threaded runtime");
         self.servers.clear();
-        let admin_url = self.admin_url.clone();
-        // `force` also ends the sessions the test itself still holds.
-        let sql = format!("drop database if exists {} with (force)", self.database);
-        // Drop cannot await; every suite runs on the multi-threaded runtime, where this may block.
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async move {
-                // Best effort: the Postgres-failover test has removed its Postgres by now.
-                if let Ok(admin) = PgPool::connect(&admin_url).await {
-                    drop(sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&admin).await);
-                }
-            });
-        });
+        drop_database(&self.admin_url, &self.database);
     }
+}
+
+fn drop_database(admin_url: &str, database: &str) {
+    // `force` also ends the sessions the test itself still holds.
+    let sql = format!("drop database if exists {database} with (force)");
+    // Drop cannot await; every suite runs on the multi-threaded runtime, where this may block.
+    tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(async move {
+            // Best effort: the Postgres-failover test has removed its Postgres by now.
+            if let Ok(admin) = PgPool::connect(admin_url).await {
+                drop(sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&admin).await);
+            }
+        });
+    });
+}
+
+/// An empty database for the servers' run history. As a cluster's, it is dropped with the test that passes, and stays
+/// after one that fails. Declare it before the cluster, so that the servers are gone first.
+pub struct HistoryDatabase {
+    pub url: String,
+    pub db: PgPool,
+    admin_url: String,
+    database: String,
+}
+
+impl HistoryDatabase {
+    /// `None`, after saying so, without `TEST_DATABASE_URL`.
+    pub async fn make(name: &str) -> Option<Self> {
+        let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
+            skip("TEST_DATABASE_URL is not set");
+            return None;
+        };
+        let database = format!("ostro_test_server_{name}_history_{}", std::process::id());
+        let url = make_database(&admin_url, &database).await;
+        Some(Self { db: PgPool::connect(&url).await.unwrap(), url, admin_url, database })
+    }
+
+    pub async fn seq(&self) -> i64 {
+        history_seq(&self.db).await
+    }
+
+    /// Waits until history holds the journal up to `seq`.
+    pub async fn reaches(&self, seq: i64) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while self.seq().await < seq {
+            assert!(
+                Instant::now() < deadline,
+                "history is at {}, not at {seq}, see {}",
+                self.seq().await,
+                self.database
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The end of every run that history says has ended, by run.
+    pub async fn ends(&self) -> HashMap<i64, RunEnd> {
+        let sql = "select run, state from history.run where shard = 0 and ended_at_ms is not null";
+        let rows: Vec<(i64, String)> = sqlx::query_as(sql).fetch_all(&self.db).await.unwrap();
+        rows.into_iter().map(|(run, state)| (run, serde_json::from_value(state.into()).unwrap())).collect()
+    }
+}
+
+impl Drop for HistoryDatabase {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            drop_database(&self.admin_url, &self.database);
+        }
+    }
+}
+
+/// The seq up to which the history in this database holds the journal; 0 also while it has no tables yet.
+pub async fn history_seq(db: &PgPool) -> i64 {
+    let sql = "select seq from history.projected where shard = 0";
+    sqlx::query_scalar(sql).fetch_optional(db).await.unwrap_or_default().unwrap_or_default()
+}
+
+/// An empty database of this name, in the place of any that is there; its URL.
+async fn make_database(admin_url: &str, database: &str) -> String {
+    let admin = PgPool::connect(admin_url).await.unwrap();
+    for sql in [format!("drop database if exists {database} with (force)"), format!("create database {database}")] {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&admin).await.unwrap();
+    }
+    format!("{}/{database}", admin_url.rsplit_once('/').unwrap().0)
 }
 
 /// Stands in for the address of a read-write database service: one port that the test points at the current

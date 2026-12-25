@@ -6,6 +6,7 @@ mod gateway;
 mod hub;
 mod leader;
 mod node;
+mod projector;
 mod standby;
 mod views;
 mod wire;
@@ -15,12 +16,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, bail};
+use anyhow::{Context, bail, ensure};
 use ostro_proto::MAX_MESSAGE_BYTES;
 use ostro_proto::v2::control_client::ControlClient;
 use ostro_proto::v2::control_server::ControlServer;
 use ostro_proto::v2::{self as proto};
-use ostro_store::Store;
+use ostro_store::{History, Store};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
 use tonic::transport::{Channel, Server};
@@ -34,6 +35,8 @@ const USAGE: &str = "usage:
   ostro-server serve                    needs OSTRO_DATABASE_URL; OSTRO_LISTEN (127.0.0.1:7400), OSTRO_SHARD (0),
                                         OSTRO_ADDRESS (http:// and the listen address), OSTRO_SNAPSHOT_SECS (300)
                                         other addresses need OSTRO_NO_AUTH=yes: nobody is asked who they are
+                                        OSTRO_HISTORY_URL, a Postgres database for the runs that ended, which may
+                                        be the journal's own (unset: none are kept)
                                         and for the browser console, on a port of its own (unset: none):
                                         OSTRO_CONSOLE_LISTEN, an address under the same rule: whoever reaches it
                                         may read, trigger and cancel; OSTRO_CONSOLE_DIR, the built app;
@@ -79,16 +82,28 @@ async fn serve() -> anyhow::Result<()> {
     let listen = address(&setting("OSTRO_LISTEN", "127.0.0.1:7400")).context("OSTRO_LISTEN")?;
     let console = console_settings()?;
     let shard: i16 = setting("OSTRO_SHARD", "0").parse().context("OSTRO_SHARD")?;
+    // Connects to nothing yet: a history database that is away must not keep a server from starting.
+    let history = std::env::var_os("OSTRO_HISTORY_URL").map(|url| {
+        let url = url.to_string_lossy();
+        // It would be read as an address without a host, which is this machine.
+        ensure!(url.contains("://"), "there is no `://` in it");
+        Ok(History::new(&url, shard)?)
+    });
+    let history = history.transpose().context("OSTRO_HISTORY_URL")?;
     // Every standby writes snapshots, so a node that runs alone writes none. Electing one writer is left for later.
     let snapshots: u64 = setting("OSTRO_SNAPSHOT_SECS", "300").parse().context("OSTRO_SNAPSHOT_SECS")?;
     let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
     let holder = format!("{listen}/{}/{started}", std::process::id());
     // A name the database would refuse would keep the node from ever leading: refuse it now.
     drop(Store::connect_as(&url, shard, &holder).await.with_context(|| format!("the holder name {holder}"))?);
-    // The leader writes on a connection of its own. These are for the journal's tail, which keeps one, reads,
-    // snapshots, upkeep and the gateway.
+    // The leader writes on a connection of its own. These are for the journal's tail, which keeps one, and a second one
+    // on the server that writes history; for reads, snapshots, upkeep and the gateway.
     let plain = Store::connect(&url, shard, 10).await?;
     plain.create().await?; // an existing schema is brought up to date by the next leader
+    if let Some(history) = history {
+        // Nobody waits for it, not even at the end: a batch that is cut off leaves nothing behind.
+        tokio::spawn(projector::run(plain.clone(), history));
+    }
     let address = setting("OSTRO_ADDRESS", &format!("http://{listen}"));
     let node = node::Node {
         url,

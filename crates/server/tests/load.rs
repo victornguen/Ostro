@@ -1,6 +1,7 @@
 //! A smoke measurement, not a check: starts per second, and the time from "ready" to "user code running" for empty
 //! tasks. Does nothing unless LOAD_RATE is set (tasks per second). LOAD_SECONDS (30), LOAD_AGENTS (2),
 //! LOAD_CAPACITY (500) and LOAD_WIDTH (50, tasks per run) shape it. The agents are played by the test, in its process.
+//! With OSTRO_HISTORY_URL, an empty database that the caller makes and drops, the servers also write run history there.
 #![allow(clippy::unwrap_used, clippy::panic, clippy::print_stdout)]
 
 mod cluster;
@@ -9,9 +10,10 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use ostro_core::fact::Fact;
+use sqlx::PgPool;
 use tokio::time::{Instant, sleep, sleep_until};
 
-use crate::cluster::{Cluster, TestAgent, ends, flow, percentiles, put_flow, trigger};
+use crate::cluster::{Cluster, TestAgent, ends, flow, history_seq, percentiles, put_flow, trigger};
 
 fn setting(name: &str, default: u32) -> u32 {
     std::env::var(name).map_or(default, |text| text.parse().unwrap())
@@ -25,7 +27,9 @@ async fn load() {
         return;
     }
     let (seconds, width) = (setting("LOAD_SECONDS", 30), setting("LOAD_WIDTH", 50));
-    let Some(cluster) = Cluster::start("load", &[]).await else { return };
+    let history = std::env::var("OSTRO_HISTORY_URL").ok();
+    let env: Vec<_> = history.iter().map(|url| ("OSTRO_HISTORY_URL", url.as_str())).collect();
+    let Some(cluster) = Cluster::start("load", &env).await else { return };
     let addresses = cluster.addresses();
     // gate -> `width` empty tasks: they become ready together, as after a common upstream task.
     let names: Vec<String> = (0..width).map(|number| format!("empty_{number}")).collect();
@@ -67,6 +71,19 @@ async fn load() {
         assert!(Instant::now() < deadline, "runs are stuck, see {}", cluster.directory.display());
         sleep(Duration::from_millis(500)).await;
     };
+    // Whether history was written at all while the tasks ran, and how far behind it was.
+    if let Some(url) = history {
+        let (db, end, asked) = (PgPool::connect(&url).await.unwrap(), cluster.last_seq().await, Instant::now());
+        let behind = end - history_seq(&db).await;
+        while history_seq(&db).await < end {
+            assert!(Instant::now() < deadline, "history does not get to seq {end}");
+            sleep(Duration::from_millis(10)).await;
+        }
+        let took = asked.elapsed().as_millis();
+        println!(
+            "history was {behind} of {end} facts behind once the runs were seen to have ended, and none {took} ms later"
+        );
+    }
 
     let (mut ready, mut running) = (HashMap::new(), HashMap::new());
     for (_, fact) in &journal {
