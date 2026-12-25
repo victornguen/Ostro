@@ -1,8 +1,16 @@
 import { Code } from "@connectrpc/connect";
-import { focusManager, type QueryKey, QueryObserver, type QueryObserverOptions } from "@tanstack/react-query";
+import {
+  focusManager,
+  InfiniteQueryObserver,
+  onlineManager,
+  type QueryKey,
+  QueryObserver,
+  type QueryObserverOptions,
+} from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { RunState } from "../gen/console_pb";
 import { node, resetNode } from "../test/transport";
-import { cancel, flowQuery, overviewQuery, queryClient, runQuery, trigger } from "./client";
+import { cancel, endedRunsQuery, flowQuery, overviewQuery, queryClient, runQuery, trigger } from "./client";
 import { age, heard, isStale, pace, serverNow } from "./clock";
 import { changeSettings } from "./settings";
 
@@ -206,4 +214,88 @@ test("a call the console itself gave up says nothing of the server", async () =>
   expect(node.calls).toHaveLength(2);
   expect(observer.getCurrentResult().isError).toBe(false);
   expect(heard().failed).toBe(false);
+});
+
+const EVERY = { flow: "", states: [RunState.SUCCEEDED, RunState.FAILED, RunState.CANCELLED], keyStart: "" };
+
+function watchHistory() {
+  const observer = new InfiniteQueryObserver(queryClient, endedRunsQuery(EVERY));
+  stop = observer.subscribe(() => {});
+  return observer;
+}
+
+test("history is asked every 5 s, or more seldom in a hidden tab, and not while paused", async () => {
+  node.answers.listEndedRuns = { runs: [] };
+  watchHistory();
+  await pass(0);
+  await pass(4999);
+  expect(asked()).toBe(1);
+  await pass(1);
+  expect(asked()).toBe(2);
+
+  focusManager.setFocused(false);
+  await pass(5000);
+  const hidden = asked();
+  await pass(14_999);
+  expect(asked()).toBe(hidden);
+  await pass(1);
+  expect(asked()).toBe(hidden + 1);
+  focusManager.setFocused(true);
+
+  changeSettings({ updates: 0 });
+  await pass(0);
+  const paused = asked();
+  await pass(60_000);
+  expect(asked()).toBe(paused);
+});
+
+test("the next page is asked before the last row, and from then on nothing asks history again", async () => {
+  node.answers.listEndedRuns = {
+    runs: [
+      { run: "12", endedMs: 7n },
+      { run: "9", endedMs: 5n },
+    ],
+    more: true,
+  };
+  const observer = watchHistory();
+  await pass(0);
+  await observer.fetchNextPage();
+  expect(node.calls).toStrictEqual(["listEndedRuns  [4,5,6]  ", "listEndedRuns  [4,5,6]  5/9"]);
+
+  // Every way in which a query is asked again: rows would move under the reader.
+  await pass(20_000);
+  focusManager.setFocused(false);
+  await pass(20_000);
+  focusManager.setFocused(true);
+  await pass(0);
+  onlineManager.setOnline(false);
+  onlineManager.setOnline(true);
+  await pass(0);
+  changeSettings({ updates: 5000 });
+  await pass(20_000);
+  expect(asked()).toBe(2);
+});
+
+test("there is no next page after the last one", async () => {
+  node.answers.listEndedRuns = { runs: [{ run: "9", endedMs: 5n }], more: false };
+  const observer = watchHistory();
+  await pass(0);
+  expect(observer.getCurrentResult().hasNextPage).toBe(false);
+});
+
+test("a call of history says nothing of the node, whether it is answered, refused or not", async () => {
+  const history = () => queryClient.fetchInfiniteQuery(endedRunsQuery(EVERY));
+  await queryClient.fetchQuery(overviewQuery());
+  node.fails = { listEndedRuns: Code.Unavailable };
+  await expect(history()).rejects.toThrow();
+  expect(heard().failed).toBe(false);
+
+  node.fails = { getOverview: Code.Unavailable };
+  await expect(queryClient.fetchQuery(overviewQuery())).rejects.toThrow();
+  // History refused: this node keeps none.
+  await expect(history()).rejects.toThrow();
+  expect(heard().failed).toBe(true);
+  node.answers.listEndedRuns = { runs: [] };
+  await history();
+  expect(heard().failed).toBe(true);
 });

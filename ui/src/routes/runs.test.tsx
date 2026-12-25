@@ -1421,3 +1421,515 @@ test("an ended run says when it ended and how long it took, where both were reco
     "Ended 03:02:00, took 0.4 s",
   ]);
 });
+
+// Of history, what the stand-in node is told to answer. Without this it keeps none.
+type Ended = NonNullable<OverviewInit["ended"]>;
+function giveHistory(runs: Ended, more = false, history = {}) {
+  node.answers.listEndedRuns = { history: { timeMs: at(3, 12, 29), nowMs: NOW, ...history }, runs, more };
+}
+const published: OverviewInit = { ...listed, flows: [{ id: "chain" }, { id: "orders" }, { id: "price_feed" }] };
+const past = (run: string, key: string, endedMs: bigint, more = {}) => ({
+  run,
+  flow: "chain",
+  key,
+  state: RunState.SUCCEEDED,
+  endedMs,
+  ...more,
+});
+
+const asks = () => node.calls.filter((call) => call.startsWith("listEndedRuns"));
+const main = () => screen.getByRole("main");
+const section = () => region(/^Unfinished and/);
+const title = () => within(main()).getByRole("heading", { level: 2 });
+const older = () => within(main()).queryByRole("button", { name: /^(Older|Asking for older)$/ });
+const says = (words: string | RegExp) => waitFor(() => expect(main()).toHaveTextContent(words));
+const rows = (...expected: string[]) => waitFor(() => expect(names()).toStrictEqual(expected));
+const options = (name: string) =>
+  within(screen.getByRole("combobox", { name }))
+    .getAllByRole("option")
+    .map((option) => option.textContent);
+const askAgain = () => act(() => queryClient.refetchQueries({ queryKey: ["history"] }));
+// What a node whose history does not answer says.
+const SILENT = "history did not answer";
+const wait = (milliseconds: number) => act(() => new Promise((resolve) => setTimeout(resolve, milliseconds)));
+
+test("ended runs come from history, under the unfinished ones, and the note says how far it has got", async () => {
+  giveHistory(
+    [
+      past("2", "b", at(3, 5), { state: RunState.FAILED }),
+      past("0", "z", at(3, 4), { flow: "orders" }),
+      past("20", "last-week", at(1, 0), { state: RunState.CANCELLED }),
+    ],
+    false,
+    { gaps: [{ toMs: at(0, 30) }] },
+  );
+  giveOverview(published);
+  await show("/runs", "Runs");
+  await rows("orders c", "chain a", "chain b", "orders z", "chain last-week");
+  expect(title()).toHaveAccessibleName("Unfinished and ended 5");
+  expect(main().querySelector(".note")?.textContent).toBe(
+    "2 more unfinished runs are not listed: the servers list only so many. " +
+      "Ended runs are from history, as of 03:12:30. " +
+      "Runs that ended or were under way before 00:30:00 may be missing: the journal no longer had them.",
+  );
+  // Offered whether or not such a run is on the page, and every published flow.
+  expect(options("State")).toStrictEqual([
+    "All",
+    "Unfinished",
+    "Ended",
+    "Running",
+    "Queued",
+    "Failed",
+    "Succeeded",
+    "Cancelled",
+  ]);
+  expect(options("Flow")).toStrictEqual(["All", "chain", "orders", "price_feed"]);
+  expect(older()).toBeNull();
+});
+
+test("behind the node, history's time is that of its latest fact", async () => {
+  giveHistory([past("2", "b", at(3, 5))], false, { seq: 4n });
+  giveOverview(published, { seq: 5n });
+  await show("/runs", "Runs");
+  await says("Ended runs are from history, up to 03:12:29.");
+});
+
+test("the filters reach history and the address, and a key is asked for once it has been typed", async () => {
+  giveHistory([]);
+  giveOverview(published);
+  await show("/runs", "Runs");
+  await waitFor(() => expect(asks()).toStrictEqual(["listEndedRuns  [4,5,6]  "]));
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "Flow" }), "chain");
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "State" }), "Failed");
+  await waitFor(() => expect(asks().at(-1)).toBe("listEndedRuns chain [5]  "));
+  const before = asks().length;
+  await userEvent.type(keyField(), "night");
+  await waitFor(() => expect(asks().at(-1)).toBe("listEndedRuns chain [5] night "));
+  // Not once for each letter.
+  expect(asks()).toHaveLength(before + 1);
+  expect(router.state.location.searchStr).toBe("?flow=chain&state=Failed&key=night");
+  await says("History finds a key by its start, capitals counted; an unfinished run is found by any part of its key.");
+  expect(screen.queryByText("among the runs listed")).toBeNull();
+
+  // Only unfinished runs are asked for: history is left alone, and nothing is said of what it holds.
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "State" }), "Running");
+  await userEvent.clear(keyField());
+  await wait(400);
+  expect(asks()).toHaveLength(before + 1);
+  expect(main()).toHaveTextContent('No listed run of flow chain is in the state "Running".');
+  expect(main()).not.toHaveTextContent(/history|Older|Waiting for/i);
+  // As by a link to the same filter: history's rows are no part of this list.
+  expect(title()).toHaveAccessibleName("Unfinished and latest ended 0");
+  expect(options("State")).toContain("Failed");
+  await userEvent.type(keyField(), "second");
+  expect(screen.getByText("among the runs listed")).toBeVisible();
+  expect(main().querySelector(".sheet strong")?.textContent).toBe(
+    'With these filters no listed run has a key with "second".',
+  );
+});
+
+test("a link to unfinished runs asks history nothing and claims nothing of older ones", async () => {
+  giveOverview(listed);
+  await show("/runs?state=Running", "Runs");
+  await wait(20);
+  expect(asks()).toStrictEqual([]);
+  expect(main()).not.toHaveTextContent(/history|Older runs/i);
+  expect(title()).toHaveAccessibleName("Unfinished and latest ended 1");
+});
+
+test("an end that history has takes a run off the unfinished ones, and one it lacks yet comes from the node", async () => {
+  giveHistory([past("1", "a", at(3, 6))], false, { timeMs: at(3, 6) });
+  giveOverview({
+    runs: [{ run: "1", flow: "chain", key: "a", state: RunState.RUNNING }],
+    ended: [past("9", "just-now", at(3, 12))],
+  });
+  await show("/runs", "Runs");
+  await rows("chain just-now", "chain a");
+  expect(cells(screen.getByRole("table")).map((row) => row[1])).toStrictEqual(["Succeeded", "Succeeded"]);
+});
+
+test("Older asks before the last row of history, adds its rows, takes the focus to them and then goes", async () => {
+  giveHistory([past("30", "e", at(2, 50)), past("29", "d", at(2, 40))], true);
+  giveOverview({});
+  await show("/runs", "Runs");
+  await rows("chain e", "chain d");
+  expect(title()).toHaveAccessibleName("Unfinished and ended 2 and older");
+  giveHistory([past("7", "c", at(2, 30)), past("6", "b", at(2, 20))]);
+  act(() => older()?.focus());
+  await userEvent.keyboard("{Enter}");
+  await rows("chain e", "chain d", "chain c", "chain b");
+  expect(asks().at(-1)).toBe(`listEndedRuns  [4,5,6]  ${at(2, 40)}/29`);
+  await waitFor(() => expect(screen.getByRole("link", { name: "chain c" })).toHaveFocus());
+  expect(older()).toBeNull();
+  expect(title()).toHaveAccessibleName("Unfinished and ended 4");
+  const status = within(section()).getByRole("status");
+  await waitFor(() => expect(status).toHaveTextContent("4 runs shown."), { timeout: 3000 });
+});
+
+test("while older runs are out the button waits, and a reader who went on keeps the focus", async () => {
+  giveHistory([past("30", "e", at(2, 50))], true);
+  giveOverview({});
+  await show("/runs", "Runs");
+  await rows("chain e");
+  giveHistory([past("7", "c", at(2, 30))]);
+  node.delay = 500;
+  await userEvent.click(older() as HTMLElement);
+  await waitFor(() => expect(older()).toHaveAttribute("aria-disabled", "true"));
+  expect(older()).toHaveTextContent("Asking for older");
+  await userEvent.click(older() as HTMLElement);
+  act(() => keyField().focus());
+  await waitFor(() => expect(names()).toStrictEqual(["chain e", "chain c"]), { timeout: 3000 });
+  expect(asks()).toHaveLength(2);
+  expect(keyField()).toHaveFocus();
+});
+
+test("a run that ended between the reading of two pages is on neither, and comes from the node", async () => {
+  giveHistory([past("30", "e", at(2, 50))], true, { timeMs: at(3, 0) });
+  giveOverview({ ended: [past("40", "between", at(3, 5))] });
+  await show("/runs", "Runs");
+  await rows("chain between", "chain e");
+  giveHistory([past("7", "c", at(2, 30))], false, { timeMs: at(3, 12) });
+  await userEvent.click(older() as HTMLElement);
+  await rows("chain between", "chain e", "chain c");
+});
+
+test("a second page stops the asking, and the ends that the node lists still come on top", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  changeSettings({ updates: 1000 });
+  giveHistory([past("30", "e", at(2, 50))], true);
+  giveOverview({});
+  await show("/runs", "Runs");
+  await rows("chain e");
+  const pass = (milliseconds: number) => act(() => vi.advanceTimersByTimeAsync(milliseconds));
+  await pass(5000);
+  expect(asks()).toHaveLength(2);
+  giveHistory([past("7", "c", at(2, 30))]);
+  fireEvent.click(older() as HTMLElement);
+  await rows("chain e", "chain c");
+  node.answers.getOverview = { ended: [past("41", "since", at(3, 12, 40))] };
+  await pass(20_000);
+  act(() => changeSettings({ updates: 2000 }));
+  await pass(20_000);
+  expect(asks()).toHaveLength(3);
+  await rows("chain since", "chain e", "chain c");
+});
+
+test("a node that keeps no history says that older runs are not kept", async () => {
+  giveOverview(listed);
+  await show("/runs", "Runs");
+  await says("Older runs are not kept yet.");
+  expect(title()).toHaveAccessibleName("Unfinished and latest ended 4");
+  expect(older()).toBeNull();
+  // A choice does not make it wait to be told again.
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "Flow" }), "chain");
+  expect(main()).toHaveTextContent("Older runs are not kept yet.");
+  expect(main()).not.toHaveTextContent("Waiting for history.");
+});
+
+test("until history answers the page is as without it, and says that it waits", async () => {
+  node.delay = 60_000;
+  giveOverview(listed);
+  await show("/runs", "Runs");
+  await says("Waiting for history.");
+  expect(title()).toHaveAccessibleName("Unfinished and latest ended 4");
+  expect(names()).toHaveLength(4);
+  expect(main()).not.toHaveTextContent("Older runs are not kept yet.");
+});
+
+test("history that does not answer is said to, and the bar stays live", async () => {
+  changeSettings({ updates: 5000 });
+  node.says = SILENT;
+  node.fails = { listEndedRuns: Code.Unavailable };
+  giveOverview(listed);
+  await show("/runs", "Runs");
+  await says("History does not answer, so older runs are missing.");
+  expect(title()).toHaveAccessibleName("Unfinished and latest ended 4");
+  expect(screen.getByRole("banner")).toHaveTextContent("Live from server-1");
+  // While it is asked again it has not answered either.
+  node.delay = 60_000;
+  act(() => void queryClient.refetchQueries({ queryKey: ["history"] }));
+  await wait(20);
+  expect(main()).toHaveTextContent("History does not answer, so older runs are missing.");
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "Flow" }), "chain");
+  // Of the new filter it has said nothing yet.
+  expect(main()).toHaveTextContent("Waiting for history.");
+});
+
+test("rows that history gave stay when it stops answering, dated by what it held", async () => {
+  changeSettings({ updates: 5000 });
+  giveHistory([past("20", "old", at(1, 0))], true);
+  giveOverview({});
+  await show("/runs", "Runs");
+  await rows("chain old");
+  node.says = SILENT;
+  node.fails = { listEndedRuns: Code.Unavailable };
+  await askAgain();
+  await says("History does not answer. Its runs are as of 03:12:29.");
+  expect(names()).toStrictEqual(["chain old"]);
+  expect(title()).toHaveAccessibleName("Unfinished and ended 1 and older");
+  expect(screen.getByRole("banner")).toHaveTextContent("Live from server-1");
+  // Older can be pressed again: nothing moved, and no focus was taken anywhere.
+  await userEvent.click(older() as HTMLElement);
+  await waitFor(() => expect(asks()).toHaveLength(3));
+  expect(older()).toHaveFocus();
+  node.fails = {};
+  await askAgain();
+  await says("Ended runs are from history, as of 03:12:30.");
+});
+
+test("with history kept and no run anywhere it is history that holds none", async () => {
+  giveHistory([]);
+  giveOverview({ flows: [{ id: "chain" }] });
+  await show("/runs", "Runs");
+  await says("No run is unfinished, and history holds none that ended.");
+  expect(screen.queryByRole("button", { name: "Show all runs" })).toBeNull();
+  // Of a filter that history has not answered yet nothing is said to be missing.
+  node.delay = 500;
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "Flow" }), "chain");
+  expect(main().querySelector(".sheet")).toHaveTextContent(/^Waiting for history\.$/);
+  await waitFor(() => expect(main()).toHaveTextContent("No run of flow chain is listed."), { timeout: 3000 });
+  expect(screen.getByRole("button", { name: "Show all runs" })).toBeVisible();
+});
+
+test("a key that history refuses is no history that fails", async () => {
+  node.fails = { listEndedRuns: Code.InvalidArgument };
+  giveOverview(listed);
+  await show("/runs?key=b", "Runs");
+  await wait(20);
+  expect(asks()).toHaveLength(1);
+  expect(main()).not.toHaveTextContent(/history|Older runs/i);
+  expect(names()).toStrictEqual(["chain b"]);
+});
+
+test("the count of what a choice gave is said once history has answered it", async () => {
+  giveHistory([]);
+  giveOverview(published);
+  await show("/runs", "Runs");
+  await says("Ended runs are from history");
+  giveHistory([past("20", "old", at(1, 0))]);
+  // Longer than the pause after which a count is said.
+  node.delay = 900;
+  const status = within(section()).getByRole("status");
+  const heard: string[] = [];
+  const observer = new MutationObserver(() => status.textContent && heard.push(status.textContent));
+  observer.observe(status, { childList: true, characterData: true, subtree: true });
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "State" }), "Succeeded");
+  await waitFor(() => expect(heard).not.toHaveLength(0), { timeout: 3000 });
+  observer.disconnect();
+  expect(heard).toStrictEqual(["1 run shown."]);
+});
+
+test("a filter that history does not answer borrows no rows from the one before", async () => {
+  giveHistory([past("30", "failed", at(2, 50), { state: RunState.FAILED })]);
+  giveOverview({ ended: [past("31", "fine", at(2, 55))] });
+  await show("/runs?state=Failed", "Runs");
+  await rows("chain failed");
+  node.says = SILENT;
+  node.fails = { listEndedRuns: Code.Unavailable };
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "State" }), "All");
+  await says("History does not answer, so older runs are missing.");
+  // As without history: the run that the node lists is there, though it ended before the time history had got to.
+  expect(names()).toStrictEqual(["chain fine"]);
+  expect(title()).toHaveAccessibleName("Unfinished and latest ended 1");
+});
+
+test("asking a silent history again changes nothing on the page and says no count again", async () => {
+  giveHistory([]);
+  giveOverview({ flows: [{ id: "chain" }] });
+  await show("/runs", "Runs");
+  await says("Ended runs are from history");
+  node.says = SILENT;
+  node.fails = { listEndedRuns: Code.Unavailable };
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "Flow" }), "chain");
+  await says("History does not answer");
+  const status = within(section()).getByRole("status");
+  await waitFor(() => expect(status).toHaveTextContent("0 runs shown."), { timeout: 3000 });
+  const heard: string[] = [];
+  const observer = new MutationObserver(() => status.textContent && heard.push(status.textContent));
+  observer.observe(status, { childList: true, characterData: true, subtree: true });
+  const page = () => [main().querySelector(".sheet")?.textContent, main().querySelector(".note")?.textContent];
+  const before = page();
+  node.delay = 200;
+  act(() => void queryClient.refetchQueries({ queryKey: ["history"] }));
+  await wait(50);
+  expect(page()).toStrictEqual(before);
+  // Longer than the answer takes and the pause after which a count is said.
+  await wait(900);
+  observer.disconnect();
+  expect(page()).toStrictEqual(before);
+  expect(heard).toStrictEqual([]);
+});
+
+// An ended run that has the typed text within its key, and not at its start: history does not find it.
+const within_ = { ended: [past("31", "a-second", at(2, 55))] };
+
+test.each([
+  [
+    "",
+    'No listed unfinished run has a key with "second", and history finds no ended run whose key starts with it, capitals counted.',
+  ],
+  [
+    "&flow=chain",
+    'With these filters no listed unfinished run has a key with "second", and history finds no ended run whose key starts with it, capitals counted.',
+  ],
+  ["&state=ended", 'With these filters history finds no ended run whose key starts with "second", capitals counted.'],
+  // History is not asked of these, and the node's runs are searched as ever.
+  ["&state=Running", 'With these filters no listed run has a key with "second".'],
+])("an empty list of a key says what was searched, with %j", async (more, words) => {
+  giveHistory([]);
+  giveOverview(within_);
+  await show(`/runs?key=second${more}`, "Runs");
+  await waitFor(() => expect(main().querySelector(".sheet strong")?.textContent).toBe(words));
+});
+
+test("what was searched for a typed key is read out too", async () => {
+  giveHistory([]);
+  giveOverview(within_);
+  await show("/runs", "Runs");
+  await says("Ended runs are from history");
+  await userEvent.type(keyField(), "second");
+  const status = within(section()).getByRole("status");
+  await waitFor(() => expect(status).toHaveTextContent("history finds no ended run whose key starts with it"), {
+    timeout: 3000,
+  });
+});
+
+const OLDER_FAILED = "Older runs could not be fetched. Press Older to try again.";
+const spoken = () => within(section()).getByRole("status");
+
+test("a failed Older is said and read out, the rows stay, and it can be pressed again", async () => {
+  giveHistory([past("30", "e", at(2, 50))], true);
+  giveOverview({});
+  await show("/runs", "Runs");
+  await rows("chain e");
+  node.says = SILENT;
+  node.fails = { listEndedRuns: Code.Unavailable };
+  await userEvent.click(older() as HTMLElement);
+  await waitFor(() => expect(spoken().textContent).toBe(OLDER_FAILED), { timeout: 3000 });
+  expect(main().querySelector(".note")).toHaveTextContent(OLDER_FAILED);
+  expect(main()).not.toHaveTextContent("History does not answer");
+  expect(names()).toStrictEqual(["chain e"]);
+  expect(older()).toHaveFocus();
+  // Pressed again with the same end, it is read out again.
+  await waitFor(() => expect(spoken().textContent).toBe(""), { timeout: 6000 });
+  await userEvent.click(older() as HTMLElement);
+  await waitFor(() => expect(spoken().textContent).toBe(OLDER_FAILED), { timeout: 3000 });
+}, 15_000);
+
+test("with two pages a failed Older leaves no word that history is silent, and the next one clears it", async () => {
+  giveHistory([past("30", "e", at(2, 50))], true);
+  giveOverview({});
+  await show("/runs", "Runs");
+  await rows("chain e");
+  giveHistory([past("7", "c", at(2, 30))], true);
+  await userEvent.click(older() as HTMLElement);
+  await rows("chain e", "chain c");
+  node.says = SILENT;
+  node.fails = { listEndedRuns: Code.Unavailable };
+  await userEvent.click(older() as HTMLElement);
+  await says(OLDER_FAILED);
+  // History is back. Nothing asks it again, and nothing on the page says that it does not answer.
+  node.fails = {};
+  expect(main()).not.toHaveTextContent("History does not answer");
+  giveHistory([past("6", "b", at(2, 20))]);
+  await userEvent.click(older() as HTMLElement);
+  await rows("chain e", "chain c", "chain b");
+  expect(main()).not.toHaveTextContent(OLDER_FAILED);
+  await says("Ended runs are from history");
+});
+
+test("asking again after a failed Older does not say that history is silent while it answers", async () => {
+  giveHistory([past("30", "e", at(2, 50))], true);
+  giveOverview({});
+  await show("/runs", "Runs");
+  await rows("chain e");
+  node.says = SILENT;
+  node.fails = { listEndedRuns: Code.Unavailable };
+  await userEvent.click(older() as HTMLElement);
+  await says(OLDER_FAILED);
+  node.fails = {};
+  node.delay = 300;
+  act(() => void queryClient.refetchQueries({ queryKey: ["history"] }));
+  await wait(50);
+  expect(main()).not.toHaveTextContent("History does not answer");
+  await waitFor(() => expect(main()).not.toHaveTextContent(OLDER_FAILED), { timeout: 3000 });
+});
+
+test("a widened filter does not pass for the whole answer while history has not given one", async () => {
+  giveHistory([past("30", "failed", at(2, 50), { state: RunState.FAILED })]);
+  giveOverview({});
+  await show("/runs?state=Failed", "Runs");
+  await rows("chain failed");
+  node.delay = 500;
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "State" }), "All");
+  expect(names()).toStrictEqual(["chain failed"]);
+  expect(main().querySelector(".note")?.textContent).toBe("Waiting for history.");
+  await waitFor(() => expect(main()).toHaveTextContent("Ended runs are from history"), { timeout: 3000 });
+});
+
+test("a history that holds nothing yet claims none of the ended runs on the page", async () => {
+  giveHistory([], false, { timeMs: 0n });
+  giveOverview({ ended: [past("31", "fine", at(2, 55))] }, { seq: 5n });
+  await show("/runs", "Runs");
+  await says("History has not caught up yet.");
+  expect(names()).toStrictEqual(["chain fine"]);
+  expect(main()).not.toHaveTextContent(/holds nothing|are from history/);
+});
+
+test("a node that is gone is not told as a history that does not answer", async () => {
+  changeSettings({ updates: 0 });
+  giveHistory([past("30", "e", at(2, 50))]);
+  giveOverview({ flows: [{ id: "chain" }] });
+  await show("/runs", "Runs");
+  await rows("chain e");
+  // Only history is asked while updates are paused: nobody is reached, and no server has said anything.
+  node.down = true;
+  await askAgain();
+  await says("server-1 is not answering. The ended runs are as of 03:12:29.");
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "Flow" }), "chain");
+  await says("server-1 is not answering, so older runs are missing.");
+  expect(main()).not.toHaveTextContent("History does not answer");
+  // The bar's own rule is as it was: history's calls say nothing of the node.
+  expect(screen.getByRole("banner")).toHaveTextContent("Paused");
+});
+
+test("no count is read out before history has first answered", async () => {
+  node.delay = 900;
+  giveHistory([past("20", "old", at(1, 0)), past("19", "older", at(0, 50))]);
+  giveOverview(published);
+  await show("/runs", "Runs");
+  const heard: string[] = [];
+  const observer = new MutationObserver(() => spoken().textContent && heard.push(spoken().textContent as string));
+  observer.observe(spoken(), { childList: true, characterData: true, subtree: true });
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "Flow" }), "chain");
+  await waitFor(() => expect(heard).not.toHaveLength(0), { timeout: 4000 });
+  observer.disconnect();
+  expect(heard).toStrictEqual(["3 runs shown."]);
+});
+
+test("a run's number is offered while history has not answered", async () => {
+  giveHistory([]);
+  giveOverview(published);
+  await show("/runs", "Runs");
+  await says("Ended runs are from history");
+  node.delay = 60_000;
+  await userEvent.type(keyField(), "81604378627");
+  expect(main().querySelector(".sheet")).toHaveTextContent("Waiting for history.");
+  // Said once: the note does not repeat what the sheet says.
+  expect(within(section()).getAllByText(/Waiting for history/)).toHaveLength(1);
+  expect(screen.getByRole("link", { name: "Open run 81604378627" })).toBeVisible();
+});
+
+// Back at a filter, its rows are held from before, and its query is a new one that has no answer yet.
+test.each(["Unfinished", "All"])("a filter come back to by way of %s is waited for anew", async (between) => {
+  giveHistory([past("30", "failed", at(2, 50), { state: RunState.FAILED })], true);
+  giveOverview({});
+  await show("/runs?state=Failed", "Runs");
+  await rows("chain failed");
+  node.delay = 500;
+  const state = screen.getByRole("combobox", { name: "State" });
+  await userEvent.selectOptions(state, between);
+  await userEvent.selectOptions(state, "Failed");
+  expect(main().querySelector(".note")?.textContent).toBe("Waiting for history.");
+  await waitFor(() => expect(older()).not.toBeNull(), { timeout: 3000 });
+});

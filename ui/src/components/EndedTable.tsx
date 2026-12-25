@@ -84,7 +84,9 @@ export function EndedTable({ rows, node, none, linked, most = rows.length, ofFlo
           </Table>
         </div>
       )}
-      <p className="note">Among the runs that {nodeName(node)} lists. Older runs are not kept yet.</p>
+      <p className="note">
+        Among the runs that {nodeName(node)} lists. The page Runs says whether older ones are kept.
+      </p>
     </section>
   );
 }

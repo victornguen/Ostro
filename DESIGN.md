@@ -405,16 +405,51 @@ headings, at no cost to the remark.
 "Latest ended" is a table of fixed columns: Run (30%), Ended (130px), At (96px), Took (96px, right-aligned) and the
 remark, which takes the rest. The overview shows ten and then one row, "All 24 that server-1 lists", which leads to
 the list of runs; a flow's page shows all of its own and names a run by its key alone, as its board does. The note under
-it says which server's list it is and that older runs are not kept. On the list of runs an ended row says "Ended
-23:08:18, took 1 min 31 s".
+it says which server's list it is and that the page Runs says whether older ones are kept. On the list of runs an ended
+row says "Ended 23:08:18, took 1 min 31 s".
 
-The list of runs has a 220px field, "Key or run number", before its two filters. It narrows the rows as it is typed, by
-any part of a key whatever its case, is kept in the address and is emptied by Esc. "/" focuses it from any page, unless
-a field, a menu or a dialog has the focus. While it holds something the count is "among the runs listed", and digits
-that match no listed row offer "Open run" with that number. A space at either end of what is typed or pasted does not
-count. What narrowing gave is read out once, half a second after the last choice, and not when an answer of the servers
-changes it; five seconds on it is taken away, so that it does not stand beside other rows. "Show all runs" leaves the
-focus in the field.
+The list of runs has a 220px field, "Key or run number", before its two filters. It narrows the rows as it is typed, is
+kept in the address and is emptied by Esc. An unfinished run is found by any part of its key whatever its case, and so
+is an ended one where no history is kept; history finds an ended run by the start of its key, and capitals count. "/"
+focuses the field from any page, unless a field, a menu or a dialog has the focus. While it holds something and no run
+of the list is from history, the count is "among the runs listed". Digits that match no listed row offer "Open run" with
+that number, also while history is waited for. A space at either end of what is typed or pasted does not count. What
+narrowing gave is read out once, half a second after the last choice, and not when an answer of the servers changes it;
+five seconds on it is taken away, so that it does not stand beside other rows. "Show all runs" leaves the focus in the
+field.
+
+Where the node keeps history, the ended runs of the list are history's. It is headed "Unfinished and ended", with the
+count shown and, while history holds more, "and older" after it: unfinished runs first, then those that ended, the
+latest end first, and no run twice, though the two answers are of different ages. A button "Older" under the table adds
+the next 50 and gives the focus to the first of them, and says "Asking for older" while its call is out. "State" offers
+Succeeded, Failed and Cancelled whether or not such a run is listed, and "Flow" every published flow. History is asked
+every 5 s, or at the chosen interval if that is longer, and no more once a second page is shown, so that no row moves
+under the reader. A key is asked for 300 ms after its last letter, and what a choice gave is read out once history has
+answered it. The top bar says nothing of history.
+
+When a press of "Older" gets nothing, the rows stay, and "Older runs could not be fetched. Press Older to try again."
+stands under them and is read out. It holds until the next call to history has ended, or another filter is chosen. The
+page does not say with it that history does not answer. That is said only of the first page, which is asked again for as
+long as it is all that is shown, so that the sentence can be taken back.
+
+Where a key finds nothing, the empty sheet says what was searched: "No listed unfinished run has a key with "x", and
+history finds no ended run whose key starts with it, capitals counted." With a state of ended runs chosen it says "With
+these filters history finds no ended run whose key starts with "x", capitals counted."
+
+The note under that list says how far history has got: "Ended runs are from history, as of 21:47:22." once it has what
+the page's own answer has, "up to" the time of its latest fact before that, and "History has not caught up yet." while
+it holds no fact. With a key it says "History finds a key by its start, capitals counted; an unfinished run is found by
+any part of its key.", and of its gaps "Runs that ended or were under way between ... and ... may be missing: the
+journal no longer had them.", with "before ..." for a gap without a start. Where no history is kept the page is headed
+"Unfinished and latest ended" and says "Older runs are not kept yet." Until history has answered the filter on screen it
+says "Waiting for history.", in the note or, where there is no row, in the empty sheet. When history does not answer it
+says "History does not answer, so older runs are missing." or, over the rows that it gave before for the same filter,
+"History does not answer. Its runs are as of ...". A call that no server answered is not history's silence: the node is
+named, "... is not answering, so older runs are missing." or "... is not answering. The ended runs are as of ...".
+
+Of a filter that asks for unfinished runs only, history is not asked. The page is then headed "Unfinished and latest
+ended" and says nothing of history; "State" and "Flow" still offer what history can tell of, where it has answered
+before.
 
 The list of flows has "Latest ended" after the flow's name, the whole of it a link to the flow's ended runs, and "none
 listed" where there is none. Its column keeps one width (228px of content), so that a run that ends moves no column;

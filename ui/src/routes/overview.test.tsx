@@ -393,7 +393,9 @@ test("a run that ended says how, when and how long it took", async () => {
   const region = screen.getByRole("region", { name: "Latest ended 2" });
   expect(within(region).getByRole("row", { name: "orders a Succeeded 03:04:51 2 min 31 s" })).toBeVisible();
   expect(within(region).getByRole("row", { name: "orders b Succeeded 03:04:51 not recorded" })).toBeVisible();
-  expect(region).toHaveTextContent("Among the runs that server-1 lists. Older runs are not kept yet.");
+  expect(region).toHaveTextContent(
+    "Among the runs that server-1 lists. The page Runs says whether older ones are kept.",
+  );
 });
 
 test("claims nothing before the first answer", async () => {

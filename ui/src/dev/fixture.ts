@@ -4,13 +4,15 @@
 // `?runs=500` in the first address repeats the unfinished runs up to that many, and `?moving` there lets the tasks of
 // some runs advance, for the graph. `?ended=none` leaves no run that ended, and `?quiet` no run that is unfinished or
 // ended lately. `localStorage.down = "words"` makes every read fail as a server that says these words;
-// `localStorage.down = ""` as one that is silent.
+// `localStorage.down = ""` as one that is silent. `localStorage.history = "none"` makes this a node that keeps no history,
+// `"silent"` one whose history does not answer, and `"slow"` one whose history takes 8 s.
 import type { MessageInitShape } from "@bufbuild/protobuf";
 import { Code, ConnectError, createRouterTransport, type Interceptor } from "@connectrpc/connect";
 import {
   type AgentRowSchema,
   Console,
   FailedBy,
+  type ListEndedRunsRequest,
   type OverviewSchema,
   Rank,
   type RunRowSchema,
@@ -441,11 +443,62 @@ const overview = {
   ended,
 } satisfies MessageInitShape<typeof OverviewSchema>;
 
+// History: the runs above that had ended when it last read the journal, and older ones made up here, 50 a page. A run
+// that ended since then is listed by the node alone.
+const REACHED = at("03:11:00");
+const older = Array.from({ length: 80 }, (_, index): MessageInitShape<typeof RunRowSchema> => {
+  const endedMs = at("01:00:00") - BigInt(index * 17 * 60_000);
+  const failed = index % 11 === 3;
+  return {
+    run: String(4294967200 - index),
+    flow: index % 3 === 0 ? "orders" : "chain",
+    key: `nightly-${String(800 - index).padStart(4, "0")}`,
+    state: failed ? RunState.FAILED : RunState.SUCCEEDED,
+    createdMs: endedMs - 90_000n,
+    startedMs: endedMs - 90_000n,
+    endedMs,
+    rank: Rank.ENDED,
+    tasks: 4,
+    tasksDone: 4,
+    ...(failed
+      ? { task: "flaky", sinceMs: endedMs, remark: { why: { case: "failed" as const, value: { attempts: 3 } } } }
+      : {}),
+  };
+});
+
+async function listEndedRuns({ flow, states, keyStart, beforeMs, beforeRun }: ListEndedRunsRequest) {
+  const { nowMs, node } = head();
+  const history = localStorage.getItem("history");
+  if (history === "none") throw new ConnectError("this server keeps no history", Code.FailedPrecondition, SAYS);
+  if (history === "silent") throw new ConnectError("history did not answer", Code.Unavailable, SAYS);
+  if (history === "slow") await new Promise((resolve) => setTimeout(resolve, 8000));
+  const found = [...ended, ...older]
+    .map((row) => ({ ...row, spans: [], end: row.endedMs ?? 0n }))
+    .filter(
+      (row) =>
+        row.end <= REACHED &&
+        (!flow || row.flow === flow) &&
+        (states.length === 0 || states.includes(row.state ?? RunState.UNSPECIFIED)) &&
+        (row.key ?? "").startsWith(keyStart) &&
+        (beforeMs === undefined ||
+          row.end < beforeMs ||
+          (row.end === beforeMs && BigInt(row.run ?? 0) < BigInt(beforeRun))),
+    )
+    .sort((a, b) => Number(b.end - a.end));
+  const gap = BigInt(LOADED - 2 * 86_400_000);
+  return {
+    history: { seq: 1n, timeMs: REACHED, nowMs, node, gaps: [{ fromMs: gap, toMs: gap + 3_600_000n }] },
+    runs: found.slice(0, 50).map(({ end, ...row }) => row),
+    more: found.length > 50,
+  };
+}
+
 function head() {
   const down = localStorage.getItem("down");
   if (down !== null) throw new ConnectError(down, Code.Unavailable, down ? SAYS : {});
   const now = BigInt(Date.now());
   return {
+    seq: 2n,
     node: "http://server-1:7401",
     leader: "http://server-3:7403",
     epoch: 2n,
@@ -462,6 +515,7 @@ export function createGrpcWebTransport({ interceptors = [] }: { interceptors?: I
     ({ service }) => {
       service(Console, {
         getOverview: () => ({ ...overview, head: head() }),
+        listEndedRuns,
         getFlow: ({ flow }) => flowPage(flow, overview.flows, runs, ended, head()),
         getRun: ({ run }) => onePage(run, runs, ended, head()),
         trigger: (request) => trigger(request, runs),

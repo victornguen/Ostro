@@ -2,9 +2,10 @@
 import type { MessageInitShape } from "@bufbuild/protobuf";
 import { Code, ConnectError, createClient, type Interceptor } from "@connectrpc/connect";
 import { createGrpcWebTransport } from "@connectrpc/connect-web";
-import { QueryClient, queryOptions } from "@tanstack/react-query";
+import { infiniteQueryOptions, QueryClient, queryOptions } from "@tanstack/react-query";
 import { Console, type Head, type TriggerRequestSchema } from "../gen/console_pb";
 import { noteAnswer, noteFailure, pace } from "./clock";
+import type { PastFilter } from "./history";
 import { settings, subscribe } from "./settings";
 
 // With these a server says no: it is there, and has answered.
@@ -20,8 +21,13 @@ export function serverWords(error: unknown): string | undefined {
 // Those that change something. Whether they succeed says nothing of the pages.
 const CHANGES: readonly unknown[] = [Console.method.trigger, Console.method.cancel];
 
+// History's own calls. They say nothing of the node: history that does not answer is no node that does not, and its
+// answer does not make up for a page that the node could not read. The pages' live calls tell.
+const OF_HISTORY: readonly unknown[] = [Console.method.listEndedRuns, Console.method.getPastRun];
+
 // Every call passes here, so what the console says of the servers has one source.
 const observe: Interceptor = (next) => async (request) => {
+  if (OF_HISTORY.includes(request.method)) return next(request);
   try {
     const response = await next(request);
     noteAnswer((response.message as { head?: Head }).head);
@@ -55,12 +61,16 @@ export const queryClient = new QueryClient({
   },
 });
 
+// More than one page of ended runs is shown: nothing asks for them again, or rows would move under the reader.
+const paged = ({ state }: { state: { data?: unknown } }) =>
+  ((state.data as { pages?: unknown[] } | undefined)?.pages?.length ?? 0) > 1;
+
 // A query reads the interval again only after it has asked, so a changed interval makes the shown pages ask.
 let updates = settings().updates;
 subscribe(() => {
   if (updates === settings().updates) return;
   updates = settings().updates;
-  void queryClient.refetchQueries({ type: "active" });
+  void queryClient.refetchQueries({ type: "active", predicate: (query) => !paged(query) });
 });
 
 // The interval slows while the tab is hidden and does not stop, so that the title still tells a state. A failed request
@@ -94,6 +104,30 @@ export const runQuery = (run: string) =>
     ...polled,
     queryKey: ["run", run],
     queryFn: ({ signal }) => client.getRun({ run }, { signal }),
+  });
+
+// History follows the journal and is asked more seldom than the node.
+const HISTORY_MS = 5000;
+
+type Before = { beforeMs?: bigint; beforeRun?: string };
+
+// The runs that ended, from history, a page at a time: each next one ended before the last row of the one before it.
+export const endedRunsQuery = (filter: PastFilter) =>
+  infiniteQueryOptions({
+    ...polled,
+    queryKey: ["history", "ended", filter],
+    queryFn: ({ signal, pageParam }) => client.listEndedRuns({ ...filter, ...pageParam }, { signal }),
+    initialPageParam: {} as Before,
+    getNextPageParam: ({ runs, more }): Before | undefined => {
+      const last = runs.at(-1);
+      return more && last ? { beforeMs: last.endedMs, beforeRun: last.run } : undefined;
+    },
+    refetchInterval: (query) => {
+      const every = pace(settings().updates);
+      return every !== 0 && !paged(query) && Math.max(every, HISTORY_MS);
+    },
+    refetchOnWindowFocus: (query) => !paged(query) && settings().updates !== 0,
+    refetchOnReconnect: (query) => !paged(query) && settings().updates !== 0,
   });
 
 export const trigger = (request: MessageInitShape<typeof TriggerRequestSchema>) => client.trigger(request);

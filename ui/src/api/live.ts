@@ -49,7 +49,8 @@ export function useOnScreen(): { asOf?: number; error?: Error } {
   const subscribe = useCallback((listener: () => void) => cache.subscribe(listener), [cache]);
   const parts = () =>
     cache
-      .findAll({ type: "active" })
+      // History's calls say nothing of the node, and what they could not get the page says itself.
+      .findAll({ type: "active", predicate: (query) => query.queryKey[0] !== "history" })
       .map((query) => {
         const { data, error } = query.state as QueryState<Answer["data"]>;
         if (error) lastErrors.set(query, error);

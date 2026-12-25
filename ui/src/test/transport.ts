@@ -45,7 +45,7 @@ export function createGrpcWebTransport(options: { interceptors?: Interceptor[]; 
       service(Console, {
         async getOverview() {
           await hear("getOverview", "getOverview");
-          return { head: head() };
+          return { head: head(), ...node.answers.getOverview };
         },
         async getFlow({ flow }) {
           await hear("getFlow", `getFlow ${flow}`);
@@ -54,6 +54,15 @@ export function createGrpcWebTransport(options: { interceptors?: Interceptor[]; 
         async getRun({ run }) {
           await hear("getRun", `getRun ${run}`);
           return { head: head(), ...node.answers.getRun };
+        },
+        async listEndedRuns({ flow, states, keyStart, beforeMs, beforeRun }) {
+          const before = beforeMs === undefined ? "" : `${beforeMs}/${beforeRun}`;
+          await hear("listEndedRuns", `listEndedRuns ${flow} [${states}] ${keyStart} ${before}`);
+          // A node keeps no history unless a test gives it one.
+          if (!node.answers.listEndedRuns) {
+            throw new ConnectError("this server keeps no history", Code.FailedPrecondition, SAYS);
+          }
+          return node.answers.listEndedRuns;
         },
         async trigger({ flow, key, paramsJson }) {
           await hear("trigger", `trigger ${flow} ${key} ${paramsJson}`);
