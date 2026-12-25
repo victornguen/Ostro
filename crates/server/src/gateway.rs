@@ -212,7 +212,9 @@ impl Control for Gateway {
         let run = request.into_inner().run;
         match self.read(|reply| Read::Run { run, reply }).await? {
             Answer::View(Some(view)) => Ok(Response::new(view)),
-            Answer::View(None) => Err(Status::not_found("not found: history is not built")),
+            Answer::View(None) => Err(Status::not_found(
+                "not found: this server does not have that run; where history is kept, the console has the runs that ended",
+            )),
             other => Err(unexpected(other)),
         }
     }

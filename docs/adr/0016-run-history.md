@@ -1,0 +1,114 @@
+# 0016. Run history: rows derived from the journal, that nothing decides by
+
+Status: accepted, 2026-12-25. The points marked provisional are defaults that the owner has not confirmed.
+
+A node remembers the latest ended runs in memory (0015); older ones are gone from it. The servers can also keep every
+run that ended, with every attempt, and the console's service answers for them. What it costs is measured in
+[history-cost.md](../evidence/history-cost.md).
+
+## Decision
+
+**A read model beside the journal.** History is rows in a Postgres database, for each run, task and attempt, written
+from committed facts and read by people. Nothing decides from it and nothing that decides waits for it: a history
+database that is away, slow or broken leaves scheduling as it is.
+
+- Provisional: it is kept in the database that `OSTRO_HISTORY_URL` names. Unset, there is no history: no server writes
+  any, the console answers as before, and the two calls below say that this server keeps none.
+- Provisional: that may be the journal's own database, because history has a schema of its own, `history`, with its own
+  table of migrations. In one schema the two sets of migrations would share a table, each refusing the other's
+  versions.
+
+**Written inside every server, by one at a time.** Provisional. For each shard one server holds a session advisory lock
+in the history database, and the others ask for it every 5 s. A batch of facts and the cursor, `projected.seq`, are
+written in one transaction, so a batch is in history whole or not at all, and one whose cursor moved under it is
+refused. It commits with `synchronous_commit` off, since rows and cursor are lost together and the journal still has the
+facts. TCP keepalives (5 s idle, then 3 probes 1 s apart) make Postgres drop the session of a server that vanished, and
+with it the lock. One step may take 60 s. A journal that ends before the cursor, a fact this binary cannot read, or a
+hole in the journal stops that server writing history until it is started again; another one, such as a newer binary,
+can take the lock. Any other error is tried again and said once in each outage. When this costs the servers, it becomes
+a deployment of its own.
+
+**Only runs it saw whole.** Provisional. The journal lets go of facts after 30 days (0008), so history that starts late
+on an old journal, or stops for longer, finds a gap. It records the gap, deletes the runs that had not ended, passes
+over later facts of runs it does not hold, and takes the flow versions registered in the gap from the latest snapshot.
+`TaskFailed` names no attempt, so a run carried across a gap would get a wrong history. The answers list the gaps.
+
+**Nothing else is deleted from history.** Provisional: nobody has asked for a policy of deletion, and history is small
+for what it keeps, a row for each run, task and attempt (the sizes are under "What it costs").
+
+**Two calls of the console, which any node answers from the history database.** `ListEndedRuns` gives ended runs, 50 a
+page, the latest end first, by flow, by end and by the start of a key. `GetPastRun` gives one run with every attempt
+that ran, who caused each failure and why. Both say how far history has got, which may be behind the node that answers.
+They take no turn of the node's loop and read no lease. Each read has 3 s, the wait for a connection included: the read
+pool of 4 connections does not bound a whole call, since a database that has gone silent is waited for. What went wrong
+goes to the log, and the browser is told one of two things, neither with the store's words. A stored flow, task state or
+trigger that this binary cannot read, as a newer server may write them, gives "this server cannot read what history
+holds of this run". An outcome or a cause of failure that it does not know fails the read itself and comes out as
+"history did not answer"; `ListEndedRuns` then fails for the whole page if that is the cause of a listed run's failed
+task.
+
+- A past run's page is built by the code that builds a node's page, from the same shapes, made of the rows. With both
+  features of 0012 on, it is the page that a server which saw the whole run showed at its end, with every attempt, where
+  a server's page stops at 200. Without `attempt-times` history still has the times, which every fact carries, while a
+  node's state does not.
+- Provisional: ended runs are ordered and paged by their end, not by their creation: a list by end is what an operator
+  reads after something happened, and it is what the indexes serve. A call can ask for those that ended before a time.
+- Provisional: history finds a key by its start and with regard to case, which an index can do. The list of unfinished
+  runs goes on finding any part of it.
+- Of a run with more than 10,000 attempts, 10,000 are shown, the latest of every task before any other, and the rest
+  are counted.
+
+## What is not recorded
+
+| In history | When it is missing | In the answers |
+| --- | --- | --- |
+| a run's start | it was cancelled while queued | `started_ms` is absent |
+| an attempt's start | its agent never accepted it | no span |
+| who caused an attempt to fail | it did not fail, or failed before the feature `failure-cause` (0012); a lost attempt always reads as lost | `FAILED_BY_UNKNOWN` |
+| a failure's reason | none was given, or it was before `failure-cause` | empty |
+| when a flow version was registered | it is known from a snapshot, after a gap | not sent |
+| when a gap began | history held nothing before it | `Gap.from_ms` is absent |
+
+The outputs of tasks are not kept in history.
+
+## What it costs
+
+From [history-cost.md](../evidence/history-cost.md), measured on one machine, the reads at the store and not through the
+console:
+
+- With history on the journal's own Postgres, that Postgres wrote 304,000 to 324,000 kB of write-ahead log in the time
+  of a run instead of 143,000 kB, more than twice as much.
+- What it costs the start of tasks was not resolved at 2,000 tasks a second. One of six runs with history had a p99 of
+  438 ms and a slowest start of 1,282 ms; the cause is not known.
+- History projects about 91,000 to 96,000 facts a second. 1,000,000 runs of three tasks take 1,848,227,507 bytes.
+- Over 1,000,000 runs a page of ended runs or one run's page is read in 9.5 ms at the slowest of 20, unless a key's
+  start has to be searched for through the runs. Then it took up to 45 ms at the median and 363 ms at the slowest.
+
+## Limits known
+
+- **A password under a misspelt key** of a database URL's query is logged by sqlx at warning level, as the value of a
+  parameter that it ignores. The journal's URL is read the same way.
+- **A login that switches to a role named `history`** (`role` in the URL's options, `alter role ... set role`, or a
+  pooler that maps users) fails at the journal's migration, since its sessions look first in the schema named like the
+  role. A login of that name is provided for: its sessions of the journal look in `public`, so a journal that it keeps
+  elsewhere would seem to be missing.
+- **Shards that share one journal database** also share its partitions by day, so one of them may keep old facts around
+  a hole. That reads as a loss and stops the shard's history. Shards are not built.
+- **A key's start that very many old runs have** is slow, and slower as history grows. Only the 3 s of a read bound it.
+- **A server that froze** and is still there keeps the lock until it wakes, and history waits.
+- **A page of the journal that takes more than 60 s to write** is begun again for ever, with one warning.
+- **The calls of history are not limited in number.** The pool and the 3 s bound each, not how many ask.
+- **A read that was given up can keep one of the read pool's 4 connections.** sqlx 0.9.1 tests a dropped connection with
+  a ping before it takes it back, without a limit, and sets no keepalive on its socket. So when history's database stops
+  answering and does not close the connection, a read keeps the connection it had until the database answers or the
+  socket fails. With all 4 held, every call of history on that node is refused after the pool's wait of 2 s; scheduling
+  is not touched. Seen with a stand-in that goes silent after the login: four calls took 3 s each and the next three
+  were refused after 2 s. By the code of sqlx, not run: a connection that hangs while it is made, or while it is checked
+  before use, is dropped at that wait and keeps nothing.
+- **A past run's page is not capped in bytes:** up to 10,000 attempts, each drawn twice, a failed one with its reason of
+  up to 1,000 bytes. How large it can get was not measured.
+
+## Not built
+
+- Deletion, lineage, audit, metrics, search in parameters, and rebuilding history from an archive.
+- Pages of the app that show history.

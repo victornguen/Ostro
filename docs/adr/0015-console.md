@@ -8,17 +8,19 @@ page and answers it. What it costs is measured in
 
 ## Decision
 
-**A service for the browser, not `Control`.** `ostro.console.v1.Console` (`crates/proto/console.proto`) has five calls:
-`GetOverview`, `GetFlow`, `GetRun`, `Trigger` and `Cancel`. `Control` stays with agents and the command line: whoever
+**A service for the browser, not `Control`.** `ostro.console.v1.Console` (`crates/proto/console.proto`) has seven
+calls: `GetOverview`, `GetFlow`, `GetRun`, `Trigger` and `Cancel`, and `ListEndedRuns` and `GetPastRun` for the runs
+that ended, which are read from history (0016). `Control` stays with agents and the command line: whoever
 can call it can attach as an agent, publish a flow, declare an agent gone or enable a feature, and a page needs none of
 that. So the console has a port of its own, which offers this one service and the app's files, and a path of `Control`
 on it is refused. The two contracts also change apart: the console's messages are pages made for reading.
 
 **Any node answers reads.** A node builds pages from its own fold of the journal, so the console works on a standby and
-through a change of leader. Every page says which node answered, how far in the journal it is and when it was built, and
-who holds the lease. That is read from the lease row for each page, so a page needs the journal's database too: when it
-does not answer within 1 s the call is answered UNAVAILABLE, with a message that says so, and the app goes on showing
-its last answer and how old it is.
+through a change of leader. Every page of `GetOverview`, `GetFlow` and `GetRun` says which node answered, how far in the
+journal it is and when it was built, and who holds the lease. That is read from the lease row for each page, so such a
+page needs the journal's database too: when it does not answer within 1 s the call is answered UNAVAILABLE, with a
+message that says so, and the app goes on showing its last answer and how old it is. The two calls of history say in its
+place how far history has got, which node answered, its clock and history's gaps, with no lease and no leader.
 
 **A page shows agents only of the leader it names.** Only the leader knows which agents are connected: any other node
 asks the one the lease names (`Control.GetAgents`, 1 s deadline, the answer or its absence kept for 1 s). Agents of
@@ -128,8 +130,8 @@ light or dark among what it can decide (see "Limits known").
 - **A tab in the background.** A browser may hold back the timers of a tab that has been hidden for long; its title
   then falls behind until the tab is shown. How far was not measured.
 - **A run by its key.** A run is found by key or number among the runs the node lists, which is every unfinished run up
-  to the cap and the latest 200 that ended. A run the node remembers and does not list opens by its number. Older runs
-  are not kept.
+  to the cap and the latest 200 that ended. A run the node remembers and does not list opens by its number. The app
+  shows no older run.
 - **The graph's first load.** The graph's code is fetched when first needed. Until then its place is held by an
   estimate, so what is below may move once.
 - **Spans left out.** What a cap or the 2 hours takes from the clock is missing there without a count (above).
@@ -154,7 +156,7 @@ light or dark among what it can decide (see "Limits known").
 ## Not built
 
 - Sign-in, roles, and a record of who triggered or cancelled.
-- History: runs older than a node remembers.
+- History in the app: the service answers for runs that ended (0016), the pages do not show them yet.
 - The output of tasks, which stays on the agent that ran them.
 - Live streams: the page polls.
 - Publishing flows, setting limits, or anything else of `Control`.

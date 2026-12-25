@@ -68,9 +68,10 @@ The core relies on these, and the hub (`crates/server/src/hub.rs`) makes them st
 
 ## Reads
 
-There is no read model. `GetRun` answers from the node's folded state for an unfinished run and from a list of the last
-10,000 finished runs for their end state. Anything older gets "not found: history is not built". `GetState` returns the
-node's whole state and its seq, for tests and operators.
+`GetRun` reads no history: it answers from the node's folded state for an unfinished run and from a list of the last
+10,000 finished runs for their end state. Anything older gets "not found: this server does not have that run; where
+history is kept, the console has the runs that ended" (0016). `GetState` returns the node's whole state and its seq, for
+tests and operators.
 
 ## Provisional: snapshots stay in Postgres
 

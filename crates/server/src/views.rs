@@ -143,7 +143,7 @@ pub fn overview(source: &Source<'_>) -> console::Overview {
 
 /// An overview is read every second and is a list, so its rows carry only what the list shows. A flow's page has fewer
 /// rows and a run's page is where a reason is read, so there both stay whole.
-fn shorten(row: &mut console::RunRow, now: Ms) {
+pub fn shorten(row: &mut console::RunRow, now: Ms) {
     row.spans.retain(|span| span.to_ms.is_none_or(|to| to >= now.saturating_sub(WIDEST_WINDOW)));
     let reason = match row.remark.as_mut().and_then(|remark| remark.why.as_mut()) {
         Some(Why::RetryWait(wait)) => &mut wait.reason,
@@ -186,12 +186,12 @@ pub fn flow_page(source: &Source<'_>, flow: &str) -> Option<console::FlowPage> {
     Some(page)
 }
 
-/// `None` for a run this node knows nothing of.
+/// `None` for a run this node knows nothing of. Of a run's spans, the latest `most_spans`.
 ///
 /// Of a run whose tasks the node no longer has, `tasks_kept` is false and only these mean something: `head`, and in
 /// `run` its `run`, `state` and `ended_ms`, with `since_ms` equal to it and `rank`. All else is left at its default,
 /// also what every run has: `created_ms` is 0, and `flow`, `key`, `version`, `trigger` and `params_json` are empty.
-pub fn run_page(source: &Source<'_>, run: RunId) -> Option<console::RunPage> {
+pub fn run_page(source: &Source<'_>, run: RunId, most_spans: usize) -> Option<console::RunPage> {
     let kept = || source.recent.kept().find(|(id, _)| *id == run).map(|(_, row)| row);
     let Some(row) = source.state.run(run).or_else(kept) else {
         let (end, at) = source.recent.end(run)?;
@@ -207,7 +207,7 @@ pub fn run_page(source: &Source<'_>, run: RunId) -> Option<console::RunPage> {
     };
     let view = View::new(source);
     let flow = view.flow(row);
-    let spans = view.spans(run, row, MOST_SPANS);
+    let spans = view.spans(run, row, most_spans);
     let tasks = flow.map_or(&[][..], Flow::tasks).iter().zip(0u16..).filter_map(|(spec, position)| {
         let task = row.tasks.get(usize::from(position));
         if task.is_none() && row.state != RunState::Queued {
@@ -315,7 +315,7 @@ fn task_state(state: TaskState) -> console::TaskState {
     }
 }
 
-fn run_end(end: RunEnd) -> console::RunState {
+pub fn run_end(end: RunEnd) -> console::RunState {
     match end {
         RunEnd::Succeeded => console::RunState::Succeeded,
         RunEnd::Failed => console::RunState::Failed,
@@ -374,6 +374,7 @@ impl Drawn<'_> {
             to_ms: self.to,
             due_ms: self.due,
             agent: self.agent.to_owned(),
+            ..Default::default() // who failed it and why is told only of a run from history
         }
     }
 }
@@ -818,12 +819,14 @@ pub mod tests {
     use crate::standby;
 
     /// A node that follows a journal the test writes. Each fact is of the time `at`.
-    struct Node {
+    pub struct Node {
         state: State,
         recent: Recent,
         seq: i64,
-        at: Ms,
+        pub at: Ms,
         agents: Option<proto::Agents>,
+        /// The journal, as far as it is written.
+        pub facts: Vec<Fact>,
     }
 
     pub fn task(id: &str, extra: Json) -> Json {
@@ -863,13 +866,13 @@ pub mod tests {
         /// Without `attempt-times`, and without an answer of the leader.
         fn plain(flow: Flow) -> Self {
             let state = State::default();
-            let mut node = Self { recent: Recent::new(&state), state, seq: 0, at: 1, agents: None };
+            let mut node = Self { recent: Recent::new(&state), state, seq: 0, at: 1, agents: None, facts: vec![] };
             node.publish(flow);
             node
         }
 
         /// With the feature, and an agent `w` with room for a hundred.
-        fn new(flow: Flow) -> Self {
+        pub fn new(flow: Flow) -> Self {
             let mut node = Self::plain(flow);
             node.fold(Fact::FeatureEnabled { at: 1, feature: Feature::AttemptTimes });
             node.knows(vec![agent("w", 100, None)], &[]);
@@ -881,19 +884,20 @@ pub mod tests {
             self.agents = Some(proto::Agents { epoch: 1, agents, deadlines });
         }
 
-        fn fold(&mut self, fact: Fact) {
+        pub fn fold(&mut self, fact: Fact) {
             standby::fold(&mut self.state, &mut self.recent, &fact).unwrap();
             self.seq += 1;
+            self.facts.push(fact);
         }
 
-        fn publish(&mut self, flow: Flow) {
+        pub fn publish(&mut self, flow: Flow) {
             let (at, id, version) = (self.at, flow.id().to_owned(), flow.version().to_owned());
             self.fold(Fact::FlowRegistered { at, flow });
             self.fold(Fact::FlowActivated { at, flow: id, version });
         }
 
         /// From here on the journal tells a task's own failures from the platform's.
-        fn tell_causes(&mut self) {
+        pub fn tell_causes(&mut self) {
             self.fold(Fact::FeatureEnabled { at: self.at, feature: Feature::FailureCause });
         }
 
@@ -901,7 +905,7 @@ pub mod tests {
             self.fold(Fact::LimitSet { at: self.at, name: name.into(), capacity });
         }
 
-        fn queue(&mut self, run: RunId, flow: &str) {
+        pub fn queue(&mut self, run: RunId, flow: &str) {
             self.fold(Fact::RunCreated {
                 at: self.at,
                 run,
@@ -915,42 +919,42 @@ pub mod tests {
             });
         }
 
-        fn start(&mut self, run: RunId) {
+        pub fn start(&mut self, run: RunId) {
             self.queue(run, "f");
             self.fold(Fact::RunStarted { at: self.at, run });
         }
 
-        fn ready(&mut self, run: RunId, task: u16) {
+        pub fn ready(&mut self, run: RunId, task: u16) {
             self.fold(Fact::TaskReady { at: self.at, run, task });
         }
 
-        fn token(&self, run: RunId, task: u16, attempt: u32) -> Token {
+        pub fn token(&self, run: RunId, task: u16, attempt: u32) -> Token {
             Token { run, task, attempt, nonce: 1 }
         }
 
-        fn assign(&mut self, run: RunId, task: u16, agent: &str) {
+        pub fn assign(&mut self, run: RunId, task: u16, agent: &str) {
             let token = self.token(run, task, self.state.task(run, task).unwrap().attempts + 1);
             self.fold(Fact::TaskAssigned { at: self.at, token, agent: agent.into() });
         }
 
         /// From ready to running at once.
-        fn run(&mut self, run: RunId, task: u16, agent: &str) {
+        pub fn run(&mut self, run: RunId, task: u16, agent: &str) {
             self.ready(run, task);
             self.assign(run, task, agent);
             self.fold(Fact::TaskRunning { at: self.at, run, task });
         }
 
-        fn fail(&mut self, run: RunId, task: u16, retry_at: Option<Ms>, reason: Option<&str>) {
+        pub fn fail(&mut self, run: RunId, task: u16, retry_at: Option<Ms>, reason: Option<&str>) {
             let (at, cause, reason) = (self.at, Cause::User, reason.map(Into::into));
             self.fold(Fact::TaskFailed { at, run, task, cause, retry_at, reason });
         }
 
-        fn succeed(&mut self, run: RunId, task: u16) {
+        pub fn succeed(&mut self, run: RunId, task: u16) {
             let token = self.state.task(run, task).unwrap().token.unwrap();
             self.fold(Fact::TaskSucceeded { at: self.at, token, outputs: vec![] });
         }
 
-        fn finish(&mut self, run: RunId, end: RunEnd) {
+        pub fn finish(&mut self, run: RunId, end: RunEnd) {
             self.fold(Fact::RunFinished { at: self.at, run, end });
         }
 
@@ -959,12 +963,12 @@ pub mod tests {
             Source { state: &self.state, recent: &self.recent, seq: self.seq, agents, blocks: Arc::default() }
         }
 
-        fn overview(&self) -> console::Overview {
+        pub fn overview(&self) -> console::Overview {
             overview(&self.source())
         }
 
-        fn page(&self, run: RunId) -> console::RunPage {
-            run_page(&self.source(), run).unwrap()
+        pub fn page(&self, run: RunId) -> console::RunPage {
+            run_page(&self.source(), run, MOST_SPANS).unwrap()
         }
 
         fn why(&self, run: RunId, task: usize) -> Option<Why> {
@@ -1110,7 +1114,7 @@ pub mod tests {
         node.ready(1, 0);
         let kept = node.source().blocks;
         kept.get_or_init(|| Blocks::new(&node.source()));
-        let page = |node: &Node| run_page(&Source { blocks: kept.clone(), ..node.source() }, 1).unwrap();
+        let page = |node: &Node| run_page(&Source { blocks: kept.clone(), ..node.source() }, 1, MOST_SPANS).unwrap();
         let remarks = |page: &console::RunPage| page.tasks.iter().map(|t| t.remark.is_some()).collect::<Vec<_>>();
         assert!(matches!(node.why(1, 0), Some(Why::PoolWait(_))));
         node.ready(1, 1);
@@ -1467,9 +1471,9 @@ pub mod tests {
         assert!(overview.runs.is_empty());
         assert_eq!(overview.ended.iter().map(|row| row.run).collect::<Vec<_>>(), [1]);
         assert_eq!(flow_page(&node.source(), "f").unwrap().runs.unwrap().ended.len(), 1);
-        assert!(run_page(&node.source(), 9).is_none(), "a run that never was");
+        assert!(run_page(&node.source(), 9, MOST_SPANS).is_none(), "a run that never was");
         let source = node.source();
-        run_page(&source, 1).unwrap();
+        run_page(&source, 1, MOST_SPANS).unwrap();
         assert!(source.blocks.get().is_none(), "no task of it is ready, so nobody asks what holds ready tasks back");
     }
 
@@ -2135,7 +2139,7 @@ pub mod tests {
             println!(
                 "  a run's page: {:?} alone, {:?} after",
                 time(|| node.page(run)),
-                time(|| run_page(&source, run))
+                time(|| run_page(&source, run, MOST_SPANS))
             );
             let flow = time(|| flow_page(&node.source(), "f"));
             println!("  its flow's page: {flow:?} alone, {:?} after", time(|| flow_page(&source, "f")));

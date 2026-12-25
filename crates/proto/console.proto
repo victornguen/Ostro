@@ -4,8 +4,9 @@ package ostro.console.v1;
 
 // What the browser console may ask a node, and nothing else: the console's listener offers only this service.
 //
-// Any node answers the three reads from its own fold of the journal. Trigger and Cancel are passed to the leader by
-// the node that was asked, so the browser only ever talks to the node that served its page.
+// Any node answers the first three reads from its own fold of the journal, and the two of runs that ended from the
+// history database, which follows the journal. Trigger and Cancel are passed to the leader by the node that was asked,
+// so the browser only ever talks to the node that served its page.
 //
 // Every time is in milliseconds since the Unix epoch. A time that is absent was not recorded: the console says so
 // and never fills one in. A run's id is text in the browser, where a 64-bit number is awkward as a link or a key.
@@ -16,6 +17,11 @@ service Console {
   // NOT_FOUND for a run this node knows nothing of: it never existed, it ended before this node started following, or
   // it ended since but is not among the latest 10,000 that did, whose ends a node remembers.
   rpc GetRun(GetRunRequest) returns (RunPage);
+  // Runs that ended, the latest end first, from the history database: 50 at most. This and the next call answer
+  // FAILED_PRECONDITION on a node that keeps no history, and UNAVAILABLE when history does not answer within 3 s.
+  rpc ListEndedRuns(ListEndedRunsRequest) returns (EndedRuns);
+  // NOT_FOUND: history has no such run that ended.
+  rpc GetPastRun(GetPastRunRequest) returns (PastRun);
   // As Control.Trigger: the same checks, the same refusals, word for word.
   rpc Trigger(TriggerRequest) returns (TriggerReply);
   rpc Cancel(CancelRequest) returns (CancelReply);
@@ -243,6 +249,9 @@ message Span {
   // When what it waits for falls due: a retry, or the time the attempt is presumed gone.
   optional int64 due_ms = 6;
   string agent = 7;
+  // These two are filled only in a PastRun.
+  FailedBy failed_by = 8;  // FAILED_BY_UNKNOWN: it did not fail, or the journal did not tell
+  string reason = 9;       // empty: not recorded
 }
 
 // Why a run or a task is where it is. Computed by the servers, from the same code that decides; the console only
@@ -457,4 +466,40 @@ message TaskRow {
   uint32 user_failures = 8;
   uint32 platform_failures = 9;
   repeated Span spans = 10;
+}
+
+// Where history stands. It follows the journal, so it may be behind the node that answers.
+message HistoryHead {
+  int64 seq = 1;      // it holds the journal's facts up to here
+  int64 time_ms = 2;  // the time of that fact; 0: it holds none yet
+  int64 now_ms = 3;   // the answering node's clock
+  string node = 4;
+  repeated Gap gaps = 5;  // runs unfinished before, created in, or ended in one of these are missing
+}
+
+message Gap {
+  optional int64 from_ms = 1;  // absent: history held nothing before it
+  int64 to_ms = 2;
+}
+
+message ListEndedRunsRequest {
+  string flow = 1;               // empty: any
+  repeated RunState states = 2;  // ended ones only; empty: all three
+  string key_start = 3;          // empty: any
+  optional int64 before_ms = 4;  // ended before this time, or then and with a lower number than `before_run`
+  int64 before_run = 5 [jstype = JS_STRING];  // 0 with `before_ms`: strictly before that time
+}
+
+message EndedRuns {
+  HistoryHead history = 1;
+  repeated RunRow runs = 2;  // without spans
+  bool more = 3;             // there are older ones: ask again before the last row's end and run
+}
+
+message GetPastRunRequest { int64 run = 1 [jstype = JS_STRING]; }
+
+message PastRun {
+  HistoryHead history = 1;
+  RunPage page = 2;              // without a head; `tasks_kept` is true; `spans` has every attempt that ran
+  uint32 attempts_left_out = 3;  // of a run with more than 10,000
 }

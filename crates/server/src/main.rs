@@ -6,6 +6,7 @@ mod gateway;
 mod hub;
 mod leader;
 mod node;
+mod past;
 mod projector;
 mod standby;
 mod views;
@@ -100,9 +101,9 @@ async fn serve() -> anyhow::Result<()> {
     // on the server that writes history; for reads, snapshots, upkeep and the gateway.
     let plain = Store::connect(&url, shard, 10).await?;
     plain.create().await?; // an existing schema is brought up to date by the next leader
-    if let Some(history) = history {
+    if let Some(history) = &history {
         // Nobody waits for it, not even at the end: a batch that is cut off leaves nothing behind.
-        tokio::spawn(projector::run(plain.clone(), history));
+        tokio::spawn(projector::run(plain.clone(), history.clone()));
     }
     let address = setting("OSTRO_ADDRESS", &format!("http://{listen}"));
     let node = node::Node {
@@ -135,7 +136,7 @@ async fn serve() -> anyhow::Result<()> {
         // Without a console this waits for nothing, and the other server goes on alone.
         let Some((listen, dir, hosts)) = console else { return Ok(()) };
         tracing::info!(%listen, ?hosts, "the console is open to whoever reaches it");
-        let router = console::router(console::Pages::new(gateway, address), dir, hosts);
+        let router = console::router(console::Pages::new(gateway, address, history), dir, hosts);
         // tonic's server closes a connection over HTTP/1.1 that has been idle for 30 s, so none stays open for good.
         let server = builder.clone().accept_http1(true).add_routes(router.into());
         let served = server.serve_with_shutdown(listen, end_of(ended)).await;

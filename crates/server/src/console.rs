@@ -17,12 +17,13 @@ use axum::http::{HeaderValue, Method, StatusCode, Uri, response};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response as HttpResponse};
 use axum::routing::get;
+use ostro_core::fact::RunEnd;
 use ostro_proto::MAX_MESSAGE_BYTES;
 use ostro_proto::console::{self, console_server::Console, console_server::ConsoleServer};
 use ostro_proto::v2::control_client::ControlClient;
 use ostro_proto::v2::control_server::Control as _;
 use ostro_proto::v2::{self as proto, Agents};
-use ostro_store::LeaderInfo;
+use ostro_store::{History, LeaderInfo, Reach, StoreError, Wanted};
 use tokio::sync::{OnceCell, Semaphore};
 use tokio::time::{Instant, timeout, timeout_at};
 use tonic::service::Routes;
@@ -39,6 +40,8 @@ use tracing::warn;
 use crate::clock;
 use crate::gateway::{Gateway, unexpected};
 use crate::hub::{Answer, Leads, Read, Reply};
+use crate::past;
+use crate::wire::check_name;
 
 /// Pages this listener asks of the node at once. The node answers them in its main loop.
 const TURNS: usize = 2;
@@ -52,8 +55,13 @@ const REQUEST: Duration = Duration::from_secs(30);
 const AGENTS: Duration = Duration::from_secs(1);
 /// How long the leader may take over a change passed on to it.
 const CHANGE: Duration = Duration::from_secs(5);
-/// How often the log hears that the lease cannot be read.
+/// How often the log hears that the lease, or history, cannot be read.
 const PACE: Duration = Duration::from_secs(5);
+/// How long a read of history may take, the wait for a connection included. The pool's own limits do not bound it: a
+/// server that has gone silent after connecting is waited for.
+const HISTORY: Duration = Duration::from_secs(3);
+/// Ended runs in one answer.
+const ENDED: usize = 50;
 
 const POLICY: HeaderValue = HeaderValue::from_static(
     "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
@@ -214,11 +222,49 @@ pub struct Pages {
     turns: Arc<Semaphore>,
     told: Arc<Told>,
     unread: Arc<Paced>,
+    /// Where runs that ended are read, if this server keeps any.
+    history: Option<History>,
+    /// The log's pace for what history does not answer, apart from the lease's.
+    unanswered: Arc<Paced>,
+    /// And for a run of history that this server cannot read, so that the line before does not swallow it.
+    unshown: Arc<Paced>,
 }
 
 impl Pages {
-    pub fn new(gateway: Gateway, address: String) -> Self {
-        Self { gateway, address, turns: Arc::new(Semaphore::new(TURNS)), told: Arc::default(), unread: Arc::default() }
+    pub fn new(gateway: Gateway, address: String, history: Option<History>) -> Self {
+        let turns = Arc::new(Semaphore::new(TURNS));
+        let (told, unread, unanswered, unshown) = Default::default();
+        Self { gateway, address, turns, told, unread, history, unanswered, unshown }
+    }
+
+    fn history(&self) -> Result<&History, Status> {
+        self.history.as_ref().ok_or_else(|| Status::failed_precondition("this server keeps no history"))
+    }
+
+    /// A read of history, within its limit. It takes no turn, reads no lease and asks the node nothing. What went
+    /// wrong is for the log: the store's own words are not for a browser.
+    async fn recall<T>(&self, read: impl Future<Output = Result<T, StoreError>>) -> Result<T, Status> {
+        let failed = match timeout(HISTORY, read).await {
+            Ok(Ok(answer)) => return Ok(answer),
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => format!("no answer within {} s", HISTORY.as_secs()),
+        };
+        if let Some(times) = self.unanswered.happened() {
+            warn!(times, "cannot read history: {failed}");
+        }
+        Err(Status::unavailable("history did not answer"))
+    }
+
+    /// How far history that just answered has got, and who says so.
+    fn history_head(&self, reach: Reach) -> console::HistoryHead {
+        let gaps = reach.gaps.into_iter().map(|gap| console::Gap { from_ms: gap.from, to_ms: gap.to });
+        console::HistoryHead {
+            seq: reach.seq,
+            time_ms: reach.time,
+            now_ms: clock::wall(),
+            node: self.address.clone(),
+            gaps: gaps.collect(),
+        }
     }
 
     /// The node's answer, and who led when it was asked.
@@ -434,6 +480,57 @@ impl Console for Pages {
         }
         Ok(Response::new(console::CancelReply {}))
     }
+
+    async fn list_ended_runs(&self, request: Request<console::ListEndedRunsRequest>) -> Answered<console::EndedRuns> {
+        let history = self.history()?;
+        let console::ListEndedRunsRequest { flow, states, key_start, before_ms, before_run } = request.into_inner();
+        let ends = states.into_iter().map(end_of).collect::<Result<Vec<_>, _>>()?;
+        let wanted = Wanted {
+            flow: asked_name("flow", &flow)?,
+            ends: &ends,
+            key_start: asked_name("key_start", &key_start)?,
+            before: before_ms.map(|ms| (ms, before_run)),
+            most: ENDED as i64 + 1, // one more tells that there are older ones
+        };
+        let (reach, mut runs) = self.recall(history.ended(&wanted)).await?;
+        let more = runs.len() > ENDED;
+        runs.truncate(ENDED);
+        let runs = runs.into_iter().map(past::row).collect();
+        Ok(Response::new(console::EndedRuns { history: Some(self.history_head(reach)), runs, more }))
+    }
+
+    async fn get_past_run(&self, request: Request<console::GetPastRunRequest>) -> Answered<console::PastRun> {
+        let history = self.history()?;
+        let run = request.into_inner().run;
+        let (reach, found) = self.recall(history.past(run)).await?;
+        let found = found.ok_or_else(|| Status::not_found("history has no such run that ended"))?;
+        let attempts_left_out = u32::try_from(found.attempts_left_out).unwrap_or_default();
+        // As during an upgrade, when a newer server wrote a flow that this one cannot read.
+        let page = past::page(found).map_err(|error| {
+            if let Some(times) = self.unshown.happened() {
+                warn!(times, run, "cannot read a run of history: {error:#}");
+            }
+            Status::unavailable("this server cannot read what history holds of this run")
+        })?;
+        let history = Some(self.history_head(reach));
+        Ok(Response::new(console::PastRun { history, page: Some(page), attempts_left_out }))
+    }
+}
+
+/// Empty asks for any; anything else is held to what a name can be.
+fn asked_name<'a>(what: &str, name: &'a str) -> Result<Option<&'a str>, Status> {
+    let asked = Some(name).filter(|name| !name.is_empty());
+    asked.map(|name| check_name(what, name).map(|()| name)).transpose()
+}
+
+/// The end that a state of the protocol names.
+fn end_of(state: i32) -> Result<RunEnd, Status> {
+    match console::RunState::try_from(state) {
+        Ok(console::RunState::Succeeded) => Ok(RunEnd::Succeeded),
+        Ok(console::RunState::Failed) => Ok(RunEnd::Failed),
+        Ok(console::RunState::Cancelled) => Ok(RunEnd::Cancelled),
+        _ => Err(Status::invalid_argument("states: a run that ended succeeded, failed or was cancelled")),
+    }
 }
 
 #[cfg(test)]
@@ -446,8 +543,12 @@ mod tests {
     use axum::http::request::Builder;
     use axum::http::{Method, Version};
     use ostro_proto::prost::Message;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     use super::*;
+    use crate::node::tests::Scratch;
+    use crate::past::tests::kept;
+    use crate::views::tests::{Node, flow, task};
 
     const HOST: &str = "console.test:7481";
     const OVERVIEW: &str = "/ostro.console.v1.Console/GetOverview";
@@ -495,6 +596,16 @@ mod tests {
         }
 
         async fn cancel(&self, _: Request<console::CancelRequest>) -> Answered<console::CancelReply> {
+            self.called();
+            Ok(Response::new(Default::default()))
+        }
+
+        async fn list_ended_runs(&self, _: Request<console::ListEndedRunsRequest>) -> Answered<console::EndedRuns> {
+            self.called();
+            Ok(Response::new(Default::default()))
+        }
+
+        async fn get_past_run(&self, _: Request<console::GetPastRunRequest>) -> Answered<console::PastRun> {
             self.called();
             Ok(Response::new(Default::default()))
         }
@@ -962,6 +1073,108 @@ mod tests {
         }
     }
 
+    /// The calls of history wait for no turn, put nothing to the node, do not need the journal's database, where the
+    /// lease is, say nothing of the store's own words, and are given up in time also when history's database has gone
+    /// silent, which the read pool's limits do not see to.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_of_history_asks_the_node_nothing_and_is_given_up_in_time() {
+        let Some(scratch) = Scratch::new("past_calls").await else { return };
+        let (reads, asked) = tokio::sync::mpsc::channel(100);
+        // The node's journal is gone: a call that needed the lease could not answer as below.
+        let journal = Scratch::new("past_calls_journal").await.unwrap();
+        let gateway = Gateway { store: journal.store().await, hub: Arc::new(crate::hub::Hub::new(reads)) };
+        journal.drop().await;
+
+        // A Postgres that opens a session and then says nothing.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent = format!("postgres://who@{}/d?sslmode=disable", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (mut session, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let length = session.read_u32().await.unwrap();
+                    session.read_exact(&mut vec![0; length as usize - 4]).await.unwrap();
+                    // AuthenticationOk and ReadyForQuery.
+                    session.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").await.unwrap();
+                    tokio::io::copy(&mut session, &mut tokio::io::sink()).await
+                });
+            }
+        });
+        // And a database in which no server ever wrote history.
+        for (url, at_least) in [(&scratch.url, Duration::ZERO), (&silent, HISTORY)] {
+            let history = Some(History::new(url, 0).unwrap());
+            let pages = super::Pages::new(gateway.clone(), "http://node.test".into(), history);
+            // Every turn is taken: a call that wanted one would be told that this server is busy.
+            let _turns = pages.turns.acquire_many(TURNS as u32).await.unwrap();
+            let listed = pages.list_ended_runs(Request::new(Default::default()));
+            let shown = pages.get_past_run(Request::new(console::GetPastRunRequest { run: 1 }));
+            let start = Instant::now();
+            let answers = timeout(2 * HISTORY, async { tokio::join!(listed, shown) }).await;
+            let (listed, shown) = answers.expect("it was never given up");
+            for refused in [listed.unwrap_err(), shown.unwrap_err()] {
+                assert_eq!((refused.code(), refused.message()), (tonic::Code::Unavailable, "history did not answer"));
+            }
+            assert!(start.elapsed() >= at_least, "{:?}", start.elapsed());
+        }
+        assert!(asked.is_empty());
+        scratch.drop().await;
+    }
+
+    /// Pages of a node whose history holds run 1, whose one task failed for good at its third attempt.
+    async fn with_a_past_run(name: &str) -> Option<(Scratch, sqlx::PgPool, super::Pages)> {
+        let mut node = Node::new(flow("f", &[task("a", serde_json::json!({}))], serde_json::json!({})));
+        node.start(1);
+        for retry in [true, true, false] {
+            node.run(1, 0, "w");
+            node.fail(1, 0, retry.then_some(node.at), None);
+        }
+        node.finish(1, RunEnd::Failed);
+        let (scratch, history) = kept(&node, name).await?;
+        let db = sqlx::PgPool::connect(&scratch.url).await.unwrap();
+        let (reads, _) = tokio::sync::mpsc::channel(1);
+        let gateway = Gateway { store: scratch.store().await, hub: Arc::new(crate::hub::Hub::new(reads)) };
+        let pages = super::Pages::new(gateway, "http://node.test".into(), Some(history));
+        Some((scratch, db, pages))
+    }
+
+    /// A newer server may have written what this one cannot read. The browser is told so in this server's own words:
+    /// none of the store's, and no SQL.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_past_run_that_cannot_be_read_is_unavailable_in_the_servers_own_words() {
+        let Some((scratch, db, pages)) = with_a_past_run("past_unread").await else { return };
+        let shown = async || pages.get_past_run(Request::new(console::GetPastRunRequest { run: 1 })).await;
+        let listed = async || pages.list_ended_runs(Request::new(Default::default())).await;
+        let unavailable = |refused: Status, message: &str| {
+            assert_eq!((refused.code(), refused.message()), (tonic::Code::Unavailable, message));
+            assert!(refused.metadata().is_empty() && refused.details().is_empty(), "{refused:?}");
+        };
+        // A trigger that it does not know stops the page from being built. A list does not read it.
+        sqlx::query("update history.run set trigger = 'webhook'").execute(&db).await.unwrap();
+        unavailable(shown().await.unwrap_err(), "this server cannot read what history holds of this run");
+        assert_eq!(listed().await.unwrap().into_inner().runs.len(), 1);
+        // A cause of failure that it does not know stops the read itself, of the run and of a list that has it.
+        sqlx::query("update history.attempt set failed_by = 'cosmic rays'").execute(&db).await.unwrap();
+        unavailable(shown().await.unwrap_err(), "history did not answer");
+        unavailable(listed().await.unwrap_err(), "history did not answer");
+        scratch.drop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_past_run_says_how_many_attempts_it_leaves_out() {
+        let Some((scratch, db, pages)) = with_a_past_run("past_left_out").await else { return };
+        let shown = async || {
+            let past = pages.get_past_run(Request::new(console::GetPastRunRequest { run: 1 })).await.unwrap();
+            let past = past.into_inner();
+            let drawn = past.page.unwrap().tasks[0].spans.iter().map(|span| span.attempt).collect::<Vec<_>>();
+            (past.attempts_left_out, drawn)
+        };
+        assert_eq!(shown().await, (0, vec![1, 2, 3]));
+        // As history answers for a run with more attempts than it reads at once: fewer than its task's row counts.
+        sqlx::query("delete from history.attempt where number = 1").execute(&db).await.unwrap();
+        assert_eq!(shown().await, (1, vec![2, 3]));
+        scratch.drop().await;
+    }
+
     /// The node's part is played by the test: it takes the questions and answers when it likes.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_page_keeps_its_turn_until_the_node_has_answered() {
@@ -981,7 +1194,7 @@ mod tests {
 
         let (reads, mut asked) = tokio::sync::mpsc::channel(100);
         let hub = Arc::new(crate::hub::Hub::new(reads));
-        let pages = super::Pages::new(Gateway { store, hub }, "http://node.test".into());
+        let pages = super::Pages::new(Gateway { store, hub }, "http://node.test".into(), None);
         let overview = || {
             let pages = pages.clone();
             tokio::spawn(async move { pages.get_overview(Request::new(console::GetOverviewRequest {})).await })

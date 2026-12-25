@@ -7,8 +7,13 @@ use std::path::{Path, PathBuf};
 
 use hyper_util::client::legacy::{Client, connect::HttpConnector};
 use hyper_util::rt::TokioExecutor;
+use ostro_core::fact::Fact;
+use ostro_core::model::RunId;
 use ostro_proto::console::console_client::ConsoleClient;
-use ostro_proto::console::{self, CancelRequest, GetFlowRequest, GetOverviewRequest, GetRunRequest, TriggerRequest};
+use ostro_proto::console::{
+    self, CancelRequest, GetFlowRequest, GetOverviewRequest, GetPastRunRequest, GetRunRequest, ListEndedRunsRequest,
+    RunState, TriggerRequest,
+};
 use ostro_proto::v2::{self as proto, AgentInfo, GetAgentsRequest};
 use tokio::time::{Duration, Instant, sleep};
 use tonic::body::Body;
@@ -17,7 +22,9 @@ use tonic::{Code, Request, Status};
 use tonic_web::{GrpcWebCall, GrpcWebClientLayer, GrpcWebClientService};
 use tower::Layer as _;
 
-use crate::cluster::{Cluster, FakeAgent, SERVER, client, flow, put_flow};
+use crate::cluster::{
+    Cluster, FakeAgent, HistoryDatabase, SERVER, TestAgent, client, flow, history_seq, put_flow, trigger,
+};
 
 type Web = GrpcWebClientService<Client<HttpConnector, GrpcWebCall<Body>>>;
 type Origin = Box<dyn FnMut(Request<()>) -> Result<Request<()>, Status> + Send>;
@@ -255,4 +262,199 @@ async fn only_the_leader_tells_its_agents() {
         assert_eq!(refused.metadata().get(ostro_proto::LEADER).unwrap(), addresses[leader].as_str());
     }
     std::fs::remove_dir_all(&cluster.directory).unwrap();
+}
+
+/// The journal's own database, which history may share, of a cluster that `name` will be given to. Said before the
+/// cluster is there, since its servers are started with it.
+fn journals_own(name: &str) -> Option<String> {
+    let admin = std::env::var("TEST_DATABASE_URL").ok()?;
+    Some(format!("{}/ostro_test_server_{name}_{}", admin.rsplit_once('/').unwrap().0, std::process::id()))
+}
+
+fn ran(_: &proto::Token) -> Duration {
+    Duration::from_millis(50)
+}
+
+/// The run is over and no server has it any more; its page and its place in the list come from history.
+#[tokio::test(flavor = "multi_thread")]
+async fn history_answers_for_a_run_no_server_remembers() {
+    let app = app("remembered");
+    let url = journals_own("remembered").unwrap_or_default();
+    let env = [("OSTRO_CONSOLE_DIR", app.to_str().unwrap()), ("OSTRO_HISTORY_URL", &url), ("OSTRO_SNAPSHOT_SECS", "1")];
+    let Some(mut cluster) = Cluster::start("remembered", &env).await else { return };
+    assert_eq!(cluster.url, url);
+    let addresses = cluster.addresses();
+    let agent = TestAgent::start("agent", 2, addresses.clone(), ran, cluster.db.clone());
+    put_flow(&addresses, flow("f", &[("a", &[]), ("b", &["a"])], None)).await;
+    let run: RunId = trigger(&addresses, "f", "k").await.run;
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let end = loop {
+        let journal = cluster.journal().await;
+        let end = journal.iter().find(|(_, fact)| matches!(fact, Fact::RunFinished { .. }));
+        if let Some(&(seq, _)) = end {
+            break seq;
+        }
+        assert!(Instant::now() < deadline, "the run never ended: {journal:?}");
+        sleep(Duration::from_millis(20)).await;
+    };
+    drop(agent);
+    // A later snapshot holds nothing of the run: a node that starts from it has never seen it.
+    while cluster.count("select coalesce(max(seq), 0) from snapshot").await < end
+        || history_seq(&cluster.db).await < end
+    {
+        assert!(Instant::now() < deadline, "no snapshot or no history past {end}");
+        sleep(Duration::from_millis(20)).await;
+    }
+    for server in &mut cluster.servers {
+        server.kill();
+    }
+    for number in 0..3 {
+        cluster.servers[number] = cluster.server(number);
+    }
+
+    for (console, address) in cluster.consoles().iter().zip(&addresses) {
+        let mut browser = browser(console, false);
+        overview(&mut browser, "past the end", |overview| head(overview).seq >= end).await;
+        let refused = browser.get_run(GetRunRequest { run }).await.unwrap_err();
+        assert_eq!(refused.code(), Code::NotFound, "{refused}");
+
+        let past = browser.get_past_run(GetPastRunRequest { run }).await.unwrap().into_inner();
+        let history = past.history.unwrap();
+        assert!(history.seq >= end && history.time_ms > 0 && history.now_ms > 0, "{history:?}");
+        assert_eq!((&history.node, &history.gaps[..]), (address, &[][..]));
+        let page = past.page.unwrap();
+        let tasks: Vec<_> = page.tasks.iter().map(|task| (task.id.as_str(), task.state())).collect();
+        let done = console::TaskState::Succeeded;
+        assert_eq!(tasks, [("a", done), ("b", done)]);
+        assert!(page.head.is_none() && page.tasks_kept && past.attempts_left_out == 0);
+        let row = page.run.unwrap();
+        assert_eq!((row.run, row.key.as_str(), row.state()), (run, "k", RunState::Succeeded));
+
+        let listed = browser.list_ended_runs(ListEndedRunsRequest::default()).await.unwrap().into_inner();
+        assert!(listed.history.unwrap().seq >= end);
+        let rows: Vec<_> = listed.runs.iter().map(|row| (row.run, row.state(), row.spans.len())).collect();
+        assert_eq!((rows, listed.more), (vec![(run, RunState::Succeeded, 0)], false));
+
+        let refused = browser.get_past_run(GetPastRunRequest { run: 1 << 60 }).await.unwrap_err();
+        assert_eq!(said(&refused), (Code::NotFound, "history has no such run that ended"));
+    }
+    std::fs::remove_dir_all(&cluster.directory).unwrap();
+    std::fs::remove_dir_all(&app).unwrap();
+}
+
+/// What the two calls of history answer each node, with the time each of them took.
+async fn past_calls(browser: &mut Browser) -> [(Status, Duration); 2] {
+    let start = Instant::now();
+    let listed = browser.list_ended_runs(ListEndedRunsRequest::default()).await.unwrap_err();
+    let (listed, start) = ((listed, start.elapsed()), Instant::now());
+    let shown = browser.get_past_run(GetPastRunRequest { run: 1 }).await.unwrap_err();
+    [listed, (shown, start.elapsed())]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_history_the_calls_say_which_it_is() {
+    let app = app("unkept");
+    let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let url = format!("postgres://postgres@{nobody}/history");
+    let cases = [
+        ("unkept", None, (Code::FailedPrecondition, "this server keeps no history")),
+        ("unreached", Some(url.as_str()), (Code::Unavailable, "history did not answer")),
+    ];
+    for (name, url, expected) in cases {
+        let mut env = vec![("OSTRO_CONSOLE_DIR", app.to_str().unwrap())];
+        env.extend(url.map(|url| ("OSTRO_HISTORY_URL", url)));
+        let Some(cluster) = Cluster::start(name, &env).await else { return };
+        put_flow(&cluster.addresses(), flow("f", &[("a", &[])], None)).await;
+        for console in cluster.consoles() {
+            let mut browser = browser(&console, false);
+            overview(&mut browser, "with the flow", |overview| !overview.flows.is_empty()).await;
+            for (refused, took) in past_calls(&mut browser).await {
+                assert_eq!(said(&refused), expected);
+                assert!(took < Duration::from_secs(4), "{took:?}");
+            }
+            // As ever.
+            browser.get_overview(GetOverviewRequest {}).await.unwrap();
+        }
+        std::fs::remove_dir_all(&cluster.directory).unwrap();
+    }
+    std::fs::remove_dir_all(&app).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_of_ended_runs_goes_on_after_its_last_row() {
+    let app = app("pages");
+    let Some(history) = HistoryDatabase::make("pages").await else { return };
+    let env = [("OSTRO_CONSOLE_DIR", app.to_str().unwrap()), ("OSTRO_HISTORY_URL", history.url.as_str())];
+    let Some(cluster) = Cluster::start("pages", &env).await else { return };
+    let addresses = cluster.addresses();
+    let mut ir: serde_json::Value = serde_json::from_str(&flow("f", &[("a", &[])], None)).unwrap();
+    ir["max_active_runs"] = 1.into();
+    put_flow(&addresses, ir.to_string()).await;
+    // With no agent the first run stays, and all that follow wait behind it until they are cancelled.
+    trigger(&addresses, "f", "first").await;
+    let mut browser = browser(&cluster.consoles()[0], false);
+    let mut cancelled = Vec::new();
+    for number in 0..51 {
+        let run = trigger(&addresses, "f", &format!("q{number}")).await.run;
+        browser.cancel(CancelRequest { run }).await.unwrap();
+        cancelled.push(run);
+    }
+    history.reaches(cluster.last_seq().await).await;
+
+    let mut ask = async |request: ListEndedRunsRequest| {
+        let answer = browser.list_ended_runs(request).await.unwrap().into_inner();
+        let runs: Vec<_> = answer.runs.iter().map(|row| (row.ended_ms.unwrap(), row.run)).collect();
+        (runs, answer.more)
+    };
+    let (first, more) = ask(ListEndedRunsRequest::default()).await;
+    assert_eq!((first.len(), more), (50, true));
+    let (before_ms, before_run) = *first.last().unwrap();
+    let request = ListEndedRunsRequest { before_ms: Some(before_ms), before_run, ..Default::default() };
+    let (rest, more) = ask(request).await;
+    assert_eq!((rest.len(), more), (1, false));
+    let listed: Vec<_> = first.into_iter().chain(rest).collect();
+    assert!(listed.is_sorted_by(|later, earlier| later > earlier), "the latest end first: {listed:?}");
+    let mut runs: Vec<_> = listed.into_iter().map(|(_, run)| run).collect();
+    runs.sort_unstable();
+    assert_eq!(runs, cancelled);
+
+    // What is asked for narrows the list: `q5` and `q50`, and no run of another end or flow.
+    let asked = |flow: &str, state: RunState, key_start: &str| ListEndedRunsRequest {
+        flow: flow.into(),
+        states: vec![state.into()],
+        key_start: key_start.into(),
+        ..Default::default()
+    };
+    assert_eq!(ask(asked("f", RunState::Cancelled, "q5")).await.0.len(), 2);
+    assert_eq!(ask(asked("f", RunState::Succeeded, "q5")).await.0, []);
+    assert_eq!(ask(asked("g", RunState::Cancelled, "q5")).await.0, []);
+    std::fs::remove_dir_all(&cluster.directory).unwrap();
+    std::fs::remove_dir_all(&app).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_state_that_is_not_an_end_is_refused() {
+    let app = app("asked");
+    // Refused before anything is read, so no database of history is needed.
+    let env = [("OSTRO_CONSOLE_DIR", app.to_str().unwrap()), ("OSTRO_HISTORY_URL", "postgres://127.0.0.1:1/none")];
+    let Some(cluster) = Cluster::start("asked", &env).await else { return };
+    let mut browser = browser(&cluster.consoles()[0], false);
+    overview(&mut browser, "listening", |_| true).await;
+    let not_ends = [RunState::Unspecified, RunState::Queued, RunState::Running, RunState::Cancelling];
+    let mut requests: Vec<_> = not_ends
+        .map(|state| ListEndedRunsRequest {
+            states: vec![RunState::Succeeded.into(), state.into()],
+            ..Default::default()
+        })
+        .into();
+    requests.push(ListEndedRunsRequest { states: vec![99], ..Default::default() });
+    requests.push(ListEndedRunsRequest { flow: "a\0".into(), ..Default::default() });
+    requests.push(ListEndedRunsRequest { key_start: "k".repeat(251), ..Default::default() });
+    for request in requests {
+        let refused = browser.list_ended_runs(request.clone()).await.unwrap_err();
+        assert_eq!(refused.code(), Code::InvalidArgument, "{request:?}: {refused}");
+    }
+    std::fs::remove_dir_all(&cluster.directory).unwrap();
+    std::fs::remove_dir_all(&app).unwrap();
 }

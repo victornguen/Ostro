@@ -209,7 +209,7 @@ async fn clients_get_reasons_the_leader_and_the_run_of_a_known_key() {
     let again = trigger(&addresses, "f", "k").await;
     assert_eq!((again.run, again.existed), (first.run, true));
     let missing = get_run(&addresses, 12_345).await.unwrap_err();
-    assert!(missing.code() == Code::NotFound && missing.message().contains("history is not built"), "{missing}");
+    assert!(missing.code() == Code::NotFound && missing.message().contains("does not have that run"), "{missing}");
     let unknown = proto::TriggerRequest { flow: "nope".into(), key: "k".into(), params_json: String::new() };
     assert_eq!(leader_client.trigger(unknown).await.unwrap_err().code(), Code::NotFound);
     // The text of a scheduled run's key is the schedule's.

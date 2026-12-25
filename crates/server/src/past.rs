@@ -1,0 +1,424 @@
+//! Runs that ended, as the console shows them from the rows of history. They are put together as what a node holds of
+//! an ended run, so that the pages of both are built by the same code.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use anyhow::Context as _;
+use ostro_core::fact::{Fact, RunEnd};
+use ostro_core::ir::Flow;
+use ostro_core::state::{Run, RunState, State, Task, TaskState};
+use ostro_proto::console::{self, FailedBy, Rank, Remark, SpanKind, remark::Why};
+use ostro_store::{Blame, EndedRun, MOST_ATTEMPTS, Outcome, PastRun};
+
+use crate::standby::{Attempt, Attempts, Recent};
+use crate::views::{self, Source};
+
+/// A run as a list of ended runs has it: its row in an overview, without spans.
+pub fn row(run: EndedRun) -> console::RunRow {
+    let failed = run.failed;
+    let remark = failed.as_ref().map(|failed| {
+        let why = console::Failed {
+            reason: failed.reason.clone().unwrap_or_default(),
+            attempts: count(failed.attempts),
+            latest: failed_by(failed.by).into(),
+        };
+        Remark { why: Some(Why::Failed(why)) }
+    });
+    let since = failed.as_ref().map_or(run.ended_at, |failed| failed.ended_at);
+    let (task, agent) = failed.map(|failed| (failed.id, failed.agent)).unwrap_or_default();
+    let mut row = console::RunRow {
+        run: run.run,
+        flow: run.flow,
+        key: run.key,
+        state: views::run_end(run.end).into(),
+        created_ms: run.created_at,
+        started_ms: run.started_at,
+        ended_ms: Some(run.ended_at),
+        tasks: count(run.tasks),
+        tasks_done: count(run.tasks_done),
+        task,
+        agent,
+        since_ms: Some(since),
+        remark,
+        rank: Rank::Ended as u32,
+        spans: Vec::new(),
+    };
+    views::shorten(&mut row, run.ended_at); // as a list cuts a long reason; there are no spans to drop
+    row
+}
+
+/// A run's page as a server showed it when the run ended, without a head, which is of a server and not of a run.
+pub fn page(past: PastRun) -> anyhow::Result<console::RunPage> {
+    let PastRun { run: ended, version, partition, generation, trigger, params_json, graph_json, .. } = past;
+    let run = ended.run;
+    let flow: Flow = serde_json::from_str(&graph_json).context("the graph of its version")?;
+
+    // A run that never started has no tasks. In one that did, a task without a row stayed as it was.
+    let pending = Task {
+        state: TaskState::Pending,
+        attempts: 0,
+        user_failures: 0,
+        infra_failures: 0,
+        token: None,
+        agent: None,
+        suspected: false,
+        ready_at: None,
+        retry_at: None,
+        outputs: Vec::new(),
+        reason: None,
+        assigned_at: None,
+        started_at: None,
+        ended_at: None,
+    };
+    let mut tasks = vec![pending; ended.started_at.map_or(0, |_| flow.tasks().len())];
+    for kept in past.tasks {
+        let task = tasks.get_mut(usize::try_from(kept.position)?).context("a task that its version does not have")?;
+        task.state = serde_json::from_value(kept.state.into()).context("the state of a task")?;
+        task.attempts = count(kept.attempts);
+        task.user_failures = count(kept.user_failures);
+        task.infra_failures = count(kept.infra_failures);
+        task.ended_at = kept.ended_at;
+    }
+
+    // What a node remembers of the attempts, and what only history tells of those that failed.
+    let mut seen = Attempts::default();
+    let mut told = HashMap::new();
+    for kept in past.attempts {
+        let (position, number) = (u16::try_from(kept.position)?, count(kept.number));
+        let failed = kept.outcome == Some(Outcome::Failed);
+        let by = failed_by(kept.failed_by);
+        let attempt = Attempt {
+            number,
+            agent: kept.agent,
+            ran: kept.started_at.is_some(),
+            started: kept.started_at,
+            failed,
+            ended: kept.ended_at,
+            no_reason: kept.reason.is_none(),
+            failed_by: by,
+        };
+        if failed {
+            told.insert((position, number), (by, kept.reason.clone().unwrap_or_default()));
+        }
+        let task =
+            tasks.get_mut(usize::from(position)).context("an attempt of a task that its version does not have")?;
+        if task.attempts == number {
+            (task.assigned_at, task.started_at) = (Some(kept.assigned_at), kept.started_at);
+            task.reason = kept.reason;
+            seen.latest.insert(position, attempt);
+        } else if failed {
+            seen.earlier.push((position, attempt));
+        }
+    }
+
+    let row = Run {
+        flow: ended.flow,
+        version,
+        key: ended.key,
+        partition,
+        generation: u32::try_from(generation)?,
+        params: serde_json::from_str(&params_json).context("its parameters")?,
+        trigger: serde_json::from_value(trigger.into()).context("what triggered it")?,
+        // As it was just before it ended. Never queued, which would draw a run that never started as one that waits.
+        state: if ended.end == RunEnd::Cancelled { RunState::Cancelling } else { RunState::Running },
+        created_at: ended.created_at,
+        started_at: ended.started_at,
+        tasks,
+        open: 0,
+        active: 0,
+        cancel_at: None,
+    };
+    let mut state = State::default();
+    state.fold(&Fact::FlowRegistered { at: 0, flow: flow.clone() })?;
+    let recent = Recent::past(run, (ended.end, ended.ended_at), row, seen);
+    let source = Source { state: &state, recent: &recent, seq: 0, agents: None, blocks: Arc::default() };
+    let mut page = views::run_page(&source, run, MOST_ATTEMPTS as usize).context("no page of its rows")?;
+    page.head = None;
+    for span in spans(&mut page).filter(|span| span.kind() == SpanKind::Failed) {
+        let attempt = flow.position(&span.task).map(|position| (position, span.attempt));
+        if let Some((by, reason)) = attempt.and_then(|attempt| told.get(&attempt)) {
+            (span.failed_by, span.reason) = ((*by).into(), reason.clone());
+        }
+    }
+    Ok(page)
+}
+
+/// Every span of a page: those of the run and those of its tasks, which say the same twice.
+fn spans(page: &mut console::RunPage) -> impl Iterator<Item = &mut console::Span> {
+    let run = page.run.iter_mut().flat_map(|row| &mut row.spans);
+    run.chain(page.tasks.iter_mut().flat_map(|task| &mut task.spans))
+}
+
+fn failed_by(by: Option<Blame>) -> FailedBy {
+    match by {
+        Some(Blame::Task) => FailedBy::Task,
+        Some(Blame::Platform) => FailedBy::Platform,
+        Some(Blame::Lost) => FailedBy::Lost,
+        None => FailedBy::Unknown,
+    }
+}
+
+/// History counts in Postgres's widest integer, the protocol in a narrower one.
+fn count(rows: i64) -> u32 {
+    u32::try_from(rows.max(0)).unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+pub mod tests {
+    use ostro_core::fact::{Cause, Fact, RunEnd, SkipReason, Trigger};
+    use ostro_core::model::RunId;
+    use ostro_proto::console::{FailedBy, SpanKind};
+    use ostro_store::{History, Wanted};
+    use serde_json::json;
+
+    use super::*;
+    use crate::node::tests::Scratch;
+    use crate::views::tests::{Node, flow, task};
+
+    /// History that holds the node's journal.
+    pub async fn kept(node: &Node, name: &str) -> Option<(Scratch, History)> {
+        let scratch = Scratch::new(name).await?;
+        let history = History::new(&scratch.url, 0).unwrap();
+        history.projector().await.unwrap().unwrap().apply(&node.facts).await.unwrap();
+        Some((scratch, history))
+    }
+
+    fn failed(node: &mut Node, run: RunId, task: u16, cause: Cause, retry: bool, reason: Option<&str>) {
+        let (at, retry_at, reason) = (node.at, retry.then_some(node.at), reason.map(Into::into));
+        node.fold(Fact::TaskFailed { at, run, task, cause, retry_at, reason });
+    }
+
+    fn lost(node: &mut Node, run: RunId, task: u16, retry: bool) {
+        let (at, retry_at) = (node.at, retry.then_some(node.at));
+        node.fold(Fact::AttemptSuspected { at, run, task, retry_at });
+    }
+
+    fn skip(node: &mut Node, run: RunId, task: u16, reason: SkipReason) {
+        node.fold(Fact::TaskSkipped { at: node.at, run, task, reason });
+    }
+
+    /// The run is cancelled: the tasks in `stopping` have an attempt that its agent is told to stop.
+    fn cancel(node: &mut Node, run: RunId, stopping: &[u16], cancelled: &[u16]) {
+        node.fold(Fact::RunCancelling { at: node.at, run });
+        for &task in stopping {
+            node.fold(Fact::TaskCancelling { at: node.at, run, task });
+        }
+        node.at += 5;
+        for &task in cancelled {
+            node.fold(Fact::TaskCancelled { at: node.at, run, task });
+        }
+        node.finish(run, RunEnd::Cancelled);
+    }
+
+    /// Runs that ended in each way a run and its tasks can, with both features on. Flow `f` is `a`, then `b`, then `c`;
+    /// flow `g` is `x` and `y` side by side.
+    fn ended() -> (Node, Vec<RunId>) {
+        let after = |up: &str| json!({"after": [up]});
+        let mut node =
+            Node::new(flow("f", &[task("a", json!({})), task("b", after("a")), task("c", after("b"))], json!({})));
+        node.publish(flow("g", &[task("x", json!({})), task("y", json!({}))], json!({})));
+        node.tell_causes();
+
+        // Succeeds after a failure of its own and one of the platform.
+        node.start(1);
+        node.at = 10;
+        node.run(1, 0, "w");
+        node.at = 20;
+        node.fail(1, 0, Some(20), Some("ValueError: x"));
+        node.at = 30;
+        node.run(1, 0, "v");
+        node.succeed(1, 0);
+        node.run(1, 1, "w");
+        node.at = 40;
+        failed(&mut node, 1, 1, Cause::Infra, true, Some("its agent restarted under it"));
+        node.run(1, 1, "w");
+        node.succeed(1, 1);
+        node.run(1, 2, "w");
+        node.at = 50;
+        node.succeed(1, 2);
+        node.finish(1, RunEnd::Succeeded);
+
+        // Fails for good, with a reason longer than a list shows, and takes the tasks after it along.
+        let long = format!("a{}", "\u{e9}".repeat(300));
+        node.start(2);
+        node.run(2, 0, "w");
+        node.fail(2, 0, Some(node.at), Some(&long));
+        node.run(2, 0, "w");
+        node.at = 60;
+        node.fail(2, 0, None, Some(&long));
+        skip(&mut node, 2, 1, SkipReason::UpstreamFailed);
+        skip(&mut node, 2, 2, SkipReason::UpstreamFailed);
+        node.finish(2, RunEnd::Failed);
+
+        // An attempt given up as lost succeeds late; another is followed by one that succeeds; a branch is not taken.
+        node.start(3);
+        node.run(3, 0, "w");
+        node.at = 70;
+        lost(&mut node, 3, 0, true);
+        node.ready(3, 0);
+        node.at = 75;
+        node.succeed(3, 0);
+        node.run(3, 1, "w");
+        node.at = 80;
+        lost(&mut node, 3, 1, true);
+        node.run(3, 1, "v");
+        node.at = 85;
+        node.succeed(3, 1);
+        skip(&mut node, 3, 2, SkipReason::NotTaken);
+        node.finish(3, RunEnd::Succeeded);
+
+        // Cancelled while running, after an assignment that was abandoned.
+        node.start(4);
+        node.ready(4, 0);
+        node.assign(4, 0, "v");
+        node.fold(Fact::AssignmentAbandoned { at: node.at, run: 4, task: 0 });
+        node.assign(4, 0, "w");
+        node.at = 90;
+        node.fold(Fact::TaskRunning { at: node.at, run: 4, task: 0 });
+        node.at = 95;
+        cancel(&mut node, 4, &[0], &[1, 2, 0]);
+
+        // Cancelled while assigned.
+        node.start(5);
+        node.ready(5, 0);
+        node.assign(5, 0, "w");
+        cancel(&mut node, 5, &[0], &[1, 2, 0]);
+
+        // Cancelled while waiting to try again.
+        node.start(6);
+        node.run(6, 0, "w");
+        node.fail(6, 0, Some(1_000), Some("ValueError: y"));
+        node.at = 110;
+        cancel(&mut node, 6, &[], &[0, 1, 2]);
+
+        // Cancelled while queued.
+        node.queue(7, "f");
+        node.at = 120;
+        cancel(&mut node, 7, &[], &[]);
+
+        // Two tasks fail for good: the one that failed first speaks for the run, though it is not the first of the flow.
+        node.queue(8, "g");
+        node.fold(Fact::RunStarted { at: node.at, run: 8 });
+        node.run(8, 0, "w");
+        node.run(8, 1, "v");
+        node.at = 130;
+        node.fail(8, 1, None, Some("first"));
+        node.at = 140;
+        node.fail(8, 0, None, Some("second"));
+        node.finish(8, RunEnd::Failed);
+
+        // A last failure that gave no reason, after one that did; and a last attempt that was lost.
+        node.queue(9, "g");
+        node.fold(Fact::RunStarted { at: node.at, run: 9 });
+        node.run(9, 0, "w");
+        node.fail(9, 0, Some(node.at), Some("an earlier one"));
+        node.run(9, 0, "w");
+        node.at = 150;
+        node.fail(9, 0, None, None);
+        node.run(9, 1, "w");
+        node.at = 160;
+        lost(&mut node, 9, 1, false);
+        node.finish(9, RunEnd::Failed);
+
+        // One of a schedule, with a partition and parameters, which keep their text.
+        let (at, params) = (node.at, json!({"day": "2026-01-01", "rate": 0.1, "rows": 9_007_199_254_740_993_i64}));
+        node.fold(Fact::RunCreated {
+            at,
+            run: 10,
+            flow: "g".into(),
+            version: "1".into(),
+            key: "nightly".into(),
+            partition: Some("2026-01-01".into()),
+            generation: 2,
+            params,
+            trigger: Trigger::Schedule,
+        });
+        node.fold(Fact::RunStarted { at, run: 10 });
+        node.run(10, 0, "w");
+        failed(&mut node, 10, 0, Cause::Infra, true, None);
+        node.run(10, 0, "w");
+        node.succeed(10, 0);
+        node.run(10, 1, "w");
+        node.at = 170;
+        node.succeed(10, 1);
+        node.finish(10, RunEnd::Succeeded);
+
+        (node, (1..=10).collect())
+    }
+
+    #[tokio::test]
+    async fn a_past_runs_page_is_the_one_a_server_showed_at_its_end() {
+        let (node, runs) = ended();
+        let Some((scratch, history)) = kept(&node, "past_page").await else { return };
+        for run in runs {
+            let (_, past) = history.past(run).await.unwrap();
+            let mut shown = page(past.unwrap()).unwrap();
+            // What only history tells.
+            spans(&mut shown).for_each(|span| (span.failed_by, span.reason) = (0, String::new()));
+            let mut live = node.page(run);
+            live.head = None;
+            assert_eq!(shown, live, "run {run}");
+        }
+        scratch.drop().await;
+    }
+
+    #[tokio::test]
+    async fn a_listed_run_reads_as_the_overview_lists_it() {
+        let (node, runs) = ended();
+        let Some((scratch, history)) = kept(&node, "past_row").await else { return };
+        let (_, listed) = history.ended(&Wanted { most: 100, ..Wanted::default() }).await.unwrap();
+        let mut listed: Vec<_> = listed.into_iter().map(row).collect();
+        let mut live = node.overview().ended;
+        live.iter_mut().for_each(|row| row.spans.clear());
+        listed.sort_unstable_by_key(|row| row.run);
+        live.sort_unstable_by_key(|row| row.run);
+        assert_eq!(listed.iter().map(|row| row.run).collect::<Vec<_>>(), runs);
+        assert_eq!(listed, live);
+        scratch.drop().await;
+    }
+
+    #[tokio::test]
+    async fn every_attempt_is_there_with_its_cause_and_reason() {
+        let many = json!({"retry": {"max_attempts": 1000, "delay_ms": 0, "backoff": 1.0, "max_delay_ms": 0}});
+        let mut node = Node::new(flow("f", &[task("a", many)], json!({})));
+        node.tell_causes();
+        node.start(1);
+        let mut told = Vec::new();
+        for number in 1..=250_u32 {
+            node.at += 1;
+            node.run(1, 0, "w");
+            let (retry, reason) = (number < 250, format!("failure {number}"));
+            let by = match number % 3 {
+                0 => {
+                    failed(&mut node, 1, 0, Cause::Infra, retry, Some(&reason));
+                    FailedBy::Platform
+                }
+                1 => {
+                    failed(&mut node, 1, 0, Cause::User, retry, Some(&reason));
+                    FailedBy::Task
+                }
+                _ => {
+                    lost(&mut node, 1, 0, retry);
+                    FailedBy::Lost
+                }
+            };
+            told.push((number, by, if by == FailedBy::Lost { String::new() } else { reason }));
+        }
+        node.finish(1, RunEnd::Failed);
+        let Some((scratch, history)) = kept(&node, "past_attempts").await else { return };
+
+        let past = history.past(1).await.unwrap().1.unwrap();
+        assert_eq!(past.attempts_left_out, 0);
+        let shown = page(past).unwrap();
+        for spans in [&shown.run.as_ref().unwrap().spans, &shown.tasks[0].spans] {
+            assert!(spans.iter().all(|span| span.kind() == SpanKind::Failed), "{spans:?}");
+            let shown: Vec<_> =
+                spans.iter().map(|span| (span.attempt, span.failed_by(), span.reason.clone())).collect();
+            assert_eq!(shown, told);
+        }
+        assert_eq!(node.page(1).tasks[0].spans.len(), 200, "a server keeps the latest");
+        scratch.drop().await;
+    }
+}

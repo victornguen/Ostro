@@ -75,8 +75,8 @@ pub struct Recent {
 #[derive(Default)]
 pub struct Attempts {
     pub latest: HashMap<u16, Attempt>,
-    /// Failed attempts that another one followed: the latest `MOST_SPANS`, which is all a page draws of a run. A task
-    /// may go on failing for as long as its flow lets it.
+    /// Failed attempts that another one followed. A node keeps the latest `MOST_SPANS`, which is all its page draws of
+    /// a run: a task may go on failing for as long as its flow lets it. A run from history has all that history read.
     pub earlier: Vec<(u16, Attempt)>,
 }
 
@@ -155,6 +155,19 @@ impl Recent {
             order: VecDeque::new(),
             kept: VecDeque::new(),
             attempts: attempts.collect(),
+        }
+    }
+
+    /// What a node that saw all of one ended run keeps of it, made of the rows of history: its page is built by the
+    /// same code as a node's own.
+    pub fn past(run: RunId, end: (RunEnd, Ms), row: Run, attempts: Attempts) -> Self {
+        Self {
+            since: 0,
+            tells_causes: false,
+            ends: HashMap::from([(run, end)]),
+            order: VecDeque::from([run]),
+            kept: VecDeque::from([(run, row)]),
+            attempts: HashMap::from([(run, attempts)]),
         }
     }
 
@@ -402,7 +415,7 @@ pub fn answer(
         Read::RunPage { run, leads, reply } => {
             let agents = known(leads);
             let source = Source { agents: agents.as_deref(), ..base };
-            let mut page = built.page(Instant::now, source, |source| views::run_page(source, run));
+            let mut page = built.page(Instant::now, source, |source| views::run_page(source, run, MOST_SPANS));
             if let Some(page) = &mut page {
                 stamp(&mut page.head);
             }

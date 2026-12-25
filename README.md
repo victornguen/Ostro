@@ -11,7 +11,7 @@ travels through the journal. No code of the run path imports Airflow.
 | --- | --- |
 | `crates/core` | `decide` and `fold`: what a leader records and how every node applies it; no I/O, no clock |
 | `crates/proto` | the gRPC protocol (`v2.proto`) between servers, agents and clients |
-| `crates/store` | the Postgres journal: fenced batches, snapshots, takeover |
+| `crates/store` | the Postgres journal: fenced batches, snapshots, takeover; the history of runs derived from it |
 | `crates/server` | gateway and core in one binary: leader, standbys, takeover |
 | `crates/agent` | the three-step start, leases, the runner host, the result spool, storage URLs |
 | `crates/sim` | the deterministic simulator |
@@ -29,6 +29,10 @@ when `OSTRO_CONSOLE_LISTEN` is set, a standby too. It has no sign-in: whoever re
 address other than loopback also needs `OSTRO_NO_AUTH=yes` (`docs/adr/0015-console.md`). With the local stack of
 `compose.yaml` up, the three servers' consoles are at <http://localhost:7481>, <http://localhost:7482> and
 <http://localhost:7483>.
+
+With `OSTRO_HISTORY_URL` set to a Postgres database, which may be the journal's own, the servers keep every run that
+ended there, and the console's service answers for them; the app does not show them yet
+(`docs/adr/0016-run-history.md`).
 
 The app is in `ui`. Its checks need Node:
 
