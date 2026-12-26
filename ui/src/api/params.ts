@@ -84,6 +84,7 @@ const KINDS: Record<string, string> = {
   decimal: "decimal number",
   bool: "yes or no",
   datetime: "date and time",
+  json: "any value",
 };
 // How a date and time is typed; the offset may be left out.
 export const DATETIME_FORM = "YYYY-MM-DDThh:mm:ss, with an offset such as +00:00 or without";
@@ -111,6 +112,21 @@ function words(type: unknown): string {
     default:
       return KINDS[String(kind)] ?? String(kind);
   }
+}
+
+// Whether a value of this type is a text, if it is there at all.
+export function isText(typeJson: string): boolean {
+  const { kind, of } = descriptor(parsedType(typeJson));
+  return ["str", "decimal"].includes(String(kind === "optional" ? descriptor(of).kind : kind));
+}
+
+// The columns of a table, from its type or from what is recorded of a stored one, which has the type inside. Undefined:
+// it is no table.
+export function tableColumns(json: string): { name: string; words: string }[] | undefined {
+  const read = parsedType(json);
+  const { kind, columns } = descriptor(descriptor(read).kind === undefined ? (read as { type?: unknown })?.type : read);
+  if (kind !== "table") return undefined;
+  return Object.entries(columns ?? {}).map(([name, type]) => ({ name, words: words(type) }));
 }
 
 // The task's side takes a date or a time only in the form Python's `isoformat` writes: seconds always (`datetime-local`

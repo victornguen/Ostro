@@ -2,13 +2,15 @@
 import { ms } from "../api/clock";
 import { exactWords } from "../api/flow";
 import { list } from "../api/remark";
+import { limitWords, returnWords } from "../api/task";
 import type { Edge, TaskSpec } from "../gen/console_pb";
+import { TaskLink } from "./TaskLink";
 import { Body, Cell, ColumnHead, Head, Row, Table } from "./ui/table";
 
 const None = () => <span className="muted">none</span>;
 
 // What each task waits for, in words.
-function upstreamWords(edges: Edge[]): Map<string, string> {
+export function upstreamWords(edges: Edge[]): Map<string, string> {
   // The same two tasks may be joined more than once: by each value that passes, and by order.
   const before = new Map<string, Map<string, boolean>>();
   for (const { from, to, orderOnly } of edges) {
@@ -48,6 +50,7 @@ export function TaskTable({ tasks, edges }: { tasks: TaskSpec[]; edges: Edge[] }
             <ColumnHead>Task</ColumnHead>
             <ColumnHead>Kind</ColumnHead>
             <ColumnHead>Waits for</ColumnHead>
+            <ColumnHead>Returns</ColumnHead>
             <ColumnHead>Attempts</ColumnHead>
             <ColumnHead>Timeout</ColumnHead>
             <ColumnHead>Limits</ColumnHead>
@@ -55,19 +58,25 @@ export function TaskTable({ tasks, edges }: { tasks: TaskSpec[]; edges: Edge[] }
           </Row>
         </Head>
         <Body>
-          {tasks.map(({ id, kind, rule, attempts, timeoutMs, limits, entrypoint }) => {
+          {tasks.map((task) => {
+            const { id, kind, rule, attempts, timeoutMs, limits, entrypoint } = task;
             const before = upstream.get(id);
             return (
               <Row key={id}>
-                <Cell className="task-name">{id}</Cell>
+                <Cell className="task-name">
+                  <TaskLink task={id}>{id}</TaskLink>
+                </Cell>
                 <Cell data-label="Kind">{kind}</Cell>
                 <Cell className="upstream" data-label="Waits for">
                   {before ? `${RULES[rule] ?? ""}${before}` : <None />}
                 </Cell>
+                <Cell className="returns" data-label="Returns">
+                  {returnWords(task) || <None />}
+                </Cell>
                 <Cell data-label="Attempts">{attempts}</Cell>
                 <Cell data-label="Timeout">{timeoutMs === undefined ? <None /> : exactWords(ms(timeoutMs))}</Cell>
                 <Cell className="limits" data-label="Limits">
-                  {limits.map(({ name, weight }) => `${name} (weight ${weight})`).join(", ") || <None />}
+                  {limitWords(limits) || <None />}
                 </Cell>
                 <Cell className="entrypoint" data-label="Entrypoint">
                   {entrypoint || <None />}

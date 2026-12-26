@@ -3,7 +3,7 @@
 import { create } from "@bufbuild/protobuf";
 import { Code, ConnectError } from "@connectrpc/connect";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { Link, useLocation, useNavigate, useParams, useRouter } from "@tanstack/react-router";
+import { Link, useLocation, useNavigate, useParams, useRouter, useSearch } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
 import { flowQuery, gapsQuery, historyPace, pastRunQuery, queryClient, runQuery, serverWords } from "../api/client";
 import { formatTime, ms } from "../api/clock";
@@ -24,6 +24,8 @@ import { type Linked, useLinked, useLinkedRow } from "../components/linked";
 import { PageHead, useOpener } from "../components/PageHead";
 import { Said } from "../components/Said";
 import { StateMark } from "../components/StateMark";
+import { TaskLink } from "../components/TaskLink";
+import { RunSheet } from "../components/TaskSheet";
 import { Waits } from "../components/TaskTable";
 import { Since, Time, Took } from "../components/Time";
 import { TriggerDialog } from "../components/TriggerDialog";
@@ -97,6 +99,7 @@ function OneRun({ id }: { id: string }) {
   const named = isRunId(id);
   // As the page was reached; the history forgets it soon after.
   const { state } = useLocation();
+  const { task: open } = useSearch({ from: "/runs/$run" });
   const [triggered] = useState(state.triggered !== undefined);
   const query = runQuery(id);
   // Set once neither the node nor history has the run: asking every second would not bring it sooner.
@@ -202,6 +205,15 @@ function OneRun({ id }: { id: string }) {
             frozen={!recorded && live.still}
             past={recorded && { leftOut: past.leftOut }}
           />
+          {open !== undefined && (
+            <RunSheet
+              task={open}
+              page={page}
+              row={row}
+              live={recorded ? undefined : live}
+              facts={<TaskFacts task={page.tasks.find(({ id }) => id === open)} page={page} past={!!recorded} />}
+            />
+          )}
         </>
       ) : shown ? (
         <>
@@ -285,7 +297,16 @@ function Note({ run, whole }: { run: string; whole: boolean }) {
     if (!triggered) return;
     const timer = setTimeout(() => {
       if (triggered === "existed") setExisted(true);
-      void navigate({ to: "/runs/$run", params: { run }, hash, state: {}, replace: true, resetScroll: false });
+      void navigate({
+        to: "/runs/$run",
+        params: { run },
+        search: true,
+        hash,
+        // How a sheet that was opened meanwhile is closed stays known.
+        state: ({ sheet }) => ({ sheet }),
+        replace: true,
+        resetScroll: false,
+      });
     }, HEARD);
     return () => clearTimeout(timer);
   }, [triggered, run, hash, navigate]);
@@ -402,9 +423,9 @@ function Tasks({ page, row, answeredAt, frozen, past }: TasksProps) {
         label: (
           <>
             <StateMark {...taskState(task)} bare />
-            <Link className="run-link" to="/runs/$run" params={{ run }} hash={`task-${task.id}`} title={task.id}>
+            <TaskLink className="run-link" task={task.id} title={task.id}>
               <span className="flow">{task.id}</span>
-            </Link>
+            </TaskLink>
           </>
         ),
         row: task,
@@ -412,7 +433,7 @@ function Tasks({ page, row, answeredAt, frozen, past }: TasksProps) {
         empty: !recorded && lost(task) ? { text: "Attempts not kept" } : taskRemark(task),
         past: recorded,
       })),
-    [tasks, run, recorded],
+    [tasks, recorded],
   );
   if (!head) return null;
   if (tasks.length === 0) {
@@ -455,11 +476,18 @@ function Tasks({ page, row, answeredAt, frozen, past }: TasksProps) {
           </h2>
         </div>
         <TaskRows tasks={tasks} now={head.nowMs} linked={linked} past={recorded} />
-        <p className="note">Task output is not shown yet: it stays on the agent that ran the task.</p>
+        <p className="note">
+          Select a task to see what it was given and what it returned. Its logs are not shown yet: they stay on the
+          agent that ran it.
+        </p>
       </section>
     </>
   );
 }
+
+// Not what the address says, `#task-…`: the router and the browser would go to a row of that name on every way back,
+// also from a task's sheet, whose page is to stay where it is. Only `TaskRows` goes to a row.
+const rowId = (task: string) => `row-of-${task}`;
 
 type TaskRowsProps = { tasks: TaskRow[]; now: bigint; linked: Linked; past: boolean };
 function TaskRows({ tasks, now, linked, past }: TaskRowsProps) {
@@ -468,14 +496,17 @@ function TaskRows({ tasks, now, linked, past }: TaskRowsProps) {
   useEffect(() => {
     if (!hash.startsWith("task-")) return;
     const goTo = () => {
-      const row = document.getElementById(hash);
+      const row = document.getElementById(rowId(hash.slice("task-".length)));
       row?.scrollIntoView({ block: "center" });
       row?.focus({ preventScroll: true });
     };
-    // On load the row comes later than the router looks for it, with the first answer.
     goTo();
     // A link to where the address already is changes nothing here, but the router resolves it again.
-    return router.subscribe("onResolved", goTo);
+    // A task's sheet that opens or closes leaves the page where it is.
+    return router.subscribe("onResolved", ({ fromLocation, toLocation }) => {
+      const task = (search: { task?: string } | undefined) => search?.task;
+      if (!fromLocation || task(fromLocation.search) === task(toLocation.search)) goTo();
+    });
   }, [hash, router]);
   return (
     <div className="sheet">
@@ -536,55 +567,98 @@ function attemptWords({ spans }: TaskRow, past: boolean): [number, string][] {
   return [...attempts].sort(([a], [b]) => a - b).map(([number, words]) => [number, words.join("; ")]);
 }
 
-type OneTaskProps = { task: TaskRow; now: bigint; linked: Linked; marked: boolean; past: boolean };
-function OneTask({ task, now, linked, marked, past }: OneTaskProps) {
-  const { id, attempt, most, agent, sinceMs } = task;
-  const { lit, handlers } = useLinkedRow(linked, id);
-  const state = taskState(task);
+const None = () => <span className="muted">none</span>;
+
+// Failures of the platform do not count towards `most`, so there may be more attempts than that.
+const attemptCount = ({ attempt, most }: TaskRow) =>
+  attempt === 0 ? <None /> : attempt > most ? attempt : `${attempt} of ${most}`;
+
+const SinceWhen = ({ task, now }: { task: TaskRow; now: bigint }) =>
+  taskState(task).mark === "run" ? <Since at={task.sinceMs} now={now} /> : <Time at={task.sinceMs} />;
+
+// Why a task stands as it does, and how its earlier attempts went.
+function Reasons({ task, past }: { task: TaskRow; past: boolean }) {
+  const { id, attempt } = task;
   const more = retriedText(task);
-  const last = lastAttempt(task, past);
   // The clock is a picture: what it shows of earlier attempts is said here.
   const attempts = attempt > 1 ? attemptWords(task, past) : [];
   // A node keeps only the latest, and history may leave some out: the lines are what is counted.
   const count = attempts.length === attempt ? `${attempt}` : `${attempts.length} of ${attempt}`;
-  const none = <span className="muted">none</span>;
+  return (
+    <>
+      <Remark row={task} />
+      {more && <span className="when more"> {more}</span>}
+      {attempts.length > 0 && (
+        <details className="attempts">
+          <summary>
+            {count} attempts<span className="sr-only"> of {id}</span>
+          </summary>
+          <ul>
+            {attempts.map(([number, words]) => (
+              <li key={number}>{words}</li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </>
+  );
+}
+
+// The same in a task's sheet. A run that ended before its tasks were made has none.
+function TaskFacts({ task, page, past }: { task?: TaskRow; page: RunPage; past: boolean }) {
+  if (!task) return null;
+  const last = lastAttempt(task, past);
+  return (
+    <div className="standing">
+      <dl>
+        <Fact name="Attempt">{attemptCount(task)}</Fact>
+        <Fact name="Agent">{task.agent || <None />}</Fact>
+        <Fact name="Since">
+          <SinceWhen task={task} now={page.head?.nowMs ?? 0n} />
+        </Fact>
+        {last && (
+          <Fact name="Took">
+            <Took from={last.fromMs} to={last.toMs} />
+          </Fact>
+        )}
+      </dl>
+      <div className="reasons">
+        <Reasons task={task} past={past} />
+      </div>
+    </div>
+  );
+}
+
+type OneTaskProps = { task: TaskRow; now: bigint; linked: Linked; marked: boolean; past: boolean };
+function OneTask({ task, now, linked, marked, past }: OneTaskProps) {
+  const { id, agent } = task;
+  const { lit, handlers } = useLinkedRow(linked, id);
+  const last = lastAttempt(task, past);
   return (
     <Row
-      id={`task-${id}`}
+      id={rowId(id)}
       // The address may lead here, and the keyboard then goes on from here.
       tabIndex={-1}
       aria-current={marked || undefined}
       className={lit ? "is-linked" : undefined}
       {...handlers}
     >
-      <Cell className="task-name">{id}</Cell>
+      <Cell className="task-name">
+        <TaskLink task={id}>{id}</TaskLink>
+      </Cell>
       <Cell>
-        <StateMark {...state} />
+        <StateMark {...taskState(task)} />
       </Cell>
-      <Cell data-label="Attempt">
-        {/* Failures of the platform do not count towards `most`, so there may be more attempts than that. */}
-        {attempt === 0 ? none : attempt > most ? attempt : `${attempt} of ${most}`}
+      <Cell data-label="Attempt">{attemptCount(task)}</Cell>
+      <Cell data-label="Agent">{agent || <None />}</Cell>
+      <Cell data-label="Since">
+        <SinceWhen task={task} now={now} />
       </Cell>
-      <Cell data-label="Agent">{agent || none}</Cell>
-      <Cell data-label="Since">{state.mark === "run" ? <Since at={sinceMs} now={now} /> : <Time at={sinceMs} />}</Cell>
       <Cell className="of-took" data-label={last ? "Took" : undefined}>
         {last && <Took from={last.fromMs} to={last.toMs} />}
       </Cell>
       <Cell className="remark">
-        <Remark row={task} />
-        {more && <span className="when more"> {more}</span>}
-        {attempts.length > 0 && (
-          <details className="attempts">
-            <summary>
-              {count} attempts<span className="sr-only"> of {id}</span>
-            </summary>
-            <ul>
-              {attempts.map(([number, words]) => (
-                <li key={number}>{words}</li>
-              ))}
-            </ul>
-          </details>
-        )}
+        <Reasons task={task} past={past} />
       </Cell>
     </Row>
   );

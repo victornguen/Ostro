@@ -176,7 +176,6 @@ components:
     textColor: "{colors.ink}"
     rounded: "10px"
     width: "212px"
-    height: "60px"
   menu:
     backgroundColor: "{colors.over}"
     textColor: "{colors.ink}"
@@ -186,6 +185,11 @@ components:
     textColor: "{colors.ink}"
     rounded: "{rounded.lg}"
     width: "min(520px, calc(100vw - 28px))"
+  task-sheet:
+    backgroundColor: "{colors.sheet}"
+    textColor: "{colors.ink}"
+    rounded: "0"
+    width: "min(600px, 100vw)"
 ---
 
 # Design System: Console
@@ -375,10 +379,11 @@ and a line around it in the accent. On the clock, the time that has not come yet
 
 ## Shapes
 
-Corners follow size: sheets, menus and dialogs have 12px (`--r-sheet`); plates 10px; buttons, fields, links of the top
-bar and the track of a segmented control 8px (`--r-control`); badges, chips, pills and the tag of now 6px (`--r-small`);
-bars 4px. The cells of a capacity are round at their ends. An 8px dot says live, and a ring of its size warning. A
-scheduled time is a small square stood on a corner; a time something falls due is a dashed vertical line.
+Corners follow size: sheets, menus and dialogs have 12px (`--r-sheet`), a task's sheet at the window's edge none; plates
+10px; buttons, fields, links of the top bar and the track of a segmented control 8px (`--r-control`); badges, chips,
+pills and the tag of now 6px (`--r-small`); bars 4px. The cells of a capacity are round at their ends. An 8px dot says
+live, and a ring of its size warning. A scheduled time is a small square stood on a corner; a time something falls due
+is a dashed vertical line.
 
 State has a shape in each place it appears:
 
@@ -618,16 +623,17 @@ listed" where there is none. Its column keeps one width (262px of content, from 
 moves no column; a date stands beside the badge at the greater width, and with its clock under it at the lesser.
 "Active" is a plain word; "Not active" keeps its mark.
 
-"Tasks as declared" has Task, Kind, Waits for, Attempts, Timeout, Limits (name and weight) and Entrypoint, and no run or
-state: those are on the graph. A rule for starting is written only where it is not the usual one ("after all ended: a
-and b", "if any failed: a").
+"Tasks as declared" has Task, Kind, Waits for, Returns (the type in words), Attempts, Timeout, Limits (name and weight)
+and Entrypoint, and no run or state: those are on the graph. A rule for starting is written only where it is not the
+usual one ("after all ended: a and b", "if any failed: a"). A task's name in it opens the task's sheet, as it does in
+the tasks of a run.
 
 A row that leads somewhere opens it on a plain click anywhere on it, on the board, the lists of runs and flows, the
 ended runs and the clock's lanes. It shows the pointing hand and the wash, and the flow's name is underlined while the
 row is pointed at. The click is left alone if text is selected, a modifier key is held, or it was on another link or a
 button. The row itself is no stop for the keyboard, which goes to its links, and a tab is opened from a link. A task's
-row in a table leads nowhere and takes no wash, unless it lights its lane; a task's lane on a run's clock does lead to
-its row. The lane of what is due by schedule opens nothing and takes no wash.
+row in a table leads nowhere and takes no wash, unless it lights its lane; a task's lane on a run's clock does open its
+sheet. The lane of what is due by schedule opens nothing and takes no wash.
 
 ### The clock
 
@@ -729,22 +735,84 @@ that copies them; where the browser gives no clipboard there is none.
 
 ### Flow graph
 
-Tasks are 212 by 60px plates laid out left to right on a canvas (the second layer by day, the page's own colour by
-night, so that the plates are the lighter ones), on a sheet 180 to 560px high, on a run's page the drawing 320px at
-most, its frame and foot on top of that, so that a large flow does not push the clock away. The sheet takes the height
-of the laid out drawing, its passing lines included. Until the graph's code arrives a placeholder holds the room of the
-most tasks in one column; where the layout needs more (a line that passes a column, tasks joined unevenly) what is below
-moves once, when the code has arrived. A graph too large to be read whole opens on the task the page is about, or else
-the first that is not over. At the left and the right edge, where plates are out of sight, a tag stands on the sheet's
-edge, centred on its height: "2 more" and a small arrow, 28px high with a touch area of 44px, which moves the view by
-one screen; it counts only what lies beyond that edge, not above or below. When a press leaves nothing there the tag
-goes, and a focus that was on it moves to the graph. A plate carries the task's id, cut in the middle when long, then
-its kind or state mark, and the attempt. The plates of a running task, a waiting one, a failed one and one whose agent
-is not connected have the tint of their tone and an edge in it. A solid line passes a value; dots are order only. A line
-is green from a task that succeeded, faint from one that ended otherwise and blue into a running task. The foot holds a
-legend of the kinds of line that are drawn, and zoom and fit buttons. The keys (arrows move, + and - zoom, 0 fits) are
-said only while they work, with the focus on the graph and not on a tag; where the pointer is coarse, "Drag to move"
-stands in their place. The wheel scrolls the page. The same dependencies are always given in words as well.
+Tasks are plates 212px wide, 60px high or as high as what they say, laid out left to right on a canvas (the second layer
+by day, the page's own colour by night, so that the plates are the lighter ones), on a sheet 180 to 560px high, on a
+run's page the drawing 320px at most, its frame and foot on top of that, so that a large flow does not push the clock
+away. Until the graph's code arrives a placeholder holds the room of the tallest column, the lines that pass it counted,
+and 36px above and below. The sheet keeps that height while the laid out drawing has 16px above and below there; one
+that needs more (several such lines, tasks joined unevenly) takes its own height with 36px around, and what is below
+moves once. A graph too large to be read whole opens on the task the page is about, or else the first that is not over.
+At the left and the right edge, where plates are out of sight, a tag stands on the sheet's edge, 6px above the foot, in
+the room under the plates and not over their rows: "2 more" and a small arrow, 28px high with a touch area of 44px,
+which moves the view by one screen; it counts only what lies beyond that edge, not above or below. When a press leaves
+nothing there the tag goes, and a focus that was on it moves to the graph. A plate carries the task's id, cut in the
+middle when long, then its kind or state mark, and the attempt. The plates of a running task, a waiting one, a failed
+one and one whose agent is not connected have the tint of their tone and an edge in it. A solid line passes a value;
+dots are order only; thin dashes in `edge`, on which nothing ever moves, give a parameter. A line is green from a task
+that succeeded, faint from one that ended otherwise and blue into a running task. The foot holds a legend of the kinds
+of line that are drawn, and zoom and fit buttons. The keys (arrows move, + and - zoom, 0 fits) are said only while they
+work, with the focus on the graph and not on a tag; where the pointer is coarse, "Drag to move" stands in their place.
+The wheel scrolls the page. The same dependencies are always given in words as well. A plate is a link: it opens its
+task's sheet.
+
+On a flow's page a plate also says the logic of its task, in parts of 0.71875rem under a faint line each: a row to an
+input, its name in `ink` at the left and where it comes from at the right ("from parameter n", "from double", "= fast"
+for a constant), three of them at most and then "2 more", which says at the right how many of these a parameter gives
+("from parameter day", "1 from a parameter", "2 from parameters"); and a row "returns" with the type in words, or
+"nothing". What a row has no room for ends in an ellipsis and is whole in its title. A row is 18px high, and a plate
+grows with its rows. A table says how many columns it has, here and in the table of tasks. The flow's parameters have a
+plate of their own one column before the first tasks, on the second layer: "Parameters", each with its type in words,
+six of them at most and then "3 more". It leads nowhere, and a flow without parameters has none. A line goes from it to
+the tasks of the first column that read a parameter. A task further on that reads one has no line, which would pass the
+tasks before it: its rows say so, that of the inputs left out too. The tasks are laid out without the parameters, which
+move none of them and make the drawing higher only where their plate is higher than all of it. The view never opens on
+it where a task is under way. With a run of another version chosen the plates say what that version declares and lead to
+that run's page. On a run's page the plates stay as they were, with the id, the state and the attempt, and there is no
+plate of parameters.
+
+### Task sheet
+
+One task over the page, in a native modal dialog that is a panel at the right edge: 600px wide, as high as the window,
+without corners or a frame but for the outline at its left, and the full width of a narrow page. It scrolls as a whole
+and its head stays: a line in `ink-3` that says whose task it is ("Task of chain, run nightly-0245", "Task of chain, as
+version f4017147ad3d declares it"), the task's name at 1.25rem, its state's badge, and a 32px button that closes it.
+Which task is open is part of the address (`?task=double`), so a sheet can be linked, reloaded and closed with Back.
+Esc, a click beside it and the button do the same: they go back to the page as it was, however many tasks were looked at
+on the way, and the focus returns to what opened the sheet, or to the page's heading where the address did. It opens and
+closes without motion, and the page behind neither scrolls nor marks a row, also where the address names one. While a
+dialog is open, this or any other, the wheel does not move the page behind it.
+
+Over a flow's page it has three parts, each a heading at 0.875rem and rows, with a rule between: "Takes", "Returns" and
+"Declared settings". Where the run that the graph shows is of the same version, a link above them opens the task in that
+run.
+
+Over a run's page the head is followed, on the second layer, by the facts Attempt, Agent, Since and Took and under them
+the task's remark, its earlier failures and its attempts, in the words of its row. The parts are then "Given",
+"Returned" and "Declared settings". A task of a run that made none is shown as declared, and the sheet says so.
+
+A row of the first two parts has the name (weight 600) with its type in words after it in `ink-3`, and under it where it
+comes from; a task named there is a link to that task's sheet. A result that is the task's only one has no name: its
+type stands first, in `ink`. The value stands at the right, monospaced. So stands a number, true, false, null, or a text
+of one line under 60 characters. A text has no quotes, unless it would be taken for another value ("42" as a constant or
+where its type is "any value", "null" always) or has a space at an end. Any other has a box under the row, on the second
+layer, that scrolls after sixteen lines and has the copy button in its corner: JSON indented by two spaces, with every
+digit and the order of its keys as recorded, and a text as itself. What is stored elsewhere has a box with its address,
+its size ("52.5 kB"), its version and checksum, cut in the middle and copied whole, and a table's columns with their
+types.
+
+Where there is no value a sentence in `ink-3` says why, at the right of the row and on a narrow page under it: "double
+has not succeeded", "not recorded: double succeeded before results were kept", "left out: the answer was too large",
+"none: the run has no parameter n", "nothing: it failed", "nothing: it was not run", "nothing yet: it has not
+succeeded", and "not known yet" until an answer has it, or "not known" where none will.
+
+The values are asked for with the page's own interval, not in a hidden tab, and no more once the task and those it takes
+values from are over and an answer has been given for that. Right after a run ends nobody has them for a moment, so a
+call that gets nothing is asked again without a word; after the third in a row, while a value is missing, the sheet says
+in amber "The server cannot tell these values yet:" with the server's words, or "The call for these values got no
+answer.", and that the page keeps asking, now at history's pace. Where some are held from an earlier answer they stay,
+and it says "the missing values". The top bar says nothing of it. Where a server keeps no history the sheet says at once
+that the values of an ended run, or those that are missing, are not known. When the run's page is old the sheet says so
+too.
 
 ### Fields and dialogs
 
@@ -761,9 +829,10 @@ empty. What is not carried over is named under it: a parameter the flow declares
 hold (a choice not offered now, none or empty text where an empty field sends something else, several lines, no date for
 a date). These lines describe the dialog, so a screen reader says them as it opens.
 
-Dialogs are native modal dialogs, at most 520px wide. The title names what will happen to what, the fields scroll and
-the buttons stay at the foot, right-aligned on the second layer. A refusal is shown in the server's words, at its field
-when it names one. When it is not known whether a call was carried out, the dialog says what is safe to do.
+Dialogs are native modal dialogs, at most 520px wide; a task's sheet is one of another shape (above). The title names
+what will happen to what, the fields scroll and the buttons stay at the foot, right-aligned on the second layer. A
+refusal is shown in the server's words, at its field when it names one. When it is not known whether a call was carried
+out, the dialog says what is safe to do.
 
 ### Empty and unanswered
 

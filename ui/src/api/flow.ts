@@ -38,6 +38,8 @@ export const shortVersion = (version: string) => version.slice(0, 12);
 
 // The shapes are those of the bars on the clock: only `run` is work known to be under way.
 export type Look = "wait" | "run" | "silent" | "stopping" | "done" | "fail" | "end";
+// The looks of a task that has ended.
+export const OVER: ReadonlySet<Look> = new Set<Look>(["done", "fail", "end"]);
 const LOOKS: Record<Look, { mark: Mark; tone: Tone }> = {
   wait: { mark: "wait", tone: "wait" },
   run: { mark: "run", tone: "run" },

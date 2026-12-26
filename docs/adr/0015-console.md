@@ -279,7 +279,7 @@ say that the call got no answer, and take it back when the calls pass; and Runs 
 - **Contrast.** The contrast of the graph's plates and legend and of the clock's labels is not checked by machine: axe
   cannot tell what is behind them. A check fails if what axe left undecided is anything but contrast, and all but the
   strip's attach the list of it. The tests check the overview, a run's page, Runs with history, a past run's page, a
-  flow's page with its strip, and a flow's page with the dialog open, of which axe judges the dialog's contrast and not
+  flow's page with its strip, and pages with a dialog or a task's sheet open, of which axe judges its contrast and not
   that of the page behind it. The other pages are not checked.
 - **History's time on a new visit.** While a page stays open its time for a list steps back only for the reasons given
   under "History in the app". Runs, a flow's page or the Overview left and come to again starts from the time of

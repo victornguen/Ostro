@@ -62,7 +62,10 @@ const type = (kind: string) => JSON.stringify({ kind });
 const chain: MessageInitShape<typeof FlowPageSchema> = {
   flow: { id: "chain", active: true, version: "f4017147ad3d5c0b", pool: "default", maxActiveRuns: 2 },
   tasks: [
-    { id: "double", kind: "python", entrypoint: "chain:double", attempts: 1 },
+    {
+      ...{ id: "double", kind: "python", entrypoint: "chain:double", attempts: 1 },
+      outputs: [{ name: "return", typeJson: type("int") }],
+    },
     { id: "total", kind: "container", entrypoint: "chain:total", attempts: 2 },
   ],
   edges: [
@@ -227,9 +230,9 @@ test("the list says how each flow's latest runs ended, the latest at the right, 
 });
 
 const declared = [
-  "Task | Kind | Waits for | Attempts | Timeout | Limits | Entrypoint",
-  "double | python | none | 1 | none | none | chain:double",
-  "total | container | double | 2 | none | none | chain:total",
+  "Task | Kind | Waits for | Returns | Attempts | Timeout | Limits | Entrypoint",
+  "double | python | none | whole number | 1 | none | none | chain:double",
+  "total | container | double | none | 2 | none | none | chain:total",
 ];
 
 test("without any run the graph has no states, and the table says what is declared", async () => {
@@ -412,15 +415,15 @@ test("the table of declared tasks says how each may start, how often, how long a
   });
   await show("/flows/chain", "chain");
   expect(taskRows().slice(1)).toStrictEqual([
-    "a | python | none | 1 | 90 s | db (weight 1) | f:t",
-    "b | python | after all ended: a | 3 | 1 h | none | f:t",
-    "c | python | if any failed: b (order only) | 1 | none | db (weight 2), api (weight 1) | f:t",
-    "d | python | c and a | 1 | none | none | f:t",
+    "a | python | none | none | 1 | 90 s | db (weight 1) | f:t",
+    "b | python | after all ended: a | none | 3 | 1 h | none | f:t",
+    "c | python | if any failed: b (order only) | none | 1 | none | db (weight 2), api (weight 1) | f:t",
+    "d | python | c and a | none | 1 | none | none | f:t",
   ]);
   // On a narrow page a cell says itself what it holds.
   const region = screen.getByRole("region", { name: "Tasks as declared 4" });
   const labels = [...region.querySelectorAll("tbody tr:first-child td")].map((cell) => cell.getAttribute("data-label"));
-  expect(labels).toStrictEqual([null, "Kind", "Waits for", "Attempts", "Timeout", "Limits", "Entrypoint"]);
+  expect(labels).toStrictEqual([null, "Kind", "Waits for", "Returns", "Attempts", "Timeout", "Limits", "Entrypoint"]);
 });
 
 test("a flow's page has its runs before its tasks, and names them by their keys alone", async () => {

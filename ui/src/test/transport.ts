@@ -18,12 +18,14 @@ export const node = {
   answers: {} as Partial<Record<Method, object>>,
   // Every call, as "method argument".
   calls: [] as string[],
+  // Of each call for a run, the version whose declarations the page said that it has.
+  specsOf: [] as string[],
 };
 
 const START = { ...node };
 
 export function resetNode() {
-  Object.assign(node, START, { fails: {}, answers: {}, calls: [] });
+  Object.assign(node, START, { fails: {}, answers: {}, calls: [], specsOf: [] });
 }
 
 function head() {
@@ -51,9 +53,17 @@ export function createGrpcWebTransport(options: { interceptors?: Interceptor[]; 
           await hear("getFlow", `getFlow ${flow}`);
           return { head: head(), ...node.answers.getFlow };
         },
-        async getRun({ run }) {
+        async getRun({ run, specsOf }) {
+          node.specsOf.push(specsOf);
           await hear("getRun", `getRun ${run}`);
-          return { head: head(), ...node.answers.getRun };
+          const page = node.answers.getRun as { version?: string } | undefined;
+          // As a server does: what the page has it is not sent again.
+          const without = specsOf !== "" && page?.version === specsOf ? { specs: [], params: [] } : {};
+          return { head: head(), ...page, ...without };
+        },
+        async getTaskData({ run, task }) {
+          await hear("getTaskData", `getTaskData ${run} ${task}`);
+          return { ...node.answers.getTaskData };
         },
         async listEndedRuns({ flow, states, keyStart, beforeMs, beforeRun }) {
           const before = beforeMs === undefined ? "" : `${beforeMs}/${beforeRun}`;

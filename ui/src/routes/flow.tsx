@@ -2,7 +2,7 @@
 import { create } from "@bufbuild/protobuf";
 import { Code } from "@connectrpc/connect";
 import { useQuery } from "@tanstack/react-query";
-import { Link, useParams } from "@tanstack/react-router";
+import { Link, useParams, useSearch } from "@tanstack/react-router";
 import { useEffect, useId, useRef, useState } from "react";
 import { flowQuery, historyHeard, recentRunsQuery, runQuery, serverWords } from "../api/client";
 import { formatTime, ms, nodeName } from "../api/clock";
@@ -13,6 +13,7 @@ import { type Live, useLive } from "../api/live";
 import { onlySchema, paramField, typeWords } from "../api/params";
 import { isUnfinished, ordered, runState } from "../api/run";
 import { useSettings } from "../api/settings";
+import { logicOf } from "../api/task";
 import { Board } from "../components/Board";
 import { EndedTable } from "../components/EndedTable";
 import { Fact, Facts } from "../components/Facts";
@@ -23,6 +24,7 @@ import { NextDue } from "../components/NextDue";
 import { PageHead } from "../components/PageHead";
 import { RunStrip } from "../components/RunStrip";
 import { Heard, Said } from "../components/Said";
+import { DeclaredSheet } from "../components/TaskSheet";
 import { TaskTable, Waits } from "../components/TaskTable";
 import { TriggerDialog } from "../components/TriggerDialog";
 import { Unanswered } from "../components/Unanswered";
@@ -291,18 +293,29 @@ function Picture({ page, flow, run, answeredAt, frozen }: PictureProps) {
   const ofRun = run?.tasksKept ? run : undefined;
   const id = ofRun?.run?.run;
   const other = ofRun !== undefined && ofRun.version !== flow.version;
-  const kinds = new Map(other ? [] : page.tasks.map((task) => [task.id, task.kind]));
-  const tasks: GraphTask[] = ofRun
-    ? ofRun.tasks.map(({ id, state, attempt, remark }) => ({ id, state, attempt, remark, kind: kinds.get(id) }))
-    : page.tasks.map(({ id, kind }) => ({ id, kind }));
-  const { edges } = ofRun ?? page;
+  // What the drawn version declares.
+  const specs = new Map((other ? ofRun.specs : page.tasks).map((spec) => [spec.id, spec]));
+  const declared = (id: string) => {
+    const spec = specs.get(id);
+    return spec && { kind: spec.kind, logic: logicOf(spec) };
+  };
+  const tasks: GraphTask[] = (ofRun?.tasks ?? page.tasks).map((task) => ({
+    id: task.id,
+    ...("state" in task && { state: task.state, attempt: task.attempt, remark: task.remark }),
+    ...declared(task.id),
+  }));
+  const { edges, params } = ofRun ?? page;
+  // The page's sheet is of the current version: a plate of another leads to the page of the run that is drawn.
+  const { task: open } = useSearch({ from: "/flows/$flow" });
   if (tasks.length === 0) return <p className="sheet empty">This version has no tasks.</p>;
   return (
     <>
       <LazyGraph
         tasks={tasks}
         edges={edges}
+        params={(other ? params : page.params).map(({ name, typeJson }) => ({ name, words: typeWords(typeJson) }))}
         run={id}
+        leadsTo={other ? id : undefined}
         answeredAt={answeredAt}
         // Without a run there are no states that could be old.
         frozen={frozen && ofRun !== undefined}
@@ -313,12 +326,21 @@ function Picture({ page, flow, run, answeredAt, frozen }: PictureProps) {
       {other && (
         <>
           <p className="note">
-            This run is of version {shortVersion(ofRun.version)} and not of the flow's current one, so the kinds of its
-            tasks are not known here.
+            This run is of version {shortVersion(ofRun.version)} and not of the flow's current one. Its tasks are drawn
+            as that version declares them, and open on the run's page.
           </p>
           {/* The table of declared tasks is the current version's: the lines of this run's picture, in words. */}
           <Waits label="What each task of this run waits for" tasks={tasks} edges={edges} />
         </>
+      )}
+      {open !== undefined && (
+        <DeclaredSheet
+          task={open}
+          flow={flow.id}
+          version={flow.version}
+          declared={{ specs: page.tasks, params: page.params, edges: page.edges }}
+          run={ofRun && !other && ofRun.tasks.some((task) => task.id === open) ? ofRun.run : undefined}
+        />
       )}
     </>
   );

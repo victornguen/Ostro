@@ -8,7 +8,7 @@ import {
   type QueryObserverOptions,
 } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { RunState } from "../gen/console_pb";
+import { type RunPage, RunState, TaskState } from "../gen/console_pb";
 import { node, resetNode } from "../test/transport";
 import {
   cancel,
@@ -19,6 +19,7 @@ import {
   queryClient,
   recentRunsQuery,
   runQuery,
+  taskDataQuery,
   trigger,
 } from "./client";
 import { age, heard, isStale, pace, serverNow } from "./clock";
@@ -389,4 +390,104 @@ test("a past run that is not answered is asked for every 5 s at most", async () 
   expect(asked()).toBe(1);
   await pass(1);
   expect(asked()).toBe(2);
+});
+
+const SPECS = { specs: [{ id: "double" }], params: [{ name: "n" }] };
+const heldRun = () => queryClient.getQueryData<RunPage>(runQuery("7").queryKey);
+const declared = () => [heldRun()?.specs.map(({ id }) => id), heldRun()?.params.map(({ name }) => name)];
+
+test("what a run's version declares is asked for once, and every later answer has it", async () => {
+  node.answers.getRun = { version: "v1", trigger: "manual", ...SPECS };
+  watchThe(runQuery("7"));
+  await pass(0);
+  node.answers.getRun = { version: "v1", trigger: "schedule", ...SPECS };
+  await pass(2000);
+  expect(node.specsOf).toStrictEqual(["", "v1", "v1"]);
+  expect(heldRun()?.trigger).toBe("schedule");
+  expect(declared()).toStrictEqual([["double"], ["n"]]);
+  // A page that is opened anew holds nothing yet.
+  stop();
+  await pass(0);
+  watchThe(runQuery("7"));
+  await pass(0);
+  expect(node.specsOf.at(-1)).toBe("");
+});
+
+test("without declarations, or with another version's, none are made up", async () => {
+  node.answers.getRun = { version: "v1" };
+  watchThe(runQuery("7"));
+  await pass(1000);
+  expect(node.specsOf).toStrictEqual(["", ""]);
+  node.answers.getRun = { version: "v1", ...SPECS };
+  await pass(1000);
+  // The tasks of the run are gone, and with them its version.
+  node.answers.getRun = { version: "" };
+  await pass(1000);
+  expect(node.specsOf).toStrictEqual(["", "", "", "v1"]);
+  expect(declared()).toStrictEqual([[], []]);
+});
+
+const RUNS = { states: String(TaskState.RUNNING), over: false, returned: false };
+const DONE = { states: String(TaskState.SUCCEEDED), over: true, returned: true };
+
+test("a task's values are asked for until they were answered for the task as it ended", async () => {
+  const observer = new QueryObserver(queryClient, taskDataQuery("7", "double", RUNS) as never);
+  stop = observer.subscribe(() => {});
+  await pass(2000);
+  expect(asked()).toBe(3);
+  // The answer that is held was given before the end, and the next is of a server that has not read of it.
+  observer.setOptions(taskDataQuery("7", "double", DONE) as never);
+  await pass(1000);
+  expect(asked()).toBe(4);
+  node.answers.getTaskData = { outputsRecorded: true };
+  await pass(1000);
+  expect(asked()).toBe(5);
+  await pass(60_000);
+  expect(asked()).toBe(5);
+});
+
+test("while a task's values cannot be told they are asked for again, and nothing is said of the node", async () => {
+  await queryClient.fetchQuery(overviewQuery());
+  node.fails = { getTaskData: Code.Unavailable };
+  node.says = "history has not read the end of this run yet";
+  watchThe(taskDataQuery("7", "double", DONE));
+  await pass(2000);
+  expect(node.calls.filter((call) => call.startsWith("getTaskData"))).toHaveLength(3);
+  expect(heard()).toMatchObject({ failed: false });
+  // Not for a moment only: from here on at history's pace.
+  await pass(4999);
+  expect(node.calls.filter((call) => call.startsWith("getTaskData"))).toHaveLength(3);
+  node.fails = {};
+  // A run that ended before results were kept.
+  node.answers.getTaskData = { fromHistory: true };
+  await pass(1);
+  await pass(60_000);
+  expect(node.calls.filter((call) => call.startsWith("getTaskData"))).toHaveLength(4);
+});
+
+test("only failures in a row make the page ask for a task's values less often", async () => {
+  const calls = () => node.calls.filter((call) => call.startsWith("getTaskData")).length;
+  watchThe(taskDataQuery("7", "double", RUNS));
+  await pass(0);
+  for (let round = 0; round < 3; round++) {
+    node.fails = { getTaskData: Code.Unavailable };
+    await pass(2000);
+    node.fails = {};
+    await pass(1000);
+  }
+  expect(calls()).toBe(10);
+  await pass(5000);
+  expect(calls()).toBe(15);
+  node.fails = { getTaskData: Code.Unavailable };
+  await pass(3000);
+  expect(calls()).toBe(18);
+  await pass(4999);
+  expect(calls()).toBe(18);
+});
+
+test("where no history is kept a task's values are not asked for again", async () => {
+  node.fails = { getTaskData: Code.FailedPrecondition };
+  watchThe(taskDataQuery("7", "double", DONE));
+  await pass(60_000);
+  expect(asked()).toBe(1);
 });

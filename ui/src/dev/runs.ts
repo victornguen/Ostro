@@ -13,7 +13,7 @@ import {
   TaskState,
 } from "../gen/console_pb";
 import { SAYS } from "../test/says";
-import { runPage } from "./flows";
+import { runPage, specsOf } from "./flows";
 
 type RunInit = MessageInitShape<typeof RunRowSchema>;
 type TaskInit = MessageInitShape<typeof TaskRowSchema>;
@@ -160,6 +160,7 @@ export function pastPage(run: RunInit): MessageInitShape<typeof RunPageSchema> {
       }),
     ],
     edges: [{ from: "extract", to: "load" }],
+    specs: specsOf(run.flow ?? "", { extract: [], load: ["extract"] }),
   } as MessageInitShape<typeof RunPageSchema>;
 }
 

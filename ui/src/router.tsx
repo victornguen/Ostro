@@ -21,10 +21,13 @@ const root = createRootRoute({ component: Shell, notFoundComponent: NotFound });
 const getParentRoute = () => root;
 
 // The router reads `flow=7` as a number; a filter is text.
+const text = (value: unknown) => (value === undefined || value === "" ? undefined : String(value));
 function runFilter(search: Record<string, unknown>): RunFilter {
-  const text = (value: unknown) => (value === undefined || value === "" ? undefined : String(value));
   return { flow: text(search.flow), state: text(search.state), key: text(search.key) };
 }
+
+// The task whose sheet is open.
+const openTask = ({ task }: Record<string, unknown>): { task?: string } => ({ task: text(task) });
 
 export const router = createRouter({
   // Sixteen digits and more would be read as a number and lose some: a key of them stays text.
@@ -32,17 +35,18 @@ export const router = createRouter({
   routeTree: root.addChildren([
     createRoute({ getParentRoute, path: "/", component: Overview }),
     createRoute({ getParentRoute, path: "/flows", component: Flows }),
-    createRoute({ getParentRoute, path: "/flows/$flow", component: Flow }),
+    createRoute({ getParentRoute, path: "/flows/$flow", component: Flow, validateSearch: openTask }),
     createRoute({ getParentRoute, path: "/runs", component: Runs, validateSearch: runFilter }),
     createRoute({
       getParentRoute,
       path: "/runs/$run",
       component: Run,
+      validateSearch: openTask,
       // One run has one address: `/runs/007` is that of run 7.
       beforeLoad: ({ params, location }) => {
         const run = isRunId(params.run) ? String(BigInt(params.run)) : params.run;
         if (run !== params.run)
-          throw redirect({ to: "/runs/$run", params: { run }, hash: location.hash, replace: true });
+          throw redirect({ to: "/runs/$run", params: { run }, search: true, hash: location.hash, replace: true });
       },
     }),
     createRoute({ getParentRoute, path: "/pools", component: Pools }),
@@ -57,5 +61,7 @@ declare module "@tanstack/react-router" {
   interface HistoryState {
     // The page before triggered this run, or its key had it already. Not part of the address, and gone once read.
     triggered?: "new" | "existed";
+    // A task's sheet is open, and so many steps back the page is without one.
+    sheet?: number;
   }
 }

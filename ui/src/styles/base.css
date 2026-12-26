@@ -35,6 +35,11 @@
   a:focus-visible {
     border-radius: 4px;
   }
+  /* Under an open dialog the page stays where it is. Its bar's place stays too, so that nothing moves sideways. */
+  html:has(dialog[open]) {
+    overflow: hidden;
+    scrollbar-gutter: stable;
+  }
   main {
     padding: 28px 24px 64px;
     max-width: 1440px;

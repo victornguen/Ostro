@@ -1,5 +1,16 @@
-import { expect, test } from "vitest";
-import { layout, middle, opening, outOfSight, PLATE, turned } from "./layout";
+import dagre from "@dagrejs/dagre";
+import { expect, test, vi } from "vitest";
+import type { Logic } from "../api/task";
+import { layout as layoutOf, middle, opening, outOfSight, PLATE, turned } from "./layout";
+import { type Link, PARAMETERS, toDraw } from "./shape";
+
+const layout = (ids: string[], links: Link[]) =>
+  layoutOf(
+    toDraw(
+      ids.map((id) => ({ id })),
+      links,
+    ),
+  );
 
 const edge = (from: string, to: string, orderOnly = false) => ({ from, to, orderOnly });
 const ids = ["double", "flaky", "slow", "total"];
@@ -123,4 +134,74 @@ test("plates out of sight are counted at each side, and a press turns the view b
   // Not past the drawing's edge.
   expect(turned(placed, { ...view, x: -100 }, 500, -1).x).toBe(14);
   expect(turned(placed, { ...view, x: -1900 }, 500, 1).x).toBe(500 - placed.width - 14);
+});
+
+const logic = (inputs: number, readsParams = false, more = 0): Logic => ({
+  inputs: Array.from({ length: inputs }, (_, index) => ({ name: `i${index}`, source: "from x" })),
+  ...{ more, moreFrom: "", returns: "whole number", readsParams },
+});
+
+test("a plate is as high as its rows, and its lines meet it in the middle", () => {
+  const tasks = [
+    { id: "a", logic: logic(0) },
+    { id: "b", logic: logic(3, false, 2) },
+  ];
+  const { nodes, edges: drawn } = layoutOf(toDraw(tasks, [edge("a", "b")]));
+  // The name and its line; then what is returned; and the inputs before it, with a row for those not listed.
+  expect(nodes.map(({ height }) => height)).toStrictEqual([60 + 31, 60 + 85 + 31]);
+  const [a, b] = nodes;
+  const middle = ({ y, height }: { y: number; height: number }) => y + height / 2;
+  expect(drawn[0].path.startsWith(`M${a.x + PLATE.width} ${middle(a)}`)).toBe(true);
+  expect(drawn[0].arrow).toContain(`L${b.x} ${middle(b)} `);
+});
+
+const params = (count: number) => Array.from({ length: count }, (_, index) => ({ name: `p${index}`, words: "text" }));
+
+test("the parameters stand one column before the tasks, with a line only to those of the first column that read one", () => {
+  const tasks = [
+    { id: "a", logic: logic(1, true) },
+    // It reads one too, which its own row says: a line to it would pass a column.
+    { id: "b", logic: logic(2, true) },
+    { id: "c", logic: logic(2) },
+    { id: "d", logic: logic(0) },
+    // It waits for nothing, but stands late, just before the one that waits for it.
+    { id: "e", logic: logic(1, true) },
+  ];
+  const links = [edge("a", "b"), edge("b", "c"), edge("d", "b"), edge("e", "c")];
+  const { nodes, edges: drawn } = layoutOf(toDraw(tasks, links, params(2)));
+  expect(nodes[0]).toMatchObject({ id: PARAMETERS, x: 0, height: 36 + 49 });
+  expect(drawn.filter(({ from }) => from === PARAMETERS).map(({ to }) => to)).toStrictEqual(["a"]);
+  expect(drawn).toHaveLength(5);
+  // The rest is as without them, one column to the right.
+  const alone = layoutOf(toDraw(tasks, links));
+  expect(alone.nodes.map(({ id }) => id)).not.toContain(PARAMETERS);
+  expect(nodes.slice(1)).toStrictEqual(alone.nodes.map((node) => ({ ...node, x: node.x + PLATE.width + 64 })));
+});
+
+test("the plate of the parameters makes the drawing higher only where it is itself higher", () => {
+  const two = [{ id: "a", logic: logic(1, true) }, { id: "b" }];
+  const alone = layoutOf(toDraw(two, [])).height;
+  expect(layoutOf(toDraw(two, [], params(2))).height).toBe(alone);
+  const { nodes, height } = layoutOf(toDraw([two[0]], [], params(5)));
+  expect(height).toBe(nodes[0].height);
+  // Both in the middle.
+  for (const node of nodes) expect(node.y + node.height / 2).toBe(height / 2);
+});
+
+test("what is laid out does not grow with the tasks that read a parameter", () => {
+  const laidOut = vi.spyOn(dagre, "layout");
+  const many = Array.from({ length: 200 }, (_, index) => `t${index}`);
+  const sizeOf = (given: number) => {
+    const drawing = layoutOf(
+      toDraw(
+        many.map((id) => ({ id, logic: logic(1, true) })),
+        many.slice(1).map((to, index) => edge(many[index], to)),
+        params(given),
+      ),
+    );
+    const graph = laidOut.mock.lastCall?.[0];
+    return { height: drawing.height, nodes: graph?.nodeCount(), edges: graph?.edgeCount() };
+  };
+  expect(sizeOf(1)).toStrictEqual(sizeOf(0));
+  expect(sizeOf(1)).toMatchObject({ nodes: 200, edges: 199 });
 });

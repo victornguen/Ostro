@@ -23,7 +23,7 @@ import {
   type SpanSchema,
 } from "../gen/console_pb";
 import { SAYS, says } from "../test/says";
-import { flowPage, flowRows, trigger } from "./flows";
+import { flowPage, flowRows, taskData, trigger } from "./flows";
 import { canceller, NOT_KEPT, NOT_KEPT_ENDED, onePage, pastPage } from "./runs";
 
 // The times below are those of an imagined 03:12:30 and are moved to when the page was loaded.
@@ -559,6 +559,11 @@ export function createGrpcWebTransport({ interceptors = [] }: { interceptors?: I
         getPastRun,
         getFlow: ({ flow }) => flowPage(flow, overview.flows, runs, ended, head()),
         getRun: ({ run }) => onePage(run, runs, ended, head()),
+        // Of a run that only history has nothing was kept.
+        getTaskData: ({ run, task }) =>
+          [...runs, ...ended].some((each) => each.run === run)
+            ? taskData(onePage(run, runs, ended, head()), task)
+            : { fromHistory: true },
         trigger: (request) => trigger(request, runs),
         cancel: canceller(runs, ended),
       });

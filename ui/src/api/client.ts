@@ -3,10 +3,18 @@ import type { MessageInitShape } from "@bufbuild/protobuf";
 import { Code, ConnectError, createClient, type Interceptor } from "@connectrpc/connect";
 import { createGrpcWebTransport } from "@connectrpc/connect-web";
 import { infiniteQueryOptions, QueryClient, queryOptions } from "@tanstack/react-query";
-import { Console, type Head, type HistoryHead, type TriggerRequestSchema } from "../gen/console_pb";
+import {
+  Console,
+  type Head,
+  type HistoryHead,
+  type RunPage,
+  type TaskData,
+  type TriggerRequestSchema,
+} from "../gen/console_pb";
 import { noteAnswer, noteFailure, pace } from "./clock";
 import { kept, noPast, type PastFilter } from "./history";
 import { settings, subscribe } from "./settings";
+import type { Standing } from "./task";
 
 // With these a server says no: it is there, and has answered.
 const REFUSALS = new Set([Code.NotFound, Code.InvalidArgument, Code.FailedPrecondition, Code.AlreadyExists]);
@@ -22,11 +30,13 @@ export function serverWords(error: unknown): string | undefined {
 const CHANGES: readonly unknown[] = [Console.method.trigger, Console.method.cancel];
 
 // History's own calls. They say nothing of the node: history that does not answer is no node that does not, and its
-// answer does not make up for a page that the node could not read. The pages' live calls tell.
+// answer does not make up for a page that the node could not read. The pages' live calls tell. A task's values are
+// among them: once the run is over they are history's, and right after its end nobody has them for a moment.
 const OF_HISTORY: readonly unknown[] = [
   Console.method.listEndedRuns,
   Console.method.getRecentRuns,
   Console.method.getPastRun,
+  Console.method.getTaskData,
 ];
 
 // Every call passes here, so what the console says of the servers has one source.
@@ -119,11 +129,22 @@ export const flowQuery = (flow: string) =>
     queryFn: ({ signal }) => client.getFlow({ flow }, { signal }),
   });
 
+// What the run's version declares never changes and is most of a large page, so it is asked for once: a later answer
+// comes without it, and gets it from the page that is held.
 export const runQuery = (run: string) =>
   queryOptions({
     ...polled,
     queryKey: ["run", run],
-    queryFn: ({ signal }) => client.getRun({ run }, { signal }),
+    queryFn: async ({ signal }) => {
+      const held = queryClient.getQueryData<RunPage>(["run", run]);
+      const specsOf = held && held.specs.length > 0 ? held.version : "";
+      const page = await client.getRun({ run, specsOf }, { signal });
+      if (held && specsOf && page.version === specsOf && page.specs.length === 0) {
+        page.specs = held.specs;
+        page.params = held.params;
+      }
+      return page;
+    },
   });
 
 // History follows the journal and is asked more seldom than the node, and not while the tab is hidden: the only title
@@ -186,6 +207,40 @@ export const pastRunQuery = (run: string) =>
     queryFn: ({ signal }) => client.getPastRun({ run }, { signal }),
     refetchInterval: historyPace,
     enabled: ({ state: { data, error } }) => !data && !(error && ["not kept", "unreadable"].includes(noPast(error))),
+  });
+
+// So many calls for a task's values may fail in a row before the page says so: right after a run ends one or two do.
+const PATIENCE = 3;
+
+// What a task of a run was given and returned. `states`: what it was answered for. `failed`: how many calls had failed
+// before it.
+export type TaskAnswer = { states: string; failed: number; data: TaskData };
+
+// Whether the answer that is held was given for the tasks as they stand now. A server that has not read yet that the
+// task succeeded has not given it.
+const isAnswered = ({ states, returned }: Standing, answer?: TaskAnswer) =>
+  answer?.states === states && (!returned || answer.data.outputsRecorded || answer.data.fromHistory);
+
+type Failures = { data?: TaskAnswer; errorUpdateCount: number };
+export const isPatient = ({ data, errorUpdateCount }: Failures) => errorUpdateCount - (data?.failed ?? 0) < PATIENCE;
+
+// Asked with the page's own pace until an answer was given for the tasks as they stand at the end (see `standing`): none
+// after it would differ. Not by a hidden tab, whose title does not depend on it.
+export const taskDataQuery = (run: string, task: string, standing: Standing) =>
+  queryOptions({
+    ...polled,
+    refetchIntervalInBackground: false,
+    queryKey: ["history", "task", run, task],
+    queryFn: async ({ signal, queryKey }): Promise<TaskAnswer> => ({
+      states: standing.states,
+      data: await client.getTaskData({ run, task }, { signal }),
+      failed: queryClient.getQueryState(queryKey)?.errorUpdateCount ?? 0,
+    }),
+    refetchInterval: ({ state }) => (isPatient(state) ? pace(settings().updates) || (false as const) : historyPace()),
+    enabled: ({ state: { data, error } }) => {
+      if (error && ConnectError.from(error).code === Code.FailedPrecondition) return false;
+      return !(standing.over && isAnswered(standing, data));
+    },
   });
 
 // Where history has gaps, for a run that it does not know: a refused call brings no head, so the runs that ended before

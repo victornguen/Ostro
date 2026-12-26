@@ -1,7 +1,7 @@
 import { create } from "@bufbuild/protobuf";
 import { expect, test } from "vitest";
 import { ParamSchema } from "../gen/console_pb";
-import { buildParams, paramField, prefill, typeWords } from "./params";
+import { buildParams, paramField, prefill, tableColumns, typeWords } from "./params";
 
 const param = (name: string, type: unknown, value?: unknown) =>
   create(ParamSchema, {
@@ -236,4 +236,21 @@ test("none and empty text are sent as they were where the fields can send them",
 test("parameters that are not an object fill nothing", () => {
   for (const json of ["", "{}", "[1]", "null", "{"])
     expect(prefill(flow, json)).toStrictEqual({ values: new Map(), gone: [], unfit: [] });
+});
+
+test("a type that declares nothing of its values says so", () => {
+  expect(typeWords(JSON.stringify(kind("json")))).toBe("any value");
+});
+
+test("a table's columns are read from its type and from the schema of a stored one", () => {
+  const table = { kind: "table", columns: { id: kind("int"), day: optional(kind("date")) } };
+  const columns = [
+    { name: "id", words: "whole number" },
+    { name: "day", words: "date, or none" },
+  ];
+  expect(tableColumns(JSON.stringify(table))).toStrictEqual(columns);
+  expect(tableColumns(JSON.stringify({ codec: "jsonl", type: table }))).toStrictEqual(columns);
+  for (const other of [kind("int"), { codec: "json", type: kind("json") }, {}])
+    expect(tableColumns(JSON.stringify(other))).toBeUndefined();
+  expect(tableColumns("")).toBeUndefined();
 });

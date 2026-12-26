@@ -3,7 +3,7 @@ import { CatchBoundary } from "@tanstack/react-router";
 import { type ComponentProps, lazy, Suspense } from "react";
 import type { FlowGraph as Graph } from "./FlowGraph";
 import { GraphFoot, lineClass, viewOf } from "./GraphFoot";
-import { HIGHEST, lines, sheetHeight } from "./shape";
+import { HIGHEST, lines, sheetHeight, toDraw } from "./shape";
 import { Button } from "./ui/button";
 
 const FlowGraph = lazy(() => import("./FlowGraph").then((module) => ({ default: module.FlowGraph })));
@@ -21,15 +21,15 @@ const NotLoaded = () => (
 // Until the library is here: the sheet at the height the graph will have, as far as that is known without its layout, so
 // that what is below mostly stays where it is. The foot is there unseen, only for its height: its lines have their looks
 // in the graph's styles, which come with it.
-function Waiting({ tasks, edges, most = HIGHEST }: ComponentProps<typeof Graph>) {
-  const ids = tasks.map(({ id }) => id);
+function Waiting({ tasks, edges, params, most = HIGHEST }: ComponentProps<typeof Graph>) {
+  const drawn = toDraw(tasks, edges, params);
   const looks = new Map(tasks.map((task) => [task.id, viewOf(task)?.look]));
-  const classes = lines(ids, edges).map(({ from, to, orderOnly }) =>
-    lineClass(orderOnly, looks.get(from), looks.get(to)),
+  const classes = lines(drawn.ids, drawn.links).map((line) =>
+    lineClass(line, looks.get(line.from), looks.get(line.to)),
   );
   return (
     <div>
-      <p className="empty" style={{ height: sheetHeight(ids, edges, most) }}>
+      <p className="empty" style={{ height: sheetHeight(drawn, most) }}>
         Drawing the graph.
       </p>
       <div className="invisible">

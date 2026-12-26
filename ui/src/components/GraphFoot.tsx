@@ -2,6 +2,7 @@
 // placeholder can take its height and nothing moves when the graph's code arrives.
 import { type Look, taskState } from "../api/flow";
 import type { GraphTask } from "./FlowGraph";
+import { type Link, PARAMETERS } from "./shape";
 import { Button } from "./ui/button";
 import { cn } from "./ui/cn";
 
@@ -12,8 +13,11 @@ export const viewOf = ({ state, remark }: GraphTask) =>
 // How a line looks by the task it leaves: that one has handed over, or never will. Otherwise it is plain.
 const WAY_FROM: Partial<Record<Look, string>> = { done: "is-passed", fail: "is-quiet", end: "is-quiet" };
 
-export const lineClass = (orderOnly: boolean, from?: Look, to?: Look) =>
-  cn(orderOnly && "is-order", to === "run" ? "is-flowing" : from && WAY_FROM[from]);
+// A line from the parameters says so, whatever the task that reads them does: no work flows along it.
+export const lineClass = ({ from: source, orderOnly }: Link, from?: Look, to?: Look) =>
+  source === PARAMETERS
+    ? "is-param"
+    : cn(orderOnly && "is-order", to === "run" ? "is-flowing" : from && WAY_FROM[from]);
 
 type Tools = { onZoomOut: () => void; onZoomIn: () => void; onFit: () => void };
 
@@ -24,7 +28,10 @@ export function GraphFoot({ classes, tools }: { classes: string[]; tools?: Tools
   return (
     <div className="graph-foot">
       <div className="graph-legend">
-        {lines.some((each) => !each.includes("is-order")) && <Key words="Passes a value" />}
+        {drawn("is-param") && <Key words="Gives a parameter" className="is-param" />}
+        {lines.some((each) => !each.includes("is-order") && !each.includes("is-param")) && (
+          <Key words="Passes a value" />
+        )}
         {drawn("is-order") && <Key words="Order only" className="is-order" />}
         {drawn("is-flowing") && <Key words="Work flows into a running task" className="is-flowing" />}
         {drawn("is-passed") && <Key words="From a task that succeeded" className="is-passed" />}

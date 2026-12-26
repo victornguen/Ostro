@@ -1,0 +1,290 @@
+@layer components {
+  /* One task over the page: a panel at its right edge, as high as the window. All of it scrolls, the head stays. */
+  .dialog.task-sheet {
+    margin: 0 0 0 auto;
+    width: min(600px, 100vw);
+    max-width: none;
+    height: 100dvh;
+    max-height: none;
+    border-width: 0 0 0 1px;
+    border-radius: 0;
+    overflow-x: hidden;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: var(--rule-2) transparent;
+    .sheet-head {
+      position: sticky;
+      top: 0;
+      z-index: 1;
+      display: flex;
+      align-items: start;
+      gap: 16px;
+      padding: 20px 24px 16px;
+      border-bottom: 1px solid var(--rule);
+      background: var(--sheet);
+    }
+    .title {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px 12px;
+      flex: 1;
+      min-width: 0;
+    }
+    .about {
+      width: 100%;
+      color: var(--ink-3);
+      font-size: 0.8125rem;
+      overflow-wrap: anywhere;
+    }
+    h2 {
+      min-width: 0;
+      padding: 0;
+      font-size: 1.25rem;
+      line-height: 1.3;
+      letter-spacing: -0.017em;
+    }
+    section {
+      margin: 0;
+      padding: 20px 24px 22px;
+      & + section {
+        border-top: 1px solid var(--rule);
+      }
+    }
+    h3 {
+      margin-bottom: 6px;
+      font-size: 0.875rem;
+      font-weight: 600;
+    }
+    .lead {
+      padding: 14px 24px 0;
+      font-size: 0.8125rem;
+    }
+    .lead.is-warned {
+      margin: 14px 24px 0;
+      padding: 8px 12px;
+      border-radius: var(--r-control);
+      background: var(--wait-soft);
+    }
+    .nothing {
+      color: var(--ink-3);
+      font-size: 0.8125rem;
+      &.is-alone {
+        padding: 20px 24px;
+        font-size: 0.875rem;
+      }
+    }
+  }
+  /* How the task stands in its run: the facts in one line, and under them why. */
+  .standing {
+    padding: 16px 24px;
+    border-bottom: 1px solid var(--rule);
+    background: var(--layer);
+    > dl {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px 32px;
+    }
+    dt {
+      color: var(--ink-3);
+      font-size: 0.75rem;
+      font-weight: 500;
+    }
+    dd {
+      margin-top: 2px;
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+      overflow-wrap: anywhere;
+    }
+    .reasons {
+      margin-top: 12px;
+      color: var(--ink-2);
+      font-size: 0.8125rem;
+      overflow-wrap: anywhere;
+      &:empty {
+        display: none;
+      }
+    }
+  }
+  /* What is taken or returned: a line to each, its name and type at the left and its value at the right. */
+  .task-sheet section > ul > li {
+    padding: 10px 0;
+    & + li {
+      border-top: 1px solid var(--rule);
+    }
+    &:last-child {
+      padding-bottom: 0;
+    }
+  }
+  .datum {
+    display: flex;
+    justify-content: space-between;
+    gap: 4px 24px;
+    .what {
+      min-width: 0;
+      overflow-wrap: anywhere;
+      p {
+        margin-top: 1px;
+        color: var(--ink-2);
+        font-size: 0.8125rem;
+      }
+    }
+    .name {
+      margin-right: 10px;
+      font-weight: 600;
+    }
+    .type {
+      color: var(--ink-3);
+      font-size: 0.8125rem;
+      /* Of a task's only result, which has no name. */
+      &:first-child {
+        color: var(--ink);
+        font-size: inherit;
+      }
+    }
+    .told {
+      flex: 0 1 auto;
+      min-width: 0;
+      max-width: 60%;
+      text-align: right;
+      overflow-wrap: anywhere;
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+    }
+    .told.in-words {
+      padding-top: 1px;
+      color: var(--ink-3);
+      font-weight: 400;
+      font-size: 0.8125rem;
+      text-wrap: balance;
+    }
+  }
+  /* A value that needs room. Sixteen lines of it, then it scrolls. */
+  .value-box {
+    position: relative;
+    margin-top: 8px;
+    pre {
+      max-height: calc(16 * 18px + 20px);
+      padding: 10px 44px 10px 12px;
+      border: 1px solid var(--rule);
+      border-radius: var(--r-control);
+      background: var(--layer);
+      font: 400 0.78125rem / 18px var(--mono);
+      letter-spacing: -0.01em;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      overflow-y: auto;
+      scrollbar-width: thin;
+      scrollbar-color: var(--rule-2) transparent;
+    }
+    .copy {
+      position: absolute;
+      top: 7px;
+      right: 14px;
+    }
+    .copy-failed {
+      display: block;
+      margin-top: 4px;
+    }
+  }
+  /* Names with what they are, in two columns. */
+  .settings {
+    display: grid;
+    gap: 8px;
+    font-size: 0.8125rem;
+    > div {
+      display: grid;
+      grid-template-columns: 108px minmax(0, 1fr);
+      gap: 12px;
+      align-items: baseline;
+    }
+    dt {
+      color: var(--ink-3);
+    }
+    dd {
+      overflow-wrap: anywhere;
+      font-variant-numeric: tabular-nums;
+    }
+    /* An address is no text: it breaks at the end of the line and not at the first hyphen before it. */
+    dd.mono {
+      word-break: break-all;
+    }
+    .copy {
+      vertical-align: middle;
+      margin-block: -4px;
+    }
+  }
+  h3 + .settings {
+    margin-top: 12px;
+  }
+  .stored {
+    margin-top: 8px;
+    padding: 12px;
+    border: 1px solid var(--rule);
+    border-radius: var(--r-control);
+    background: var(--layer);
+    /* What the box takes at its left, so that the values stand under those of the settings below. */
+    .settings > div {
+      grid-template-columns: 95px minmax(0, 1fr);
+    }
+    table {
+      width: 100%;
+      margin-top: 12px;
+      border-top: 1px solid var(--rule-2);
+      border-collapse: collapse;
+      font-size: 0.8125rem;
+    }
+    :is(th, td) {
+      padding: 6px 0;
+      text-align: left;
+      vertical-align: baseline;
+      overflow-wrap: anywhere;
+    }
+    th {
+      color: var(--ink-3);
+      font-size: 0.75rem;
+      font-weight: 500;
+    }
+    td {
+      border-top: 1px solid var(--rule);
+      color: var(--ink-2);
+      &:first-child {
+        color: var(--ink);
+        font-weight: 500;
+      }
+    }
+  }
+
+  @media (max-width: 720px) {
+    .dialog.task-sheet {
+      width: 100vw;
+      border-left: 0;
+      .sheet-head {
+        padding: 16px 14px 12px;
+      }
+      section {
+        padding: 18px 14px 20px;
+      }
+      .lead {
+        padding-inline: 14px;
+      }
+      .lead.is-warned {
+        margin-inline: 14px;
+      }
+      .nothing.is-alone {
+        padding: 18px 14px;
+      }
+    }
+    .standing {
+      padding: 14px;
+    }
+    /* A sentence has no room beside a name: it stands under it. */
+    .datum:has(.in-words) {
+      display: block;
+      .told {
+        max-width: none;
+        text-align: left;
+      }
+    }
+  }
+}

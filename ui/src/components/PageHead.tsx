@@ -4,7 +4,7 @@ import type { Live } from "../api/live";
 import { PROJECT } from "../api/project";
 import { Said } from "./Said";
 
-export const focusHeading = () => document.querySelector("h1")?.focus();
+export const focusHeading = (options?: FocusOptions) => document.querySelector("h1")?.focus(options);
 
 type PageHeadProps = {
   title: string;

@@ -10,6 +10,7 @@ import {
   type RunPageSchema,
   type RunRowSchema,
   RunState,
+  type TaskDataSchema,
   type TaskRowSchema,
   type TaskSpecSchema,
   TaskState,
@@ -31,6 +32,9 @@ function wide(): Graph {
   ]);
 }
 
+// Every task of it reads the same parameter, the last as its fourth input.
+const DAILY = ["extract", "clean", "check", "enrich", "convert", "price", "sum_up", "compare", "store", "announce"];
+
 // Each task with what it takes values from; a name that begins with `~` is order only.
 const GRAPHS: Record<string, Graph> = {
   chain: { double: [], flaky: ["double"], slow: ["flaky"], total: ["double", "slow"] },
@@ -41,6 +45,10 @@ const GRAPHS: Record<string, Graph> = {
     find_differences_against_the_warehouse_ledger: ["match_products"],
     write_stock: ["find_differences_against_the_warehouse_ledger"],
     notify: ["~write_stock"],
+  },
+  daily_rollup: {
+    ...Object.fromEntries(DAILY.map((id, index) => [id, index ? [DAILY[index - 1]] : []])),
+    announce: ["store", "check", "price"],
   },
   ledger_close: { open_period: [], post_entries: ["open_period"], close_period: ["post_entries"] },
   orders: { extract_orders: [], order_total: ["extract_orders"] },
@@ -84,6 +92,7 @@ const param = (name: string, type: object, value?: unknown): MessageInitShape<ty
 });
 const PARAMS: Record<string, MessageInitShape<typeof ParamSchema>[]> = {
   chain: [param("n", { kind: "int" }), param("seconds", { kind: "int" }, 20)],
+  daily_rollup: [param("day", { kind: "date" })],
   orders: [
     param("day", { kind: "date" }),
     param("n", { kind: "int" }, 1000),
@@ -130,6 +139,7 @@ export function flowRows(at: (clock: string) => bigint, runs: RunInit[]): FlowIn
       schedule: { kind: { case: "cron", value: { expression: "25 * * * *", tz: "Europe/Moscow" } } },
       nextDueMs: at("03:25:00"),
     }),
+    row("daily_rollup"),
     row("inventory_sync", {
       schedule: { kind: { case: "everyMs", value: 15n * EVERY } },
       nextDueMs: at("03:15:00"),
@@ -150,6 +160,87 @@ const edgesOf = (graph: Graph) =>
     before.map((from) => ({ from: from.replace("~", ""), to, orderOnly: from.startsWith("~") })),
   );
 
+const TABLE = {
+  kind: "table",
+  columns: { product: { kind: "str" }, price: { kind: "decimal" }, day: { kind: "date" } },
+};
+// What tasks return, by their names: a table that is stored, a value that needs a box of its own, or a number.
+const returned = (task: string) =>
+  /^(extract|load|collect)/.test(task) ? "table" : /^(match|total)/.test(task) ? "long" : "short";
+const TYPES = { table: TABLE, long: { kind: "json" }, short: { kind: "int" } };
+
+// A task that waits for no other takes the flow's parameters; any other the values before it and a constant, or the day.
+export const specsOf = (flow: string, graph: Graph): MessageInitShape<typeof TaskSpecSchema>[] =>
+  Object.entries(graph).map(([task, before]) => {
+    const values = before.filter((from) => !from.startsWith("~"));
+    const ofParams = () =>
+      (PARAMS[flow] ?? []).map(({ name = "" }) => ({ name, from: { case: "param" as const, value: name } }));
+    const inputs = [
+      ...values.map((from) => ({
+        name: from.slice(0, 12),
+        from: { case: "output" as const, value: { task: from, name: "return" } },
+      })),
+      ...(before.length > 0 && flow !== "daily_rollup"
+        ? [{ name: "mode", from: { case: "constantJson" as const, value: '"exact"' } }]
+        : ofParams()),
+    ];
+    const output = {
+      name: "return",
+      typeJson: JSON.stringify(TYPES[returned(task)]),
+      inline: returned(task) !== "table",
+    };
+    return {
+      id: task,
+      kind: task === "publish" ? "container" : "python",
+      entrypoint: task === "publish" ? "registry/publish" : `${flow}.tasks:${task}`,
+      attempts: task === "flaky" ? 3 : 1,
+      inputs,
+      outputs: /^(notify|publish)/.test(task) ? [] : [output],
+      ...DECLARED[task],
+    };
+  });
+
+// The values of a run's task: what its parameters and the tasks before it say.
+export function taskData(
+  { specs = [], tasks = [], paramsJson }: MessageInitShape<typeof RunPageSchema>,
+  id: string,
+): MessageInitShape<typeof TaskDataSchema> {
+  const done = (task?: string) => tasks.find((each) => each.id === task)?.state === TaskState.SUCCEEDED;
+  const json = (value: unknown) => ({ case: "json" as const, value: JSON.stringify(value) });
+  const params = JSON.parse(paramsJson || "{}");
+  const made = (task = "") => {
+    if (!done(task)) return undefined;
+    if (returned(task) === "short") return json(task.length * 7);
+    if (returned(task) === "long")
+      return json({
+        matched: Array.from({ length: 9 }, (_, index) => ({ product: `P-${1000 + index}`, price: "12.50" })),
+        left_over: [],
+      });
+    const schemaJson = JSON.stringify({ codec: "jsonl", type: TABLE });
+    const uri = `s3://flows/${task}/2026-12-23/part-0.jsonl`;
+    return {
+      case: "stored" as const,
+      value: {
+        uri,
+        versionId: "3HL4kqtJlcpXroDTDmJ",
+        checksum: `sha256:${"9f".repeat(32)}`,
+        size: 5_245_120n,
+        schemaJson,
+      },
+    };
+  };
+  const spec = specs.find((each) => each.id === id);
+  return {
+    inputs: spec?.inputs?.map(({ name, from }) => {
+      if (from?.case === "output") return { name, value: made(from.value.task) };
+      if (from?.case === "constantJson") return { name, value: { case: "json" as const, value: from.value } };
+      return { name, value: from?.case === "param" && from.value in params ? json(params[from.value]) : undefined };
+    }),
+    outputsRecorded: done(id),
+    outputs: done(id) ? spec?.outputs?.map(({ name }) => ({ name, value: made(id) })) : [],
+  };
+}
+
 export function flowPage(
   id: string,
   flows: FlowInit[],
@@ -163,13 +254,7 @@ export function flowPage(
   return {
     head,
     flow,
-    tasks: Object.keys(graph).map((task) => ({
-      id: task,
-      kind: task === "publish" ? "container" : "python",
-      entrypoint: task === "publish" ? "registry/publish" : `${id}.tasks:${task}`,
-      attempts: task === "flaky" ? 3 : 1,
-      ...DECLARED[task],
-    })),
+    tasks: specsOf(id, graph),
     edges: edgesOf(graph),
     params: PARAMS[id] ?? [],
     paramsJson: "{}",
@@ -238,6 +323,8 @@ export function runPage(
     tasksKept: true,
     tasks: tasks.map((task) => ({ state: TaskState.PENDING, ...task })),
     edges: edgesOf(graph),
+    specs: specsOf(run.flow ?? "", graph),
+    params: PARAMS[run.flow ?? ""] ?? [],
   };
 }
 

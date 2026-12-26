@@ -276,7 +276,7 @@ test("a run says what it is, and its tasks what they do", async () => {
   ]);
   const clock = region("Tasks against the clock");
   expect(within(clock).getByRole("img", { name: /^flaky: Waiting to retry\. flaky: waiting since/ })).toBeVisible();
-  expect(within(clock).getByRole("link", { name: "flaky" })).toHaveAttribute("href", "/runs/7#task-flaky");
+  expect(within(clock).getByRole("link", { name: "flaky" })).toHaveAttribute("href", "/runs/7?task=flaky");
   expect(within(clock).queryByRole("img", { name: /^Due/ })).toBeNull();
   expect(await screen.findByTestId("graph")).toHaveTextContent("7: double flaky");
 });
@@ -326,22 +326,24 @@ test.each([
 test("a named task is gone to when the tasks come after the first paint", async () => {
   node.delay = 60_000;
   await show("/runs/7#task-flaky", "Run 7");
-  expect(document.getElementById("task-flaky")).toBeNull();
+  expect(document.getElementById("row-of-flaky")).toBeNull();
   giveRun();
-  await waitFor(() => expect(document.getElementById("task-flaky")).toHaveFocus());
+  await waitFor(() => expect(document.getElementById("row-of-flaky")).toHaveFocus());
 });
 
 test("a link to the task that the address already names goes there again, and an answer does not", async () => {
-  giveRun();
+  const why = { case: "retryWait" as const, value: { attempt: 2, reason: "no", retryMs: at(3, 13, 40) } };
+  const waits = { task: "flaky", remark: { why } };
+  giveRun({}, waits);
   await show("/runs/7", "chain first");
-  const link = within(region("Tasks against the clock")).getByRole("link", { name: "flaky" });
+  const link = within(line()).getByRole("link", { name: "flaky" });
   for (const _time of [1, 2]) {
     link.focus();
     await userEvent.click(link);
-    await waitFor(() => expect(document.getElementById("task-flaky")).toHaveFocus());
+    await waitFor(() => expect(document.getElementById("row-of-flaky")).toHaveFocus());
   }
   link.focus();
-  giveRun({ trigger: "schedule" });
+  giveRun({ trigger: "schedule" }, waits);
   await waitFor(() => expect(region("Run")).toHaveTextContent("by schedule"));
   expect(link).toHaveFocus();
 });
@@ -349,10 +351,10 @@ test("a link to the task that the address already names goes there again, and an
 test("an address that names a task marks its row", async () => {
   giveRun();
   await show("/runs/7#task-flaky", "chain first");
-  const row = document.getElementById("task-flaky");
+  const row = document.getElementById("row-of-flaky");
   expect(row).toHaveAttribute("aria-current", "true");
   expect(row).toHaveFocus();
-  expect(document.getElementById("task-double")).not.toHaveAttribute("aria-current");
+  expect(document.getElementById("row-of-double")).not.toHaveAttribute("aria-current");
 });
 
 const giveEnded = () => {
@@ -800,7 +802,7 @@ test("a click anywhere on a listed run's row opens the run", async () => {
   await waitFor(() => expect(router.state.location.pathname).toBe("/runs/1"));
 });
 
-test("a task's lane leads to the task's row, and a task's row leads nowhere", async () => {
+test("a task's lane opens the task's sheet, and a task's row leads nowhere", async () => {
   giveRun();
   await show("/runs/7", "chain first");
   const rows = within(region(/^Tasks \d/))
@@ -810,8 +812,8 @@ test("a task's lane leads to the task's row, and a task's row leads nowhere", as
   await userEvent.click(rows[1]);
   expect(router.state.location.hash).toBe("");
   await userEvent.click(within(region("Tasks against the clock")).getByRole("img", { name: /^flaky/ }));
-  await waitFor(() => expect(router.state.location.hash).toBe("task-flaky"));
-  await waitFor(() => expect(rows[1]).toHaveFocus());
+  expect(await screen.findByRole("dialog", { name: "flaky" })).toBeVisible();
+  expect(router.state.location.href).toBe("/runs/7?task=flaky");
 });
 
 const line = () => document.querySelector(".why-line") as HTMLElement;
@@ -859,7 +861,7 @@ test("the line under the heading says what failed, and leads to that task's row"
   expect(link).toHaveAttribute("href", "/runs/7#task-double");
   expect(await screen.findByTestId("graph")).toHaveAttribute("data-named", "double");
   await userEvent.click(link);
-  await waitFor(() => expect(document.getElementById("task-double")).toHaveFocus());
+  await waitFor(() => expect(document.getElementById("row-of-double")).toHaveFocus());
 });
 
 test("the line keeps its place while there is nothing to say", async () => {

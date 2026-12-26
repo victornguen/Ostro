@@ -20,6 +20,8 @@ type Props = {
   frozen?: boolean;
   most?: number;
   named?: string;
+  params?: { name: string; words: string }[];
+  leadsTo?: string;
 };
 const states = (a: TaskState, b: TaskState, c: TaskState, run = "7"): Props => ({
   tasks: [
@@ -65,17 +67,16 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-test("a task of a run says its state in words and leads to its row on the run's page, in graph order", async () => {
+test("a task of a run says its state in words and opens its sheet, in graph order", async () => {
   await show(states(SUCCEEDED, RUNNING, PENDING));
   const links = screen.getAllByRole("link");
   expect(links.map((link) => link.textContent)).toStrictEqual(["a Succeeded attempt 2", "b Running ", "c Waiting "]);
-  expect(links[0]).toHaveAttribute("href", "/runs/7#task-a");
+  expect(links[0]).toHaveAttribute("href", "/?task=a");
 });
 
 test("without a run the plates have no state and can still be reached", async () => {
   await show({ tasks: [{ id: "a", kind: "python" }, { id: "b" }, { id: "c" }] });
-  expect(screen.queryAllByRole("link")).toHaveLength(0);
-  expect(screen.getByRole("group", { name: "a, python" })).toHaveAttribute("tabindex", "0");
+  expect(screen.getByRole("link", { name: "a python" })).toHaveAttribute("href", "/?task=a");
   expect(count(".plate-band, .way-flow, .way-pulse")).toBe(0);
 });
 
@@ -85,6 +86,57 @@ test("a long id is cut on the plate, and whole in its name and title", async () 
   const link = screen.getByRole("link", { name: `${id} Waiting` });
   expect(link).toHaveAttribute("title", id);
   expect(link).toHaveTextContent("…");
+});
+
+const logic = (inputs: [string, string][], returns: string, more = 0, moreFrom = "") => ({
+  inputs: inputs.map(([name, source]) => ({ name, source })),
+  ...{ more, moreFrom, returns, readsParams: inputs.some(([, source]) => source.startsWith("from parameter")) },
+});
+
+test("a plate says what goes into its task and what it returns, and the parameters have one of their own", async () => {
+  await show({
+    tasks: [
+      { id: "a", kind: "python", logic: logic([["n", "from parameter n"]], "whole number") },
+      { id: "b", kind: "python", logic: logic([["x", "from a"]], "date", 2) },
+      { id: "c", state: RUNNING, logic: logic([["x", "from a"]], "nothing", 1, "from parameter day") },
+    ],
+    params: [{ name: "n", words: "whole number" }],
+  });
+  expect(screen.getAllByRole("link").map((link) => link.textContent)).toStrictEqual([
+    "a python n from parameter n returns whole number",
+    "b python x from a2 more returns date",
+    "c Running x from a1 more from parameter day returns nothing",
+  ]);
+  expect(screen.getByRole("group", { name: "Parameters" })).toHaveTextContent("Parametersn whole number");
+  // Its line is of a kind of its own, also in the legend.
+  expect(count(".is-param")).toBe(1);
+  expect(legend()).toContain("Gives a parameter");
+  // The same tasks without a word of what they take: a run's page.
+  cleanup();
+  await show(states(RUNNING, PENDING, PENDING));
+  expect(screen.queryByRole("group", { name: "Parameters" })).toBeNull();
+  expect(count(".plate-part")).toBe(0);
+});
+
+test("a plate may lead to the page of the run that it is of", async () => {
+  await show({ ...states(RUNNING, PENDING, PENDING), leadsTo: "7" });
+  expect(screen.getByRole("link", { name: /^a / })).toHaveAttribute("href", "/runs/7?task=a");
+});
+
+test("no work flows out of the parameters, and the view opens on the task under way and not on them", async () => {
+  giveSize(300, 200);
+  await show({
+    tasks: [
+      { id: "a", state: SUCCEEDED, logic: logic([["n", "from parameter n"]], "whole number") },
+      { id: "b", state: RUNNING, logic: logic([["n", "from parameter n"]], "whole number") },
+    ],
+    params: [{ name: "n", words: "whole number" }],
+    edges: [{ from: "a", to: "b", orderOnly: false }],
+  });
+  expect(count(".way-flow")).toBe(1);
+  const [params, , running] = sides();
+  expect(params[1]).toBeLessThan(0);
+  expect(running[0]).toBeGreaterThanOrEqual(0);
 });
 
 test("work flows into a running task; the first answer is still, whatever its states", async () => {
@@ -116,7 +168,7 @@ test("a task that fails settles without a pulse and its lines go quiet", async (
 test("choosing another run is not a change of its tasks", async () => {
   await show(states(RUNNING, PENDING, PENDING));
   change(states(SUCCEEDED, RUNNING, RUNNING, "8"));
-  expect(screen.getByRole("link", { name: /^b Running/ })).toHaveAttribute("href", "/runs/8#task-b");
+  expect(screen.getByRole("link", { name: /^b Running/ })).toHaveAttribute("href", "/?task=b");
   expect(count(".way-pulse, .is-changed")).toBe(0);
   const run = { run: "7", states: { a: "Running" }, shape: "1" };
   expect(whatChanged(run, { run: "7", states: { a: "Failed", b: "Running" }, shape: "2" })).toStrictEqual({
@@ -366,11 +418,63 @@ test.each([
     "a plain fan-out",
     { tasks: ["a", "b", "c", "d"].map((id) => ({ id })), edges: ["b", "c", "d"].map((to) => link("a", to)) },
   ],
+  [
+    "plates that say what goes in and out, and the parameters",
+    {
+      tasks: [
+        { id: "a", logic: logic([["n", "from parameter n"]], "whole number") },
+        { id: "b", logic: logic([["x", "from a"]], "date", 3) },
+      ],
+      edges: [link("a", "b")],
+      params: ["n", "m", "k", "l"].map((name) => ({ name, words: "text" })),
+    },
+  ],
+  [
+    "eight in a row that all read one parameter",
+    {
+      tasks: long.map((id) => ({ id, logic: logic([["n", "from parameter n"]], "whole number") })),
+      edges: chain.edges,
+      params: [{ name: "n", words: "whole number" }],
+    },
+  ],
+  [
+    // Its line from the first to the last passes two columns, which moves the plates in them.
+    "the demo flow `chain`",
+    {
+      tasks: [
+        { id: "double", logic: logic([["n", "from parameter n"]], "whole number") },
+        { id: "flaky", logic: logic([["n", "from double"]], "whole number") },
+        {
+          id: "slow",
+          logic: logic(
+            [
+              ["n", "from flaky"],
+              ["seconds", "from parameter seconds"],
+            ],
+            "whole number",
+          ),
+        },
+        {
+          id: "total",
+          logic: logic(
+            [
+              ["a", "from double"],
+              ["b", "from slow"],
+            ],
+            "whole number",
+          ),
+        },
+      ],
+      edges: [link("double", "flaky"), link("flaky", "slow"), link("double", "total"), link("slow", "total")],
+      params: ["n", "seconds"].map((name) => ({ name, words: "whole number" })),
+    },
+  ],
 ])("the placeholder is as high as the sheet then drawn: %s", async (_name, graph) => {
   vi.resetModules();
   const { LazyGraph } = await import("./LazyGraph");
-  render(<LazyGraph {...graph} />);
-  const reserved = screen.getByText("Drawing the graph.").style.height;
+  const router = createRouter({ routeTree: createRootRoute({ component: () => <LazyGraph {...graph} /> }) });
+  render(<RouterProvider router={router as never} />);
+  const reserved = (await screen.findByText("Drawing the graph.")).style.height;
   await screen.findByRole("application", {}, { timeout: 5000 });
   expect(sheetOfDrawing()).toBe(reserved);
 });

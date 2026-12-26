@@ -61,6 +61,22 @@ for (const colorScheme of ["light", "dark"] as const) {
       await check(page, testInfo, "dialog");
     });
 
+    test("a task's sheet has no serious violation, declared, with a value and with a table", async ({
+      page,
+    }, testInfo) => {
+      await page.goto(`${ANY}/flows/chain?task=double`);
+      await expect(page.getByRole("dialog", { name: "double" })).toBeVisible();
+      await expect(page.getByLabel("Graph of the tasks")).toBeAttached();
+      await check(page, testInfo, "declared task");
+      await trigger(page, ANY, "orders", newKey(`sheet-${colorScheme}`), { day: "2026-12-24" });
+      await expect(runState(page, "Succeeded")).toBeVisible({ timeout: 60_000 });
+      await page.goto(`${page.url()}?task=extract_orders`);
+      const open = page.getByRole("dialog", { name: "extract_orders" });
+      await expect(open.getByRole("table")).toBeVisible();
+      await checkTheme(page, colorScheme);
+      await check(page, testInfo, "a run's task");
+    });
+
     test("the runs and a past run's page have no serious violation", async ({ page }, testInfo) => {
       const key = newKey(`past-${colorScheme}`);
       await trigger(page, ANY, "chain", key, { n: 3, seconds: 0 });

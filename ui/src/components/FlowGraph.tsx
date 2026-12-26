@@ -3,7 +3,6 @@
 // What moves, and why: dashes run into a task that runs, a task that has succeeded hands over with one pulse along each
 // line out of it, and a task that changes state has its mark drawn again. The motion itself is in `graph.css`; this
 // file only says what has changed since the answer before.
-import { Link } from "@tanstack/react-router";
 import {
   type Edge as FlowEdge,
   type Node as FlowNode,
@@ -17,21 +16,31 @@ import {
   useStore,
   useStoreApi,
 } from "@xyflow/react";
-import { type KeyboardEvent, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { Look } from "../api/flow";
+import { type KeyboardEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { OVER } from "../api/flow";
 import { useSettings } from "../api/settings";
+import type { Logic } from "../api/task";
 import type { Remark, TaskState } from "../gen/console_pb";
 import "../styles/graph.css";
 import { GraphFoot, lineClass, viewOf } from "./GraphFoot";
 import { type Link as Line, layout, middle, opening, outOfSight, PLATE, type Placed, turned } from "./layout";
 import { StateMark } from "./StateMark";
-import { HIGHEST, sheetOf } from "./shape";
+import { type Drawn, HIGHEST, listed, PARAMETERS, type PlateParam, sheetDrawn, toDraw } from "./shape";
+import { TaskLink } from "./TaskLink";
 import { cn } from "./ui/cn";
 
-// A task of a flow, or of a run: then it has a state.
-export type GraphTask = { id: string; kind?: string; state?: TaskState; attempt?: number; remark?: Remark };
+// A task of a flow, or of a run: then it has a state. `logic`: the plate also says what goes in and comes out.
+export type GraphTask = {
+  id: string;
+  kind?: string;
+  state?: TaskState;
+  attempt?: number;
+  remark?: Remark;
+  logic?: Logic;
+};
 
-type Plate = FlowNode<{ task: GraphTask; run?: string; changed: boolean }, "task">;
+type Plate = FlowNode<{ task: GraphTask; leadsTo?: string; changed: boolean }, "task">;
+type ParamsPlate = FlowNode<{ params: PlateParam[] }, "params">;
 type Way = FlowEdge<{ path: string; arrow: string; flowing: boolean; pulse: boolean }, "task">;
 
 const GLIDE = 240;
@@ -40,9 +49,6 @@ const SETTLED = 900;
 const ZOOM = { least: 0.1, most: 2, fitted: 1 };
 const PADDING = 0.08;
 const EASE_OUT = { interpolate: "linear", ease: (t: number) => 1 - (1 - t) ** 3 } as const;
-
-// The looks of a task that has ended; one without a state has not begun, and none of a plain graph has.
-const OVER = new Set<Look>(["done", "fail", "end"]);
 
 type Fresh = { changed: string[]; moved: boolean };
 const SETTLED_ALREADY: Fresh = { changed: [], moved: false };
@@ -103,27 +109,51 @@ function useFresh(
   return fresh;
 }
 
-function TaskPlate({ id, data: { task, run, changed }, positionAbsoluteX, positionAbsoluteY }: NodeProps<Plate>) {
+// The keyboard may reach a plate that was moved out of sight.
+function useBroughtIntoView({ positionAbsoluteX: left, positionAbsoluteY: top, height = PLATE.height }: NodeProps) {
   const store = useStoreApi();
   const { setCenter } = useReactFlow();
+  return () => {
+    const { transform, width, height: sheet } = store.getState();
+    const [x, y, zoom] = transform;
+    const at = { left: left * zoom + x, top: top * zoom + y };
+    if (at.left < 0 || at.top < 0 || at.left + PLATE.width * zoom > width || at.top + height * zoom > sheet)
+      void setCenter(left + PLATE.width / 2, top + height / 2, { zoom });
+  };
+}
+
+// A row of a plate: a name at its left and what is said of it at its right, both cut where they do not fit.
+const PlateRow = ({ name, words }: { name: string; words: string }) => (
+  <span className="plate-row" title={`${name} ${words}`}>
+    <span>{name}</span> <span>{words}</span>
+  </span>
+);
+
+const Handles = () => (
+  <>
+    <Handle type="target" position={Position.Left} isConnectable={false} />
+    <Handle type="source" position={Position.Right} isConnectable={false} />
+  </>
+);
+
+function TaskPlate(node: NodeProps<Plate>) {
+  const {
+    id,
+    data: { task, leadsTo, changed },
+  } = node;
+  const { logic } = task;
   const view = viewOf(task);
   const short = middle(id);
-  const shared = {
-    className: cn("plate", changed && "is-changed"),
-    "data-look": view?.look,
-    title: id,
-    // The keyboard may reach a plate that was moved out of sight.
-    onFocus: () => {
-      const { transform, width, height } = store.getState();
-      const [x, y, zoom] = transform;
-      const left = positionAbsoluteX * zoom + x;
-      const top = positionAbsoluteY * zoom + y;
-      if (left < 0 || top < 0 || left + PLATE.width * zoom > width || top + PLATE.height * zoom > height)
-        void setCenter(positionAbsoluteX + PLATE.width / 2, positionAbsoluteY + PLATE.height / 2, { zoom });
-    },
-  };
-  const inside: ReactNode = (
-    <>
+  return (
+    <TaskLink
+      task={id}
+      run={leadsTo}
+      draggable={false}
+      className={cn("plate", logic && "has-logic", changed && "is-changed")}
+      data-look={view?.look}
+      title={id}
+      onFocus={useBroughtIntoView(node)}
+    >
       <span className="plate-id">
         {short === id ? (
           id
@@ -138,22 +168,52 @@ function TaskPlate({ id, data: { task, run, changed }, positionAbsoluteX, positi
         {view ? <StateMark {...view} /> : task.kind}{" "}
         {task.attempt ? <span className="plate-attempt">attempt {task.attempt}</span> : null}
       </span>
-      <Handle type="target" position={Position.Left} isConnectable={false} />
-      <Handle type="source" position={Position.Right} isConnectable={false} />
-    </>
+      {logic && (
+        <>
+          {logic.inputs.length > 0 && (
+            <span className="plate-part">
+              {logic.inputs.map(({ name, source }) => (
+                <PlateRow key={name} name={name} words={source} />
+              ))}
+              {logic.more > 0 && (
+                <span className="plate-row is-more" title={`${logic.more} more ${logic.moreFrom}`.trim()}>
+                  <span>{logic.more} more</span>
+                  {logic.moreFrom && <span> {logic.moreFrom}</span>}
+                </span>
+              )}
+            </span>
+          )}{" "}
+          <span className="plate-part is-returned">
+            <PlateRow name="returns" words={logic.returns} />
+          </span>
+        </>
+      )}
+      <Handles />
+    </TaskLink>
   );
-  if (run) {
-    return (
-      <Link to="/runs/$run" params={{ run }} hash={`task-${id}`} draggable={false} {...shared}>
-        {inside}
-      </Link>
-    );
-  }
+}
+
+// The flow's parameters, before the tasks. It leads nowhere: the page lists them with their defaults.
+function ParametersPlate(node: NodeProps<ParamsPlate>) {
+  const { shown, more } = listed(node.data.params);
   return (
     // biome-ignore lint/a11y/useSemanticElements: a fieldset would be a form's
-    // biome-ignore lint/a11y/noNoninteractiveTabindex: focus brings a plate out of sight into view
-    <div role="group" tabIndex={0} aria-label={task.kind ? `${id}, ${task.kind}` : id} {...shared}>
-      {inside}
+    <div
+      className="plate is-params"
+      role="group"
+      aria-label="Parameters"
+      // biome-ignore lint/a11y/noNoninteractiveTabindex: focus brings a plate out of sight into view
+      tabIndex={0}
+      onFocus={useBroughtIntoView(node)}
+    >
+      <span className="plate-id">Parameters</span>
+      <span className="plate-part">
+        {shown.map(({ name, words }) => (
+          <PlateRow key={name} name={name} words={words} />
+        ))}
+        {more > 0 && <span className="plate-row">{more} more</span>}
+      </span>
+      <Handles />
     </div>
   );
 }
@@ -170,12 +230,12 @@ function TaskEdge({ data }: { data?: Way["data"] }) {
   );
 }
 
-const nodeTypes = { task: TaskPlate };
+const nodeTypes = { task: TaskPlate, params: ParametersPlate };
 const edgeTypes = { task: TaskEdge };
 // The same two places as the handles on a plate, for the time before the library has measured those.
-const handles: Plate["handles"] = [
-  { type: "target", position: Position.Left, x: 0, y: PLATE.height / 2 },
-  { type: "source", position: Position.Right, x: PLATE.width, y: PLATE.height / 2 },
+const handles = (height: number): Plate["handles"] => [
+  { type: "target", position: Position.Left, x: 0, y: height / 2 },
+  { type: "source", position: Position.Right, x: PLATE.width, y: height / 2 },
 ];
 
 const PAN: Record<string, [number, number]> = {
@@ -188,8 +248,12 @@ const PAN: Record<string, [number, number]> = {
 type Props = {
   tasks: GraphTask[];
   edges: Line[];
-  // The run whose states the tasks have: each plate then leads to its task on the run's page.
+  // The flow's parameters, on a plate of their own.
+  params?: PlateParam[];
+  // The run whose states the tasks have.
   run?: string;
+  // A plate opens its task's sheet on the page that the graph is on, or on this run's page.
+  leadsTo?: string;
   // When the answer with these states arrived (`dataUpdatedAt` of its query): only a change between two answers that
   // were seen to arrive is played. Without it every new state is.
   answeredAt?: number;
@@ -208,42 +272,60 @@ export const FlowGraph = (props: Props) => (
   </ReactFlowProvider>
 );
 
-function Drawing({ tasks, edges, run, answeredAt = Infinity, frozen = false, most = HIGHEST, named }: Props) {
+function Drawing({
+  tasks,
+  edges,
+  params,
+  run,
+  leadsTo,
+  answeredAt = Infinity,
+  frozen = false,
+  most = HIGHEST,
+  named,
+}: Props) {
   // Every answer brings new objects; the texts tell whether anything in them is new, so that a page that only asks
   // again neither lays the graph out nor draws it again.
-  const shape = JSON.stringify([
-    tasks.map(({ id }) => id),
-    edges.map(({ from, to, orderOnly }) => ({ from, to, orderOnly })),
-  ]);
-  const placed = useMemo(() => layout(...(JSON.parse(shape) as [string[], Line[]])), [shape]);
+  const shape = JSON.stringify(
+    toDraw(
+      tasks,
+      edges.map(({ from, to, orderOnly }) => ({ from, to, orderOnly })),
+      params,
+    ),
+  );
+  const [placed, sheet] = useMemo(() => {
+    const drawn = JSON.parse(shape) as Drawn;
+    const placed = layout(drawn);
+    return [placed, sheetDrawn(drawn, placed.height, most)] as const;
+  }, [shape, most]);
   const states = JSON.stringify(Object.fromEntries(tasks.map((task) => [task.id, viewOf(task)?.word ?? ""])));
-  const plates = JSON.stringify(tasks.map(({ id, kind, attempt }) => [id, kind, attempt]));
+  const plates = JSON.stringify([params, tasks.map(({ id, kind, attempt, logic }) => [id, kind, attempt, logic])]);
   const since = useSeenSince();
   const { changed, moved } = useFresh(run, states, shape, answeredAt, since, frozen);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `states` and `plates` stand for `tasks`
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `states` and `plates` stand for `tasks` and `params`
   const [nodes, ways] = useMemo(() => {
     const byId = new Map(tasks.map((task) => [task.id, task]));
     const lookAt = (id: string) => viewOf(byId.get(id) ?? { id })?.look;
     const isNew = new Set(changed);
     return [
-      placed.nodes.map(
-        ({ id, x, y }): Plate => ({
+      placed.nodes.map(({ id, x, y, height }): Plate | ParamsPlate => {
+        const node = {
           id,
-          type: "task",
           position: { x, y },
-          ...PLATE,
-          handles,
+          width: PLATE.width,
+          height,
+          handles: handles(height),
           // Without this the library takes the pointer from a node that can be neither dragged nor selected.
-          style: { pointerEvents: "all" },
+          style: { pointerEvents: "all" as const },
           domAttributes: { "aria-roledescription": undefined },
-          data: { task: byId.get(id) ?? { id }, run, changed: isNew.has(id) },
-        }),
-      ),
+        };
+        if (id === PARAMETERS) return { ...node, type: "params", data: { params: params ?? [] } };
+        return { ...node, type: "task", data: { task: byId.get(id) ?? { id }, leadsTo, changed: isNew.has(id) } };
+      }),
       placed.edges.map(({ from, to, orderOnly, path, arrow }): Way => {
         const source = lookAt(from);
         const target = lookAt(to);
-        const flowing = target === "run";
+        const flowing = target === "run" && from !== PARAMETERS;
         return {
           id: JSON.stringify([from, to]),
           type: "task",
@@ -251,12 +333,12 @@ function Drawing({ tasks, edges, run, answeredAt = Infinity, frozen = false, mos
           target: to,
           // The table under the graph says the same in words.
           domAttributes: { "aria-hidden": true },
-          className: lineClass(orderOnly, source, target),
+          className: lineClass({ from, to, orderOnly }, source, target),
           data: { path, arrow, flowing, pulse: source === "done" && isNew.has(from) },
         };
       }),
     ];
-  }, [placed, states, plates, changed, run]);
+  }, [placed, states, plates, changed, leadsTo]);
 
   const { setViewport, getViewport, zoomIn, zoomOut } = useReactFlow();
   const { motion } = useSettings();
@@ -279,8 +361,9 @@ function Drawing({ tasks, edges, run, answeredAt = Infinity, frozen = false, mos
     const now = performance.now();
     if (fitted.current.placed !== placed) fitted.current = { placed, until: now + GLIDE };
     // The sheet takes its new height a moment after the layout changed, still during the glide.
-    const over = new Set(tasks.filter((task) => OVER.has(viewOf(task)?.look ?? "end")).map(({ id }) => id));
-    const viewport = opening(placed, { width, height }, whole(), (id) => !over.has(id), named);
+    // A task without a state has not begun, and none of a plain graph has.
+    const open = new Set(tasks.filter((task) => !OVER.has(viewOf(task)?.look ?? "end")).map(({ id }) => id));
+    const viewport = opening(placed, { width, height }, whole(), (id) => open.has(id), named);
     void setViewport(viewport, { ...EASE_OUT, duration: now < fitted.current.until ? duration : 0 });
   }, [placed, run, width, height]);
 
@@ -310,7 +393,7 @@ function Drawing({ tasks, edges, run, answeredAt = Infinity, frozen = false, mos
   return (
     <div className={frozen ? "is-frozen" : "is-live"}>
       {frozen && <p className="graph-old is-warned">Not live</p>}
-      <div className="graph-view" style={{ height: sheetOf(placed.height, most) }}>
+      <div className="graph-view" style={{ height: sheet }}>
         <ReactFlow
           ref={graph}
           className={cn("graph", moved && "is-moved", since === Infinity && "is-hidden")}

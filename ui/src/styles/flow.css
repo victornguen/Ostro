@@ -89,7 +89,7 @@
     }
   }
   /* What is declared: the names of what a task waits for, of its limits and of its code wrap where they must. */
-  .board :is(.upstream, .limits, .entrypoint) {
+  .board :is(.upstream, .returns, .limits, .entrypoint) {
     white-space: normal;
     overflow-wrap: anywhere;
   }
@@ -343,12 +343,12 @@
     .board .count {
       text-align: left;
     }
-    .board :is(.upstream, .limits, .entrypoint, .flow-name, .task-name) {
+    .board :is(.upstream, .returns, .limits, .entrypoint, .flow-name, .task-name) {
       width: auto;
       min-width: 0;
       overflow-wrap: anywhere;
     }
-    .board :is(.upstream, .limits, .entrypoint) {
+    .board :is(.upstream, .returns, .limits, .entrypoint) {
       grid-column: 1 / -1;
     }
     /* Halves, so that the second column starts at one place in every block; the latest ended have a line of their own. */
