@@ -1,0 +1,491 @@
+
+=== host ===
+date (UTC): 2026-12-26T07:57:30Z
+repository at f203303, committed 2026-12-26T00:55:54+03:00
+chip: Apple M4 Pro
+cores: 14 (10 performance, 4 efficiency)
+memory: 24 GiB, macOS 27.2.1
+Docker 29.10.2 virtual machine: CPUs=14 memory_bytes=4363177984 kernel=7.0.14-linuxkit arch=aarch64
+image ostro-play:local: id=sha256:c09045fde6e8668db48ef522e2b17046933c48ffc7fdde900c803b1daa9db075 created=2026-12-25T21:56:10.971778009Z size_bytes=249136502 arch=arm64
+image postgres:17-alpine: id=sha256:cc4e2396139bef278ab10859a6c70354cdf388d845381a01ca0aadce12f104c0 created=2026-12-08T01:25:14.036242654Z size_bytes=429766785 arch=arm64
+
+=== Ostro, configuration: default ===
+leader (epoch, address): 1	http://server-3:7403
+flow chain: tasks=10 max_active_runs=16 max_active_tasks=16 schedule=None
+flow burst: tasks=20 max_active_runs=16 max_active_tasks=16 schedule=None
+flow probe: tasks=20 max_active_runs=16 max_active_tasks=16 schedule=None
+flow tick: tasks=1 max_active_runs=16 max_active_tasks=16 schedule={'expression': '* * * * *', 'interval': False, 'kind': 'cron', 'tz': 'UTC'}
+3 servers (one leads), 2 agents with OSTRO_CAPACITY=16, features failure-cause and attempt-times,
+history database on, console listening, no object store
+
+=== Ostro default: A, the gap between dependent tasks ===
+-- before A: 07:57:44Z, host load averages 3.50 3.26 3.38
+containers outside this stack: 9, together 6.3% CPU, 610 MiB
+VM: MemAvailable: 2619468 kB SwapFree: 1603204 kB pswpin 5079062 pswpout 7743983 memory_pressure: some avg10=0.00 avg60=0.18 avg300=0.15 total=23117852
+run a-default-01 state=succeeded trigger_call=0.0251 to_first_begin=0.0397 to_last_end=0.5681 gaps_ms=56.7,56.3,66.1,61.8,56.2,54.9,58.9,55.2,61.6
+run a-default-02 state=succeeded trigger_call=0.0318 to_first_begin=0.0510 to_last_end=0.6172 gaps_ms=66.9,63.1,66.9,70.7,52.7,63.7,60.5,60.6,60.3
+run a-default-03 state=succeeded trigger_call=0.0202 to_first_begin=0.0385 to_last_end=0.5645 gaps_ms=57.6,60.5,58.2,56.2,55.1,61.5,57.5,63.6,54.9
+run a-default-04 state=succeeded trigger_call=0.0209 to_first_begin=0.0391 to_last_end=0.5711 gaps_ms=56.7,59.8,64.9,58.3,65.3,59.4,56.3,52.8,57.7
+run a-default-05 state=succeeded trigger_call=0.0211 to_first_begin=0.0385 to_last_end=0.5702 gaps_ms=58.4,59.2,59.4,57.5,63.6,62.1,59.7,56.7,54.5
+run a-default-06 state=succeeded trigger_call=0.0187 to_first_begin=0.0360 to_last_end=0.5794 gaps_ms=55.9,55.3,55.8,57.4,68.3,67.1,68.3,59.2,55.3
+run a-default-07 state=succeeded trigger_call=0.0249 to_first_begin=0.0479 to_last_end=0.5790 gaps_ms=61.4,54.0,55.0,62.1,61.2,63.2,59.7,54.8,59.0
+run a-default-08 state=succeeded trigger_call=0.0259 to_first_begin=0.0399 to_last_end=0.5700 gaps_ms=56.9,60.8,55.5,58.2,56.0,56.8,56.2,64.2,65.0
+run a-default-09 state=succeeded trigger_call=0.0210 to_first_begin=0.0403 to_last_end=0.5835 gaps_ms=56.9,59.5,58.5,57.9,56.4,73.7,61.3,61.4,56.9
+run a-default-10 state=succeeded trigger_call=0.0310 to_first_begin=0.0510 to_last_end=0.5904 gaps_ms=63.4,57.6,67.5,68.2,54.4,56.8,58.8,58.0,53.9
+run a-default-11 state=succeeded trigger_call=0.0282 to_first_begin=0.0511 to_last_end=0.6032 gaps_ms=60.2,61.9,60.9,59.5,69.4,62.1,59.7,59.3,58.4
+run a-default-12 state=succeeded trigger_call=0.0269 to_first_begin=0.0466 to_last_end=0.5837 gaps_ms=59.4,58.2,56.8,56.9,61.7,66.0,59.4,57.6,60.4
+run a-default-13 state=succeeded trigger_call=0.0284 to_first_begin=0.0497 to_last_end=0.6069 gaps_ms=62.2,62.5,66.8,55.7,60.5,64.6,58.3,63.1,62.6
+run a-default-14 state=succeeded trigger_call=0.0276 to_first_begin=0.0456 to_last_end=0.5705 gaps_ms=59.1,59.3,59.4,60.9,59.7,60.0,55.4,54.6,55.8
+run a-default-15 state=succeeded trigger_call=0.0242 to_first_begin=0.0427 to_last_end=0.5815 gaps_ms=58.5,59.3,58.3,59.2,61.8,65.0,64.8,56.2,55.1
+run a-default-16 state=succeeded trigger_call=0.0266 to_first_begin=0.0467 to_last_end=0.5651 gaps_ms=58.6,61.2,60.7,60.4,52.4,53.5,59.3,57.0,54.7
+run a-default-17 state=succeeded trigger_call=0.0254 to_first_begin=0.0435 to_last_end=0.5856 gaps_ms=54.6,58.8,54.2,58.1,62.8,55.2,71.2,66.5,60.1
+run a-default-18 state=succeeded trigger_call=0.0264 to_first_begin=0.0451 to_last_end=0.5566 gaps_ms=60.6,57.1,55.0,58.1,55.7,54.0,58.5,55.8,56.0
+run a-default-19 state=succeeded trigger_call=0.0182 to_first_begin=0.0341 to_last_end=0.5553 gaps_ms=54.2,59.6,61.0,56.7,57.2,58.0,59.4,57.4,57.2
+run a-default-20 state=succeeded trigger_call=0.0257 to_first_begin=0.0458 to_last_end=0.5836 gaps_ms=62.4,59.7,59.8,57.8,65.6,61.3,60.2,55.9,54.3
+run a-default-21 state=succeeded trigger_call=0.0189 to_first_begin=0.0364 to_last_end=0.5454 gaps_ms=56.3,55.6,56.8,55.7,54.5,59.0,57.6,55.5,57.4
+run a-default-22 state=succeeded trigger_call=0.0255 to_first_begin=0.0441 to_last_end=0.5590 gaps_ms=58.5,57.7,59.7,58.6,57.6,59.3,54.5,53.5,54.8
+run a-default-23 state=succeeded trigger_call=0.0194 to_first_begin=0.0377 to_last_end=0.5537 gaps_ms=56.7,57.1,57.2,57.7,62.3,54.0,57.6,57.4,55.4
+run a-default-24 state=succeeded trigger_call=0.0273 to_first_begin=0.0454 to_last_end=0.5828 gaps_ms=58.5,56.6,58.6,58.5,59.4,57.7,56.0,68.5,63.0
+run a-default-25 state=succeeded trigger_call=0.0344 to_first_begin=0.0533 to_last_end=0.5736 gaps_ms=59.7,58.4,56.4,62.2,61.1,59.7,51.5,57.6,52.9
+run a-default-26 state=succeeded trigger_call=0.0188 to_first_begin=0.0341 to_last_end=0.5593 gaps_ms=53.0,56.9,59.5,58.7,55.4,54.0,58.1,65.7,63.3
+run a-default-27 state=succeeded trigger_call=0.0274 to_first_begin=0.0441 to_last_end=0.5700 gaps_ms=58.2,56.3,58.2,55.3,56.9,58.3,61.5,60.2,60.5
+run a-default-28 state=succeeded trigger_call=0.0292 to_first_begin=0.0473 to_last_end=0.5866 gaps_ms=57.9,60.3,63.3,62.3,58.3,57.0,57.5,58.8,63.2
+run a-default-29 state=succeeded trigger_call=0.0299 to_first_begin=0.0488 to_last_end=0.5973 gaps_ms=59.2,60.5,57.7,60.7,64.5,65.7,57.7,57.3,64.5
+run a-default-30 state=succeeded trigger_call=0.0324 to_first_begin=0.0522 to_last_end=0.5955 gaps_ms=58.6,58.9,57.9,63.3,65.6,57.6,56.8,62.6,61.3
+runs succeeded: 30 of 30
+each task once: ok (600 of 600 stamps, 0 written more than once)
+negative gaps (tasks out of order): 0
+A gap between dependent tasks: n=270 min=0.0515 p50=0.0585 p95=0.0665 max=0.0737 s
+A trigger_call: n=30 min=0.0182 p50=0.0257 p95=0.0324 max=0.0344 s
+A to_first_begin: n=30 min=0.0341 p50=0.0441 p95=0.0522 max=0.0533 s
+A to_last_end: n=30 min=0.5454 p50=0.5736 p95=0.6069 max=0.6172 s
+`ostro-server leader` calls: 0.0042 0.0022 0.0032 0.0036 0.0021 0.0019 0.0035 0.0033 0.0035 0.0070 0.0061 0.0024 0.0021 0.0033 0.0018 0.0020 0.0030 0.0021 0.0019 0.0018 0.0021 0.0032 0.0030 0.0019 0.0017 0.0021 0.0021 0.0021 0.0028 0.0030
+one CLI call that only asks who leads: n=30 min=0.0017 p50=0.0022 p95=0.0061 max=0.0070 s
+
+=== Ostro default: B and C, bursts ===
+-- before B burst 1: 07:58:56Z, host load averages 3.44 3.24 3.35
+containers outside this stack: 9, together 36.4% CPU, 649 MiB
+VM: MemAvailable: 2680544 kB SwapFree: 1603220 kB pswpin 5085426 pswpout 7743983 memory_pressure: some avg10=0.00 avg60=0.04 avg300=0.11 total=23134510
+burst b-default-1: 50 runs, 1000 tasks, first_trigger_to_last_end=1.691 tasks_per_second=591.480 first_trigger_to_last_accepted=0.689 first_trigger_to_first_begin=0.035 peak_in_stamps=8.000
+trigger call in b-default-1: n=50 min=0.0079 p50=0.0138 p95=0.0172 max=0.0182 s
+CPU window of this burst: 7 s, with 5 s after its last task
+cpu (repetition service usec_before usec_after): default-1 agent-1 2651160 4981306
+cpu (repetition service usec_before usec_after): default-1 agent-2 233258 2534671
+cpu (repetition service usec_before usec_after): default-1 driver 1654873 2012568
+cpu (repetition service usec_before usec_after): default-1 postgres 7379915 8015040
+cpu (repetition service usec_before usec_after): default-1 server-1 960431 1040950
+cpu (repetition service usec_before usec_after): default-1 server-2 905025 985523
+cpu (repetition service usec_before usec_after): default-1 server-3 985842 1171847
+VM: MemAvailable: 2527300 kB SwapFree: 1604112 kB pswpin 5093546 pswpout 7743983 memory_pressure: some avg10=0.00 avg60=0.04 avg300=0.11 total=23172111
+after the burst, postgres: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=155779072
+after the burst, server-1: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=10522624
+after the burst, server-2: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=10305536
+after the burst, server-3: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=16424960
+after the burst, agent-1: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=82751488
+after the burst, agent-2: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=65159168
+b-default-1 run states: {'succeeded': 50}
+b-default-1 each task once: ok (2000 of 2000 stamps, 0 written more than once)
+-- before B burst 2: 07:59:16Z, host load averages 4.46 3.51 3.45
+containers outside this stack: 9, together 9.6% CPU, 742 MiB
+VM: MemAvailable: 2513704 kB SwapFree: 1604288 kB pswpin 5101495 pswpout 7743983 memory_pressure: some avg10=0.00 avg60=0.03 avg300=0.10 total=23195265
+burst b-default-2: 50 runs, 1000 tasks, first_trigger_to_last_end=1.699 tasks_per_second=588.507 first_trigger_to_last_accepted=0.684 first_trigger_to_first_begin=0.034 peak_in_stamps=7.000
+trigger call in b-default-2: n=50 min=0.0098 p50=0.0136 p95=0.0166 max=0.0176 s
+CPU window of this burst: 8 s, with 5 s after its last task
+cpu (repetition service usec_before usec_after): default-2 agent-1 5012906 7301114
+cpu (repetition service usec_before usec_after): default-2 agent-2 2565355 4788332
+cpu (repetition service usec_before usec_after): default-2 driver 2401960 2758489
+cpu (repetition service usec_before usec_after): default-2 postgres 8455295 9300143
+cpu (repetition service usec_before usec_after): default-2 server-1 1159644 1280894
+cpu (repetition service usec_before usec_after): default-2 server-2 1090606 1201176
+cpu (repetition service usec_before usec_after): default-2 server-3 1215791 1411720
+VM: MemAvailable: 2440820 kB SwapFree: 1604308 kB pswpin 5101499 pswpout 7743983 memory_pressure: some avg10=0.00 avg60=0.02 avg300=0.10 total=23195279
+after the burst, postgres: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=178139136
+after the burst, server-1: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=10752000
+after the burst, server-2: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=13406208
+after the burst, server-3: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=16424960
+after the burst, agent-1: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=82751488
+after the burst, agent-2: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=65159168
+b-default-2 run states: {'succeeded': 50}
+b-default-2 each task once: ok (2000 of 2000 stamps, 0 written more than once)
+-- before B burst 3: 07:59:37Z, host load averages 3.99 3.46 3.43
+containers outside this stack: 9, together 9.6% CPU, 742 MiB
+VM: MemAvailable: 2462640 kB SwapFree: 1604308 kB pswpin 5101586 pswpout 7743983 memory_pressure: some avg10=0.00 avg60=0.02 avg300=0.09 total=23195501
+burst b-default-3: 50 runs, 1000 tasks, first_trigger_to_last_end=1.687 tasks_per_second=592.869 first_trigger_to_last_accepted=0.679 first_trigger_to_first_begin=0.037 peak_in_stamps=9.000
+trigger call in b-default-3: n=50 min=0.0090 p50=0.0138 p95=0.0171 max=0.0181 s
+CPU window of this burst: 8 s, with 5 s after its last task
+cpu (repetition service usec_before usec_after): default-3 agent-1 7333319 9594261
+cpu (repetition service usec_before usec_after): default-3 agent-2 4819923 7097027
+cpu (repetition service usec_before usec_after): default-3 driver 3132922 3482439
+cpu (repetition service usec_before usec_after): default-3 postgres 9816071 10666278
+cpu (repetition service usec_before usec_after): default-3 server-1 1414700 1530230
+cpu (repetition service usec_before usec_after): default-3 server-2 1326196 1434971
+cpu (repetition service usec_before usec_after): default-3 server-3 1470779 1654912
+VM: MemAvailable: 2422396 kB SwapFree: 1604308 kB pswpin 5101599 pswpout 7743983 memory_pressure: some avg10=0.00 avg60=0.01 avg300=0.09 total=23195501
+after the burst, postgres: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=182411264
+after the burst, server-1: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=11399168
+after the burst, server-2: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=13406208
+after the burst, server-3: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=17248256
+after the burst, agent-1: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=86888448
+after the burst, agent-2: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=65159168
+b-default-3 run states: {'succeeded': 50}
+b-default-3 each task once: ok (2000 of 2000 stamps, 0 written more than once)
+B first trigger to last end: n=3 min=1.6867 p50=1.6907 p95=1.6992 max=1.6992 s
+B tasks per second: n=3 min=588.5070 p50=591.4805 p95=592.8686 max=592.8686 tasks/s
+B most tasks at once in stamps: n=3 min=7.0000 p50=8.0000 p95=9.0000 max=9.0000 tasks
+C CPU per 1000 tasks, agent-1: n=3 min=2.2609 p50=2.2882 p95=2.3301 max=2.3301 CPU-s
+C CPU per 1000 tasks, agent-2: n=3 min=2.2230 p50=2.2771 p95=2.3014 max=2.3014 CPU-s
+C CPU per 1000 tasks, driver: n=3 min=0.3495 p50=0.3565 p95=0.3577 max=0.3577 CPU-s
+C CPU per 1000 tasks, postgres: n=3 min=0.6351 p50=0.8448 p95=0.8502 max=0.8502 CPU-s
+C CPU per 1000 tasks, server-1: n=3 min=0.0805 p50=0.1155 p95=0.1212 max=0.1212 CPU-s
+C CPU per 1000 tasks, server-2: n=3 min=0.0805 p50=0.1088 p95=0.1106 max=0.1106 CPU-s
+C CPU per 1000 tasks, server-3: n=3 min=0.1841 p50=0.1860 p95=0.1959 max=0.1959 CPU-s
+C CPU per 1000 tasks, sum without the driver: n=3 min=5.6137 p50=5.7838 p95=5.7967 max=5.7967 CPU-s
+
+=== Ostro default: tasks that stay 2 s, to see how many run at once ===
+burst p-default: 4 runs, 80 tasks, first_trigger_to_last_end=6.166 tasks_per_second=12.975 first_trigger_to_last_accepted=0.064 first_trigger_to_first_begin=0.034 peak_in_stamps=32.000
+trigger call in p-default: n=4 min=0.0141 p50=0.0158 p95=0.0175 max=0.0175 s
+p-default run states: {'succeeded': 4}
+p-default each task once: ok (160 of 160 stamps, 0 written more than once)
+
+=== Ostro default: F, idle footprint ===
+-- before F idle footprint: 08:00:03Z, host load averages 3.82 3.47 3.43
+containers outside this stack: 9, together 8.0% CPU, 755 MiB
+VM: MemAvailable: 2436148 kB SwapFree: 1604312 kB pswpin 5101641 pswpout 7743983 memory_pressure: some avg10=0.00 avg60=0.01 avg300=0.08 total=23195633
+waiting 180 s with no runs
+sample 1 ostro-bench-server-3-1 0.10% 11.3MiB / 4.064GiB
+sample 1 ostro-bench-server-1-1 1.08% 6.316MiB / 4.064GiB
+sample 1 ostro-bench-server-2-1 0.83% 5.602MiB / 4.064GiB
+sample 1 ostro-bench-agent-2-1 0.03% 20.45MiB / 4.064GiB
+sample 1 ostro-bench-agent-1-1 0.03% 37.41MiB / 4.064GiB
+sample 1 ostro-bench-driver-1 0.00% 14.36MiB / 4.064GiB
+sample 1 ostro-bench-postgres-1 4.70% 97.33MiB / 4.064GiB
+sample 2 ostro-bench-server-3-1 0.22% 11.55MiB / 4.064GiB
+sample 2 ostro-bench-server-1-1 1.16% 7.309MiB / 4.064GiB
+sample 2 ostro-bench-server-2-1 1.12% 6.34MiB / 4.064GiB
+sample 2 ostro-bench-agent-2-1 0.04% 20.7MiB / 4.064GiB
+sample 2 ostro-bench-agent-1-1 0.03% 37.66MiB / 4.064GiB
+sample 2 ostro-bench-driver-1 0.00% 13.38MiB / 4.064GiB
+sample 2 ostro-bench-postgres-1 6.40% 97.91MiB / 4.064GiB
+sample 3 ostro-bench-server-3-1 0.12% 11.56MiB / 4.064GiB
+sample 3 ostro-bench-server-1-1 0.91% 6.324MiB / 4.064GiB
+sample 3 ostro-bench-server-2-1 0.87% 5.832MiB / 4.064GiB
+sample 3 ostro-bench-agent-2-1 0.02% 20.45MiB / 4.064GiB
+sample 3 ostro-bench-agent-1-1 0.03% 37.41MiB / 4.064GiB
+sample 3 ostro-bench-driver-1 0.00% 13.38MiB / 4.064GiB
+sample 3 ostro-bench-postgres-1 2.31% 98.02MiB / 4.064GiB
+sample 4 ostro-bench-server-3-1 0.37% 11.81MiB / 4.064GiB
+sample 4 ostro-bench-server-1-1 0.86% 6.336MiB / 4.064GiB
+sample 4 ostro-bench-server-2-1 0.63% 5.598MiB / 4.064GiB
+sample 4 ostro-bench-agent-2-1 0.06% 20.94MiB / 4.064GiB
+sample 4 ostro-bench-agent-1-1 0.16% 37.91MiB / 4.064GiB
+sample 4 ostro-bench-driver-1 0.02% 13.38MiB / 4.064GiB
+sample 4 ostro-bench-postgres-1 3.48% 98.33MiB / 4.064GiB
+sample 5 ostro-bench-server-3-1 0.26% 11.55MiB / 4.064GiB
+sample 5 ostro-bench-server-1-1 0.85% 6.562MiB / 4.064GiB
+sample 5 ostro-bench-server-2-1 0.82% 6.105MiB / 4.064GiB
+sample 5 ostro-bench-agent-2-1 0.04% 20.45MiB / 4.064GiB
+sample 5 ostro-bench-agent-1-1 0.01% 37.41MiB / 4.064GiB
+sample 5 ostro-bench-driver-1 0.00% 13.38MiB / 4.064GiB
+sample 5 ostro-bench-postgres-1 3.81% 97.86MiB / 4.064GiB
+sample 1 sum without the driver: 6.77% CPU 178.4 MiB
+sample 2 sum without the driver: 8.97% CPU 181.5 MiB
+sample 3 sum without the driver: 4.26% CPU 179.6 MiB
+sample 4 sum without the driver: 5.56% CPU 180.9 MiB
+sample 5 sum without the driver: 5.79% CPU 179.9 MiB
+F idle memory server-3: n=5 min=11.3000 p50=11.5500 p95=11.8100 max=11.8100 MiB
+F idle CPU server-3: n=5 min=0.1000 p50=0.2200 p95=0.3700 max=0.3700 % of one core
+F idle memory server-1: n=5 min=6.3160 p50=6.3360 p95=7.3090 max=7.3090 MiB
+F idle CPU server-1: n=5 min=0.8500 p50=0.9100 p95=1.1600 max=1.1600 % of one core
+F idle memory server-2: n=5 min=5.5980 p50=5.8320 p95=6.3400 max=6.3400 MiB
+F idle CPU server-2: n=5 min=0.6300 p50=0.8300 p95=1.1200 max=1.1200 % of one core
+F idle memory agent-2: n=5 min=20.4500 p50=20.4500 p95=20.9400 max=20.9400 MiB
+F idle CPU agent-2: n=5 min=0.0200 p50=0.0400 p95=0.0600 max=0.0600 % of one core
+F idle memory agent-1: n=5 min=37.4100 p50=37.4100 p95=37.9100 max=37.9100 MiB
+F idle CPU agent-1: n=5 min=0.0100 p50=0.0300 p95=0.1600 max=0.1600 % of one core
+F idle memory driver: n=5 min=13.3800 p50=13.3800 p95=14.3600 max=14.3600 MiB
+F idle CPU driver: n=5 min=0.0000 p50=0.0000 p95=0.0200 max=0.0200 % of one core
+F idle memory postgres: n=5 min=97.3300 p50=97.9100 p95=98.3300 max=98.3300 MiB
+F idle CPU postgres: n=5 min=2.3100 p50=3.8100 p95=6.4000 max=6.4000 % of one core
+F idle memory, sum without the driver: n=5 min=178.4080 p50=179.9370 p95=181.4690 max=181.4690 MiB
+F idle CPU, sum without the driver: n=5 min=4.2600 p50=5.7900 p95=8.9700 max=8.9700 % of one core
+
+=== Ostro default: E, changed flow to runnable ===
+-- before E changed flow to runnable: 08:04:06Z, host load averages 3.64 5.36 4.48
+containers outside this stack: 9, together 7.1% CPU, 761 MiB
+VM: MemAvailable: 2582444 kB SwapFree: 1605872 kB pswpin 5101942 pswpout 7743983 memory_pressure: some avg10=0.00 avg60=0.00 avg300=0.01 total=23202300
+two driver commands in a row were .1239329 s apart: the host's cost of one step
+fresh_1: `docker compose restart` of the two agents, one step included: .4902325 s
+E fresh_1 state=succeeded to_accepted=0.9667 to_first_begin=1.1087 compile=0.1839 put_flow=0.0191 restart_and_handover=0.7457 trigger_call=0.0179
+fresh_2: `docker compose restart` of the two agents, one step included: .3874783 s
+E fresh_2 state=succeeded to_accepted=0.8044 to_first_begin=0.9526 compile=0.1299 put_flow=0.0174 restart_and_handover=0.6396 trigger_call=0.0175
+fresh_3: `docker compose restart` of the two agents, one step included: .3958206 s
+E fresh_3 state=succeeded to_accepted=0.8623 to_first_begin=1.0166 compile=0.1699 put_flow=0.0182 restart_and_handover=0.6527 trigger_call=0.0214
+E to_accepted: n=3 min=0.8044 p50=0.8623 p95=0.9667 max=0.9667 s
+E to_first_begin: n=3 min=0.9526 p50=1.0166 p95=1.1087 max=1.1087 s
+E restart_and_handover: n=3 min=0.6396 p50=0.6527 p95=0.7457 max=0.7457 s
+
+=== Ostro default: D, scheduled start ===
+-- before D: 08:04:12Z, host load averages 3.59 5.32 4.47
+containers outside this stack: 9, together 11.7% CPU, 762 MiB
+VM: MemAvailable: 2526180 kB SwapFree: 1605880 kB pswpin 5101971 pswpout 7743983 memory_pressure: some avg10=0.00 avg60=0.00 avg300=0.01 total=23202336
+schedule enabled at 1798272255.210; counted: the first 5 runs due after that
+firing run=2026-12-26T08:05:00Z begin=1798272300.045 begin-minute_boundary=0.0454 due-minute_boundary=0 counted
+firing run=2026-12-26T08:06:00Z begin=1798272360.053 begin-minute_boundary=0.0530 due-minute_boundary=0 counted
+firing run=2026-12-26T08:07:00Z begin=1798272420.056 begin-minute_boundary=0.0555 due-minute_boundary=0 counted
+firing run=2026-12-26T08:08:00Z begin=1798272480.047 begin-minute_boundary=0.0466 due-minute_boundary=0 counted
+firing run=2026-12-26T08:09:00Z begin=1798272540.037 begin-minute_boundary=0.0375 due-minute_boundary=0 counted
+seconds between counted firings (60 = none missed): [60.0, 60.0, 60.0, 60.0]
+D minute boundary to first begin: n=5 min=0.0375 p50=0.0466 p95=0.0555 max=0.0555 s
+
+=== Ostro default: the system's own record (its history database) ===
+runs: flow=burst state=succeeded count=150
+runs: flow=chain state=succeeded count=30
+runs: flow=fresh_1 state=succeeded count=1
+runs: flow=fresh_2 state=succeeded count=1
+runs: flow=fresh_3 state=succeeded count=1
+runs: flow=probe state=succeeded count=4
+runs: flow=tick state=succeeded count=5
+attempts: flow=burst count=3000 highest_attempt_number=1 not_succeeded=0
+attempts: flow=chain count=300 highest_attempt_number=1 not_succeeded=0
+attempts: flow=fresh_1 count=1 highest_attempt_number=1 not_succeeded=0
+attempts: flow=fresh_2 count=1 highest_attempt_number=1 not_succeeded=0
+attempts: flow=fresh_3 count=1 highest_attempt_number=1 not_succeeded=0
+attempts: flow=probe count=80 highest_attempt_number=1 not_succeeded=0
+attempts: flow=tick count=5 highest_attempt_number=1 not_succeeded=0
+burst 1, from assigned_at_ms to ended_at_ms: attempts=1000 most_at_once=32
+burst 1, from started_at_ms to ended_at_ms: attempts=1000 most_at_once=32
+burst 2, from assigned_at_ms to ended_at_ms: attempts=1000 most_at_once=32
+burst 2, from started_at_ms to ended_at_ms: attempts=1000 most_at_once=32
+burst 3, from assigned_at_ms to ended_at_ms: attempts=1000 most_at_once=32
+burst 3, from started_at_ms to ended_at_ms: attempts=1000 most_at_once=32
+
+=== Ostro, configuration: tuned ===
+leader (epoch, address): 1	http://server-3:7403
+flow chain: tasks=10 max_active_runs=1000 max_active_tasks=1000 schedule=None
+flow burst: tasks=20 max_active_runs=1000 max_active_tasks=1000 schedule=None
+flow probe: tasks=20 max_active_runs=1000 max_active_tasks=1000 schedule=None
+flow tick: tasks=1 max_active_runs=1000 max_active_tasks=1000 schedule={'expression': '* * * * *', 'interval': False, 'kind': 'cron', 'tz': 'UTC'}
+3 servers (one leads), 2 agents with OSTRO_CAPACITY=16, features failure-cause and attempt-times,
+history database on, console listening, no object store
+
+=== Ostro tuned: A, the gap between dependent tasks ===
+-- before A: 08:09:15Z, host load averages 3.41 4.04 4.10
+containers outside this stack: 9, together 7.4% CPU, 759 MiB
+VM: MemAvailable: 2559456 kB SwapFree: 1606524 kB pswpin 5102460 pswpout 7743983 memory_pressure: some avg10=0.00 avg60=0.00 avg300=0.00 total=23224248
+run a-tuned-01 state=succeeded trigger_call=0.0263 to_first_begin=0.0442 to_last_end=0.5540 gaps_ms=55.4,58.4,56.3,56.4,55.4,57.8,53.9,57.3,58.4
+run a-tuned-02 state=succeeded trigger_call=0.0278 to_first_begin=0.0467 to_last_end=0.5646 gaps_ms=57.9,52.6,56.4,57.7,57.2,59.1,55.6,58.8,62.1
+run a-tuned-03 state=succeeded trigger_call=0.0241 to_first_begin=0.0420 to_last_end=0.5784 gaps_ms=57.4,56.8,59.0,58.6,59.2,57.7,57.9,58.2,70.9
+run a-tuned-04 state=succeeded trigger_call=0.0306 to_first_begin=0.0502 to_last_end=0.6075 gaps_ms=61.1,58.3,62.0,52.9,69.8,71.1,56.6,62.1,62.5
+run a-tuned-05 state=succeeded trigger_call=0.0240 to_first_begin=0.0421 to_last_end=0.5797 gaps_ms=58.8,65.3,65.9,54.9,55.3,55.7,57.7,65.9,57.5
+run a-tuned-06 state=succeeded trigger_call=0.0272 to_first_begin=0.0467 to_last_end=0.5937 gaps_ms=57.3,64.9,56.5,62.4,59.4,61.7,64.9,59.3,60.0
+run a-tuned-07 state=succeeded trigger_call=0.0287 to_first_begin=0.0508 to_last_end=0.5947 gaps_ms=66.8,59.9,57.8,59.8,56.1,62.8,60.4,58.4,61.0
+run a-tuned-08 state=succeeded trigger_call=0.0261 to_first_begin=0.0456 to_last_end=0.5697 gaps_ms=59.2,58.0,57.2,58.8,63.3,57.7,54.5,55.5,59.1
+run a-tuned-09 state=succeeded trigger_call=0.0272 to_first_begin=0.0448 to_last_end=0.5832 gaps_ms=62.9,56.6,63.5,59.8,61.2,59.9,58.1,57.1,58.4
+run a-tuned-10 state=succeeded trigger_call=0.0320 to_first_begin=0.0503 to_last_end=0.5877 gaps_ms=63.0,56.6,62.8,53.8,57.8,58.5,61.1,59.8,63.4
+run a-tuned-11 state=succeeded trigger_call=0.0238 to_first_begin=0.0400 to_last_end=0.5794 gaps_ms=56.4,55.6,62.1,62.5,58.8,66.3,64.1,55.2,57.7
+run a-tuned-12 state=succeeded trigger_call=0.0243 to_first_begin=0.0419 to_last_end=0.5801 gaps_ms=58.4,58.4,64.6,58.9,63.1,59.3,54.9,60.5,59.3
+run a-tuned-13 state=succeeded trigger_call=0.0247 to_first_begin=0.0416 to_last_end=0.5949 gaps_ms=56.4,62.6,74.9,60.1,57.6,60.6,60.2,60.0,60.0
+run a-tuned-14 state=succeeded trigger_call=0.0272 to_first_begin=0.0462 to_last_end=0.5802 gaps_ms=59.6,57.4,57.2,55.6,60.1,62.9,58.2,61.4,60.8
+run a-tuned-15 state=succeeded trigger_call=0.0254 to_first_begin=0.0434 to_last_end=0.5815 gaps_ms=68.7,68.9,52.4,57.8,53.6,60.8,55.6,60.8,58.9
+run a-tuned-16 state=succeeded trigger_call=0.0280 to_first_begin=0.0470 to_last_end=0.6203 gaps_ms=68.4,59.5,68.2,68.3,62.0,56.5,58.6,66.9,64.1
+run a-tuned-17 state=succeeded trigger_call=0.0309 to_first_begin=0.0497 to_last_end=0.5513 gaps_ms=59.9,52.2,51.1,55.3,58.0,54.5,52.0,57.8,60.2
+run a-tuned-18 state=succeeded trigger_call=0.0255 to_first_begin=0.0448 to_last_end=0.6079 gaps_ms=59.5,60.2,57.7,59.5,56.4,65.4,68.3,69.3,65.9
+run a-tuned-19 state=succeeded trigger_call=0.0279 to_first_begin=0.0471 to_last_end=0.5910 gaps_ms=56.9,56.8,58.4,57.7,67.1,62.1,59.6,66.4,57.9
+run a-tuned-20 state=succeeded trigger_call=0.0273 to_first_begin=0.0483 to_last_end=0.5715 gaps_ms=58.8,55.9,60.0,58.5,54.8,60.6,56.9,58.4,58.3
+run a-tuned-21 state=succeeded trigger_call=0.0266 to_first_begin=0.0444 to_last_end=0.5882 gaps_ms=65.9,57.8,63.6,63.1,61.8,60.3,57.2,58.7,54.6
+run a-tuned-22 state=succeeded trigger_call=0.0268 to_first_begin=0.0442 to_last_end=0.5652 gaps_ms=57.8,57.5,61.6,55.6,56.2,59.3,56.3,58.8,57.3
+run a-tuned-23 state=succeeded trigger_call=0.0261 to_first_begin=0.0432 to_last_end=0.5739 gaps_ms=57.0,58.9,57.7,55.3,58.6,65.1,58.0,58.5,60.9
+run a-tuned-24 state=succeeded trigger_call=0.0303 to_first_begin=0.0490 to_last_end=0.5842 gaps_ms=55.0,58.6,60.6,56.7,57.1,61.3,59.2,60.3,65.8
+run a-tuned-25 state=succeeded trigger_call=0.0268 to_first_begin=0.0450 to_last_end=0.5670 gaps_ms=55.0,54.9,55.6,53.2,55.7,59.0,60.0,64.5,63.5
+run a-tuned-26 state=succeeded trigger_call=0.0225 to_first_begin=0.0433 to_last_end=0.5659 gaps_ms=58.7,59.5,55.3,61.8,55.4,56.0,57.7,57.1,60.6
+run a-tuned-27 state=succeeded trigger_call=0.0216 to_first_begin=0.0375 to_last_end=0.5969 gaps_ms=58.8,58.4,66.1,67.6,61.6,65.7,63.1,58.4,59.0
+run a-tuned-28 state=succeeded trigger_call=0.0266 to_first_begin=0.0435 to_last_end=0.5599 gaps_ms=57.9,56.9,59.9,57.5,54.7,55.1,61.8,57.2,54.8
+run a-tuned-29 state=succeeded trigger_call=0.0260 to_first_begin=0.0446 to_last_end=0.5705 gaps_ms=58.6,58.1,56.9,60.5,53.3,57.9,58.0,57.6,64.3
+run a-tuned-30 state=succeeded trigger_call=0.0179 to_first_begin=0.0346 to_last_end=0.5684 gaps_ms=52.4,58.2,52.2,62.6,67.8,64.2,61.9,57.4,56.4
+runs succeeded: 30 of 30
+each task once: ok (600 of 600 stamps, 0 written more than once)
+negative gaps (tasks out of order): 0
+A gap between dependent tasks: n=270 min=0.0511 p50=0.0586 p95=0.0671 max=0.0749 s
+A trigger_call: n=30 min=0.0179 p50=0.0266 p95=0.0309 max=0.0320 s
+A to_first_begin: n=30 min=0.0346 p50=0.0446 p95=0.0503 max=0.0508 s
+A to_last_end: n=30 min=0.5513 p50=0.5797 p95=0.6079 max=0.6203 s
+`ostro-server leader` calls: 0.0043 0.0021 0.0034 0.0024 0.0036 0.0034 0.0031 0.0021 0.0030 0.0031 0.0032 0.0022 0.0033 0.0022 0.0021 0.0033 0.0019 0.0020 0.0020 0.0032 0.0034 0.0022 0.0019 0.0033 0.0035 0.0020 0.0032 0.0036 0.0020 0.0022
+one CLI call that only asks who leads: n=30 min=0.0019 p50=0.0030 p95=0.0036 max=0.0043 s
+
+=== Ostro tuned: B and C, bursts ===
+-- before B burst 1: 08:10:28Z, host load averages 2.51 3.61 3.93
+containers outside this stack: 9, together 9.4% CPU, 757 MiB
+VM: MemAvailable: 2538432 kB SwapFree: 1606532 kB pswpin 5102480 pswpout 7743983 memory_pressure: some avg10=0.00 avg60=0.00 avg300=0.00 total=23225382
+burst b-tuned-1: 50 runs, 1000 tasks, first_trigger_to_last_end=1.695 tasks_per_second=590.013 first_trigger_to_last_accepted=0.693 first_trigger_to_first_begin=0.034 peak_in_stamps=8.000
+trigger call in b-tuned-1: n=50 min=0.0085 p50=0.0140 p95=0.0177 max=0.0190 s
+CPU window of this burst: 7 s, with 5 s after its last task
+cpu (repetition service usec_before usec_after): tuned-1 agent-1 2595825 4955599
+cpu (repetition service usec_before usec_after): tuned-1 agent-2 234676 2594378
+cpu (repetition service usec_before usec_after): tuned-1 driver 1681198 2039452
+cpu (repetition service usec_before usec_after): tuned-1 postgres 7487420 8293949
+cpu (repetition service usec_before usec_after): tuned-1 server-1 969175 1086588
+cpu (repetition service usec_before usec_after): tuned-1 server-2 946426 1053639
+cpu (repetition service usec_before usec_after): tuned-1 server-3 1000214 1194818
+VM: MemAvailable: 2368752 kB SwapFree: 1606532 kB pswpin 5102480 pswpout 7743983 memory_pressure: some avg10=0.00 avg60=0.00 avg300=0.00 total=23225382
+after the burst, postgres: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=128262144
+after the burst, server-1: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=10354688
+after the burst, server-2: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=10625024
+after the burst, server-3: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=12521472
+after the burst, agent-1: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=63299584
+after the burst, agent-2: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=62550016
+b-tuned-1 run states: {'succeeded': 50}
+b-tuned-1 each task once: ok (2000 of 2000 stamps, 0 written more than once)
+-- before B burst 2: 08:10:48Z, host load averages 3.07 3.68 3.95
+containers outside this stack: 9, together 11.1% CPU, 758 MiB
+VM: MemAvailable: 2591352 kB SwapFree: 1606540 kB pswpin 5102486 pswpout 7743983 memory_pressure: some avg10=0.00 avg60=0.00 avg300=0.00 total=23226071
+burst b-tuned-2: 50 runs, 1000 tasks, first_trigger_to_last_end=1.700 tasks_per_second=588.086 first_trigger_to_last_accepted=0.693 first_trigger_to_first_begin=0.037 peak_in_stamps=7.000
+trigger call in b-tuned-2: n=50 min=0.0095 p50=0.0138 p95=0.0168 max=0.0175 s
+CPU window of this burst: 7 s, with 5 s after its last task
+cpu (repetition service usec_before usec_after): tuned-2 agent-1 4988483 7235028
+cpu (repetition service usec_before usec_after): tuned-2 agent-2 2627356 4922529
+cpu (repetition service usec_before usec_after): tuned-2 driver 2421755 2759212
+cpu (repetition service usec_before usec_after): tuned-2 postgres 8891025 9680650
+cpu (repetition service usec_before usec_after): tuned-2 server-1 1235281 1350220
+cpu (repetition service usec_before usec_after): tuned-2 server-2 1188687 1293481
+cpu (repetition service usec_before usec_after): tuned-2 server-3 1252803 1431737
+VM: MemAvailable: 2369272 kB SwapFree: 1606540 kB pswpin 5102489 pswpout 7743983 memory_pressure: some avg10=0.00 avg60=0.00 avg300=0.00 total=23226071
+after the burst, postgres: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=147775488
+after the burst, server-1: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=10784768
+after the burst, server-2: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=10878976
+after the burst, server-3: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=12599296
+after the burst, agent-1: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=63299584
+after the burst, agent-2: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=63885312
+b-tuned-2 run states: {'succeeded': 50}
+b-tuned-2 each task once: ok (2000 of 2000 stamps, 0 written more than once)
+-- before B burst 3: 08:11:08Z, host load averages 3.36 3.70 3.95
+containers outside this stack: 9, together 9.6% CPU, 758 MiB
+VM: MemAvailable: 2543244 kB SwapFree: 1606540 kB pswpin 5102511 pswpout 7743983 memory_pressure: some avg10=0.00 avg60=0.00 avg300=0.00 total=23226439
+burst b-tuned-3: 50 runs, 1000 tasks, first_trigger_to_last_end=1.678 tasks_per_second=595.912 first_trigger_to_last_accepted=0.690 first_trigger_to_first_begin=0.038 peak_in_stamps=7.000
+trigger call in b-tuned-3: n=50 min=0.0104 p50=0.0135 p95=0.0166 max=0.0197 s
+CPU window of this burst: 7 s, with 5 s after its last task
+cpu (repetition service usec_before usec_after): tuned-3 agent-1 7268206 9527729
+cpu (repetition service usec_before usec_after): tuned-3 agent-2 4954315 7247465
+cpu (repetition service usec_before usec_after): tuned-3 driver 3135787 3481833
+cpu (repetition service usec_before usec_after): tuned-3 postgres 10212932 11029837
+cpu (repetition service usec_before usec_after): tuned-3 server-1 1483715 1585330
+cpu (repetition service usec_before usec_after): tuned-3 server-2 1425967 1529380
+cpu (repetition service usec_before usec_after): tuned-3 server-3 1489840 1686320
+VM: MemAvailable: 2384916 kB SwapFree: 1606540 kB pswpin 5102512 pswpout 7743983 memory_pressure: some avg10=0.00 avg60=0.00 avg300=0.00 total=23226439
+after the burst, postgres: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=151756800
+after the burst, server-1: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=10928128
+after the burst, server-2: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=11558912
+after the burst, server-3: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=13524992
+after the burst, agent-1: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=63299584
+after the burst, agent-2: status=running OOMKilled=false restarts=0 oom_kill=0 memory_peak_bytes=64090112
+b-tuned-3 run states: {'succeeded': 50}
+b-tuned-3 each task once: ok (2000 of 2000 stamps, 0 written more than once)
+B first trigger to last end: n=3 min=1.6781 p50=1.6949 p95=1.7004 max=1.7004 s
+B tasks per second: n=3 min=588.0862 p50=590.0133 p95=595.9124 max=595.9124 tasks/s
+B most tasks at once in stamps: n=3 min=7.0000 p50=7.0000 p95=8.0000 max=8.0000 tasks
+C CPU per 1000 tasks, agent-1: n=3 min=2.2465 p50=2.2595 p95=2.3598 max=2.3598 CPU-s
+C CPU per 1000 tasks, agent-2: n=3 min=2.2931 p50=2.2952 p95=2.3597 max=2.3597 CPU-s
+C CPU per 1000 tasks, driver: n=3 min=0.3375 p50=0.3460 p95=0.3583 max=0.3583 CPU-s
+C CPU per 1000 tasks, postgres: n=3 min=0.7896 p50=0.8065 p95=0.8169 max=0.8169 CPU-s
+C CPU per 1000 tasks, server-1: n=3 min=0.1016 p50=0.1149 p95=0.1174 max=0.1174 CPU-s
+C CPU per 1000 tasks, server-2: n=3 min=0.1034 p50=0.1048 p95=0.1072 max=0.1072 CPU-s
+C CPU per 1000 tasks, server-3: n=3 min=0.1789 p50=0.1946 p95=0.1965 max=0.1965 CPU-s
+C CPU per 1000 tasks, sum without the driver: n=3 min=5.7300 p50=5.7711 p95=5.9452 max=5.9452 CPU-s
+
+=== Ostro tuned: tasks that stay 2 s, to see how many run at once ===
+burst p-tuned: 4 runs, 80 tasks, first_trigger_to_last_end=6.165 tasks_per_second=12.976 first_trigger_to_last_accepted=0.062 first_trigger_to_first_begin=0.036 peak_in_stamps=32.000
+trigger call in p-tuned: n=4 min=0.0130 p50=0.0147 p95=0.0184 max=0.0184 s
+p-tuned run states: {'succeeded': 4}
+p-tuned each task once: ok (160 of 160 stamps, 0 written more than once)
+
+=== Ostro tuned: F, idle footprint ===
+-- before F idle footprint: 08:11:34Z, host load averages 3.54 3.71 3.94
+containers outside this stack: 9, together 9.1% CPU, 758 MiB
+VM: MemAvailable: 2373836 kB SwapFree: 1606540 kB pswpin 5102518 pswpout 7743983 memory_pressure: some avg10=0.00 avg60=0.00 avg300=0.00 total=23226450
+waiting 180 s with no runs
+sample 1 ostro-bench-driver-1 0.00% 14.1MiB / 4.064GiB
+sample 1 ostro-bench-server-3-1 0.16% 8.008MiB / 4.064GiB
+sample 1 ostro-bench-agent-2-1 0.04% 20.53MiB / 4.064GiB
+sample 1 ostro-bench-agent-1-1 0.03% 20.75MiB / 4.064GiB
+sample 1 ostro-bench-server-2-1 0.84% 5.988MiB / 4.064GiB
+sample 1 ostro-bench-server-1-1 0.70% 6.172MiB / 4.064GiB
+sample 1 ostro-bench-postgres-1 3.47% 71.54MiB / 4.064GiB
+sample 2 ostro-bench-driver-1 0.00% 13.04MiB / 4.064GiB
+sample 2 ostro-bench-server-3-1 0.13% 7.766MiB / 4.064GiB
+sample 2 ostro-bench-agent-2-1 0.03% 20.78MiB / 4.064GiB
+sample 2 ostro-bench-agent-1-1 0.03% 21MiB / 4.064GiB
+sample 2 ostro-bench-server-2-1 1.07% 6.293MiB / 4.064GiB
+sample 2 ostro-bench-server-1-1 1.09% 6.656MiB / 4.064GiB
+sample 2 ostro-bench-postgres-1 4.50% 71.48MiB / 4.064GiB
+sample 3 ostro-bench-driver-1 0.00% 13.04MiB / 4.064GiB
+sample 3 ostro-bench-server-3-1 0.10% 7.516MiB / 4.064GiB
+sample 3 ostro-bench-agent-2-1 0.03% 20.53MiB / 4.064GiB
+sample 3 ostro-bench-agent-1-1 0.02% 20.75MiB / 4.064GiB
+sample 3 ostro-bench-server-2-1 0.86% 6.266MiB / 4.064GiB
+sample 3 ostro-bench-server-1-1 0.89% 6.426MiB / 4.064GiB
+sample 3 ostro-bench-postgres-1 5.63% 71.6MiB / 4.064GiB
+sample 4 ostro-bench-driver-1 0.00% 13.04MiB / 4.064GiB
+sample 4 ostro-bench-server-3-1 0.30% 7.984MiB / 4.064GiB
+sample 4 ostro-bench-agent-2-1 0.10% 21.02MiB / 4.064GiB
+sample 4 ostro-bench-agent-1-1 0.09% 21MiB / 4.064GiB
+sample 4 ostro-bench-server-2-1 0.81% 5.309MiB / 4.064GiB
+sample 4 ostro-bench-server-1-1 0.74% 5.926MiB / 4.064GiB
+sample 4 ostro-bench-postgres-1 3.89% 71.39MiB / 4.064GiB
+sample 5 ostro-bench-driver-1 0.00% 13.04MiB / 4.064GiB
+sample 5 ostro-bench-server-3-1 0.21% 7.754MiB / 4.064GiB
+sample 5 ostro-bench-agent-2-1 0.03% 20.78MiB / 4.064GiB
+sample 5 ostro-bench-agent-1-1 0.03% 20.75MiB / 4.064GiB
+sample 5 ostro-bench-server-2-1 0.74% 6.234MiB / 4.064GiB
+sample 5 ostro-bench-server-1-1 0.62% 6.438MiB / 4.064GiB
+sample 5 ostro-bench-postgres-1 3.12% 71.41MiB / 4.064GiB
+sample 1 sum without the driver: 5.24% CPU 133.0 MiB
+sample 2 sum without the driver: 6.85% CPU 134.0 MiB
+sample 3 sum without the driver: 7.53% CPU 133.1 MiB
+sample 4 sum without the driver: 5.93% CPU 132.6 MiB
+sample 5 sum without the driver: 4.75% CPU 133.4 MiB
+F idle memory driver: n=5 min=13.0400 p50=13.0400 p95=14.1000 max=14.1000 MiB
+F idle CPU driver: n=5 min=0.0000 p50=0.0000 p95=0.0000 max=0.0000 % of one core
+F idle memory server-3: n=5 min=7.5160 p50=7.7660 p95=8.0080 max=8.0080 MiB
+F idle CPU server-3: n=5 min=0.1000 p50=0.1600 p95=0.3000 max=0.3000 % of one core
+F idle memory agent-2: n=5 min=20.5300 p50=20.7800 p95=21.0200 max=21.0200 MiB
+F idle CPU agent-2: n=5 min=0.0300 p50=0.0300 p95=0.1000 max=0.1000 % of one core
+F idle memory agent-1: n=5 min=20.7500 p50=20.7500 p95=21.0000 max=21.0000 MiB
+F idle CPU agent-1: n=5 min=0.0200 p50=0.0300 p95=0.0900 max=0.0900 % of one core
+F idle memory server-2: n=5 min=5.3090 p50=6.2340 p95=6.2930 max=6.2930 MiB
+F idle CPU server-2: n=5 min=0.7400 p50=0.8400 p95=1.0700 max=1.0700 % of one core
+F idle memory server-1: n=5 min=5.9260 p50=6.4260 p95=6.6560 max=6.6560 MiB
+F idle CPU server-1: n=5 min=0.6200 p50=0.7400 p95=1.0900 max=1.0900 % of one core
+F idle memory postgres: n=5 min=71.3900 p50=71.4800 p95=71.6000 max=71.6000 MiB
+F idle CPU postgres: n=5 min=3.1200 p50=3.8900 p95=5.6300 max=5.6300 % of one core
+F idle memory, sum without the driver: n=5 min=132.6290 p50=133.0880 p95=133.9750 max=133.9750 MiB
+F idle CPU, sum without the driver: n=5 min=4.7500 p50=5.9300 p95=7.5300 max=7.5300 % of one core
+
+=== Ostro tuned: D, scheduled start ===
+-- before D: 08:15:37Z, host load averages 3.09 3.11 3.60
+containers outside this stack: 9, together 7.7% CPU, 756 MiB
+VM: MemAvailable: 2549288 kB SwapFree: 1607508 kB pswpin 5102582 pswpout 7743983 memory_pressure: some avg10=0.00 avg60=0.00 avg300=0.00 total=23227446
+schedule enabled at 1798272938.968; counted: the first 5 runs due after that
+firing run=2026-12-26T08:16:00Z begin=1798272960.049 begin-minute_boundary=0.0489 due-minute_boundary=0 counted
+firing run=2026-12-26T08:17:00Z begin=1798273020.048 begin-minute_boundary=0.0479 due-minute_boundary=0 counted
+firing run=2026-12-26T08:18:00Z begin=1798273080.044 begin-minute_boundary=0.0445 due-minute_boundary=0 counted
+firing run=2026-12-26T08:19:00Z begin=1798273140.048 begin-minute_boundary=0.0483 due-minute_boundary=0 counted
+firing run=2026-12-26T08:20:00Z begin=1798273200.043 begin-minute_boundary=0.0427 due-minute_boundary=0 counted
+seconds between counted firings (60 = none missed): [60.0, 60.0, 60.0, 60.0]
+D minute boundary to first begin: n=5 min=0.0427 p50=0.0479 p95=0.0489 max=0.0489 s
+
+=== Ostro tuned: the system's own record (its history database) ===
+runs: flow=burst state=succeeded count=150
+runs: flow=chain state=succeeded count=30
+runs: flow=probe state=succeeded count=4
+runs: flow=tick state=succeeded count=5
+attempts: flow=burst count=3000 highest_attempt_number=1 not_succeeded=0
+attempts: flow=chain count=300 highest_attempt_number=1 not_succeeded=0
+attempts: flow=probe count=80 highest_attempt_number=1 not_succeeded=0
+attempts: flow=tick count=5 highest_attempt_number=1 not_succeeded=0
+burst 1, from assigned_at_ms to ended_at_ms: attempts=1000 most_at_once=32
+burst 1, from started_at_ms to ended_at_ms: attempts=1000 most_at_once=32
+burst 2, from assigned_at_ms to ended_at_ms: attempts=1000 most_at_once=32
+burst 2, from started_at_ms to ended_at_ms: attempts=1000 most_at_once=32
+burst 3, from assigned_at_ms to ended_at_ms: attempts=1000 most_at_once=32
+burst 3, from started_at_ms to ended_at_ms: attempts=1000 most_at_once=32
+
+=== finished 2026-12-26T08:20:00Z ===

@@ -1,0 +1,100 @@
+# Ostro's side of the comparison: the stack of the root's `compose.yaml` without the object store and the published
+# ports, with 16 slots on each agent. Passwords are written here and used nowhere else. Run by `run_ostro.sh`.
+name: ostro-bench
+
+x-servers: &servers http://server-1:7401,http://server-2:7402,http://server-3:7403
+
+x-server: &server
+  image: ostro-play:local
+  command: [ostro-server, serve]
+  depends_on:
+    postgres: { condition: service_healthy }
+  restart: unless-stopped
+  stop_grace_period: 15s
+
+x-agent: &agent
+  image: ostro-play:local
+  command: [ostro-agent, python, -m, ostro.runner, allflows]
+  init: true
+  depends_on:
+    init: { condition: service_completed_successfully }
+  restart: unless-stopped
+  stop_grace_period: 40s
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: bench
+    volumes:
+      - journal:/var/lib/postgresql/data
+      - ../../examples/history.sql:/docker-entrypoint-initdb.d/history.sql:ro
+    healthcheck:
+      test: [CMD, pg_isready, -U, postgres, -h, 127.0.0.1]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  init:
+    image: ostro-play:local
+    command: [sh, -c, "cp /src/stamp.py /src/bench_flows.py /src/allflows.py /flows/ && chmod 777 /stamps"]
+    volumes: [".:/src:ro", "flows:/flows", "stamps:/stamps"]
+
+  server-1:
+    <<: *server
+    environment: &server-1
+      OSTRO_DATABASE_URL: postgres://postgres:bench@postgres:5432/postgres
+      OSTRO_HISTORY_URL: postgres://postgres:bench@postgres:5432/history
+      OSTRO_NO_AUTH: "yes"
+      OSTRO_LISTEN: 0.0.0.0:7401
+      OSTRO_ADDRESS: http://server-1:7401
+      OSTRO_CONSOLE_LISTEN: 0.0.0.0:7480
+      OSTRO_CONSOLE_DIR: /usr/share/ostro/console
+  server-2:
+    <<: *server
+    environment:
+      <<: *server-1
+      OSTRO_LISTEN: 0.0.0.0:7402
+      OSTRO_ADDRESS: http://server-2:7402
+  server-3:
+    <<: *server
+    environment:
+      <<: *server-1
+      OSTRO_LISTEN: 0.0.0.0:7403
+      OSTRO_ADDRESS: http://server-3:7403
+
+  agent-1:
+    <<: *agent
+    environment: &agent-1
+      OSTRO_SERVERS: *servers
+      OSTRO_AGENT: agent-1
+      OSTRO_AGENT_DIR: /var/lib/ostro
+      OSTRO_POOL: default
+      OSTRO_CAPACITY: 16
+      PYTHONPATH: /opt/ostro:/flows
+    volumes: ["agent-1:/var/lib/ostro", "flows:/flows", "stamps:/stamps"]
+  agent-2:
+    <<: *agent
+    environment:
+      <<: *agent-1
+      OSTRO_AGENT: agent-2
+    volumes: ["agent-2:/var/lib/ostro", "flows:/flows", "stamps:/stamps"]
+
+  driver:
+    image: ostro-play:local
+    command: [sleep, infinity]
+    init: true
+    depends_on:
+      init: { condition: service_completed_successfully }
+    environment:
+      OSTRO_SERVERS: *servers
+      PYTHONPATH: /opt/ostro:/flows
+    volumes: [".:/bench:ro", "flows:/flows", "stamps:/stamps"]
+
+volumes:
+  journal:
+  agent-1:
+  agent-2:
+  flows:
+  stamps:

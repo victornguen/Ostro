@@ -1,0 +1,24 @@
+# The "tuned" configuration, on top of compose-airflow.yaml. Names and defaults are those of Airflow 3.4.1's
+# `airflow/config_templates/config.yml`.
+x-tuned: &tuned
+  # Limits of one DAG, so that they do not bind (defaults: 16 and 16).
+  AIRFLOW__CORE__MAX_ACTIVE_TASKS_PER_DAG: "1000"
+  AIRFLOW__CORE__MAX_ACTIVE_RUNS_PER_DAG: "1000"
+  # How long an idle scheduler loop sleeps (default 1 s).
+  AIRFLOW__SCHEDULER__SCHEDULER_IDLE_SLEEP_TIME: "0.1"
+  # Task instances taken in one loop (default 16); 0 means as many as `parallelism` leaves free.
+  AIRFLOW__SCHEDULER__MAX_TIS_PER_QUERY: "0"
+  # DAG runs examined in one loop (default 20).
+  AIRFLOW__SCHEDULER__MAX_DAGRUNS_PER_LOOP_TO_SCHEDULE: "100"
+  # How often new files are looked for (default 300 s).
+  AIRFLOW__DAG_PROCESSOR__REFRESH_INTERVAL: "5"
+
+services:
+  migrate:
+    environment: *tuned
+  api-server:
+    environment: *tuned
+  scheduler:
+    environment: *tuned
+  dag-processor:
+    environment: *tuned

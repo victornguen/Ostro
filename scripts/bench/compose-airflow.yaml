@@ -1,0 +1,79 @@
+# Airflow's side of the comparison, "default" configuration: only what it takes to run, with LocalExecutor, 32 slots,
+# no examples and DAGs unpaused. The api-server, scheduler and dag-processor each have a container; no triggerer, as
+# nothing is deferred. Passwords and keys are written here and used nowhere else. Run by `run_airflow.sh`.
+name: airflow-bench
+
+x-airflow: &airflow
+  image: apache/airflow:3.4.1
+  depends_on:
+    migrate: { condition: service_completed_successfully }
+  restart: unless-stopped
+  environment: &environment
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__PARALLELISM: "32"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "False"
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "True"
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://api-server:8080/execution/
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://postgres:bench@postgres:5432/airflow
+    AIRFLOW__API__SECRET_KEY: bench-secret-key
+    AIRFLOW__API_AUTH__JWT_SECRET: bench-jwt-secret-bench-jwt-secret-bench-jwt-secret-bench-jwt-secret
+  volumes: ["dags:/opt/airflow/dags", "stamps:/stamps"]
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: bench
+      POSTGRES_DB: airflow
+    volumes: [database:/var/lib/postgresql/data]
+    healthcheck:
+      test: [CMD, pg_isready, -U, postgres, -h, 127.0.0.1]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # As root, so that the image's unprivileged user can write the stamps.
+  init:
+    image: python:3.12-slim
+    command: [sh, -c, "cp /src/stamp.py /src/bench_dags.py /dags/ && chmod 777 /dags /stamps"]
+    volumes: [".:/src:ro", "dags:/dags", "stamps:/stamps"]
+
+  migrate:
+    <<: *airflow
+    command: [db, migrate]
+    restart: "no"
+    depends_on:
+      postgres: { condition: service_healthy }
+      init: { condition: service_completed_successfully }
+
+  api-server:
+    <<: *airflow
+    command: [api-server]
+    healthcheck:
+      test: [CMD, curl, -sf, http://localhost:8080/api/v2/version]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+  scheduler:
+    <<: *airflow
+    command: [scheduler]
+  dag-processor:
+    <<: *airflow
+    command: [dag-processor]
+
+  driver:
+    image: python:3.12-slim
+    command: [sleep, infinity]
+    init: true
+    depends_on:
+      init: { condition: service_completed_successfully }
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes: [".:/bench:ro", "dags:/dags", "stamps:/stamps"]
+
+volumes:
+  database:
+  dags:
+  stamps:

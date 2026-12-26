@@ -1,0 +1,6 @@
+# An extra on top of the tuned configuration: four api-server processes instead of one (`[api] workers`, default 1).
+# The one process was close to a whole CPU core during the tuned bursts, and it serves every task's calls.
+services:
+  api-server:
+    environment:
+      AIRFLOW__API__WORKERS: "4"
