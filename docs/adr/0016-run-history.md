@@ -21,7 +21,8 @@ time too, up to 4 at once for each server. Nothing deletes old history, so where
 watched until a policy of deletion exists.
 
 - Provisional: it is kept in the database that `OSTRO_HISTORY_URL` names. Unset, there is no history: no server writes
-  any, the console answers as before, and the three calls below say that this server keeps none.
+  any, the console answers as before, and the three calls below say that this server keeps none. So does `GetTaskData`
+  of a run that ended (0017).
 - Provisional: that may be the journal's own database, because history has a schema of its own, `history`, with its own
   table of migrations. In one schema the two sets of migrations would share a table, each refusing the other's
   versions.
@@ -112,7 +113,8 @@ place at once; once building has begun, the place is free when it ends.
 | when a flow version was registered | it is known from a snapshot, after a gap | not sent |
 | when a gap began | history held nothing before it | `Gap.from_ms` is absent |
 
-The outputs of tasks are not kept in history.
+The outputs of tasks are kept from the second migration on; of a task that succeeded before it they are not recorded
+(0017).
 
 ## What it costs
 
@@ -173,8 +175,10 @@ console:
   be read (0015). Encoding and compressing a page are still done on the async threads. How long any of this takes for
   the largest page was not measured.
 - **A queue for past runs' pages can refuse all others.** Places are given in the order they are asked for, so one who
-  keeps more than 3 s of large pages waiting has every other `GetPastRun` refused for as long as that lasts. A share of
-  the places for each caller would close it, which needs the listener to tell callers apart.
+  keeps more than 3 s of large pages waiting has every other `GetPastRun` refused for as long as that lasts.
+  `GetTaskData` of runs that ended uses the same two places (0017), so it can make a `GetPastRun` wait or be refused,
+  and the other way round. A share of the places for each caller would close it, which needs the listener to tell
+  callers apart.
 
 ## Not built
 

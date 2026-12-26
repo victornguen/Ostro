@@ -7,8 +7,8 @@ use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 mod history;
 mod journal;
 pub use history::{
-    Blame, EndedRun, FailedTask, Gap, History, MOST_ATTEMPTS, Outcome, PastAttempt, PastRun, PastTask, Projector,
-    Reach, Wanted,
+    Blame, EndedRun, FailedTask, Gap, History, MOST_ATTEMPTS, MOST_OUTPUT_BYTES, Outcome, PastAttempt, PastOutputs,
+    PastRun, PastTask, Pinned, Projector, Reach, Wanted,
 };
 pub use journal::{Entry, Held, LeaderInfo, MOST_BYTES, MOST_ROWS, NewFact, NewKey, Page, Tail};
 

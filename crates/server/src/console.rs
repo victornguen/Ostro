@@ -18,13 +18,14 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response as HttpResponse};
 use axum::routing::get;
 use ostro_core::fact::RunEnd;
+use ostro_core::model::RunId;
 use ostro_proto::MAX_MESSAGE_BYTES;
 use ostro_proto::console::{self, console_server::Console, console_server::ConsoleServer};
 use ostro_proto::v2::control_client::ControlClient;
 use ostro_proto::v2::control_server::Control as _;
 use ostro_proto::v2::{self as proto, Agents};
 use ostro_store::{History, LeaderInfo, Reach, StoreError, Wanted};
-use tokio::sync::{OnceCell, Semaphore};
+use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, timeout, timeout_at};
 use tonic::service::Routes;
 use tonic::transport::{Channel, Endpoint};
@@ -41,6 +42,7 @@ use crate::clock;
 use crate::gateway::{Gateway, unexpected};
 use crate::hub::{Answer, Leads, Read, Reply};
 use crate::past;
+use crate::views::Held;
 use crate::wire::check_name;
 
 /// Pages this listener asks of the node at once. The node answers them in its main loop.
@@ -60,6 +62,9 @@ const PACE: Duration = Duration::from_secs(5);
 /// How long a read of history may take, the wait for a connection included. The pool's own limits do not bound it: a
 /// server that has gone silent after connecting is waited for.
 const HISTORY: Duration = Duration::from_secs(3);
+/// How long the node may take to say whether it has the run of a task's data, the wait for a turn included. History can
+/// answer for a run that ended also when the node cannot.
+const NODE: Duration = Duration::from_secs(1);
 /// Past runs' pages that are built at a time.
 const PAST_PAGES: usize = 2;
 /// Ended runs in one answer.
@@ -294,9 +299,7 @@ impl Pages {
                 ));
             }
         };
-        let Ok(Ok(turn)) = timeout(TURN, self.turns.clone().acquire_owned()).await else {
-            return Err(Status::unavailable("this server is busy with other pages, so it did not build this one"));
-        };
+        let turn = self.turn().await?;
         let pages = self.clone();
         // A task of its own, so that the turn lasts until the node has answered: when a browser gives up, this future
         // is dropped, but its question stays in the node's queue.
@@ -307,6 +310,45 @@ impl Pages {
             Ok((pages.gateway.read(|reply| read(leads, reply)).await?, leader))
         });
         asked.await.map_err(|_| Status::internal("the page could not be built"))?
+    }
+
+    async fn turn(&self) -> Result<OwnedSemaphorePermit, Status> {
+        let turn = timeout(TURN, self.turns.clone().acquire_owned()).await.ok().and_then(Result::ok);
+        let busy = || Status::unavailable("this server is busy with other pages, so it did not build this one");
+        turn.ok_or_else(busy)
+    }
+
+    /// A place for what is built of a past run's rows. Taken before they are read, so that the rows of no more runs
+    /// than these are held either.
+    async fn place(&self, until: Instant, run: RunId) -> Result<OwnedSemaphorePermit, Status> {
+        if let Ok(Ok(place)) = timeout_at(until, self.past_pages.clone().acquire_owned()).await {
+            return Ok(place);
+        }
+        if let Some(times) = self.crowded.happened() {
+            let waited = HISTORY.as_secs();
+            warn!(times, run, "a past run was refused: {waited} s in the queue for {PAST_PAGES} places to build pages");
+        }
+        Err(did_not_answer())
+    }
+
+    /// Works on the rows of a past run off the threads that schedule. Work that has begun cannot be stopped, so its
+    /// place goes with it and is free when it is done, whether or not the browser still waits.
+    async fn build<T: Send + 'static>(
+        &self,
+        place: OwnedSemaphorePermit,
+        run: RunId,
+        work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+    ) -> Result<(OwnedSemaphorePermit, T), Status> {
+        let built = tokio::task::spawn_blocking(move || (place, work()));
+        let (place, built) = built.await.map_err(|_| Status::internal("the page could not be built"))?;
+        // As during an upgrade, when a newer server wrote a flow that this one cannot read.
+        let built = built.map_err(|error| {
+            if let Some(times) = self.unshown.happened() {
+                warn!(times, run, "cannot read a run of history: {error:#}");
+            }
+            Status::unavailable("this server cannot read what history holds of this run")
+        })?;
+        Ok((place, built))
     }
 
     /// The agents of the leader that holds the lease, as it tells them. `None` on that leader itself, which knows.
@@ -457,8 +499,8 @@ impl Console for Pages {
     }
 
     async fn get_run(&self, request: Request<console::GetRunRequest>) -> Answered<console::RunPage> {
-        let run = request.into_inner().run;
-        match self.page(move |leads, reply| Read::RunPage { run, leads, reply }).await? {
+        let console::GetRunRequest { run, specs_of } = request.into_inner();
+        match self.page(move |leads, reply| Read::RunPage { run, specs_of, leads, reply }).await? {
             (Answer::RunPage(Some(mut page)), leader) => {
                 self.complete(&mut page.head, leader);
                 Ok(Response::new(page))
@@ -534,35 +576,58 @@ impl Console for Pages {
         let run = request.into_inner().run;
         // One limit for the wait for a place and for the read.
         let until = Instant::now() + HISTORY;
-        // Taken before the read, so that the rows of no more runs than these are held either.
-        let Ok(Ok(place)) = timeout_at(until, self.past_pages.clone().acquire_owned()).await else {
-            if let Some(times) = self.crowded.happened() {
-                let waited = HISTORY.as_secs();
-                warn!(
-                    times,
-                    run, "a past run was refused: {waited} s in the queue for {PAST_PAGES} places to build pages"
-                );
-            }
-            return Err(did_not_answer());
-        };
+        let place = self.place(until, run).await?;
         let (reach, found) = self.recall(until, history.past(run)).await?;
         let found = found.ok_or_else(|| Status::not_found("history has no such run that ended"))?;
-        // Off the threads that schedule. A build that has begun cannot be stopped, so its place goes with it and is free
-        // when it is done, whether or not the browser still waits.
-        let built = tokio::task::spawn_blocking(move || {
-            let _place = place;
-            past::page(found)
-        });
-        let built = built.await.map_err(|_| Status::internal("the page could not be built"))?;
-        // As during an upgrade, when a newer server wrote a flow that this one cannot read.
-        let (page, attempts_left_out) = built.map_err(|error| {
-            if let Some(times) = self.unshown.happened() {
-                warn!(times, run, "cannot read a run of history: {error:#}");
-            }
-            Status::unavailable("this server cannot read what history holds of this run")
-        })?;
+        let (_, (page, attempts_left_out)) = self.build(place, run, move || past::page(found)).await?;
         let history = Some(self.history_head(reach));
         Ok(Response::new(console::PastRun { history, page: Some(page), attempts_left_out }))
+    }
+
+    async fn get_task_data(&self, request: Request<console::GetTaskDataRequest>) -> Answered<console::TaskData> {
+        let console::GetTaskDataRequest { run, task } = request.into_inner();
+        let no_task = || Status::not_found("the run's version of its flow has no such task");
+        let wanted = task.clone();
+        let held = async {
+            let (turn, gateway) = (self.turn().await?, self.gateway.clone());
+            // A task of its own, as for a page.
+            let held = tokio::spawn(async move {
+                let _turn = turn;
+                gateway.read(|reply| Read::TaskData { run, task: wanted, reply }).await
+            });
+            held.await.map_err(|_| Status::internal("the data could not be read"))?
+        };
+        let late = || Err(Status::unavailable("this server did not say in time whether it has this run"));
+        // When the run ended, if the node knows, or why the node said nothing: history may have the run all the same.
+        let ended = match timeout(NODE, held).await.unwrap_or_else(|_| late()) {
+            Ok(Answer::TaskData(Held::Data(data))) => return Ok(Response::new(data)),
+            Ok(Answer::TaskData(Held::NoTask)) => return Err(no_task()),
+            Ok(Answer::TaskData(Held::Ended(at))) => Ok(Some(at)),
+            Ok(Answer::TaskData(Held::Unknown)) => Ok(None),
+            Ok(other) => return Err(unexpected(other)),
+            Err(silent) => Err(silent),
+        };
+
+        let history = match (self.history(), &ended) {
+            (Err(_), Err(silent)) => return Err(silent.clone()),
+            (history, _) => history?,
+        };
+        // One limit for the wait for a place and for both reads.
+        let until = Instant::now() + HISTORY;
+        let place = self.place(until, run).await?;
+        let (reach, pinned) = self.recall(until, history.pinned(run)).await?;
+        let pinned = pinned.ok_or_else(|| match ended {
+            Err(silent) => silent,
+            Ok(Some(at)) if reach.time <= at => {
+                Status::unavailable("history has not read as far as the end of this run yet")
+            }
+            Ok(_) => Status::not_found("this server has no such unfinished run, and history no such run that ended"),
+        })?;
+        let (place, asked) = self.build(place, run, move || past::asked(&pinned, &task)).await?;
+        let asked = asked.ok_or_else(no_task)?;
+        let kept = self.recall(until, history.outputs(run, &asked.positions)).await?;
+        let (_, data) = self.build(place, run, move || past::data(&asked, &kept)).await?;
+        Ok(Response::new(data))
     }
 }
 
@@ -601,7 +666,7 @@ mod tests {
     use super::*;
     use crate::node::tests::Scratch;
     use crate::past::tests::kept;
-    use crate::views::tests::{Node, flow, task};
+    use crate::views::tests::{Node, flow, inline, input, output_of, task, values};
 
     const HOST: &str = "console.test:7481";
     const OVERVIEW: &str = "/ostro.console.v1.Console/GetOverview";
@@ -664,6 +729,11 @@ mod tests {
         }
 
         async fn get_recent_runs(&self, _: Request<console::GetRecentRunsRequest>) -> Answered<console::RecentRuns> {
+            self.called();
+            Ok(Response::new(Default::default()))
+        }
+
+        async fn get_task_data(&self, _: Request<console::GetTaskDataRequest>) -> Answered<console::TaskData> {
             self.called();
             Ok(Response::new(Default::default()))
         }
@@ -1246,6 +1316,135 @@ mod tests {
         let gateway = Gateway { store: scratch.store().await, hub: Arc::new(crate::hub::Hub::new(reads)) };
         let pages = super::Pages::new(gateway, "http://node.test".into(), Some(history));
         Some((scratch, db, pages))
+    }
+
+    /// These pages, asked of a node that answers as this one does.
+    fn answered_by(pages: &super::Pages, node: Node, history: Option<History>) -> super::Pages {
+        let (reads, mut asked) = tokio::sync::mpsc::channel(10);
+        tokio::spawn(async move {
+            while let Some(read) = asked.recv().await {
+                node.answer(read);
+            }
+        });
+        let store = pages.gateway.store.clone();
+        let gateway = Gateway { store, hub: Arc::new(crate::hub::Hub::new(reads)) };
+        super::Pages::new(gateway, "http://node.test".into(), history)
+    }
+
+    /// Run 1 ended, run 2 goes on. In both, `b` has read what `a` returned.
+    fn returning() -> Node {
+        let reads = serde_json::json!([output_of("x", "a", "return"), input("n", serde_json::json!({"constant": 1}))]);
+        let tasks = [task("a", serde_json::json!({})), task("b", serde_json::json!({"inputs": reads}))];
+        let mut node = Node::new(flow("f", &tasks, serde_json::json!({})));
+        for run in [2, 1] {
+            node.at += 10;
+            node.start(run);
+            node.run(run, 0, "w");
+            node.returned(run, 0, vec![inline("return", run.into())]);
+            node.run(run, 1, "w");
+        }
+        node.fail(1, 1, None, None);
+        node.finish(1, RunEnd::Failed);
+        node
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tasks_data_is_the_nodes_while_the_run_goes_on_and_then_historys() {
+        let Some((scratch, db, pages)) = of_history(&returning(), "data").await else { return };
+        let pages = answered_by(&pages, returning(), pages.history.clone());
+        let ask = async |pages: &super::Pages, run: i64, task: &str| {
+            let request = console::GetTaskDataRequest { run, task: task.into() };
+            pages.get_task_data(Request::new(request)).await.map(Response::into_inner)
+        };
+        let refused = async |pages: &super::Pages, run: i64, task: &str| {
+            let refused = ask(pages, run, task).await.unwrap_err();
+            (refused.code(), refused.message().to_owned())
+        };
+        for (run, from_history, given) in [(2, false, "2"), (1, true, "1")] {
+            let data = ask(&pages, run, "b").await.unwrap();
+            assert_eq!((data.from_history, data.outputs_recorded), (from_history, false), "run {run}");
+            assert_eq!(values(&data.inputs), [("x", Some(given)), ("n", Some("1"))], "run {run}");
+            let data = ask(&pages, run, "a").await.unwrap();
+            assert_eq!((data.from_history, data.outputs_recorded), (from_history, true), "run {run}");
+            assert_eq!(values(&data.outputs), [("return", Some(given))], "run {run}");
+            let (code, message) = refused(&pages, run, "c").await;
+            assert_eq!((code, &*message), (tonic::Code::NotFound, "the run's version of its flow has no such task"));
+        }
+        assert_eq!(refused(&pages, 3, "a").await.0, tonic::Code::NotFound, "no such run");
+        assert_eq!(pages.past_pages.available_permits(), PAST_PAGES);
+
+        // A node without history: what it has itself, and no more.
+        let without = answered_by(&pages, returning(), None);
+        assert_eq!(values(&ask(&without, 2, "a").await.unwrap().outputs), [("return", Some("2"))]);
+        let none = (tonic::Code::FailedPrecondition, "this server keeps no history".to_owned());
+        assert_eq!(refused(&without, 1, "a").await, none);
+
+        // Written by a newer server: said in this server's own words.
+        sqlx::query("update history.task set outputs_json = '[{}]'").execute(&db).await.unwrap();
+        let unread = "this server cannot read what history holds of this run".to_owned();
+        assert_eq!(refused(&pages, 1, "a").await, (tonic::Code::Unavailable, unread));
+
+        // History has yet to read that the run ended: it is not said that there is no such run.
+        let sql = "update history.run set state = 'running' where run = 1; update history.projected set time_ms = 5";
+        sqlx::raw_sql(sql).execute(&db).await.unwrap();
+        let behind = "history has not read as far as the end of this run yet".to_owned();
+        assert_eq!(refused(&pages, 1, "a").await, (tonic::Code::Unavailable, behind));
+        // It has read past the end, and lacks the run for a gap.
+        sqlx::query("update history.projected set time_ms = 1000").execute(&db).await.unwrap();
+        assert_eq!(refused(&pages, 1, "a").await.0, tonic::Code::NotFound);
+        scratch.drop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tasks_data_waits_for_a_place_and_is_given_up_in_time() {
+        let Some((scratch, _, pages)) = of_history(&returning(), "data_late").await else { return };
+        let ask = async |pages: &super::Pages| {
+            let start = Instant::now();
+            let request = console::GetTaskDataRequest { run: 1, task: "a".into() };
+            let answer = timeout(2 * HISTORY, pages.get_task_data(Request::new(request))).await;
+            let refused = answer.expect("it was never given up").unwrap_err();
+            assert_eq!((refused.code(), refused.message()), (tonic::Code::Unavailable, "history did not answer"));
+            assert!(start.elapsed() >= HISTORY, "{:?}", start.elapsed());
+        };
+        let crowded = answered_by(&pages, returning(), pages.history.clone());
+        let _places = crowded.past_pages.acquire_many(PAST_PAGES as u32).await.unwrap();
+        ask(&crowded).await;
+        let silent = History::new(&silent_database().await, 0).unwrap();
+        let silent = answered_by(&pages, returning(), Some(silent));
+        ask(&silent).await;
+        assert_eq!(silent.past_pages.available_permits(), PAST_PAGES);
+        scratch.drop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_that_does_not_answer_does_not_keep_history_from_it() {
+        let Some((scratch, _, refusing)) = of_history(&returning(), "data_silent").await else { return };
+        let (reads, _asked) = tokio::sync::mpsc::channel(10);
+        let gateway = Gateway { hub: Arc::new(crate::hub::Hub::new(reads)), ..refusing.gateway.clone() };
+        let silent = |history| super::Pages::new(gateway.clone(), "http://node.test".into(), history);
+        let with_history = silent(refusing.history.clone());
+        let ask = async |pages: &super::Pages, run: i64| {
+            let request = console::GetTaskDataRequest { run, task: "a".into() };
+            let answer = timeout(HISTORY, pages.get_task_data(Request::new(request))).await;
+            answer.expect("it waits for the node").map(Response::into_inner)
+        };
+        // More often than there are turns: the first questions keep theirs, since the node may yet answer them.
+        for _ in 0..=TURNS {
+            let data = ask(&with_history, 1).await.unwrap();
+            assert!(data.from_history && data.outputs_recorded, "{data:?}");
+        }
+        assert_eq!(with_history.turns.available_permits(), 0);
+        let data = ask(&refusing, 1).await.unwrap();
+        assert!(data.from_history && data.outputs_recorded, "{data:?}");
+
+        // One goes on, the other never was, and this server cannot tell which.
+        let without = silent(None);
+        for (pages, run) in [(&with_history, 2), (&with_history, 3), (&refusing, 2), (&without, 1)] {
+            let refused = ask(pages, run).await.unwrap_err();
+            assert_eq!(refused.code(), tonic::Code::Unavailable, "run {run}: {refused}");
+        }
+        assert_eq!(with_history.past_pages.available_permits(), PAST_PAGES);
+        scratch.drop().await;
     }
 
     /// A newer server may have written what this one cannot read. The browser is told so in this server's own words:

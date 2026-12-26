@@ -13,6 +13,7 @@ mod agents;
 mod attempts;
 mod runs;
 
+pub use attempts::{Given, inputs};
 pub use runs::{is_scheduled_key, scheduled_key};
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};

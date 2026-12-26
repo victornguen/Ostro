@@ -231,8 +231,8 @@ impl Recent {
         }
     }
 
-    /// Keeps a run that ends, as it is then, without its outputs: they take up to a megabyte a task, and no page shows
-    /// them.
+    /// Keeps a run that ends, as it is then, without its outputs: they take up to a megabyte a task, no page shows
+    /// them, and a task's data is then read from history.
     pub fn keep(&mut self, run: RunId, row: &Run) {
         let task = |task: &Task| Task {
             outputs: Vec::new(),
@@ -413,14 +413,18 @@ pub fn answer(
             }
             (reply, Ok(Answer::Flow(page)))
         }
-        Read::RunPage { run, leads, reply } => {
+        Read::RunPage { run, specs_of, leads, reply } => {
             let agents = known(leads);
             let source = Source { agents: agents.as_deref(), ..base };
-            let mut page = built.page(Instant::now, source, |source| views::run_page(source, run, MOST_SPANS));
+            let mut page =
+                built.page(Instant::now, source, |source| views::run_page(source, run, MOST_SPANS, &specs_of));
             if let Some(page) = &mut page {
                 stamp(&mut page.head);
             }
             (reply, Ok(Answer::RunPage(page)))
+        }
+        Read::TaskData { run, task, reply } => {
+            (reply, Ok(Answer::TaskData(views::task_data(state, recent, run, &task))))
         }
         Read::Agents { reply } => {
             (reply, leader.map(|leader| Answer::Agents(views::agents(leader))).ok_or_else(ostro_proto::standby))

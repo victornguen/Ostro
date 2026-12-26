@@ -7,10 +7,49 @@ use std::ops::Bound;
 use serde_json::Value as Json;
 
 use super::{Effect, INFRA_ATTEMPTS, INLINE_MAX, Leader, MAX_FACTS, Outcome, SCHEMA_MAX, Work};
-use crate::fact::{Cause, Data, Fact, Feature, Token, Value};
-use crate::ir::{LONGEST_MS, OutputIr, Retry, Source};
+use crate::fact::{Cause, Data, Fact, Feature, Ref, Token, Value};
+use crate::ir::{Flow, LONGEST_MS, OutputIr, Retry, Source, TaskIr};
 use crate::model::{Ms, RunId};
 use crate::state::{Place, Task, TaskState};
+
+/// What a task is given for one of its inputs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Given<'a> {
+    Inline(&'a Json),
+    Ref(&'a Ref),
+}
+
+/// A task's inputs by name, in the order it declares them. `returned` tells what the task at a position returned. An
+/// agent is sent exactly this, with null for `None`: the run has no such parameter, or the other task did not return.
+pub fn inputs<'a>(
+    flow: &'a Flow,
+    spec: &'a TaskIr,
+    params: &'a Json,
+    returned: impl Fn(u16) -> Option<&'a [Data]>,
+) -> impl Iterator<Item = (&'a str, Option<Given<'a>>)> {
+    spec.inputs.iter().map(move |input| {
+        let given = match &input.from {
+            Source::Param(name) => params.get(name).map(Given::Inline),
+            Source::Constant(value) => Some(Given::Inline(value)),
+            // Under `all_done` or `any_failed` an upstream may have ended without its output.
+            Source::Output { task, name } => flow
+                .position(task)
+                .and_then(&returned)
+                .and_then(|outputs| outputs.iter().find(|output| &output.name == name))
+                .map(|output| Given::of(&output.value)),
+        };
+        (input.name.as_str(), given)
+    })
+}
+
+impl<'a> Given<'a> {
+    pub fn of(value: &'a Value) -> Self {
+        match value {
+            Value::Inline(json) => Self::Inline(json),
+            Value::Ref(stored) => Self::Ref(stored),
+        }
+    }
+}
 
 impl Leader {
     /// Per pool, the longest waiting task first, to the least loaded connected agent with room.
@@ -72,18 +111,13 @@ impl Leader {
         let run = self.state.run(token.run)?;
         let flow = self.state.flow_of(token.run)?;
         let spec = flow.task(token.task)?;
-        let inputs = spec.inputs.iter().map(|input| {
-            let value = match &input.from {
-                Source::Param(name) => Value::Inline(run.params.get(name).cloned().unwrap_or(Json::Null)),
-                Source::Constant(value) => Value::Inline(value.clone()),
-                // Under `all_done` or `any_failed` an upstream may have ended without its output.
-                Source::Output { task, name } => flow
-                    .position(task)
-                    .and_then(|up| self.state.task(token.run, up))
-                    .and_then(|up| up.outputs.iter().find(|output| &output.name == name))
-                    .map_or(Value::Inline(Json::Null), |output| output.value.clone()),
-            };
-            Data { name: input.name.clone(), value }
+        let returned = |up: u16| self.state.task(token.run, up).map(|up| up.outputs.as_slice());
+        let inputs = inputs(flow, spec, &run.params, returned).map(|(name, given)| {
+            let value = given.map_or(Value::Inline(Json::Null), |given| match given {
+                Given::Inline(json) => Value::Inline(json.clone()),
+                Given::Ref(stored) => Value::Ref(stored.clone()),
+            });
+            Data { name: name.to_owned(), value }
         });
         Some(Work {
             namespace: flow.ir().namespace.clone(),

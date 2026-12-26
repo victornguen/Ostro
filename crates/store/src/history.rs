@@ -25,6 +25,9 @@ const READERS: u32 = 4;
 pub(crate) const SCHEMA: &str = "history";
 /// Of the attempts of one run that are read at once.
 pub const MOST_ATTEMPTS: i64 = 10_000;
+/// Of outputs that are read at once, in bytes. A task may read from thousands of others, each of which may have
+/// returned a megabyte, and the process that holds them also schedules.
+pub const MOST_OUTPUT_BYTES: i64 = 16 * 1024 * 1024;
 
 /// One read is one moment: how far history has got is that of the rows that come with it.
 const READ: &str = "begin isolation level repeatable read, read only";
@@ -198,6 +201,23 @@ pub struct PastRun {
     pub attempts_left_out: i64,
 }
 
+/// What a run that ended is pinned to: with it, and with what its tasks returned, one can tell what each was given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pinned {
+    pub params_json: String,
+    /// The version's whole `Ir`.
+    pub graph_json: String,
+}
+
+/// What a task that succeeded returned.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct PastOutputs {
+    /// In its version of the flow.
+    pub position: i32,
+    /// The `Vec<Data>` of its fact. None: it is recorded, but there was no room for it.
+    pub outputs_json: Option<String>,
+}
+
 /// The read model. Every session has a schema of its own to look in, `history`: the database may be the journal's.
 #[derive(Debug, Clone)]
 pub struct History {
@@ -297,6 +317,34 @@ impl History {
             attempts_left_out,
         };
         Ok((reach, Some(past)))
+    }
+
+    /// `None`: history has no such run that ended.
+    pub async fn pinned(&self, run: RunId) -> Result<(Reach, Option<Pinned>), StoreError> {
+        let mut read = self.pool.begin_with(READ).await?;
+        let reach = self.reach(&mut read).await?;
+        let sql = "select r.params_json, v.graph_json
+                   from run r join flow_version v using (shard, flow, version)
+                   where r.shard = $1 and r.run = $2 and r.state in ('succeeded', 'failed', 'cancelled')";
+        let row: Option<(String, String)> =
+            sqlx::query_as(sql).bind(self.shard).bind(run).fetch_optional(&mut *read).await?;
+        read.commit().await?;
+        Ok((reach, row.map(|(params_json, graph_json)| Pinned { params_json, graph_json })))
+    }
+
+    /// What the tasks at these positions of a run returned, in the order asked for. One that is not in the answer has
+    /// nothing recorded. The texts take [`MOST_OUTPUT_BYTES`] together: from the first that does not fit on, they are
+    /// left out.
+    pub async fn outputs(&self, run: RunId, positions: &[i32]) -> Result<Vec<PastOutputs>, StoreError> {
+        let sql = "select t.position,
+                          case when sum(octet_length(t.outputs_json)) over (order by p.place) <= $4
+                               then t.outputs_json end as outputs_json
+                   from unnest($3::integer[]) with ordinality as p (position, place)
+                   join task t on t.shard = $1 and t.run = $2 and t.position = p.position
+                   where t.outputs_json is not null
+                   order by p.place";
+        let asked = sqlx::query_as(sql).bind(self.shard).bind(run).bind(positions).bind(MOST_OUTPUT_BYTES);
+        Ok(asked.fetch_all(&self.pool).await?)
     }
 
     /// For the test that each question meets its index: the plan of what [`History::ended`] sends, with the same
@@ -447,7 +495,7 @@ impl Projector {
         let mut rows = Rows::load(&mut batch, self.shard, facts).await?;
         for fact in facts {
             known |= tells_causes(fact);
-            rows.change(fact, known);
+            rows.change(fact, known)?;
         }
         rows.store(&mut batch, self.shard).await?;
         batch.commit().await?;
@@ -595,6 +643,10 @@ fn text(raw: &str) -> String {
     raw.replace('\0', "\u{fffd}")
 }
 
+fn unwritable(error: serde_json::Error) -> StoreError {
+    sqlx::Error::Encode(error.into()).into()
+}
+
 /// A version that is there already is the same; at most its time of registration was not known.
 // ponytail: a statement for each version, since `unnest` cannot give every row an array of its own. They are few.
 async fn put_version(
@@ -603,7 +655,7 @@ async fn put_version(
     flow: &Flow,
     registered_at: Option<Ms>,
 ) -> Result<(), StoreError> {
-    let graph = serde_json::to_string(flow.ir()).map_err(|error| sqlx::Error::Encode(error.into()))?;
+    let graph = serde_json::to_string(flow.ir()).map_err(unwritable)?;
     let sql = "insert into flow_version as v (shard, flow, version, registered_at_ms, task_ids, graph_json)
                values ($1, $2, $3, $4, $5, $6)
                on conflict (shard, flow, version) do update
@@ -650,6 +702,9 @@ struct TaskRow {
     infra_failures: i64,
     ready_at_ms: Option<Ms>,
     ended_at_ms: Option<Ms>,
+    /// Only what this batch adds: they can be large, so what is there is not read, and storing the row keeps it.
+    #[sqlx(default)]
+    outputs_json: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -734,7 +789,7 @@ impl Rows {
     }
 
     /// Follows the core's fold of the same fact. `causes`: the journal tells by now who caused a failure.
-    fn change(&mut self, fact: &Fact, causes: bool) {
+    fn change(&mut self, fact: &Fact, causes: bool) -> Result<(), StoreError> {
         match fact {
             // Versions have been written already.
             Fact::FlowRegistered { .. }
@@ -789,7 +844,7 @@ impl Rows {
                 }
             }
             Fact::TaskAssigned { at, token, agent } => {
-                let Some(row) = self.task(token.run, token.task) else { return };
+                let Some(row) = self.task(token.run, token.task) else { return Ok(()) };
                 let number = i64::from(token.attempt);
                 row.state = "assigned".to_owned();
                 row.attempts = number;
@@ -828,8 +883,11 @@ impl Rows {
             }
             // A late one ends its attempt again, which had counted as lost: it is the task's latest until another is
             // assigned.
-            Fact::TaskSucceeded { at, token, .. } => {
+            Fact::TaskSucceeded { at, token, outputs } => {
                 self.done(token.run, token.task, *at, "succeeded");
+                if let Some(row) = self.task(token.run, token.task) {
+                    row.outputs_json = Some(serde_json::to_string(outputs).map_err(unwritable)?);
+                }
                 if let Some(attempt) = self.latest(token.run, token.task) {
                     attempt.end(*at, "succeeded", None, None);
                 }
@@ -870,6 +928,7 @@ impl Rows {
                 }
             }
         }
+        Ok(())
     }
 
     /// The task's row, made now if nothing has happened to it yet. `None` for a run that history does not hold.
@@ -887,6 +946,7 @@ impl Rows {
             infra_failures: 0,
             ready_at_ms: None,
             ended_at_ms: None,
+            outputs_json: None,
         }))
     }
 
@@ -958,17 +1018,19 @@ impl Rows {
             .await?;
         let tasks = &self.tasks;
         let sql = "insert into task (shard, run, position, state, attempts, user_failures, infra_failures, ready_at_ms,
-                                     ended_at_ms, id)
+                                     ended_at_ms, outputs_json, id)
                    select $1, t.*, (select v.task_ids[t.position + 1] from run r join flow_version v
                                     on v.shard = $1 and v.flow = r.flow and v.version = r.version
                                     where r.shard = $1 and r.run = t.run)
                    from unnest($2::bigint[], $3::integer[], $4::text[], $5::bigint[], $6::bigint[], $7::bigint[],
-                               $8::bigint[], $9::bigint[])
-                       as t (run, position, state, attempts, user_failures, infra_failures, ready_at_ms, ended_at_ms)
+                               $8::bigint[], $9::bigint[], $10::text[])
+                       as t (run, position, state, attempts, user_failures, infra_failures, ready_at_ms, ended_at_ms,
+                             outputs_json)
                    on conflict (shard, run, position) do update
                    set state = excluded.state, attempts = excluded.attempts, user_failures = excluded.user_failures,
                        infra_failures = excluded.infra_failures, ready_at_ms = excluded.ready_at_ms,
-                       ended_at_ms = excluded.ended_at_ms";
+                       ended_at_ms = excluded.ended_at_ms,
+                       outputs_json = coalesce(excluded.outputs_json, task.outputs_json)";
         sqlx::query(sql)
             .bind(shard)
             .bind(column(tasks, |row| row.run))
@@ -979,6 +1041,7 @@ impl Rows {
             .bind(column(tasks, |row| row.infra_failures))
             .bind(column(tasks, |row| row.ready_at_ms))
             .bind(column(tasks, |row| row.ended_at_ms))
+            .bind(column(tasks, |row| row.outputs_json.as_deref()))
             .execute(&mut *batch)
             .await?;
         let attempts = &self.attempts;

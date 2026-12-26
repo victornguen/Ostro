@@ -5,8 +5,8 @@ package ostro.console.v1;
 // What the browser console may ask a node, and nothing else: the console's listener offers only this service.
 //
 // Any node answers the first three reads from its own fold of the journal, and the three of runs that ended from the
-// history database, which follows the journal. Trigger and Cancel are passed to the leader by the node that was asked,
-// so the browser only ever talks to the node that served its page.
+// history database, which follows the journal; GetTaskData uses the one or the other. Trigger and Cancel are passed to
+// the leader by the node that was asked, so the browser only ever talks to the node that served its page.
 //
 // Every time is in milliseconds since the Unix epoch. A time that is absent was not recorded: the console says so
 // and never fills one in. A run's id is text in the browser, where a 64-bit number is awkward as a link or a key.
@@ -25,6 +25,14 @@ service Console {
   rpc GetPastRun(GetPastRunRequest) returns (PastRun);
   // The latest runs that ended, and how many failed in the last 24 hours. Fails as ListEndedRuns does.
   rpc GetRecentRuns(GetRecentRunsRequest) returns (RecentRuns);
+  // One task of a run: what it is given and what it returned. From the node's own state while the run is unfinished,
+  // otherwise from history: of a run that ended a node keeps no values, also where it still has the tasks. NOT_FOUND:
+  // no such run or task. FAILED_PRECONDITION and UNAVAILABLE as GetPastRun, when the run is not among the node's
+  // unfinished ones. UNAVAILABLE too when the node does not say in time whether the run is, and history has no such run
+  // that ended or the node keeps no history; and while history has not read as far as the end of a run that just ended,
+  // if the node knows of that end: one that has started since may not, and then the answer is NOT_FOUND until history
+  // has read it.
+  rpc GetTaskData(GetTaskDataRequest) returns (TaskData);
   // As Control.Trigger: the same checks, the same refusals, word for word.
   rpc Trigger(TriggerRequest) returns (TriggerReply);
   rpc Cancel(CancelRequest) returns (CancelReply);
@@ -32,7 +40,12 @@ service Console {
 
 message GetOverviewRequest {}
 message GetFlowRequest { string flow = 1; }
-message GetRunRequest { int64 run = 1 [jstype = JS_STRING]; }
+message GetRunRequest {
+  int64 run = 1 [jstype = JS_STRING];
+  // The version of the run's flow whose `specs` and `params` the caller has from an earlier page. If it is the run's,
+  // the page comes without them: they are most of a large flow's page and never change. Empty: send them.
+  string specs_of = 2;
+}
 
 message TriggerRequest {
   string flow = 1;
@@ -418,6 +431,34 @@ message TaskSpec {
   optional int64 timeout_ms = 6;
   // `all_success`, `all_done` or `any_failed`.
   string rule = 7;
+  // In the order the task declares them, as the outputs.
+  repeated InputSpec inputs = 8;
+  repeated OutputSpec outputs = 9;
+}
+
+// Where a task's input comes from.
+message InputSpec {
+  string name = 1;
+  oneof from {
+    // The flow's parameter of this name.
+    string param = 2;
+    OutputOf output = 3;
+    string constant_json = 4;
+  }
+}
+
+// An output of another task of the flow.
+message OutputOf {
+  string task = 1;
+  string name = 2;
+}
+
+message OutputSpec {
+  string name = 1;
+  // The declared type, as the compiler wrote it.
+  string type_json = 2;
+  // False: the value is stored, and passed on by reference.
+  bool inline = 3;
 }
 
 message LimitUse {
@@ -449,11 +490,16 @@ message RunPage {
   string params_json = 5;
   optional string partition = 6;
   // False: the run ended and is no longer one that `Overview.ended` could list, so this node does not have its tasks;
-  // `tasks` and `edges` are empty.
+  // `tasks`, `edges`, `specs` and `params` are empty.
   bool tasks_kept = 7;
-  // In the order the flow declares them.
+  // In the order the flow declares them. Empty too for a run that was cancelled before it started.
   repeated TaskRow tasks = 8;
   repeated Edge edges = 9;
+  // Every task of the run's own version, which may be older than the flow's current one, in the order of `tasks`.
+  // Empty, as `params`, when the request's `specs_of` is `version`.
+  repeated TaskSpec specs = 10;
+  // The parameters that version declares.
+  repeated Param params = 11;
 }
 
 message TaskRow {
@@ -522,4 +568,44 @@ message RecentRuns {
   repeated RunRow runs = 2;    // the latest end first, without spans
   uint32 failed = 3;           // of the flow, or of all: ended as failed from `failed_since_ms` on
   int64 failed_since_ms = 4;   // 24 hours before `history.now_ms`, by the answering node's clock
+}
+
+message GetTaskDataRequest {
+  int64 run = 1 [jstype = JS_STRING];
+  string task = 2;
+}
+
+// The values together take at most 2 MiB: the outputs come first, then the inputs, and from the first value that does
+// not fit on, none is given.
+message TaskData {
+  // Every declared input, in the order the task declares them: what its agent is sent, or would be if the task started
+  // now.
+  repeated Datum inputs = 1;
+  // False: the task has not succeeded, or history did not keep what it returned.
+  bool outputs_recorded = 2;
+  repeated Datum outputs = 3;
+  bool from_history = 4;
+  // How many values were left out to keep the answer small: those with `Datum.left_out`.
+  uint32 left_out = 5;
+}
+
+message Datum {
+  string name = 1;
+  // Neither, without `left_out`: there is no value. An input has none when the task that makes it has not succeeded or
+  // its outputs are not recorded, or when the run has no such parameter; the agent is sent null for it.
+  oneof value {
+    string json = 2;
+    Stored stored = 3;
+  }
+  // There is more to know than this answer has room for: the value, or whether there is one.
+  bool left_out = 4;
+}
+
+// A value in storage.
+message Stored {
+  string uri = 1;
+  string version_id = 2;
+  string checksum = 3;
+  int64 size = 4;
+  string schema_json = 5;
 }

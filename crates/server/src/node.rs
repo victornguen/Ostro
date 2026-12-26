@@ -224,7 +224,7 @@ pub mod tests {
             Ok(Answer::Flow(Some(page))) => page,
             other => panic!("{other:?}"),
         };
-        match ask(hub, |reply| Read::RunPage { run, leads, reply }).await {
+        match ask(hub, |reply| Read::RunPage { run, specs_of: String::new(), leads, reply }).await {
             Ok(Answer::RunPage(Some(page))) => (flow, page),
             other => panic!("{other:?}"),
         }

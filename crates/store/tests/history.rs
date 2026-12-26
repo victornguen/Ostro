@@ -8,13 +8,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use ostro_core::fact::{Cause, Fact, Feature, RunEnd, SkipReason, Token, Trigger};
+use ostro_core::fact::{Cause, Data, Fact, Feature, Ref, RunEnd, SkipReason, Token, Trigger, Value};
 use ostro_core::ir::Flow;
 use ostro_core::model::{Ms, RunId};
 use ostro_core::state::{Run, State, TaskState};
 use ostro_store::{
-    Blame, EndedRun, FailedTask, Gap, History, MOST_ATTEMPTS, NewFact, Outcome, PastAttempt, PastTask, Projector,
-    Reach, Store, StoreError, Wanted,
+    Blame, EndedRun, FailedTask, Gap, History, MOST_ATTEMPTS, MOST_OUTPUT_BYTES, NewFact, Outcome, PastAttempt,
+    PastOutputs, PastTask, Pinned, Projector, Reach, Store, StoreError, Wanted,
 };
 use serde_json::{Value as Json, json};
 use sqlx::PgPool;
@@ -205,6 +205,11 @@ impl Script {
         self.add(|at| Fact::TaskSucceeded { at, token, outputs: Vec::new() })
     }
 
+    fn returned(&mut self, run: RunId, task: u16, attempt: u32, outputs: &[Data]) -> &mut Self {
+        let token = Token { run, task, attempt, nonce: 7 };
+        self.add(|at| Fact::TaskSucceeded { at, token, outputs: outputs.to_vec() })
+    }
+
     fn failed(&mut self, run: RunId, task: u16, cause: Cause, retry: bool, reason: Option<&str>) -> &mut Self {
         let reason = reason.map(str::to_owned);
         self.add(|at| Fact::TaskFailed { at, run, task, cause, retry_at: retry.then_some(at), reason })
@@ -235,6 +240,16 @@ impl Script {
     }
 }
 
+fn inline(name: &str, value: Json) -> Data {
+    Data { name: name.into(), value: Value::Inline(value) }
+}
+
+fn stored(name: &str) -> Data {
+    let schema = json!({"columns": [["id", "int64"], ["a\0b", "string"]]});
+    let (uri, version_id, checksum) = (format!("s3://b/{name}"), "v1".into(), "sha256:00".into());
+    Data { name: name.into(), value: Value::Ref(Ref { uri, version_id, checksum, size: 1 << 40, schema }) }
+}
+
 /// Everything that can become of a task and its attempts, in few facts.
 fn scripted() -> Vec<Fact> {
     let mut script = Script::default();
@@ -243,7 +258,8 @@ fn scripted() -> Vec<Fact> {
     script.begun(1, 0, 1).failed(1, 0, Cause::User, true, None);
     script.enabled(Feature::FailureCause);
     script.begun(1, 0, 2).failed(1, 0, Cause::Infra, true, Some("no memory"));
-    script.begun(1, 0, 3).suspected(1, 0, true).ready(1, 0).succeeded(1, 0, 3);
+    script.begun(1, 0, 3).suspected(1, 0, true).ready(1, 0);
+    script.returned(1, 0, 3, &[inline("late", json!("a\0b")), stored("rows")]);
     script.ready(1, 1).assigned(1, 1, 1).abandoned(1, 1).assigned(1, 1, 2);
     script.add(|at| Fact::TaskRunning { at, run: 1, task: 1 }).failed(1, 1, Cause::User, false, Some("broken"));
     script.skipped(1, 2, SkipReason::UpstreamFailed).finished(1, RunEnd::Failed);
@@ -307,6 +323,7 @@ struct TaskRow {
     ended_at_ms: Option<i64>,
     assigned: Option<i64>,
     started: Option<i64>,
+    outputs_json: Option<String>,
 }
 
 /// The shard's history holds exactly these runs, each as the server had it.
@@ -339,7 +356,7 @@ async fn assert_as_folded(scratch: &Scratch, shard: i16, ended: &BTreeMap<RunId,
         assert_eq!(row, (run.created_at, run.started_at, Some(*at), done), "{what}");
 
         let sql = "select t.position, t.state, t.attempts, t.user_failures, t.infra_failures, t.ready_at_ms,
-                          t.ended_at_ms, a.assigned_at_ms as assigned, a.started_at_ms as started
+                          t.ended_at_ms, a.assigned_at_ms as assigned, a.started_at_ms as started, t.outputs_json
                    from history.task t
                    left join history.attempt a on (a.shard, a.run, a.position, a.number)
                                                 = (t.shard, t.run, t.position, t.attempts)
@@ -362,6 +379,9 @@ async fn assert_as_folded(scratch: &Scratch, shard: i16, ended: &BTreeMap<RunId,
                 assert!(known.is_none() || held == known, "{what}: {of} at {held:?}, not {known:?}");
             }
             assert!(row.ended_at_ms.is_some(), "{what}");
+            let outputs = row.outputs_json.as_ref().map(|text| serde_json::from_str::<Vec<Data>>(text).unwrap());
+            let expected = (task.state == TaskState::Succeeded).then(|| task.outputs.clone());
+            assert_eq!(outputs, expected, "{what}: recorded if it succeeded, and only then");
         }
         // Each attempt has its row, and none is left under way.
         let sql = "select count(*), count(outcome), count(ended_at_ms)
@@ -1062,6 +1082,172 @@ async fn a_run_is_returned_with_every_attempt() {
         outcomes,
         [outcome(0, 1, Outcome::Abandoned), outcome(0, 2, Outcome::Succeeded), outcome(1, 1, Outcome::Cancelled)]
     );
+    scratch.drop().await;
+}
+
+/// Four tasks: one whose attempt had counted as lost returns late, one returns nothing, one fails and one is skipped.
+fn returning() -> Vec<Fact> {
+    let mut script = Script::default();
+    script.registered(flow("1", &["late", "nothing", "fails", "skipped"])).created(1, "1").started(1);
+    script.begun(1, 0, 1).suspected(1, 0, true).ready(1, 0);
+    script.returned(1, 0, 1, &[inline("zero", json!({"a\0": "b\0", "n": 0.1})), stored("rows")]);
+    script.begun(1, 1, 1).succeeded(1, 1, 1).begun(1, 2, 1).failed(1, 2, Cause::User, false, None);
+    script.skipped(1, 3, SkipReason::UpstreamFailed);
+    script.facts
+}
+
+#[tokio::test]
+async fn outputs_are_kept_as_they_were_written() {
+    let Some(scratch) = Scratch::new("outputs").await else { return };
+    let mut facts = returning();
+    let history = held(&scratch, &facts).await;
+    let at = facts.last().unwrap().at() + 10;
+    let read = async |positions: &[i32]| {
+        let read = history.outputs(1, positions).await.unwrap().into_iter();
+        read.map(|kept| (kept.position, kept.outputs_json.unwrap())).collect::<Vec<_>>()
+    };
+    let late = serde_json::to_string(&[inline("zero", json!({"a\0": "b\0", "n": 0.1})), stored("rows")]).unwrap();
+    assert!(late.contains(r#"{"a\u0000":"b\u0000","n":0.1}"#), "{late}");
+    // In the order asked for, and without the tasks that did not succeed.
+    assert_eq!(read(&[3, 1, 2, 0]).await, [(1, "[]".into()), (0, late.clone())]);
+    assert_eq!(read(&[0]).await, [(0, late)]);
+    assert_eq!(read(&[]).await, []);
+    assert!(history.outputs(2, &[0]).await.unwrap().is_empty(), "another run");
+
+    // What the outputs belong to is told once the run has ended.
+    let (reach, pinned) = history.pinned(1).await.unwrap();
+    assert_eq!((reach.seq, pinned), (facts.len() as i64, None));
+    facts = vec![Fact::RunFinished { at, run: 1, end: RunEnd::Failed }];
+    scratch.projector(0).await.apply(&facts).await.unwrap();
+    let Pinned { params_json, graph_json } = history.pinned(1).await.unwrap().1.unwrap();
+    assert_eq!(serde_json::from_str::<Json>(&params_json).unwrap(), json!({"x": "a\0b"}));
+    let expected = flow("1", &["late", "nothing", "fails", "skipped"]);
+    assert_eq!(serde_json::from_str::<Flow>(&graph_json).unwrap(), expected);
+    scratch.drop().await;
+}
+
+#[tokio::test]
+async fn outputs_beyond_the_most_are_told_of_and_not_read() {
+    let Some(scratch) = Scratch::new("outputs_most").await else { return };
+    let history = held(&scratch, &returning()).await;
+    // Three tasks that take just as much as is read, and one byte more.
+    let sql = "update history.task set outputs_json = repeat('x', $1::integer + (position = 2)::integer)
+               where position < 3";
+    sqlx::query(sql).bind(MOST_OUTPUT_BYTES / 2).execute(&scratch.pool).await.unwrap();
+    let read = async |positions: &[i32]| -> Vec<(i32, bool)> {
+        let read: Vec<PastOutputs> = history.outputs(1, positions).await.unwrap();
+        read.iter().map(|kept| (kept.position, kept.outputs_json.is_some())).collect()
+    };
+    assert_eq!(read(&[1, 0, 2]).await, [(1, true), (0, true), (2, false)]);
+    assert_eq!(read(&[2, 1, 0]).await, [(2, true), (1, false), (0, false)]);
+    scratch.drop().await;
+}
+
+/// The cursor lets no fact in twice. Should it be set back by hand, the tasks' rows come out the same, and so they do
+/// when history is dropped and built again from the journal.
+#[tokio::test]
+async fn outputs_are_the_same_after_a_fact_applied_twice_and_after_a_rebuild() {
+    let Some(scratch) = Scratch::new("outputs_again").await else { return };
+    let facts = returning();
+    let success = 1 + facts.iter().position(|fact| matches!(fact, Fact::TaskSucceeded { .. })).unwrap();
+    let mut projector = scratch.projector(0).await;
+    projector.apply(&facts[..success - 1]).await.unwrap();
+    sqlx::raw_sql("create table before as select * from history.projected").execute(&scratch.pool).await.unwrap();
+    drop(projector);
+    scratch.projector(0).await.apply(&facts[success - 1..success]).await.unwrap();
+    let once = scratch.dump(0).await;
+    assert!(once.iter().any(|row| row.contains("s3://b/rows")), "{once:?}");
+    let sql = "update history.projected p set seq = b.seq, time_ms = b.time_ms from before b";
+    sqlx::raw_sql(sql).execute(&scratch.pool).await.unwrap();
+    scratch.projector(0).await.apply(&facts[success - 1..success]).await.unwrap();
+    let twice = scratch.dump(0).await;
+    let tasks = |dump: &[String]| dump.iter().filter(|row| row.starts_with("task")).cloned().collect::<Vec<_>>();
+    assert_eq!(tasks(&twice), tasks(&once));
+    // No fact follows a task's success. If one did, the outputs would stay.
+    let after = Fact::TaskCancelling { at: 1000, run: 1, task: 0 };
+    let recorded = async || {
+        let sql = "select outputs_json from history.task where run = 1 and position = 0";
+        sqlx::query_scalar::<_, Option<String>>(sql).fetch_one(&scratch.pool).await.unwrap()
+    };
+    let before = recorded().await;
+    scratch.projector(0).await.apply(&[after]).await.unwrap();
+    assert!(before.is_some() && recorded().await == before);
+    sqlx::raw_sql(sql).execute(&scratch.pool).await.unwrap();
+    scratch.projector(0).await.apply(&facts[success - 1..success]).await.unwrap();
+
+    project(&mut scratch.projector(0).await, &facts[success..], 1).await;
+    let whole = tasks(&scratch.dump(0).await);
+    sqlx::raw_sql("drop schema history cascade").execute(&scratch.pool).await.unwrap();
+    project(&mut scratch.projector(0).await, &facts, 1000).await;
+    assert_eq!(tasks(&scratch.dump(0).await), whole);
+    scratch.drop().await;
+}
+
+/// The migration is taken back over rows that are there, which leaves what a server of before it did.
+#[tokio::test]
+async fn a_history_of_before_outputs_is_brought_up_to_date_and_reads_as_not_recorded() {
+    let Some(scratch) = Scratch::new("outputs_before").await else { return };
+    let facts = returning();
+    let done = 1 + facts.iter().rposition(|fact| matches!(fact, Fact::TaskSucceeded { .. })).unwrap();
+    project(&mut scratch.projector(0).await, &facts[..done], 1000).await;
+    let sql = "alter table history.task drop column outputs_json;
+               delete from history._sqlx_migrations where version = 2;";
+    sqlx::raw_sql(sql).execute(&scratch.pool).await.unwrap();
+
+    // A dump of the database holds the table. The migration gives up soon, so that reads do not queue behind it, leaves
+    // nothing behind, and goes through at a later try.
+    let mut dump = scratch.pool.begin().await.unwrap();
+    sqlx::raw_sql("lock table history.task in access share mode").execute(&mut *dump).await.unwrap();
+    let (blocked, start) = (History::new(&scratch.url, 0).unwrap(), Instant::now());
+    let tried = tokio::time::timeout(Duration::from_secs(20), blocked.projector()).await;
+    let refused = tried.expect("it queues for as long as the dump lasts").unwrap_err();
+    assert!(refused.to_string().contains("lock timeout"), "{refused}");
+    assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
+    dump.rollback().await.unwrap();
+
+    let mut projector = scratch.projector(0).await;
+    assert_eq!(projector.cursor(), done as i64, "it goes on where the older server stopped");
+    projector.apply(&facts[done..]).await.unwrap();
+    let end = Fact::RunFinished { at: 1000, run: 1, end: RunEnd::Failed };
+    projector.apply(&[end]).await.unwrap();
+    let history = History::new(&scratch.url, 0).unwrap();
+    assert!(history.outputs(1, &[0, 1, 2, 3]).await.unwrap().is_empty(), "nothing is recorded of them");
+    let states: Vec<String> = history.past(1).await.unwrap().1.unwrap().tasks.into_iter().map(|t| t.state).collect();
+    assert_eq!(states, ["succeeded", "succeeded", "failed", "upstream_failed"]);
+    // And from now on it is.
+    let mut later = Script::default();
+    later.registered(flow("1", &["a"])).created(2, "1").started(2).begun(2, 0, 1).returned(2, 0, 1, &[stored("x")]);
+    let later: Vec<Fact> = later.facts[1..].to_vec();
+    projector.apply(&later).await.unwrap();
+    assert_eq!(history.outputs(2, &[0]).await.unwrap().len(), 1);
+    scratch.drop().await;
+}
+
+/// The pages are read as before the column was there: what they cost was measured without it. The table is put behind a
+/// view on which reading the column is an error.
+#[tokio::test]
+async fn no_page_reads_the_outputs() {
+    let Some(scratch) = Scratch::new("outputs_unread").await else { return };
+    let mut script = Script::default();
+    script.registered(flow("1", &["a", "b"])).created(1, "1").started(1).begun(1, 0, 1);
+    script.returned(1, 0, 1, &[stored("rows")]).begun(1, 1, 1).failed(1, 1, Cause::User, false, None);
+    script.finished(1, RunEnd::Failed);
+    let history = held(&scratch, &script.facts).await;
+    let sql = "alter table history.task rename to kept;
+               create function history.was_read(outputs text) returns text language plpgsql stable
+                   as $$ begin raise exception 'the outputs were read'; end $$;
+               create view history.task as
+                   select shard, run, position, id, state, attempts, user_failures, infra_failures, ready_at_ms,
+                          ended_at_ms, history.was_read(outputs_json) as outputs_json
+                   from history.kept;";
+    sqlx::raw_sql(sql).execute(&scratch.pool).await.unwrap();
+    let refused = history.outputs(1, &[0]).await.unwrap_err();
+    assert!(refused.to_string().contains("the outputs were read"), "the view does not tell: {refused}");
+    let (_, listed) = history.ended(&all()).await.unwrap();
+    assert_eq!(listed[0].failed.as_ref().map(|failed| failed.id.as_str()), Some("b"));
+    assert_eq!(history.recent(None, 10, 0).await.unwrap().1, listed);
+    assert_eq!(history.past(1).await.unwrap().1.unwrap().tasks.len(), 2);
+    assert!(history.pinned(1).await.unwrap().1.is_some());
     scratch.drop().await;
 }
 

@@ -2,15 +2,16 @@
 //! an ended run, so that the pages of both are built by the same code.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use ostro_core::fact::{Fact, RunEnd};
-use ostro_core::ir::Flow;
+use ostro_core::fact::{Data, Fact, RunEnd};
+use ostro_core::ir::{self, Flow};
 use ostro_core::state::{Run, RunState, State, Task, TaskState};
 use ostro_proto::console::{self, FailedBy, Rank, Remark, SpanKind, remark::Why};
-use ostro_store::{Blame, EndedRun, MOST_ATTEMPTS, Outcome, PastAttempt, PastRun};
+use ostro_store::{Blame, EndedRun, MOST_ATTEMPTS, Outcome, PastAttempt, PastOutputs, PastRun, Pinned};
+use serde_json::Value as Json;
 
 use crate::standby::{Attempt, Attempts, Recent};
 use crate::views::{self, Source};
@@ -151,7 +152,7 @@ pub fn page(past: PastRun) -> anyhow::Result<(console::RunPage, u32)> {
     state.fold(&Fact::FlowRegistered { at: 0, flow: flow.clone() })?;
     let recent = Recent::past(run, (ended.end, ended.ended_at), row, seen);
     let source = Source { state: &state, recent: &recent, seq: 0, agents: None, blocks: Arc::default() };
-    let mut page = views::run_page(&source, run, MOST_ATTEMPTS as usize).context("no page of its rows")?;
+    let mut page = views::run_page(&source, run, MOST_ATTEMPTS as usize, "").context("no page of its rows")?;
     page.head = None;
     for span in spans(&mut page).filter(|span| span.kind() == SpanKind::Failed) {
         let attempt = flow.position(&span.task).map(|position| (position, span.attempt));
@@ -174,6 +175,64 @@ pub fn page(past: PastRun) -> anyhow::Result<(console::RunPage, u32)> {
     page.run.iter_mut().for_each(|row| row.spans.retain(&mut fits));
     page.tasks.iter_mut().for_each(|task| task.spans.retain(&mut fits));
     Ok((page, count(left_out.saturating_add(cut.len() as i64))))
+}
+
+/// A task of a run that ended, and the tasks whose outputs its data is made of.
+pub struct Asked {
+    flow: Flow,
+    params: Json,
+    position: u16,
+    /// The task itself, then those it reads from, each once.
+    pub positions: Vec<i32>,
+}
+
+/// `None`: the run's version has no such task.
+pub fn asked(pinned: &Pinned, task: &str) -> anyhow::Result<Option<Asked>> {
+    let flow: Flow = serde_json::from_str(&pinned.graph_json).context("the graph of its version")?;
+    let params = serde_json::from_str(&pinned.params_json).context("its parameters")?;
+    let Some((position, spec)) = flow.position(task).and_then(|at| Some((at, flow.task(at)?))) else {
+        return Ok(None);
+    };
+    let read = spec.inputs.iter().filter_map(|input| source(&flow, input));
+    let mut seen = BTreeSet::new();
+    let positions = std::iter::once(position).chain(read).filter(|&at| seen.insert(at)).map(i32::from).collect();
+    Ok(Some(Asked { flow, params, position, positions }))
+}
+
+/// The task whose output this is.
+fn source(flow: &Flow, input: &ir::Input) -> Option<u16> {
+    match &input.from {
+        ir::Source::Output { task, .. } => flow.position(task),
+        _ => None,
+    }
+}
+
+/// The task's data as a server showed it when the run ended, but for outputs that history did not keep.
+pub fn data(asked: &Asked, kept: &[PastOutputs]) -> anyhow::Result<console::TaskData> {
+    let mut returned: HashMap<u16, Vec<Data>> = HashMap::new();
+    // Recorded, but more than is read at once. Never the task's own, which come first: a result has a far lower limit.
+    let mut unread = HashSet::new();
+    for kept in kept {
+        let position = u16::try_from(kept.position)?;
+        match &kept.outputs_json {
+            Some(outputs) => {
+                drop(returned.insert(position, serde_json::from_str(outputs).context("what a task returned")?));
+            }
+            None => drop(unread.insert(position)),
+        }
+    }
+    let returned = |position: u16| returned.get(&position).map(Vec::as_slice);
+    let data = views::data_of(&asked.flow, asked.position, &asked.params, returned);
+    let mut data = data.context("a task that its version does not have")?;
+    let inputs = asked.flow.task(asked.position).map_or(&[][..], |spec| &spec.inputs);
+    for (input, datum) in inputs.iter().zip(&mut data.inputs) {
+        if source(&asked.flow, input).is_some_and(|from| unread.contains(&from)) {
+            datum.left_out = true;
+            data.left_out += 1;
+        }
+    }
+    data.from_history = true;
+    Ok(data)
 }
 
 /// The attempts, by task and number, whose spans do not fit in [`SPAN_BYTES`]. What stays is in the order in which
@@ -223,12 +282,13 @@ pub mod tests {
     use ostro_core::model::RunId;
     use ostro_proto::console::{FailedBy, SpanKind};
     use ostro_proto::prost::Message;
-    use ostro_store::{History, PastAttempt, PastTask, Wanted};
+    use ostro_store::{History, MOST_OUTPUT_BYTES, PastAttempt, PastTask, Wanted};
     use serde_json::json;
 
     use super::*;
     use crate::node::tests::Scratch;
-    use crate::views::tests::{Node, flow, task};
+    use crate::views::Held;
+    use crate::views::tests::{Node, flow, inline, input, output_of, stored, task, two_versions, values};
 
     /// History that holds the node's journal.
     pub async fn kept(node: &Node, name: &str) -> Option<(Scratch, History)> {
@@ -414,6 +474,116 @@ pub mod tests {
             live.head = None;
             assert_eq!(shown, live, "run {run}");
         }
+        scratch.drop().await;
+    }
+
+    #[tokio::test]
+    async fn a_past_page_has_the_tasks_and_parameters_of_the_runs_own_version() {
+        let mut node = two_versions();
+        for position in [0, 1] {
+            node.run(1, position, "w");
+            node.succeed(1, position);
+        }
+        node.finish(1, RunEnd::Succeeded);
+        let Some((scratch, history)) = kept(&node, "past_version").await else { return };
+        let shown = page(history.past(1).await.unwrap().1.unwrap()).unwrap().0;
+        assert!(shown.specs.iter().map(|spec| spec.id.as_str()).eq(["a", "only_in_1"]));
+        assert_eq!(shown.params[0].name, "old");
+        scratch.drop().await;
+    }
+
+    async fn data_of(history: &History, run: RunId, task: &str) -> console::TaskData {
+        let pinned = history.pinned(run).await.unwrap().1.unwrap();
+        let asked = asked(&pinned, task).unwrap().unwrap();
+        let kept = history.outputs(run, &asked.positions).await.unwrap();
+        data(&asked, &kept).unwrap()
+    }
+
+    const EVERY: [&str; 6] = ["late", "nothing", "fails", "skipped", "reads", "cancelled"];
+
+    /// One run with a task that returned late, one that returned nothing, one that failed, one skipped, one that ran
+    /// after all of them and one that was cancelled. The last two read from the others.
+    fn returning() -> Node {
+        let reads = json!([
+            output_of("table", "late", "rows"),
+            output_of("again", "late", "rows"),
+            output_of("zero", "late", "zero"),
+            output_of("missing", "fails", "return"),
+            output_of("not made", "skipped", "return"),
+            input("day", json!({"param": "x"})),
+            input("c", json!({"constant": {"a\0": 0.1}})),
+        ]);
+        let made = json!([{"name": "zero", "type": {}, "inline": true}, {"name": "rows", "type": {}, "inline": false}]);
+        let tasks = [
+            task("late", json!({"outputs": made})),
+            task("nothing", json!({"outputs": []})),
+            task("fails", json!({})),
+            task("skipped", json!({"after": ["fails"]})),
+            task("reads", json!({"inputs": reads, "after": ["nothing"], "rule": "all_done"})),
+            task("cancelled", json!({"inputs": reads, "after": ["reads"]})),
+        ];
+        let mut node = Node::new(flow("f", &tasks, json!({})));
+        node.start(1);
+        node.run(1, 0, "w");
+        lost(&mut node, 1, 0, true);
+        node.ready(1, 0);
+        node.returned(1, 0, vec![inline("zero", json!("a\0b")), stored("rows")]);
+        node.run(1, 1, "w");
+        node.succeed(1, 1);
+        node.run(1, 2, "w");
+        node.fail(1, 2, None, None);
+        skip(&mut node, 1, 3, SkipReason::UpstreamFailed);
+        node.run(1, 4, "w");
+        node.returned(1, 4, vec![inline("return", json!([1]))]);
+        node.fold(Fact::RunCancelling { at: node.at, run: 1 });
+        node.fold(Fact::TaskCancelled { at: node.at, run: 1, task: 5 });
+        node
+    }
+
+    #[tokio::test]
+    async fn a_past_tasks_data_is_what_a_server_showed_while_it_had_the_run() {
+        let mut node = returning();
+        let live = EVERY.map(|task| match node.data(1, task) {
+            Held::Data(data) => data,
+            other => panic!("{other:?}"),
+        });
+        node.finish(1, RunEnd::Cancelled);
+        let Some((scratch, history)) = kept(&node, "past_data").await else { return };
+        for (task, live) in EVERY.into_iter().zip(&live) {
+            let shown = data_of(&history, 1, task).await;
+            assert_eq!(shown, console::TaskData { from_history: true, ..live.clone() }, "{task}");
+        }
+        assert_eq!(live.each_ref().map(|data| data.outputs_recorded), [true, true, false, false, true, false]);
+        let made = [("zero", Some(r#""a\u0000b""#)), ("rows", Some("s3://b/rows"))];
+        assert_eq!(values(&live[0].outputs), made);
+        let given = [
+            ("table", made[1].1),
+            ("again", made[1].1),
+            ("zero", made[0].1),
+            ("missing", None),
+            ("not made", None),
+            ("day", None),
+            ("c", Some(r#"{"a\u0000":0.1}"#)),
+        ];
+        assert_eq!(values(&live[4].inputs), given);
+
+        // More than is read at once: what was not read is counted, each input once.
+        let db = sqlx::PgPool::connect(&scratch.url).await.unwrap();
+        let sql = "update history.task set outputs_json = outputs_json || repeat(' ', $1) where id = 'late'";
+        sqlx::query(sql).bind(MOST_OUTPUT_BYTES as i32).execute(&db).await.unwrap();
+        let shown = data_of(&history, 1, "reads").await;
+        assert_eq!((shown.left_out, shown.outputs_recorded), (3, true));
+        let marked: Vec<_> = shown.inputs.iter().map(|input| input.left_out).collect();
+        assert_eq!(marked, [true, true, true, false, false, false, false]);
+        assert_eq!(values(&shown.inputs)[..3], [("table", None), ("again", None), ("zero", None)]);
+
+        // As history kept it before it had the column.
+        sqlx::query("update history.task set outputs_json = null").execute(&db).await.unwrap();
+        let shown = data_of(&history, 1, "reads").await;
+        assert_eq!((shown.left_out, shown.outputs_recorded, shown.outputs.len()), (0, false, 0));
+        assert!(shown.inputs.iter().all(|input| !input.left_out));
+        assert_eq!(values(&shown.inputs)[..3], [("table", None), ("again", None), ("zero", None)]);
+        assert_eq!(page(history.past(1).await.unwrap().1.unwrap()).unwrap().0.tasks.len(), 6);
         scratch.drop().await;
     }
 

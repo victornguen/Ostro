@@ -12,7 +12,7 @@ use ostro_core::model::RunId;
 use ostro_proto::console::console_client::ConsoleClient;
 use ostro_proto::console::{
     self, CancelRequest, GetFlowRequest, GetOverviewRequest, GetPastRunRequest, GetRecentRunsRequest, GetRunRequest,
-    ListEndedRunsRequest, RunState, TriggerRequest,
+    GetTaskDataRequest, ListEndedRunsRequest, RunState, TriggerRequest,
 };
 use ostro_proto::v2::{self as proto, AgentInfo, GetAgentsRequest};
 use tokio::time::{Duration, Instant, sleep};
@@ -83,6 +83,7 @@ async fn a_change_sent_to_a_standbys_console_is_the_leaders() {
     let addresses = cluster.addresses();
     let mut ir: serde_json::Value = serde_json::from_str(&flow("f", &[("a", &[])], None)).unwrap();
     ir["params"] = serde_json::json!({"day": {"type": {"type": "string"}}});
+    ir["tasks"][0]["inputs"] = serde_json::json!([{"name": "of", "from": {"param": "day"}}]);
     put_flow(&addresses, ir.to_string()).await;
     let (leader, epoch) = cluster.lease().await.unwrap();
 
@@ -117,11 +118,26 @@ async fn a_change_sent_to_a_standbys_console_is_the_leaders() {
         assert_eq!((&row.flow, &row.key), (&"f".to_owned(), &key));
         let page = browser.get_flow(GetFlowRequest { flow: "f".into() }).await.unwrap().into_inner();
         assert_eq!((page.params[0].name.as_str(), page.head.unwrap().epoch), ("day", Some(epoch)));
+        // From the node's own state: these keep no history.
+        let request = GetTaskDataRequest { run: created.run, task: "a".into() };
+        let data = browser.get_task_data(request).await.unwrap().into_inner();
+        let value = Some(console::datum::Value::Json(r#""x""#.into()));
+        assert_eq!(data.inputs, [console::Datum { name: "of".into(), value, left_out: false }]);
+        assert!(!data.outputs_recorded && !data.from_history, "{data:?}");
+
+        let run = created.run;
+        let page = browser.get_run(GetRunRequest { run, specs_of: String::new() }).await.unwrap().into_inner();
+        assert_eq!((page.specs.len(), page.params.len()), (1, 1));
+        let request = GetRunRequest { run, specs_of: page.version.clone() };
+        let again = browser.get_run(request).await.unwrap().into_inner();
+        assert_eq!((again.specs.len(), again.params.len(), again.tasks.len()), (0, 0, 1));
+        assert_eq!(again.version, page.version);
 
         browser.cancel(CancelRequest { run: created.run }).await.unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let page = browser.get_run(GetRunRequest { run: created.run }).await.unwrap().into_inner();
+            let page =
+                browser.get_run(GetRunRequest { run: created.run, ..Default::default() }).await.unwrap().into_inner();
             if page.run.as_ref().unwrap().state() == console::RunState::Cancelled {
                 assert_eq!(&page.head.unwrap().node, address);
                 break;
@@ -135,7 +151,10 @@ async fn a_change_sent_to_a_standbys_console_is_the_leaders() {
 
         let refused = browser.get_flow(GetFlowRequest { flow: "g".into() }).await.unwrap_err();
         assert_eq!(refused.code(), Code::NotFound);
-        assert_eq!(browser.get_run(GetRunRequest { run: 1 << 60 }).await.unwrap_err().code(), Code::NotFound);
+        assert_eq!(
+            browser.get_run(GetRunRequest { run: 1 << 60, ..Default::default() }).await.unwrap_err().code(),
+            Code::NotFound
+        );
     }
     std::fs::remove_dir_all(&cluster.directory).unwrap();
     std::fs::remove_dir_all(&app).unwrap();
@@ -316,7 +335,7 @@ async fn history_answers_for_a_run_no_server_remembers() {
     for (console, address) in cluster.consoles().iter().zip(&addresses) {
         let mut browser = browser(console, false);
         overview(&mut browser, "past the end", |overview| head(overview).seq >= end).await;
-        let refused = browser.get_run(GetRunRequest { run }).await.unwrap_err();
+        let refused = browser.get_run(GetRunRequest { run, ..Default::default() }).await.unwrap_err();
         assert_eq!(refused.code(), Code::NotFound, "{refused}");
 
         let past = browser.get_past_run(GetPastRunRequest { run }).await.unwrap().into_inner();
@@ -331,6 +350,13 @@ async fn history_answers_for_a_run_no_server_remembers() {
         let row = page.run.unwrap();
         assert_eq!((row.run, row.key.as_str(), row.state()), (run, "k", RunState::Succeeded));
 
+        let data = async |browser: &mut Browser, task: &str| {
+            browser.get_task_data(GetTaskDataRequest { run, task: task.into() }).await.map(tonic::Response::into_inner)
+        };
+        let returned = data(&mut browser, "b").await.unwrap();
+        assert!(returned.outputs_recorded && returned.from_history, "{returned:?}");
+        assert_eq!(data(&mut browser, "c").await.unwrap_err().code(), Code::NotFound);
+
         let listed = browser.list_ended_runs(ListEndedRunsRequest::default()).await.unwrap().into_inner();
         assert!(listed.history.unwrap().seq >= end);
         let rows: Vec<_> = listed.runs.iter().map(|row| (row.run, row.state(), row.spans.len())).collect();
@@ -343,15 +369,17 @@ async fn history_answers_for_a_run_no_server_remembers() {
     std::fs::remove_dir_all(&app).unwrap();
 }
 
-/// What the three calls of history answer each node, with the time each of them took.
-async fn past_calls(browser: &mut Browser) -> [(Status, Duration); 3] {
+/// What the four calls that read history answer, with the time each of them took.
+async fn past_calls(browser: &mut Browser) -> [(Status, Duration); 4] {
     let start = Instant::now();
     let listed = browser.list_ended_runs(ListEndedRunsRequest::default()).await.unwrap_err();
     let (listed, start) = ((listed, start.elapsed()), Instant::now());
     let shown = browser.get_past_run(GetPastRunRequest { run: 1 }).await.unwrap_err();
     let (shown, start) = ((shown, start.elapsed()), Instant::now());
     let latest = browser.get_recent_runs(GetRecentRunsRequest::default()).await.unwrap_err();
-    [listed, shown, (latest, start.elapsed())]
+    let (latest, start) = ((latest, start.elapsed()), Instant::now());
+    let data = browser.get_task_data(GetTaskDataRequest { run: 1, task: "a".into() }).await.unwrap_err();
+    [listed, shown, latest, (data, start.elapsed())]
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -4,14 +4,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
-use ostro_core::fact::{FEATURES, RunEnd};
+use ostro_core::fact::{Data, FEATURES, RunEnd};
 use ostro_core::ir::{self, Flow, TaskIr};
-use ostro_core::leader::Leader;
+use ostro_core::leader::{self, Given, Leader};
 use ostro_core::model::{Ms, RunId};
 use ostro_core::schedule::Schedule;
 use ostro_core::state::{Block, FlowEntry, Run, RunState, State, Task, TaskState};
-use ostro_proto::console::{self, Rank, Remark, SpanKind, remark::Why, schedule};
+use ostro_proto::console::{self, Rank, Remark, SpanKind, datum, input_spec, remark::Why, schedule};
 use ostro_proto::v2 as proto;
+use serde_json::Value as Json;
 
 use crate::standby::{Attempt, Recent};
 use crate::wire::state_name;
@@ -34,6 +35,8 @@ pub const MOST_OVERVIEW_SPANS: usize = 24;
 const WIDEST_WINDOW: Ms = 2 * 60 * 60 * 1000;
 /// Of a reason in an overview's row, in bytes.
 const MOST_OVERVIEW_REASON: usize = 200;
+/// Of the values in one task's data, in bytes as they are sent, all together.
+const MOST_VALUE_BYTES: usize = 2 * 1024 * 1024;
 
 /// What a view is built from. `agents` is the leader's answer, `None` when it could not be asked: remarks, ranks and
 /// the caps are settled with it, never after.
@@ -174,24 +177,20 @@ pub fn flow_page(source: &Source<'_>, flow: &str) -> Option<console::FlowPage> {
         let ir = current.ir();
         page.tasks = ir.tasks.iter().map(task_spec).collect();
         page.edges = edges(current);
-        let param = |(name, default): (&String, Option<&serde_json::Value>)| console::Param {
-            name: name.clone(),
-            type_json: ir.params[name]["type"].to_string(),
-            default_json: default.map(ToString::to_string),
-        };
-        page.params = ir.declared().map(param).collect();
+        page.params = params(current);
         page.params_json = ir.params.to_string();
         page.max_active_tasks = ir.max_active_tasks;
     }
     Some(page)
 }
 
-/// `None` for a run this node knows nothing of. Of a run's spans, the latest `most_spans`.
+/// `None` for a run this node knows nothing of. Of a run's spans, the latest `most_spans`. Without the specs and the
+/// parameters if `specs_of` is the run's version: the reader has them.
 ///
 /// Of a run whose tasks the node no longer has, `tasks_kept` is false and only these mean something: `head`, and in
 /// `run` its `run`, `state` and `ended_ms`, with `since_ms` equal to it and `rank`. All else is left at its default,
 /// also what every run has: `created_ms` is 0, and `flow`, `key`, `version`, `trigger` and `params_json` are empty.
-pub fn run_page(source: &Source<'_>, run: RunId, most_spans: usize) -> Option<console::RunPage> {
+pub fn run_page(source: &Source<'_>, run: RunId, most_spans: usize, specs_of: &str) -> Option<console::RunPage> {
     let kept = || source.recent.kept().find(|(id, _)| *id == run).map(|(_, row)| row);
     let Some(row) = source.state.run(run).or_else(kept) else {
         let (end, at) = source.recent.end(run)?;
@@ -207,6 +206,7 @@ pub fn run_page(source: &Source<'_>, run: RunId, most_spans: usize) -> Option<co
     };
     let view = View::new(source);
     let flow = view.flow(row);
+    let unknown = flow.filter(|_| row.version != specs_of);
     let spans = view.spans(run, row, most_spans);
     let tasks = flow.map_or(&[][..], Flow::tasks).iter().zip(0u16..).filter_map(|(spec, position)| {
         let task = row.tasks.get(usize::from(position));
@@ -237,8 +237,81 @@ pub fn run_page(source: &Source<'_>, run: RunId, most_spans: usize) -> Option<co
         partition: row.partition.clone(),
         tasks_kept: true,
         edges: flow.map(edges).unwrap_or_default(),
+        specs: unknown.map_or(&[][..], Flow::tasks).iter().map(task_spec).collect(),
+        params: unknown.map(params).unwrap_or_default(),
         run: Some(view.run_row(run, row, &view.lead(run, row), &spans)),
     })
+}
+
+/// What a node can say of a task's data.
+#[derive(Debug)]
+pub enum Held {
+    Data(console::TaskData),
+    /// The run's version has no such task.
+    NoTask,
+    /// The run ended then: a node keeps no values of it, also where it still has the tasks.
+    Ended(Ms),
+    /// The node knows of no such run.
+    Unknown,
+}
+
+pub fn task_data(state: &State, recent: &Recent, run: RunId, task: &str) -> Held {
+    let (Some(row), Some(flow)) = (state.run(run), state.flow_of(run)) else {
+        return recent.end(run).map_or(Held::Unknown, |(_, at)| Held::Ended(at));
+    };
+    let returned = |position: u16| {
+        let task = row.tasks.get(usize::from(position)).filter(|task| task.state == TaskState::Succeeded)?;
+        Some(task.outputs.as_slice())
+    };
+    let data = flow.position(task).and_then(|position| data_of(flow, position, &row.params, returned));
+    data.map_or(Held::NoTask, Held::Data)
+}
+
+/// The data of the task at `position`, whose inputs are what the leader would send its agent. `returned` tells what a
+/// task returned, `None` when that is not recorded. `None` for a position the flow does not have.
+pub fn data_of<'a>(
+    flow: &'a Flow,
+    position: u16,
+    params: &'a Json,
+    returned: impl Fn(u16) -> Option<&'a [Data]>,
+) -> Option<console::TaskData> {
+    let spec = flow.task(position)?;
+    let own = returned(position);
+    // `None` from the first value on that does not fit. The rest is not even written: a parameter of a megabyte may
+    // be the input of a task thousands of times.
+    let mut room = Some(MOST_VALUE_BYTES);
+    let mut left_out = 0;
+    let mut datum = |name: &str, given: Option<Given<'_>>| {
+        let value = given.and_then(|given| {
+            let fitting = room.and_then(|room| {
+                let value = written(given);
+                Some((room.checked_sub(value.encoded_len())?, value))
+            });
+            room = fitting.as_ref().map(|(rest, _)| *rest);
+            fitting.map(|(_, value)| value)
+        });
+        let over = given.is_some() && value.is_none();
+        left_out += u32::from(over);
+        console::Datum { name: name.to_owned(), value, left_out: over }
+    };
+    // The outputs first: they have a limit of their own, and what a task returned is asked for more than constants.
+    let outputs = own.unwrap_or_default().iter().map(|output| datum(&output.name, Some(Given::of(&output.value))));
+    let outputs = outputs.collect();
+    let inputs = leader::inputs(flow, spec, params, returned).map(|(name, given)| datum(name, given)).collect();
+    Some(console::TaskData { inputs, outputs_recorded: own.is_some(), outputs, from_history: false, left_out })
+}
+
+fn written(given: Given<'_>) -> datum::Value {
+    match given {
+        Given::Inline(json) => datum::Value::Json(json.to_string()),
+        Given::Ref(stored) => datum::Value::Stored(console::Stored {
+            uri: stored.uri.clone(),
+            version_id: stored.version_id.clone(),
+            checksum: stored.checksum.clone(),
+            size: i64::try_from(stored.size).unwrap_or(i64::MAX),
+            schema_json: stored.schema.to_string(),
+        }),
+    }
 }
 
 fn count(items: usize) -> u32 {
@@ -280,7 +353,34 @@ fn task_spec(task: &TaskIr) -> console::TaskSpec {
         limits: limits.map(|limit| console::LimitUse { name: limit.name.clone(), weight: limit.weight }).collect(),
         timeout_ms: task.timeout_ms,
         rule: state_name(task.rule),
+        inputs: task.inputs.iter().map(input_spec).collect(),
+        outputs: task.outputs.iter().map(output_spec).collect(),
     }
+}
+
+fn input_spec(input: &ir::Input) -> console::InputSpec {
+    let from = match &input.from {
+        ir::Source::Param(name) => input_spec::From::Param(name.clone()),
+        ir::Source::Output { task, name } => {
+            input_spec::From::Output(console::OutputOf { task: task.clone(), name: name.clone() })
+        }
+        ir::Source::Constant(value) => input_spec::From::ConstantJson(value.to_string()),
+    };
+    console::InputSpec { name: input.name.clone(), from: Some(from) }
+}
+
+fn output_spec(output: &ir::OutputIr) -> console::OutputSpec {
+    console::OutputSpec { name: output.name.clone(), type_json: output.ty.to_string(), inline: output.inline }
+}
+
+fn params(flow: &Flow) -> Vec<console::Param> {
+    let ir = flow.ir();
+    let param = |(name, default): (&String, Option<&Json>)| console::Param {
+        name: name.clone(),
+        type_json: ir.params[name]["type"].to_string(),
+        default_json: default.map(ToString::to_string),
+    };
+    ir.declared().map(param).collect()
 }
 
 fn edges(flow: &Flow) -> Vec<console::Edge> {
@@ -809,11 +909,11 @@ fn blocked(block: Block) -> Why {
 pub mod tests {
     use std::time::{Duration, Instant};
 
-    use ostro_core::fact::{Cause, Fact, Feature, SkipReason, Token, Trigger};
+    use ostro_core::fact::{Cause, Fact, Feature, Ref, SkipReason, Token, Trigger, Value};
     use ostro_core::ir::Ir;
     use ostro_core::leader::Input;
     use ostro_proto::prost::Message as _;
-    use serde_json::{Value as Json, json};
+    use serde_json::json;
 
     use super::*;
     use crate::standby;
@@ -950,8 +1050,23 @@ pub mod tests {
         }
 
         pub fn succeed(&mut self, run: RunId, task: u16) {
+            self.returned(run, task, vec![]);
+        }
+
+        pub fn returned(&mut self, run: RunId, task: u16, outputs: Vec<Data>) {
             let token = self.state.task(run, task).unwrap().token.unwrap();
-            self.fold(Fact::TaskSucceeded { at: self.at, token, outputs: vec![] });
+            self.fold(Fact::TaskSucceeded { at: self.at, token, outputs });
+        }
+
+        pub fn data(&self, run: RunId, task: &str) -> Held {
+            task_data(&self.state, &self.recent, run, task)
+        }
+
+        /// As the node's loop does.
+        pub fn answer(&self, read: crate::hub::Read) {
+            let at = (&self.state, self.seq);
+            let (reply, answer) = standby::answer(read, at, &self.recent, None, &mut Default::default());
+            drop(reply.send(answer));
         }
 
         pub fn finish(&mut self, run: RunId, end: RunEnd) {
@@ -968,12 +1083,50 @@ pub mod tests {
         }
 
         pub fn page(&self, run: RunId) -> console::RunPage {
-            run_page(&self.source(), run, MOST_SPANS).unwrap()
+            run_page(&self.source(), run, MOST_SPANS, "").unwrap()
         }
 
         fn why(&self, run: RunId, task: usize) -> Option<Why> {
             self.page(run).tasks[task].remark.clone().map(|remark| remark.why.unwrap())
         }
+    }
+
+    pub fn inline(name: &str, value: Json) -> Data {
+        Data { name: name.into(), value: Value::Inline(value) }
+    }
+
+    pub fn stored(name: &str) -> Data {
+        let (uri, version_id, checksum) = (format!("s3://b/{name}"), "v1".into(), "sha256:00".into());
+        let value = Value::Ref(Ref { uri, version_id, checksum, size: 1 << 40, schema: json!({"rows": "a\0b"}) });
+        Data { name: name.into(), value }
+    }
+
+    pub fn input(name: &str, from: Json) -> Json {
+        json!({"name": name, "from": from})
+    }
+
+    pub fn output_of(name: &str, task: &str, output: &str) -> Json {
+        input(name, json!({"output": {"task": task, "name": output}}))
+    }
+
+    fn held(node: &Node, run: RunId, task: &str) -> console::TaskData {
+        match node.data(run, task) {
+            Held::Data(data) => data,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The names and values, a stored one by its address.
+    pub fn values(data: &[console::Datum]) -> Vec<(&str, Option<&str>)> {
+        data.iter()
+            .map(|datum| {
+                let value = datum.value.as_ref().map(|value| match value {
+                    datum::Value::Json(json) => json.as_str(),
+                    datum::Value::Stored(stored) => stored.uri.as_str(),
+                });
+                (datum.name.as_str(), value)
+            })
+            .collect()
     }
 
     type Bar = (SpanKind, u32, Option<Ms>, Option<Ms>, Option<Ms>, String);
@@ -1114,7 +1267,8 @@ pub mod tests {
         node.ready(1, 0);
         let kept = node.source().blocks;
         kept.get_or_init(|| Blocks::new(&node.source()));
-        let page = |node: &Node| run_page(&Source { blocks: kept.clone(), ..node.source() }, 1, MOST_SPANS).unwrap();
+        let page =
+            |node: &Node| run_page(&Source { blocks: kept.clone(), ..node.source() }, 1, MOST_SPANS, "").unwrap();
         let remarks = |page: &console::RunPage| page.tasks.iter().map(|t| t.remark.is_some()).collect::<Vec<_>>();
         assert!(matches!(node.why(1, 0), Some(Why::PoolWait(_))));
         node.ready(1, 1);
@@ -1471,9 +1625,9 @@ pub mod tests {
         assert!(overview.runs.is_empty());
         assert_eq!(overview.ended.iter().map(|row| row.run).collect::<Vec<_>>(), [1]);
         assert_eq!(flow_page(&node.source(), "f").unwrap().runs.unwrap().ended.len(), 1);
-        assert!(run_page(&node.source(), 9, MOST_SPANS).is_none(), "a run that never was");
+        assert!(run_page(&node.source(), 9, MOST_SPANS, "").is_none(), "a run that never was");
         let source = node.source();
-        run_page(&source, 1, MOST_SPANS).unwrap();
+        run_page(&source, 1, MOST_SPANS, "").unwrap();
         assert!(source.blocks.get().is_none(), "no task of it is ready, so nobody asks what holds ready tasks back");
     }
 
@@ -1840,7 +1994,9 @@ pub mod tests {
             let Answer::Flow(Some(flow)) = ask(|leads, reply| Read::Flow { flow: "f".into(), leads, reply }) else {
                 panic!()
             };
-            let Answer::RunPage(Some(page)) = ask(|leads, reply| Read::RunPage { run: 1, leads, reply }) else {
+            let Answer::RunPage(Some(page)) =
+                ask(|leads, reply| Read::RunPage { run: 1, specs_of: String::new(), leads, reply })
+            else {
                 panic!()
             };
 
@@ -1987,7 +2143,10 @@ pub mod tests {
     #[test]
     fn a_flows_page_gives_its_tasks_edges_and_parameters() {
         let rows = json!({"name": "rows", "from": {"output": {"task": "a", "name": "return"}}});
-        let b = json!({"inputs": [rows], "after": ["c"], "rule": "all_done", "timeout_ms": 5000,
+        let inputs = [rows, input("day", json!({"param": "day"})), input("n", json!({"constant": {"x": [1, "a\0b"]}}))];
+        let outputs = json!([{"name": "table", "type": {"kind": "ref"}, "inline": false},
+                             {"name": "return", "type": {}, "inline": true}]);
+        let b = json!({"inputs": inputs, "outputs": outputs, "after": ["c"], "rule": "all_done", "timeout_ms": 5000,
                        "limits": [{"name": "x", "weight": 2}]});
         // As the compiler describes `day: date`, `tags: list[str] = ["x"]` and `note: str | None = None`.
         let params = json!({
@@ -2001,6 +2160,8 @@ pub mod tests {
         let page = flow_page(&node.source(), "f").unwrap();
         let edge = |from: &str, order_only| console::Edge { from: from.into(), to: "b".into(), order_only };
         assert_eq!(page.edges, [edge("a", false), edge("c", true)]);
+        use input_spec::From;
+        let from = |name: &str, from| console::InputSpec { name: name.into(), from: Some(from) };
         let spec = console::TaskSpec {
             id: "b".into(),
             kind: "python".into(),
@@ -2009,6 +2170,15 @@ pub mod tests {
             limits: vec![console::LimitUse { name: "x".into(), weight: 2 }],
             timeout_ms: Some(5000),
             rule: "all_done".into(),
+            inputs: vec![
+                from("rows", From::Output(console::OutputOf { task: "a".into(), name: "return".into() })),
+                from("day", From::Param("day".into())),
+                from("n", From::ConstantJson(r#"{"x":[1,"a\u0000b"]}"#.into())),
+            ],
+            outputs: vec![
+                console::OutputSpec { name: "table".into(), type_json: r#"{"kind":"ref"}"#.into(), inline: false },
+                console::OutputSpec { name: "return".into(), type_json: "{}".into(), inline: true },
+            ],
         };
         assert_eq!(page.tasks[1], spec);
         let param = |name: &str, type_json: &str, default: Option<&str>| console::Param {
@@ -2025,6 +2195,284 @@ pub mod tests {
         assert_eq!(serde_json::from_str::<Json>(&page.params_json).unwrap(), params);
         assert_eq!((page.versions, page.max_active_tasks), (vec!["1".to_owned()], 16));
         assert!(flow_page(&node.source(), "never-published").is_none());
+    }
+
+    /// Two versions of a flow, and a run of the first that goes on, or ended, when the second is current.
+    pub fn two_versions() -> Node {
+        let version = |number: &str, param: &str, constant: i64| {
+            let reads = [input("x", json!({"param": param})), input("n", json!({"constant": constant}))];
+            let params = json!({param: {"type": {"kind": "int"}, "default": constant}});
+            let tasks = [task("a", json!({"inputs": reads})), task(&format!("only_in_{number}"), json!({}))];
+            flow("f", &tasks, json!({"version": number, "params": params}))
+        };
+        let mut node = Node::new(version("1", "old", 1));
+        node.start(1);
+        node.publish(version("2", "new", 2));
+        node
+    }
+
+    #[test]
+    fn a_runs_page_has_the_tasks_and_parameters_of_its_own_version() {
+        let mut node = two_versions();
+        let current = flow_page(&node.source(), "f").unwrap();
+        assert_eq!((current.tasks[1].id.as_str(), current.params[0].name.as_str()), ("only_in_2", "new"));
+        let check = |node: &Node| {
+            let page = node.page(1);
+            assert!(page.tasks_kept);
+            assert!(page.specs.iter().map(|spec| &spec.id).eq(page.tasks.iter().map(|task| &task.id)));
+            assert_eq!(page.specs[1].id, "only_in_1");
+            let constant = input_spec::From::ConstantJson("1".into());
+            assert_eq!(page.specs[0].inputs[1].from, Some(constant));
+            let param = console::Param {
+                name: "old".into(),
+                type_json: r#"{"kind":"int"}"#.into(),
+                default_json: Some("1".into()),
+            };
+            assert_eq!(page.params, [param]);
+            // To a reader who has them they are not sent again, and the rest is the same.
+            let told = |specs_of: &str| run_page(&node.source(), 1, MOST_SPANS, specs_of).unwrap();
+            assert_eq!(told("2"), page, "those of another version are not the run's");
+            let known = told("1");
+            assert_eq!((known.version.as_str(), known.specs.len(), known.params.len()), ("1", 0, 0));
+            assert_eq!(console::RunPage { specs: page.specs.clone(), params: page.params.clone(), ..known }, page);
+        };
+        check(&node);
+        for position in [0, 1] {
+            node.run(1, position, "w");
+            node.succeed(1, position);
+        }
+        node.finish(1, RunEnd::Succeeded);
+        check(&node);
+        // Cancelled before it started, it has no tasks, but what they would have been given is known.
+        node.queue(2, "f");
+        node.fold(Fact::RunCancelling { at: node.at, run: 2 });
+        node.finish(2, RunEnd::Cancelled);
+        assert_eq!((node.page(2).tasks.len(), node.page(2).specs.len()), (0, 2));
+        // Of a run whose tasks the node let go, nothing.
+        for run in 3..=203 {
+            node.queue(run, "f");
+            node.fold(Fact::RunCancelling { at: node.at, run });
+            node.finish(run, RunEnd::Cancelled);
+        }
+        let page = node.page(1);
+        assert_eq!((page.tasks_kept, page.specs.len(), page.params.len()), (false, 0, 0));
+    }
+
+    // One task's data.
+
+    #[test]
+    fn a_task_that_has_not_succeeded_has_inputs_and_no_outputs() {
+        let reads = json!([
+            output_of("rows", "a", "rows"),
+            output_of("n", "a", "n"),
+            input("day", json!({"param": "day"})),
+            input("c", json!({"constant": "a\0b"}))
+        ]);
+        let b = json!({"inputs": reads});
+        let tasks = [
+            task(
+                "a",
+                json!({"outputs": [{"name": "rows", "type": {}, "inline": false},
+                                                  {"name": "n", "type": {}, "inline": true}]}),
+            ),
+            task("b", b.clone()),
+            task("c", b),
+        ];
+        let mut node = Node::new(flow("f", &tasks, json!({})));
+        let run = |run, params| Fact::RunCreated {
+            at: 1,
+            run,
+            flow: "f".into(),
+            version: "1".into(),
+            key: format!("k{run}"),
+            partition: None,
+            generation: 1,
+            params,
+            trigger: Trigger::Manual,
+        };
+        node.fold(run(1, json!({"day": "d", "of no task": 1})));
+        let before = [("rows", None), ("n", None), ("day", Some(r#""d""#)), ("c", Some(r#""a\u0000b""#))];
+        let after = [("rows", Some("s3://b/rows")), ("n", Some("[0.1,null]")), before[2], before[3]];
+        let check = |node: &Node, task: &str, what: &str, inputs: &[(&str, Option<&str>)]| {
+            let data = held(node, 1, task);
+            assert_eq!(values(&data.inputs), inputs, "{what}");
+            assert_eq!((data.outputs_recorded, data.outputs.len()), (false, 0), "{what}");
+            assert_eq!((data.from_history, data.left_out), (false, 0), "{what}");
+        };
+        check(&node, "b", "queued", &before);
+        node.fold(Fact::RunStarted { at: 1, run: 1 });
+        check(&node, "b", "pending", &before);
+        node.run(1, 0, "w");
+        check(&node, "a", "running", &[]);
+        check(&node, "b", "pending while the other runs", &before);
+        node.returned(1, 0, vec![stored("rows"), inline("n", json!([0.1, null]))]);
+        check(&node, "b", "pending", &after);
+        node.run(1, 1, "w");
+        check(&node, "b", "running", &after);
+        node.fail(1, 1, Some(5), None);
+        check(&node, "b", "waiting to retry", &after);
+        node.run(1, 1, "w");
+        node.fail(1, 1, None, None);
+        check(&node, "b", "failed", &after);
+        node.fold(Fact::TaskSkipped { at: node.at, run: 1, task: 2, reason: SkipReason::UpstreamFailed });
+        check(&node, "c", "skipped", &after);
+
+        let data = held(&node, 1, "a");
+        assert!(data.outputs_recorded);
+        assert_eq!(values(&data.outputs), after[..2]);
+        let Some(datum::Value::Stored(stored)) = &data.outputs[0].value else { panic!("{data:?}") };
+        let expected = console::Stored {
+            uri: "s3://b/rows".into(),
+            version_id: "v1".into(),
+            checksum: "sha256:00".into(),
+            size: 1 << 40,
+            schema_json: r#"{"rows":"a\u0000b"}"#.into(),
+        };
+        assert_eq!(*stored, expected);
+        assert!(matches!(node.data(1, "d"), Held::NoTask));
+        assert!(matches!(node.data(2, "a"), Held::Unknown));
+        // Of a run that ended the node has no outputs left, so it must not say that there were none.
+        node.at = 9;
+        node.finish(1, RunEnd::Failed);
+        assert!(matches!(node.data(1, "a"), Held::Ended(9)));
+    }
+
+    #[test]
+    fn a_task_that_returned_nothing_has_its_outputs_recorded() {
+        let mut node = Node::new(one(json!({"outputs": []})));
+        node.start(1);
+        node.run(1, 0, "w");
+        node.succeed(1, 0);
+        let data = held(&node, 1, "a");
+        assert_eq!((data.outputs_recorded, data.outputs.len()), (true, 0));
+    }
+
+    #[test]
+    fn a_late_success_has_its_outputs_recorded() {
+        let mut node = Node::new(one(json!({})));
+        node.start(1);
+        node.run(1, 0, "w");
+        node.fold(Fact::AttemptSuspected { at: node.at, run: 1, task: 0, retry_at: Some(node.at) });
+        assert!(!held(&node, 1, "a").outputs_recorded);
+        node.returned(1, 0, vec![inline("return", json!("late"))]);
+        let data = held(&node, 1, "a");
+        assert!(data.outputs_recorded);
+        assert_eq!(values(&data.outputs), [("return", Some(r#""late""#))]);
+    }
+
+    /// What the console shows against what the leader sends, of a task that runs although one it reads from failed.
+    /// Where the console has no value, the agent is sent null: also for a parameter that the run does not have, as one
+    /// that was created before the leader recorded defaults with the run, for which no default is made up.
+    #[test]
+    fn the_inputs_shown_are_those_the_agent_is_sent() {
+        use ostro_core::leader::{Effect, Outcome};
+        let reads = json!([
+            output_of("made", "a", "return"),
+            output_of("missing", "b", "return"),
+            input("given", json!({"param": "given"})),
+            input("default", json!({"param": "default"})),
+            input("undeclared", json!({"param": "undeclared"})),
+            input("c", json!({"constant": [1]}))
+        ]);
+        let once = json!({"retry": {"max_attempts": 1, "delay_ms": 0, "backoff": 1.0, "max_delay_ms": 0}});
+        let tasks = [task("a", json!({})), task("b", once), task("c", json!({"inputs": reads, "rule": "all_done"}))];
+        let params = json!({"given": {"type": {}, "default": 1}, "default": {"type": {}, "default": 2}});
+        let mut leader = Leader::take_over(State::default(), 7, 1, 0);
+        leader.decide(Input::PutFlow(flow("f", &tasks, json!({"params": params}))), 1);
+        let up = Input::AgentUp { agent: "w".into(), pool: "p".into(), capacity: 5, attempts: vec![] };
+        leader.decide(up, 1);
+        let params = json!({"given": null});
+        let trigger = Input::Trigger { flow: "f".into(), key: "k".into(), params, existing: None };
+        let mut out = leader.decide(trigger, 2);
+        let failure = Outcome::Failure { retry: false, infra: false, reason: String::new() };
+        let success = Outcome::Success { outputs: vec![inline("return", json!("x"))] };
+        for (position, outcome) in [(0, success), (1, failure)] {
+            let run = *leader.state().runs().keys().next().unwrap();
+            let token = leader.state().task(run, position).unwrap().token.unwrap();
+            leader.decide(Input::Accepted { agent: "w".into(), token }, 3);
+            out = leader.decide(Input::Result { agent: "w".into(), token, outcome }, 3);
+        }
+        let sent = out.effects.iter().find_map(|effect| match effect {
+            Effect::Assign { work, token, .. } => Some((token.run, work)),
+            _ => None,
+        });
+        let (run, work) = sent.unwrap();
+        assert_eq!(work.task, "c");
+        let recent = Recent::new(leader.state());
+        let Held::Data(shown) = task_data(leader.state(), &recent, run, "c") else { panic!() };
+        let expected = [
+            ("made", Some(r#""x""#)),
+            ("missing", None),
+            ("given", Some("null")),
+            ("default", Some("2")),
+            ("undeclared", None),
+            ("c", Some("[1]")),
+        ];
+        assert_eq!(values(&shown.inputs), expected);
+        assert_eq!(shown.left_out, 0, "a value that does not exist is not one that was left out");
+        let sent = work.inputs.iter().map(|data| {
+            let Value::Inline(json) = &data.value else { panic!("{data:?}") };
+            (data.name.clone(), json.to_string())
+        });
+        let shown = expected.map(|(name, value)| (name.to_owned(), value.unwrap_or("null").to_owned()));
+        assert_eq!(sent.collect::<Vec<_>>(), shown);
+    }
+
+    #[test]
+    fn a_tasks_values_stay_under_their_bytes_and_those_left_out_are_counted() {
+        let outputs = |many: usize| {
+            (0..many).map(|n| json!({"name": format!("o{n}"), "type": {}, "inline": true})).collect::<Vec<_>>()
+        };
+        let large = |n: usize| json!(format!("{n:x<4000}"));
+        let reads: Vec<_> = (0..200).map(|n| output_of(&format!("i{n}"), "a", &format!("o{n}"))).collect();
+        let reads = [reads, vec![input("last", json!({"constant": 1})), output_of("none", "c", "return")]].concat();
+        let tasks = [
+            task("a", json!({"outputs": outputs(200)})),
+            task("b", json!({"inputs": reads, "outputs": outputs(400), "after": ["c"], "rule": "all_done"})),
+            task("c", json!({})),
+        ];
+        let mut node = Node::new(flow("f", &tasks, json!({})));
+        node.start(1);
+        let made = |many: usize| (0..many).map(|n| inline(&format!("o{n}"), large(n))).collect::<Vec<_>>();
+        node.run(1, 0, "w");
+        node.returned(1, 0, made(200));
+        node.run(1, 1, "w");
+        let data = held(&node, 1, "b");
+        assert_eq!((data.left_out, data.inputs.len()), (0, 202), "800 kB fit");
+        node.returned(1, 1, made(400));
+
+        let data = held(&node, 1, "b");
+        assert_eq!((data.outputs.len(), data.inputs.len()), (400, 202), "every name is there");
+        assert!(data.outputs.iter().all(|output| output.value.is_some()), "a task's outputs come first");
+        let there = data.inputs.iter().take_while(|input| input.value.is_some()).count();
+        assert!(there > 0 && there < 200, "{there}");
+        assert!(data.inputs[there..].iter().all(|input| input.value.is_none()));
+        assert_eq!(data.left_out as usize, 200 - there + 1, "without the one that has no value");
+        let marked = |data: &[console::Datum]| data.iter().map(|datum| datum.left_out).collect::<Vec<_>>();
+        assert!(marked(&data.outputs).iter().all(|left_out| !left_out));
+        assert_eq!(marked(&data.inputs), (0..202).map(|n| n >= there && n != 201).collect::<Vec<_>>());
+        let all = data.inputs.iter().chain(&data.outputs).filter_map(|datum| datum.value.as_ref());
+        let bytes: usize = all.map(datum::Value::encoded_len).sum();
+        assert!(bytes <= MOST_VALUE_BYTES && bytes > MOST_VALUE_BYTES - 4100, "{bytes}");
+        assert!(data.encoded_len() < MOST_VALUE_BYTES + 20_000, "{}", data.encoded_len());
+    }
+
+    #[test]
+    fn values_that_take_all_the_room_fit_and_one_byte_more_does_not() {
+        // The tag of the value, its length in three bytes, and the quotes.
+        let text = MOST_VALUE_BYTES - 1 - 3 - 2;
+        for (more, left_out) in [(0, [false, true]), (1, [true, true])] {
+            let mut node = Node::new(one(json!({})));
+            node.start(1);
+            node.run(1, 0, "w");
+            node.returned(1, 0, vec![inline("large", json!("x".repeat(text + more))), inline("small", json!(1))]);
+            let data = held(&node, 1, "a");
+            let bytes = |datum: &console::Datum| datum.value.as_ref().map(datum::Value::encoded_len);
+            let expected = [(more == 0).then_some(MOST_VALUE_BYTES), None];
+            assert_eq!([bytes(&data.outputs[0]), bytes(&data.outputs[1])], expected);
+            assert_eq!([data.outputs[0].left_out, data.outputs[1].left_out], left_out);
+            assert_eq!(data.left_out, 1 + more as u32);
+        }
     }
 
     /// What the measurement fills a state with.
@@ -2139,7 +2587,7 @@ pub mod tests {
             println!(
                 "  a run's page: {:?} alone, {:?} after",
                 time(|| node.page(run)),
-                time(|| run_page(&source, run, MOST_SPANS))
+                time(|| run_page(&source, run, MOST_SPANS, ""))
             );
             let flow = time(|| flow_page(&node.source(), "f"));
             println!("  its flow's page: {flow:?} alone, {:?} after", time(|| flow_page(&source, "f")));

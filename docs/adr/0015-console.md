@@ -8,12 +8,13 @@ page and answers it. What it costs is measured in
 
 ## Decision
 
-**A service for the browser, not `Control`.** `ostro.console.v1.Console` (`crates/proto/console.proto`) has eight calls:
-`GetOverview`, `GetFlow`, `GetRun`, `Trigger` and `Cancel`, and `ListEndedRuns`, `GetRecentRuns` and `GetPastRun` for
-the runs that ended, which are read from history (0016). `Control` stays with agents and the command line: whoever can
-call it can attach as an agent, publish a flow, declare an agent gone or enable a feature, and a page needs none of
-that. So the console has a port of its own, which offers this one service and the app's files, and a path of `Control`
-on it is refused. The two contracts also change apart: the console's messages are pages made for reading.
+**A service for the browser, not `Control`.** `ostro.console.v1.Console` (`crates/proto/console.proto`) has nine calls:
+`GetOverview`, `GetFlow`, `GetRun`, `Trigger` and `Cancel`, `ListEndedRuns`, `GetRecentRuns` and `GetPastRun` for the
+runs that ended, which are read from history (0016), and `GetTaskData` for the values of one task (0017). `Control`
+stays with agents and the command line: whoever can call it can attach as an agent, publish a flow, declare an agent
+gone or enable a feature, and a page needs none of that. So the console has a port of its own, which offers this one
+service and the app's files, and a path of `Control` on it is refused. The two contracts also change apart: the
+console's messages are pages made for reading.
 
 **Any node answers reads.** A node builds the pages of `GetOverview`, `GetFlow` and `GetRun` from its own fold of the
 journal, so they work on a standby and through a change of leader. Each says which node answered, how far in the journal
@@ -309,6 +310,6 @@ say that the call got no answer, and take it back when the calls pass; and Runs 
 - Sign-in, roles, and a record of who triggered or cancelled.
 - History on Pools and Limits, and in the lists and the clocks of the Overview and of a flow's page, which show what
   the node knows.
-- The output of tasks, which stays on the agent that ran them.
+- What tasks print, which stays on the agent that ran them. What they return is told by `GetTaskData` (0017).
 - Live streams: the page polls.
 - Publishing flows, setting limits, or anything else of `Control`.
