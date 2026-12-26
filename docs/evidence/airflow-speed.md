@@ -34,9 +34,9 @@ shipped settings plus what the setup needs; `tuned`: per-DAG limits 1,000, sched
 processes. Airflow's effective settings were read with `airflow config get-value` in its containers and are in the raw
 file.
 
-What Ostro does not do yet and Airflow did while being measured: it does not ship task logs anywhere, and it ran with
-authentication off, where Airflow signs and checks a token on every call a task makes. Some of the difference per task
-is that work.
+What Ostro does not do yet: it does not ship task logs anywhere, and it ran with authentication off. Airflow ran with
+its logging settings as shipped and with the signing secret for its task API set, as its compose files here show.
+Whether either adds to its cost per task, and how much, was not measured.
 
 Hardware: Apple M4 Pro, 14 cores (10 performance, 4 efficiency), 24 GiB, macOS 27.2.1. Docker 29.10.2, virtual
 machine with 14 CPUs and 4,363,177,984 bytes of memory, kernel 7.0.14-linuxkit, arm64.
