@@ -5,49 +5,23 @@ mod cluster;
 
 use std::path::{Path, PathBuf};
 
-use hyper_util::client::legacy::{Client, connect::HttpConnector};
-use hyper_util::rt::TokioExecutor;
+use ostro_blob::sha256;
+use ostro_blob::testing::{self, store};
 use ostro_core::fact::Fact;
 use ostro_core::model::RunId;
-use ostro_proto::console::console_client::ConsoleClient;
 use ostro_proto::console::{
     self, CancelRequest, GetFlowRequest, GetOverviewRequest, GetPastRunRequest, GetRecentRunsRequest, GetRunRequest,
-    GetTaskDataRequest, ListEndedRunsRequest, RunState, TriggerRequest,
+    GetSourceRequest, GetTaskDataRequest, ListEndedRunsRequest, RunState, TriggerRequest,
 };
 use ostro_proto::v2::{self as proto, AgentInfo, GetAgentsRequest};
+use serde_json::{Value as Json, json};
 use tokio::time::{Duration, Instant, sleep};
-use tonic::body::Body;
-use tonic::service::interceptor::InterceptedService;
-use tonic::{Code, Request, Status};
-use tonic_web::{GrpcWebCall, GrpcWebClientLayer, GrpcWebClientService};
-use tower::Layer as _;
+use tonic::{Code, Status};
 
 use crate::cluster::{
-    Cluster, FakeAgent, HistoryDatabase, SERVER, TestAgent, client, flow, history_seq, put_flow, trigger,
+    Browser, Cluster, FakeAgent, HistoryDatabase, SERVER, TestAgent, app, browser, bucket, client, flow, history_seq,
+    put_flow, put_flow_command, set_limit, trigger,
 };
-
-type Web = GrpcWebClientService<Client<HttpConnector, GrpcWebCall<Body>>>;
-type Origin = Box<dyn FnMut(Request<()>) -> Result<Request<()>, Status> + Send>;
-type Browser = ConsoleClient<InterceptedService<Web, Origin>>;
-
-/// What the app does in a browser that loaded it from this console.
-fn browser(console: &str, http2: bool) -> Browser {
-    let web = GrpcWebClientLayer::new().layer(Client::builder(TokioExecutor::new()).http2_only(http2).build_http());
-    let origin: tonic::metadata::AsciiMetadataValue = console.parse().unwrap();
-    let own: Origin = Box::new(move |mut request| {
-        request.metadata_mut().insert("origin", origin.clone());
-        Ok(request)
-    });
-    ConsoleClient::with_origin(InterceptedService::new(web, own), console.parse().unwrap())
-}
-
-/// A directory with a page, for `OSTRO_CONSOLE_DIR`.
-fn app(name: &str) -> PathBuf {
-    let app = std::env::temp_dir().join(format!("ostro_app_{name}_{}", std::process::id()));
-    std::fs::create_dir_all(&app).unwrap();
-    std::fs::write(app.join("index.html"), "the page").unwrap();
-    app
-}
 
 async fn cluster(name: &str, app: &Path) -> Option<Cluster> {
     Cluster::start(name, &[("OSTRO_CONSOLE_DIR", app.to_str().unwrap())]).await
@@ -124,6 +98,10 @@ async fn a_change_sent_to_a_standbys_console_is_the_leaders() {
         let value = Some(console::datum::Value::Json(r#""x""#.into()));
         assert_eq!(data.inputs, [console::Datum { name: "of".into(), value, left_out: false }]);
         assert!(!data.outputs_recorded && !data.from_history, "{data:?}");
+        let request = GetSourceRequest { code_hash: sha256(b"never read") };
+        let refused = browser.get_source(request).await.unwrap_err();
+        let none = "this server has no object storage, so it has no source";
+        assert_eq!(said(&refused), (Code::FailedPrecondition, none));
 
         let run = created.run;
         let page = browser.get_run(GetRunRequest { run, specs_of: String::new() }).await.unwrap().into_inner();
@@ -202,7 +180,8 @@ fn a_console_that_could_not_work_or_is_open_unasked_stops_the_start() {
     let empty = app.join("empty");
     std::fs::create_dir_all(&empty).unwrap();
     let (app_dir, empty) = (app.to_str().unwrap(), empty.to_str().unwrap());
-    let cases: [(&[(&str, &str)], &str); 5] = [
+    let cases: [(&[(&str, &str)], &str); 6] = [
+        (&[("OSTRO_S3_BUCKET", "b")], "set every storage setting or none"),
         (&[("OSTRO_CONSOLE_LISTEN", "127.0.0.1:0")], "OSTRO_CONSOLE_DIR is not set"),
         (&[("OSTRO_CONSOLE_LISTEN", "127.0.0.1:0"), ("OSTRO_CONSOLE_DIR", empty)], "no index.html"),
         (&[("OSTRO_CONSOLE_LISTEN", "0.0.0.0:0"), ("OSTRO_CONSOLE_DIR", app_dir)], "needs OSTRO_NO_AUTH=yes"),
@@ -216,6 +195,9 @@ fn a_console_that_could_not_work_or_is_open_unasked_stops_the_start() {
         // Refused before it looks for the database, which is not there.
         let mut command = std::process::Command::new(SERVER);
         command.arg("serve").env("OSTRO_DATABASE_URL", "postgres://127.0.0.1:1/none").env_remove("OSTRO_NO_AUTH");
+        for name in ostro_blob::VARIABLES {
+            command.env_remove(name);
+        }
         let output = command.envs(settings.iter().copied()).output().unwrap();
         let error = String::from_utf8_lossy(&output.stderr).into_owned();
         assert!(!output.status.success() && error.contains(why), "{settings:?}: {error}");
@@ -347,6 +329,7 @@ async fn history_answers_for_a_run_no_server_remembers() {
         let done = console::TaskState::Succeeded;
         assert_eq!(tasks, [("a", done), ("b", done)]);
         assert!(page.head.is_none() && page.tasks_kept && past.attempts_left_out == 0);
+        assert_eq!(page.specs.iter().map(|spec| spec.code_hash.as_str()).collect::<Vec<_>>(), ["h", "h"]);
         let row = page.run.unwrap();
         assert_eq!((row.run, row.key.as_str(), row.state()), (run, "k", RunState::Succeeded));
 
@@ -545,6 +528,205 @@ async fn a_state_that_is_not_an_end_is_refused() {
         let refused = browser.list_ended_runs(request.clone()).await.unwrap_err();
         assert_eq!(refused.code(), Code::InvalidArgument, "{request:?}: {refused}");
     }
+    std::fs::remove_dir_all(&cluster.directory).unwrap();
+    std::fs::remove_dir_all(&app).unwrap();
+}
+
+/// A description as `compile` writes it, of one task per entry: its id, and the text of its function, or `None` for a
+/// container task. Beside it, the source files of `written`, each under the hash of the text it stands for.
+fn describe(directory: &Path, id: &str, tasks: &[(&str, Option<&str>)], written: &[(&str, &str)]) -> PathBuf {
+    let ids: Vec<(&str, &[&str])> = tasks.iter().map(|&(id, _)| (id, &[][..])).collect();
+    let mut ir: Json = serde_json::from_str(&flow(id, &ids, None)).unwrap();
+    for (task, (_, text)) in ir["tasks"].as_array_mut().unwrap().iter_mut().zip(tasks) {
+        match text {
+            Some(text) => task["code_hash"] = json!(sha256(text.as_bytes())),
+            None => task["kind"] = json!("container"),
+        }
+    }
+    let directory = directory.join(id);
+    std::fs::create_dir_all(directory.join("source")).unwrap();
+    for (of, text) in written {
+        std::fs::write(directory.join(format!("source/{}.py", sha256(of.as_bytes()))), text).unwrap();
+    }
+    let file = directory.join(format!("{id}.json"));
+    std::fs::write(&file, ir.to_string()).unwrap();
+    file
+}
+
+/// How many versions the store keeps of the object at `source/{hash}`.
+fn versions(store: &(String, String, String), bucket: &str, hash: &str) -> usize {
+    let url = format!("{}/{bucket}?prefix=source%2F{hash}&versions=", store.0);
+    let (status, body) = testing::signed(store, &[&url]);
+    let body = String::from_utf8(body).unwrap();
+    assert!(status == 200 && body.contains("ListVersionsResult"), "{status}: {body}");
+    body.matches("<Version>").count()
+}
+
+/// Publishing uploads each function's text once before it registers, and the console gives it by the hash that a
+/// task's spec carries.
+#[tokio::test(flavor = "multi_thread")]
+async fn put_flow_publishes_the_source_beside_the_description() {
+    let Some(store) = store() else { return };
+    let app = app("source");
+    let (bucket, storage) = bucket(&store, "console-source");
+    let mut env = vec![("OSTRO_CONSOLE_DIR", app.to_str().unwrap())];
+    env.extend(storage.iter().map(|(name, value)| (*name, value.as_str())));
+    let Some(cluster) = Cluster::start("source", &env).await else { return };
+    set_limit(&cluster.addresses(), "waits for a leader", 1).await;
+    let directory = cluster.directory.join("ir");
+    let publish = |file: &Path, storage: &[(&str, String)]| {
+        let output = put_flow_command(&cluster, file, storage);
+        (output.status.success(), String::from_utf8(output.stderr).unwrap())
+    };
+    let mut reader = browser(&cluster.consoles()[0], false);
+    let mut source = async |code_hash: String| {
+        reader.get_source(GetSourceRequest { code_hash }).await.map(|answer| answer.into_inner().text)
+    };
+
+    // Two tasks of one function, a task whose file is missing, one over 1 MiB, and a container task.
+    let (shared, gone) = ("def shared() -> None:\n    print('\u{e9}')\n", "def gone() -> None:\n    pass\n");
+    let big = format!("def big() -> None:\n    \"{}\"\n", "x".repeat(1 << 20));
+    let tasks = [("a", Some(shared)), ("b", Some(shared)), ("gone", Some(gone)), ("big", Some(&*big)), ("c", None)];
+    let file = describe(&directory, "f", &tasks, &[(shared, shared), (&big, &big)]);
+    let (published, said_then) = publish(&file, &storage);
+    assert!(published, "{said_then}");
+    let lines: Vec<_> = said_then.lines().collect();
+    assert!(
+        matches!(lines[..], [first, second]
+        if first.starts_with("task `gone`: no file ") && first.ends_with(", so its source is not published")
+            && second == "task `big`: the text of its function is more than 1048576 bytes, so its source is not \
+                          published"),
+        "{said_then}"
+    );
+    let hashes = [shared, gone, &big].map(|text| sha256(text.as_bytes()));
+    assert_eq!(hashes.each_ref().map(|hash| versions(&store, &bucket, hash)), [1, 0, 0]);
+    assert_eq!(source(hashes[0].clone()).await.unwrap(), shared);
+    assert_eq!(source(hashes[1].clone()).await.unwrap_err().code(), Code::NotFound);
+    assert_eq!(source(hashes[2].clone()).await.unwrap_err().code(), Code::NotFound);
+    // More calls at once than there are places for reads of the store: each waits for one.
+    let [mut a, mut b, mut c] = [(); 3].map(|()| browser(&cluster.consoles()[0], false));
+    let of = || GetSourceRequest { code_hash: hashes[0].clone() };
+    let at_once = tokio::join!(a.get_source(of()), b.get_source(of()), c.get_source(of()));
+    for answer in [at_once.0, at_once.1, at_once.2] {
+        assert_eq!(answer.unwrap().into_inner().text, shared);
+    }
+
+    // A second time puts nothing.
+    let (published, said_then) = publish(&file, &storage);
+    assert!(published, "{said_then}");
+    assert_eq!(versions(&store, &bucket, &hashes[0]), 1);
+
+    // A file that is not what was compiled: refused before the flow is registered.
+    let (old, new) = ("def old() -> None:\n    pass\n", "def new() -> None:\n    pass\n");
+    let changed = describe(&directory, "changed", &[("a", Some(old))], &[(old, new)]);
+    let (published, said_then) = publish(&changed, &storage);
+    assert!(
+        !published && said_then.contains("task `a`") && said_then.contains("is not what was compiled"),
+        "{said_then}"
+    );
+    let hashes_of_changed = [old, new].map(|text| sha256(text.as_bytes()));
+    assert_eq!(hashes_of_changed.map(|hash| versions(&store, &bucket, &hash)), [0, 0]);
+
+    // A store that does not answer: the flow is not registered either.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let mut away = storage.clone();
+    away[0].1 = format!("http://{closed}");
+    let unstored = describe(&directory, "unstored", &[("a", Some(old))], &[(old, old)]);
+    let (published, said_then) = publish(&unstored, &away);
+    assert!(!published && said_then.contains("the store did not answer"), "{said_then}");
+    assert!(!said_then.contains(&store.2), "{said_then}");
+
+    // A store that refuses, as with a wrong secret: not registered either.
+    let mut wrong = storage.clone();
+    wrong[4].1 = "not-the-secret".to_owned();
+    let (published, said_then) = publish(&unstored, &wrong);
+    assert!(
+        !published && said_then.contains("source of task `a`") && said_then.contains("it answered 403"),
+        "{said_then}"
+    );
+
+    // What is not a file is not read: it could go on for ever, or never begin.
+    let endless = describe(&directory, "endless", &[("a", Some(old))], &[]);
+    let path = directory.join(format!("endless/source/{}.py", sha256(old.as_bytes())));
+    std::os::unix::fs::symlink("/dev/null", path).unwrap();
+    let (published, said_then) = publish(&endless, &storage);
+    assert!(!published && said_then.contains("task `a`") && said_then.contains("is not a file"), "{said_then}");
+
+    // A code_hash that is no SHA-256 names no file: it is said, and the next task goes on, here with a file of exactly
+    // the most that is stored.
+    let most = "x".repeat(1 << 20);
+    let tasks = [("a", Some(old)), ("b", Some(&*most))];
+    let strange = describe(&directory, "strange", &tasks, &[(old, old), (&most, &most)]);
+    let mut ir: Json = serde_json::from_slice(&std::fs::read(&strange).unwrap()).unwrap();
+    ir["tasks"][0]["code_hash"] = json!("../f/f");
+    std::fs::write(&strange, ir.to_string()).unwrap();
+    let (published, said_then) = publish(&strange, &storage);
+    let line = "task `a`: its code_hash is not a SHA-256, so its source is not published\n";
+    assert!(published && said_then == line, "{said_then}");
+    assert_eq!(versions(&store, &bucket, &sha256(most.as_bytes())), 1);
+
+    // Without storage settings the flow is registered as ever, and it says that its source is not.
+    let without = describe(&directory, "without", &[("a", Some(old))], &[(old, old)]);
+    let (published, said_then) = publish(&without, &[]);
+    assert!(published && said_then.starts_with("source is not published: "), "{said_then}");
+    assert_eq!(versions(&store, &bucket, &sha256(old.as_bytes())), 0);
+
+    let mut browser = browser(&cluster.consoles()[0], false);
+    // A console's node may still be behind the journal.
+    let shown = overview(&mut browser, "with the flows", |overview| overview.flows.len() == 3).await;
+    let flows: Vec<_> = shown.flows.iter().map(|flow| flow.id.as_str()).collect();
+    assert_eq!(flows, ["f", "strange", "without"]);
+    let page = browser.get_flow(GetFlowRequest { flow: "f".into() }).await.unwrap().into_inner();
+    let told: Vec<_> = page.tasks.iter().map(|task| task.code_hash.as_str()).collect();
+    assert_eq!(told, [&hashes[0], &hashes[0], &hashes[1], &hashes[2], ""]);
+    let run = trigger(&cluster.addresses(), "f", "k").await.run;
+    let seq = cluster.last_seq().await;
+    overview(&mut browser, "past the trigger", |overview| head(overview).seq >= seq).await;
+    let page = browser.get_run(GetRunRequest { run, specs_of: String::new() }).await.unwrap().into_inner();
+    assert_eq!(page.specs.iter().map(|spec| spec.code_hash.as_str()).collect::<Vec<_>>(), told);
+
+    std::fs::remove_dir_all(&cluster.directory).unwrap();
+    std::fs::remove_dir_all(&app).unwrap();
+}
+
+/// Reads of a store that does not answer wait in places of their own: no page waits for them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_store_keeps_no_page_waiting() {
+    let app = app("mute");
+    // It takes connections and says nothing.
+    let mute = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", mute.local_addr().unwrap());
+    let values = [endpoint.as_str(), "ostro-bucket", "us-east-1", "a-key", "a-secret"];
+    let mut env: Vec<(&str, &str)> = ostro_blob::VARIABLES.into_iter().zip(values).collect();
+    env.push(("OSTRO_CONSOLE_DIR", app.to_str().unwrap()));
+    let Some(cluster) = Cluster::start("mute", &env).await else { return };
+    let mut reader = browser(&cluster.consoles()[0], false);
+    overview(&mut reader, "at all", |_| true).await;
+    let ask = || {
+        let mut browser = browser(&cluster.consoles()[0], false);
+        tokio::spawn(async move {
+            let start = Instant::now();
+            let refused = browser.get_source(GetSourceRequest { code_hash: sha256(b"x") }).await.unwrap_err();
+            (start.elapsed(), refused)
+        })
+    };
+
+    // Two reads are with the store, as its two connections show.
+    let held = [ask(), ask()];
+    let _connections = [mute.accept().await.unwrap(), mute.accept().await.unwrap()];
+    let start = Instant::now();
+    reader.get_overview(GetOverviewRequest {}).await.unwrap();
+    assert!(start.elapsed() < Duration::from_secs(1), "a page took {:?}", start.elapsed());
+
+    // A third has its 3 s for the wait and the read together, not for each.
+    let (took, refused) = ask().await.unwrap();
+    assert_eq!(refused.code(), Code::Unavailable);
+    assert!(took < Duration::from_millis(4500), "{took:?}");
+    for call in held {
+        let (_, refused) = call.await.unwrap();
+        assert_eq!(said(&refused), (Code::Unavailable, "the store did not answer"));
+    }
+
     std::fs::remove_dir_all(&cluster.directory).unwrap();
     std::fs::remove_dir_all(&app).unwrap();
 }

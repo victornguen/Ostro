@@ -133,6 +133,6 @@ int output: IR 1407616, tasks+edges 282446, specs 442456, built in 461.125µs
 
 ## Not built
 
-- The source code of tasks, their logs, and previews of stored tables: a stored value is told by its address, version,
-  checksum, size and schema.
+- Tasks' logs, and previews of stored tables: a stored value is told by its address, version, checksum, size and schema.
+  The source of tasks was not built here either; it came after (0018).
 - Redaction, and sign-in: whoever reaches the console reads the values, as they already read a run's parameters (0015).

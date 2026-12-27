@@ -14,12 +14,13 @@ use std::time::Duration;
 use ostro_blob::testing::{self, store};
 use ostro_core::fact::{Cause, Fact, Ref, RunEnd, Value};
 use ostro_core::ir::Flow;
+use ostro_proto::console::GetSourceRequest;
 use serde_json::{Value as Json, json};
 use tokio::time::{Instant, sleep};
 
 use crate::cluster::{
-    Cluster, RealAgent, Stamp, clock_offset, compile, enable_feature, ends, percentiles, put_flow, runs_the_runner,
-    set_limit, skip, test_python, trigger_with,
+    Cluster, RealAgent, Stamp, app, browser, bucket, clock_offset, compile, enable_feature, ends, percentiles,
+    put_flow, put_flow_command, runs_the_runner, set_limit, skip, test_python, trigger_with,
 };
 
 const MODULE: &str = "tests.flows.end_to_end";
@@ -47,6 +48,41 @@ async fn start(name: &str, capacity: u32, grace: Duration, env: &[(&str, String)
     }
     let agent = RealAgent::start(&cluster, &python, MODULE, POOL, capacity, grace, env);
     Some((cluster, agent))
+}
+
+/// What `compile` writes with the real SDK and `put-flow` publishes: the console gives the text of each function.
+#[tokio::test(flavor = "multi_thread")]
+async fn sdk_source_is_published_and_served() {
+    let Some(store) = store() else { return };
+    let Some(python) = test_python() else { return };
+    let (_, storage) = bucket(&store, "e2e-source");
+    let app = app("py_src");
+    let mut env = vec![("OSTRO_CONSOLE_DIR", app.to_str().unwrap())];
+    env.extend(storage.iter().map(|(name, value)| (*name, value.as_str())));
+    let Some(cluster) = Cluster::start("py_src", &env).await else { return };
+    set_limit(&cluster.addresses(), "waits for a leader", 1).await;
+    let out = cluster.directory.join("ir");
+    let (flows, _) = compile(&python, MODULE, POOL, &out);
+    let output = put_flow_command(&cluster, &out.join("chain.json"), &storage);
+    let said = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success() && said.is_empty(), "{said}");
+
+    let chain: Json = serde_json::from_str(&flows["chain"]).unwrap();
+    let mut browser = browser(&cluster.consoles()[0], false);
+    let mut texts = HashMap::new();
+    for task in chain["tasks"].as_array().unwrap() {
+        let request = GetSourceRequest { code_hash: task["code_hash"].as_str().unwrap().into() };
+        let text = browser.get_source(request).await.unwrap().into_inner().text;
+        let name = task["entrypoint"].as_str().unwrap().strip_prefix(&format!("{MODULE}:")).unwrap();
+        assert!(text.contains(&format!("\ndef {name}(")), "{text}");
+        texts.insert(name.to_owned(), text);
+    }
+    assert_eq!(texts.len(), 4, "{texts:?}");
+    let double = "@task(timeout=LONGEST)\ndef double(n: int, factor: int) -> int:\n    _stamp(\"double\")\n    \
+                  return n * factor\n";
+    assert_eq!(texts["double"], double);
+    std::fs::remove_dir_all(&cluster.directory).unwrap();
+    std::fs::remove_dir_all(&app).unwrap();
 }
 
 /// How the run ended, and the journal then.
@@ -327,18 +363,6 @@ fn signed(store: &(String, String, String), args: &[&str]) -> (u16, String) {
 }
 
 /// A versioned bucket of the test's own, and the agent's settings for it.
-fn bucket(store: &(String, String, String), name: &str) -> (String, Vec<(&'static str, String)>) {
-    let bucket = testing::bucket(store, name, true);
-    let env = vec![
-        ("OSTRO_S3_ENDPOINT", store.0.clone()),
-        ("OSTRO_S3_BUCKET", bucket.clone()),
-        ("OSTRO_S3_REGION", "us-east-1".to_owned()),
-        ("OSTRO_S3_KEY", store.1.clone()),
-        ("OSTRO_S3_SECRET", store.2.clone()),
-    ];
-    (bucket, env)
-}
-
 /// What the store says of the newest version at `url`: version id, ETag without quotes, size.
 fn head(store: &(String, String, String), url: &str) -> (String, String, u64) {
     let (status, headers) = signed(store, &["-I", url]);

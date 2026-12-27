@@ -8,9 +8,10 @@ page and answers it. What it costs is measured in
 
 ## Decision
 
-**A service for the browser, not `Control`.** `ostro.console.v1.Console` (`crates/proto/console.proto`) has nine calls:
+**A service for the browser, not `Control`.** `ostro.console.v1.Console` (`crates/proto/console.proto`) has ten calls:
 `GetOverview`, `GetFlow`, `GetRun`, `Trigger` and `Cancel`, `ListEndedRuns`, `GetRecentRuns` and `GetPastRun` for the
-runs that ended, which are read from history (0016), and `GetTaskData` for the values of one task (0017). `Control`
+runs that ended, which are read from history (0016), `GetTaskData` for the values of one task (0017), and `GetSource`
+for the text of a task's function (0018). `Control`
 stays with agents and the command line: whoever can call it can attach as an agent, publish a flow, declare an agent
 gone or enable a feature, and a page needs none of that. So the console has a port of its own, which offers this one
 service and the app's files, and a path of `Control` on it is refused. The two contracts also change apart: the

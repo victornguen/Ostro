@@ -39,6 +39,7 @@ PLAIN = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY
 class Compiled:
     ir: dict[str, object]
     limits: dict[str, int]  # capacity per limit name; the IR has no place for them
+    sources: dict[str, str]  # by id of a Python task, the text its code_hash is of
 
 
 class CompileError(Exception):
@@ -74,6 +75,7 @@ class Compilation:
     param_types: dict[str, Typed] = dataclasses.field(default_factory=dict)
     signatures: dict[Node, Signature] = dataclasses.field(default_factory=dict)  # good ones only
     limits: dict[str, int] = dataclasses.field(default_factory=dict)
+    sources: dict[str, str] = dataclasses.field(default_factory=dict)
 
     def problem(self, message: str, node: Node | None = None, param: str | None = None) -> None:
         self.add(Problem(message, node.id, node.at) if node else Problem(message), param)
@@ -124,7 +126,7 @@ def compile_flow(target: Flow[..., object], *, image: str, pool: str) -> Compile
     if c.problems:
         raise CompileError(c.problems)
     ir["version"] = hashlib.sha256(canonical(ir).encode()).hexdigest()
-    return Compiled(ir, c.limits)
+    return Compiled(ir, c.limits, c.sources)
 
 
 def canonical(ir: dict[str, object]) -> str:
@@ -363,7 +365,7 @@ def _code(node: Node, c: Compilation) -> tuple[str, str]:
     try:
         # Only this function's source: a change in a decorator around it is not seen here, but
         # it changes the image, and the image is in the version.
-        code = inspect.getsource(task.fn)
+        code = c.sources[node.id] = inspect.getsource(task.fn)
     except (OSError, TypeError) as error:
         c.problem(f"the source cannot be read: {error}", node)
         code = ""

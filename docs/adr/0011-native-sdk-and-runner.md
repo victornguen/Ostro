@@ -27,6 +27,7 @@ Airflow compatibility, if it comes, is a later layer on top of this core, not pa
 - `python -m ostro compile MODULE --image DIGEST --pool NAME --out DIR` imports the module on the author's machine and
   writes `DIR/<flow id>.json` and `DIR/limits.json`. It reports every problem it finds, not the first. The same input
   gives the same bytes: `version` is the SHA-256 of the canonical flow, and `code_hash` that of each function's source.
+  The text itself is written beside the flow, in `DIR/source/`, and published with it (0018).
 - **The server checks the flow without importing user code.** `PutFlow` takes the JSON, and `Flow::new` checks the
   format, unique task ids, that every binding and `after` names a task and a declared output, that there is no cycle,
   the bounds (including 4,000 tasks), and the schedule. Nothing of the author's runs in a control-plane process

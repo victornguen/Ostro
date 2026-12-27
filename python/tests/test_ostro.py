@@ -5,7 +5,10 @@ Tasks are defined at module level: the compiler refuses tasks the runner could n
 
 import enum
 import functools
+import hashlib
 import importlib
+import inspect
+import json
 import os
 import re
 import subprocess
@@ -35,7 +38,7 @@ from ostro import (
     flow,
     task,
 )
-from ostro.__main__ import main
+from ostro.__main__ import MOST_SOURCE_BYTES, main
 from ostro.compiler import MAX_TASKS, canonical
 from ostro.schedule import cron_problem
 from ostro.types import UnsupportedTypeError, accepts, describe, fits, mismatch, unref
@@ -97,7 +100,7 @@ class Example(unittest.TestCase):
                 argv = ["compile", f"tests.flows.{module}", "--image", IMAGE, "--pool", POOL]
                 self.assertEqual(main([*argv, "--out", out]), 0)
                 written = sorted(path.name for path in Path(out).iterdir())
-                self.assertEqual(written, sorted(["limits.json", f"{flow_id}.json"]))
+                self.assertEqual(written, sorted(["limits.json", "source", f"{flow_id}.json"]))
                 self.assertEqual(
                     (Path(out) / f"{flow_id}.json").read_bytes(),
                     (FIXTURES / f"{flow_id}.json").read_bytes(),
@@ -258,6 +261,82 @@ class CodeHash(unittest.TestCase):
         body_hash, body_version = self.compile_variant("one comment", 3)
         self.assertNotEqual(body_hash, base[0])
         self.assertNotEqual(body_version, base[1])
+
+
+class Source(unittest.TestCase):
+    """What `compile` leaves beside a description for `put-flow` to publish."""
+
+    def compile_module(self, source, returncode=0):
+        """A module of its own compiled by the command: the result, and the directory written."""
+        path, out = tempfile.TemporaryDirectory(), tempfile.TemporaryDirectory()
+        self.addCleanup(path.cleanup)
+        self.addCleanup(out.cleanup)
+        (Path(path.name) / "module_under_test.py").write_text(source, encoding="utf-8")
+        result = cli("module_under_test", out.name, path.name)
+        self.assertEqual(result.returncode, returncode, result.stderr)
+        return result, Path(out.name)
+
+    def files(self, out):
+        return {path.name: path.read_bytes() for path in (out / "source").iterdir()}
+
+    def test_the_text_that_was_hashed_is_written_under_its_hash(self):
+        with tempfile.TemporaryDirectory() as out:
+            result = cli("tests.flows.typed", out, PYTHON)
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
+            tasks = compile_ir(typed.typed)["tasks"]
+            of_python = [task for task in tasks if task["kind"] == "python"]
+            self.assertLess(len(of_python), len(tasks), "the example has a container task too")
+            expected = {}
+            for task_ir in of_python:
+                function = getattr(typed, task_ir["entrypoint"].split(":")[1]).fn
+                text = inspect.getsource(function).encode()
+                self.assertEqual(hashlib.sha256(text).hexdigest(), task_ir["code_hash"])
+                expected[f"{task_ir['code_hash']}.py"] = text
+            self.assertEqual(self.files(Path(out)), expected)
+
+    def test_two_tasks_of_one_function_give_one_file(self):
+        _, out = self.compile_module(
+            "from ostro import flow, task\n\n\n@task\ndef one() -> None:\n    pass\n\n\n"
+            '@flow(namespace="n")\ndef f() -> None:\n    one()\n    one()\n'
+        )
+        [name] = self.files(out)
+        tasks = json.loads((out / "f.json").read_bytes())["tasks"]
+        self.assertEqual([f"{task['code_hash']}.py" for task in tasks], [name, name])
+
+    def test_a_function_whose_source_cannot_be_read_is_a_compile_error(self):
+        result, out = self.compile_module(
+            "from ostro import flow, task\n\n"
+            'exec("@task\\ndef made() -> None:\\n    pass\\n")\n\n\n'
+            '@flow(namespace="n")\ndef f() -> None:\n    made()\n',
+            returncode=1,
+        )
+        self.assertIn("the source cannot be read", result.stderr)
+        self.assertEqual(list(out.iterdir()), [], "nothing is written")
+
+    def test_a_function_over_the_limit_is_said_and_not_written(self):
+        def function(name, filler):
+            return f'@task\ndef {name}() -> None:\n    """{filler}"""\n'
+
+        room = MOST_SOURCE_BYTES - len(function("fits", ""))
+        # One byte more than fits, in two-byte characters: what is limited is bytes, not characters.
+        over = "\u00e9" * ((room + 2) // 2)
+        self.assertGreater(len(function("over", over).encode()), MOST_SOURCE_BYTES)
+        self.assertLess(len(function("over", over)), MOST_SOURCE_BYTES)
+        result, out = self.compile_module(
+            "from ostro import flow, task\n\n\n"
+            + function("fits", "x" * room)
+            + "\n\n"
+            + function("over", over)
+            + '\n\n@flow(namespace="n")\ndef f() -> None:\n    fits()\n    over()\n'
+        )
+        fits_ir, over_ir = json.loads((out / "f.json").read_bytes())["tasks"]
+        self.assertEqual(list(self.files(out)), [f"{fits_ir['code_hash']}.py"])
+        self.assertEqual(len(self.files(out)[f"{fits_ir['code_hash']}.py"]), MOST_SOURCE_BYTES)
+        self.assertEqual(len(over_ir["code_hash"]), 64, "the description has its hash all the same")
+        [line] = result.stderr.splitlines()
+        self.assertRegex(
+            line, r"^flow `f`, task `over`: its source is \d+ bytes, more than 1048576, so it is "
+        )
 
 
 class Color(enum.StrEnum):
@@ -1442,7 +1521,8 @@ class Cli(unittest.TestCase):
             result = cli("tests.flows.sales", out, PYTHON)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(
-                sorted(p.name for p in Path(out).iterdir()), ["limits.json", "sales_daily.json"]
+                sorted(p.name for p in Path(out).iterdir()),
+                ["limits.json", "sales_daily.json", "source"],
             )
 
     def test_exits_1_with_every_problem_of_a_bad_module(self):

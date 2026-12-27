@@ -14,6 +14,7 @@ travels through the journal. No code of the run path imports Airflow.
 | `crates/store` | the Postgres journal: fenced batches, snapshots, takeover; the history of runs derived from it |
 | `crates/server` | gateway and core in one binary: leader, standbys, takeover |
 | `crates/agent` | the three-step start, leases, the runner host, the result spool, storage URLs |
+| `crates/blob` | the client of S3-compatible object storage that agents and servers use |
 | `crates/sim` | the deterministic simulator |
 | `ui` | the browser console: a React app that each server serves |
 | `python/ostro` | the SDK, the compiler (`python -m ostro compile`) and the runner |

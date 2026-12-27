@@ -355,6 +355,8 @@ fn task_spec(task: &TaskIr) -> console::TaskSpec {
         rule: state_name(task.rule),
         inputs: task.inputs.iter().map(input_spec).collect(),
         outputs: task.outputs.iter().map(output_spec).collect(),
+        // A container task has a hash too, of its image and command: there is no source to ask for.
+        code_hash: if task.kind == ir::Kind::Python { task.code_hash.clone() } else { String::new() },
     }
 }
 
@@ -2155,7 +2157,7 @@ pub mod tests {
             "note": {"type": {"kind": "optional", "of": {"kind": "str"}}, "default": null},
             "declares-nothing": {"default": 1},
         });
-        let tasks = [task("a", json!({})), task("b", b), task("c", json!({}))];
+        let tasks = [task("a", json!({})), task("b", b), task("c", json!({"kind": "container"}))];
         let node = Node::new(flow("f", &tasks, json!({"params": params})));
         let page = flow_page(&node.source(), "f").unwrap();
         let edge = |from: &str, order_only| console::Edge { from: from.into(), to: "b".into(), order_only };
@@ -2179,8 +2181,10 @@ pub mod tests {
                 console::OutputSpec { name: "table".into(), type_json: r#"{"kind":"ref"}"#.into(), inline: false },
                 console::OutputSpec { name: "return".into(), type_json: "{}".into(), inline: true },
             ],
+            code_hash: "h".into(),
         };
         assert_eq!(page.tasks[1], spec);
+        assert_eq!((page.tasks[2].kind.as_str(), page.tasks[2].code_hash.as_str()), ("container", ""));
         let param = |name: &str, type_json: &str, default: Option<&str>| console::Param {
             name: name.into(),
             type_json: type_json.into(),

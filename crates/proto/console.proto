@@ -5,8 +5,9 @@ package ostro.console.v1;
 // What the browser console may ask a node, and nothing else: the console's listener offers only this service.
 //
 // Any node answers the first three reads from its own fold of the journal, and the three of runs that ended from the
-// history database, which follows the journal; GetTaskData uses the one or the other. Trigger and Cancel are passed to
-// the leader by the node that was asked, so the browser only ever talks to the node that served its page.
+// history database, which follows the journal; GetTaskData uses the one or the other, and GetSource reads object
+// storage. Trigger and Cancel are passed to the leader by the node that was asked, so the browser only ever talks to
+// the node that served its page.
 //
 // Every time is in milliseconds since the Unix epoch. A time that is absent was not recorded: the console says so
 // and never fills one in. A run's id is text in the browser, where a 64-bit number is awkward as a link or a key.
@@ -33,6 +34,14 @@ service Console {
   // if the node knows of that end: one that has started since may not, and then the answer is NOT_FOUND until history
   // has read it.
   rpc GetTaskData(GetTaskDataRequest) returns (TaskData);
+  // The source of a Python task's function as published with a version of its flow, by `TaskSpec.code_hash`. Any server
+  // answers. INVALID_ARGUMENT unless the hash is 64 lower-case hex digits. FAILED_PRECONDITION when this server has no
+  // storage settings. NOT_FOUND when nothing is stored under the hash, as for a version published without its source.
+  // UNAVAILABLE when the store does not answer within 3 s or answers with an error. DATA_LOSS when what is stored is
+  // over 1 MiB, its SHA-256 is not the name, or it is not UTF-8. Reads of the store have two places of their own, so no
+  // page waits for them: the 3 s are for the wait for a place and the read together, and UNAVAILABLE too when no place
+  // comes free in them.
+  rpc GetSource(GetSourceRequest) returns (Source);
   // As Control.Trigger: the same checks, the same refusals, word for word.
   rpc Trigger(TriggerRequest) returns (TriggerReply);
   rpc Cancel(CancelRequest) returns (CancelReply);
@@ -434,6 +443,8 @@ message TaskSpec {
   // In the order the task declares them, as the outputs.
   repeated InputSpec inputs = 8;
   repeated OutputSpec outputs = 9;
+  // Of a Python task, the SHA-256 of its function's source text, for GetSource. Empty for a container task.
+  string code_hash = 10;
 }
 
 // Where a task's input comes from.
@@ -609,3 +620,7 @@ message Stored {
   int64 size = 4;
   string schema_json = 5;
 }
+
+message GetSourceRequest { string code_hash = 1; }
+
+message Source { string text = 1; }

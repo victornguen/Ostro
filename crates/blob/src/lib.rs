@@ -39,6 +39,11 @@ pub enum Fault {
     Silent(String),
 }
 
+/// The fault of an answer over `limit`, for a caller that must tell it from the store's own refusals.
+pub fn longer_than(limit: usize) -> Fault {
+    Fault::Refused(format!("the answer is longer than {limit} bytes"))
+}
+
 fn silent(error: impl fmt::Display) -> Fault {
     Fault::Silent(error.to_string())
 }
@@ -49,11 +54,19 @@ fn refused(status: u16) -> Fault {
 }
 
 /// What the store answered.
-#[derive(Debug)]
 pub struct Answer {
     pub status: u16,
     pub body: Vec<u8>,
     headers: hyper::HeaderMap,
+}
+
+/// The status and sizes alone: an error's document, and a header, can repeat the access key.
+impl fmt::Debug for Answer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut printed = formatter.debug_struct("Answer");
+        printed.field("status", &self.status).field("body_bytes", &self.body.len());
+        printed.field("headers", &self.headers.len()).finish()
+    }
 }
 
 impl Answer {
@@ -110,7 +123,8 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn sha256(data: &[u8]) -> String {
+/// In lower-case hex, as signatures and the names of stored source write it.
+pub fn sha256(data: &[u8]) -> String {
     hex(&Sha256::digest(data))
 }
 
@@ -260,6 +274,12 @@ impl Storage {
         most: usize,
         at: SystemTime,
     ) -> Result<Answer, Fault> {
+        // A header cannot carry one: nothing would be sent, which must not read as a store that is away.
+        for (setting, value) in [("OSTRO_S3_KEY", &self.key.0), ("OSTRO_S3_REGION", &self.region)] {
+            if value.chars().any(char::is_control) {
+                return Err(Fault::Refused(format!("{setting} holds a control character")));
+            }
+        }
         let method = Method::from_bytes(method.as_bytes()).map_err(silent)?;
         let path = self.path(key);
         let headers = self.signed(&method, &path, query, &body, at);
@@ -281,13 +301,10 @@ impl Storage {
             let response = sender.send_request(request).await.map_err(silent)?;
             let (parts, body) = response.into_parts();
             let limit = if parts.status.is_success() { most } else { MOST_ANSWER };
-            let body = Limited::new(body, limit).collect().await.map_err(|error| {
-                if error.is::<LengthLimitError>() {
-                    Fault::Refused(format!("the answer is longer than {limit} bytes"))
-                } else {
-                    silent(error)
-                }
-            })?;
+            let body = Limited::new(body, limit)
+                .collect()
+                .await
+                .map_err(|error| if error.is::<LengthLimitError>() { longer_than(limit) } else { silent(error) })?;
             driving.abort();
             Ok(Answer { status: parts.status.as_u16(), headers: parts.headers, body: body.to_bytes().to_vec() })
         };
@@ -522,6 +539,32 @@ mod tests {
         let printed = format!("{store:?} {store:#?}");
         assert!(printed.contains("ostro-bucket"), "{printed}");
         assert!(!printed.contains("test-secret-value") && !printed.contains("test-key"), "{printed}");
+    }
+
+    /// A header cannot carry one, and what was not sent must not read as a store that is away.
+    #[tokio::test]
+    async fn a_control_character_in_the_key_or_region_is_refused_by_name() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        for (setting, at) in [("OSTRO_S3_KEY", 3), ("OSTRO_S3_REGION", 2)] {
+            let mut values = [endpoint.as_str(), "ostro-bucket", "us-east-1", "a-key", "a-secret"].map(str::to_owned);
+            values[at] = "hidden-value\n".to_owned();
+            let get = |name: &str| VARIABLES.iter().position(|known| *known == name).map(|n| values[n].clone());
+            let storage = Storage::from(get).unwrap().unwrap();
+            let refused = Err(Fault::Refused(format!("{setting} holds a control character")));
+            assert_eq!(storage.exists("k", SystemTime::now()).await, refused);
+        }
+    }
+
+    #[test]
+    fn an_answer_prints_its_status_and_sizes_only() {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("x-echo", "test-key".parse().unwrap());
+        let body = b"<AWSAccessKeyId>test-key</AWSAccessKeyId>".to_vec();
+        let answer = Answer { status: 403, body, headers };
+        let printed = format!("{answer:?} {answer:#?}");
+        assert!(printed.contains("403") && printed.contains("41"), "{printed}");
+        assert!(!printed.contains("test-key") && !printed.contains("116, 101"), "{printed}");
     }
 
     #[test]

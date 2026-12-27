@@ -11,7 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use hyper_util::client::legacy::{Client, connect::HttpConnector};
+use hyper_util::rt::TokioExecutor;
 use ostro_core::fact::{self, Cause, Fact, RunEnd};
+use ostro_proto::console::console_client::ConsoleClient;
 use ostro_proto::v2::control_client::ControlClient;
 use ostro_proto::v2::{self as proto, FromAgent, ToAgent, from_agent, to_agent};
 use serde_json::json;
@@ -20,8 +23,12 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
 use tokio_stream::wrappers::ReceiverStream;
+use tonic::body::Body;
+use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
-use tonic::{Code, Status, Streaming};
+use tonic::{Code, Request, Status, Streaming};
+use tonic_web::{GrpcWebCall, GrpcWebClientLayer, GrpcWebClientService};
+use tower::Layer as _;
 
 /// The server built from these sources.
 pub const SERVER: &str = env!("CARGO_BIN_EXE_ostro-server");
@@ -126,6 +133,9 @@ impl Cluster {
         let mut command = Command::new(binary);
         // One of whoever runs the tests would have every cluster write to one history.
         command.env_remove("OSTRO_HISTORY_URL");
+        for name in ostro_blob::VARIABLES {
+            command.env_remove(name);
+        }
         command.arg("serve").env("OSTRO_DATABASE_URL", &self.url).envs(self.env.iter().cloned());
         command.env("OSTRO_LISTEN", format!("127.0.0.1:{}", self.ports[number]));
         if self.env.iter().any(|(name, _)| name == "OSTRO_CONSOLE_DIR") {
@@ -455,6 +465,46 @@ pub async fn trigger_with(addresses: &[String], flow: &str, key: &str, params_js
         async move { c.trigger(request).await }
     })
     .await
+}
+
+type Web = GrpcWebClientService<Client<HttpConnector, GrpcWebCall<Body>>>;
+type Origin = Box<dyn FnMut(Request<()>) -> Result<Request<()>, Status> + Send>;
+pub type Browser = ConsoleClient<InterceptedService<Web, Origin>>;
+
+/// What the app does in a browser that loaded it from this console.
+pub fn browser(console: &str, http2: bool) -> Browser {
+    let web = GrpcWebClientLayer::new().layer(Client::builder(TokioExecutor::new()).http2_only(http2).build_http());
+    let origin: tonic::metadata::AsciiMetadataValue = console.parse().unwrap();
+    let own: Origin = Box::new(move |mut request| {
+        request.metadata_mut().insert("origin", origin.clone());
+        Ok(request)
+    });
+    ConsoleClient::with_origin(InterceptedService::new(web, own), console.parse().unwrap())
+}
+
+/// A directory with a page, for `OSTRO_CONSOLE_DIR`.
+pub fn app(name: &str) -> PathBuf {
+    let app = std::env::temp_dir().join(format!("ostro_app_{name}_{}", std::process::id()));
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(app.join("index.html"), "the page").unwrap();
+    app
+}
+
+/// A bucket of the test's own in the store of the test kit, and the settings that name it.
+pub fn bucket(store: &(String, String, String), name: &str) -> (String, Vec<(&'static str, String)>) {
+    let bucket = ostro_blob::testing::bucket(store, name, true);
+    let values = [store.0.clone(), bucket.clone(), "us-east-1".to_owned(), store.1.clone(), store.2.clone()];
+    (bucket, ostro_blob::VARIABLES.into_iter().zip(values).collect())
+}
+
+/// `ostro-server put-flow`, with these storage settings and no others.
+pub fn put_flow_command(cluster: &Cluster, file: &Path, storage: &[(&str, String)]) -> std::process::Output {
+    let mut command = Command::new(SERVER);
+    command.arg("put-flow").arg(file).env("OSTRO_SERVERS", cluster.addresses().join(","));
+    for name in ostro_blob::VARIABLES {
+        command.env_remove(name);
+    }
+    command.envs(storage.iter().map(|(name, value)| (name, value))).output().unwrap()
 }
 
 /// The end of every run in the journal, by run.
@@ -1206,6 +1256,7 @@ pub fn compile(python: &str, module: &str, pool: &str, out: &Path) -> (HashMap<S
     let mut flows: HashMap<String, String> = std::fs::read_dir(out)
         .unwrap()
         .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_file()) // beside them is the directory of the tasks' source
         .map(|path| (path.file_stem().unwrap().to_string_lossy().into_owned(), std::fs::read_to_string(&path).unwrap()))
         .collect();
     let limits = serde_json::from_str(&flows.remove("limits").unwrap()).unwrap();

@@ -12,12 +12,16 @@ mod standby;
 mod views;
 mod wire;
 
+use std::collections::HashSet;
+use std::io::Read as _;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, bail, ensure};
+use ostro_blob::{Storage, sha256};
+use ostro_core::ir::Kind;
 use ostro_proto::MAX_MESSAGE_BYTES;
 use ostro_proto::v2::control_client::ControlClient;
 use ostro_proto::v2::control_server::ControlServer;
@@ -49,8 +53,11 @@ const USAGE: &str = "usage:
                                         browser may have in its address bar, HOST:PORT separated by commas.
                                         On port 80 or 443, or behind a proxy, a browser may send the host alone:
                                         name it as it is sent, without a port
+                                        and OSTRO_S3_ENDPOINT, _BUCKET, _REGION, _KEY, _SECRET (all or none): where
+                                        the console reads the tasks' source
   ostro-server check-flow IR_JSON_FILE ...   needs no server
-  ostro-server put-flow IR_JSON_FILE
+  ostro-server put-flow IR_JSON_FILE        with OSTRO_S3_* set, first stores the tasks' source, which `compile`
+                                        wrote in source/ beside the file
   ostro-server deactivate FLOW
   ostro-server set-limit NAME CAPACITY
   ostro-server trigger FLOW KEY [PARAMS_JSON]
@@ -86,6 +93,7 @@ async fn serve() -> anyhow::Result<()> {
     let url = std::env::var("OSTRO_DATABASE_URL").context("OSTRO_DATABASE_URL is not set")?;
     let listen = address(&setting("OSTRO_LISTEN", "127.0.0.1:7400")).context("OSTRO_LISTEN")?;
     let console = console_settings()?;
+    let storage = storage()?.map(Arc::new);
     let shard: i16 = setting("OSTRO_SHARD", "0").parse().context("OSTRO_SHARD")?;
     // Connects to nothing yet: a history database that is away must not keep a server from starting.
     let history = std::env::var_os("OSTRO_HISTORY_URL").map(|url| {
@@ -140,7 +148,7 @@ async fn serve() -> anyhow::Result<()> {
         // Without a console this waits for nothing, and the other server goes on alone.
         let Some((listen, dir, hosts)) = console else { return Ok(()) };
         tracing::info!(%listen, ?hosts, "the console is open to whoever reaches it");
-        let router = console::router(console::Pages::new(gateway, address, history), dir, hosts);
+        let router = console::router(console::Pages::new(gateway, address, history, storage), dir, hosts);
         // tonic's server closes a connection over HTTP/1.1 that has been idle for 30 s, so none stays open for good.
         let server = builder.clone().accept_http1(true).add_routes(router.into());
         let served = server.serve_with_shutdown(listen, end_of(ended)).await;
@@ -200,8 +208,72 @@ fn setting(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.into())
 }
 
+/// The object store of the `OSTRO_S3_*` settings, if they are set.
+fn storage() -> anyhow::Result<Option<Storage>> {
+    Storage::from(|name| std::env::var(name).ok()).map_err(anyhow::Error::msg)
+}
+
+/// Stores the source of each Python task of the description in `file`, which `compile` wrote beside it, under its
+/// hash. It runs before the flow is registered: a version is not there while what it could show is not.
+async fn publish_source(file: &str) -> anyhow::Result<()> {
+    let Some(storage) = storage()? else {
+        eprintln!("source is not published: the storage settings (OSTRO_S3_*) are not set");
+        return Ok(());
+    };
+    let ir_json = std::fs::read_to_string(file).with_context(|| file.to_string())?;
+    let flow = wire::flow(&ir_json).with_context(|| file.to_string())?;
+    let directory = Path::new(file).with_file_name("source");
+    let mut seen = HashSet::new();
+    for task in flow.tasks().iter().filter(|task| task.kind == Kind::Python && seen.insert(&task.code_hash)) {
+        let (id, hash) = (&task.id, &task.code_hash);
+        let not_published = |why: String| eprintln!("task `{id}`: {why}, so its source is not published");
+        // Before it becomes part of a path.
+        if !console::is_code_hash(hash) {
+            not_published("its code_hash is not a SHA-256".into());
+            continue;
+        }
+        let path = directory.join(format!("{hash}.py"));
+        let shown = path.display();
+        // Before it is opened: what is not a file could go on for ever, or never begin.
+        match std::fs::metadata(&path) {
+            Ok(found) => ensure!(found.is_file(), "task `{id}`: {shown} is not a file"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                not_published(format!("no file {shown}"));
+                continue;
+            }
+            Err(error) => return Err(error).with_context(|| shown.to_string()),
+        }
+        let file = std::fs::File::open(&path).with_context(|| shown.to_string())?;
+        // One byte over the most that is stored is enough to know it, whatever the size of the file is by now.
+        let most = console::MOST_SOURCE_BYTES;
+        let mut text = Vec::new();
+        file.take(most as u64 + 1).read_to_end(&mut text).with_context(|| shown.to_string())?;
+        if text.len() > most {
+            not_published(format!("the text of its function is more than {most} bytes"));
+            continue;
+        }
+        ensure!(
+            sha256(&text) == *hash,
+            "task `{id}`: {shown} is not what was compiled, its SHA-256 is not its name: compile again"
+        );
+        let key = console::source_key(hash);
+        let stored = async {
+            if !storage.exists(&key, SystemTime::now()).await? {
+                storage.put(&key, text, SystemTime::now()).await?;
+            }
+            Ok::<_, ostro_blob::Fault>(())
+        };
+        stored.await.with_context(|| format!("cannot publish the source of task `{id}`"))?;
+    }
+    Ok(())
+}
+
 /// Tries every node, because only the leader accepts changes.
 async fn control(command: &str, arguments: &[&str]) -> anyhow::Result<()> {
+    // Once, before any node is asked: after a standby's refusal the command is sent again.
+    if let ("put-flow", [file]) = (command, arguments) {
+        publish_source(file).await?;
+    }
     let servers = setting("OSTRO_SERVERS", "http://127.0.0.1:7400");
     let mut last = None;
     for server in servers.split(',') {

@@ -6,7 +6,7 @@
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use axum::Router;
 use axum::extract::{Request as HttpRequest, State};
@@ -17,6 +17,7 @@ use axum::http::{HeaderValue, Method, StatusCode, Uri, response};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response as HttpResponse};
 use axum::routing::get;
+use ostro_blob::{Fault, Storage, longer_than, sha256};
 use ostro_core::fact::RunEnd;
 use ostro_core::model::RunId;
 use ostro_proto::MAX_MESSAGE_BYTES;
@@ -60,7 +61,7 @@ const CHANGE: Duration = Duration::from_secs(5);
 /// How often the log hears that the lease, or history, cannot be read.
 const PACE: Duration = Duration::from_secs(5);
 /// How long a read of history may take, the wait for a connection included. The pool's own limits do not bound it: a
-/// server that has gone silent after connecting is waited for.
+/// server that has gone silent after connecting is waited for. A read of object storage is given the same.
 const HISTORY: Duration = Duration::from_secs(3);
 /// How long the node may take to say whether it has the run of a task's data, the wait for a turn included. History can
 /// answer for a run that ended also when the node cannot.
@@ -69,6 +70,11 @@ const NODE: Duration = Duration::from_secs(1);
 const PAST_PAGES: usize = 2;
 /// Ended runs in one answer.
 const ENDED: usize = 50;
+/// Reads of object storage at once, for all the calls that make them: what waits for a store that is slow, and what
+/// is held of its answers, stays bounded, and no page waits with it.
+const STORE_READS: usize = 2;
+/// A function with more source than this is not stored; the compiler writes no file for it either.
+pub const MOST_SOURCE_BYTES: usize = 1 << 20;
 /// The period whose failed runs are counted.
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
@@ -242,14 +248,35 @@ pub struct Pages {
     past_pages: Arc<Semaphore>,
     /// The log's pace for a call that found no place.
     crowded: Arc<Paced>,
+    /// Where the tasks' source is, if this server has storage settings.
+    storage: Option<Arc<Storage>>,
+    /// The places for reading that store.
+    store_reads: Arc<Semaphore>,
+    /// The log's pace for source that the store does not give.
+    unsourced: Arc<Paced>,
 }
 
 impl Pages {
-    pub fn new(gateway: Gateway, address: String, history: Option<History>) -> Self {
+    pub fn new(gateway: Gateway, address: String, history: Option<History>, storage: Option<Arc<Storage>>) -> Self {
         let turns = Arc::new(Semaphore::new(TURNS));
-        let (told, unread, unanswered, unshown, crowded) = Default::default();
+        let (told, unread, unanswered, unshown, crowded, unsourced) = Default::default();
         let past_pages = Arc::new(Semaphore::new(PAST_PAGES));
-        Self { gateway, address, turns, told, unread, history, unanswered, unshown, past_pages, crowded }
+        let store_reads = Arc::new(Semaphore::new(STORE_READS));
+        Self {
+            gateway,
+            address,
+            turns,
+            told,
+            unread,
+            history,
+            unanswered,
+            unshown,
+            past_pages,
+            crowded,
+            storage,
+            store_reads,
+            unsourced,
+        }
     }
 
     fn history(&self) -> Result<&History, Status> {
@@ -268,6 +295,17 @@ impl Pages {
             warn!(times, "cannot read history: {failed}");
         }
         Err(did_not_answer())
+    }
+
+    /// Reads of object storage, which every call that makes them puts through here: one of the [`STORE_READS`]
+    /// places, and [`HISTORY`] for the wait for it and the reads together. It takes no turn and asks the node nothing.
+    /// `None`: the store did not answer in that time.
+    async fn of_store<T>(&self, read: impl Future<Output = T>) -> Result<Option<T>, Status> {
+        let until = Instant::now() + HISTORY;
+        let Ok(Ok(_place)) = timeout_at(until, self.store_reads.acquire()).await else {
+            return Err(Status::unavailable("this server's readers of the store are busy"));
+        };
+        Ok(timeout_at(until, read).await.ok())
     }
 
     /// How far history that just answered has got, and who says so.
@@ -629,10 +667,50 @@ impl Console for Pages {
         let (_, data) = self.build(place, run, move || past::data(&asked, &kept)).await?;
         Ok(Response::new(data))
     }
+
+    async fn get_source(&self, request: Request<console::GetSourceRequest>) -> Answered<console::Source> {
+        let hash = request.into_inner().code_hash;
+        if !is_code_hash(&hash) {
+            return Err(Status::invalid_argument("code_hash: 64 lower-case hex digits"));
+        }
+        let none = || Status::failed_precondition("this server has no object storage, so it has no source");
+        let storage = self.storage.as_ref().ok_or_else(none)?;
+        let damaged = || Status::data_loss("what is stored under this hash is not its source");
+        let silent = || Status::unavailable("the store did not answer");
+        let key = source_key(&hash);
+        let read = storage.get(&key, MOST_SOURCE_BYTES, SystemTime::now());
+        let (refused, why) = match self.of_store(read).await? {
+            Some(Ok(Some(bytes))) => match String::from_utf8(bytes) {
+                Ok(text) if sha256(text.as_bytes()) == hash => return Ok(Response::new(console::Source { text })),
+                _ => (damaged(), "it is not UTF-8, or its SHA-256 is not its name".to_owned()),
+            },
+            Some(Ok(None)) => return Err(Status::not_found("no source is stored under this hash")),
+            Some(Err(fault)) if fault == longer_than(MOST_SOURCE_BYTES) => (damaged(), fault.to_string()),
+            Some(Err(fault @ Fault::Refused(_))) => {
+                (Status::unavailable("the store refused the request"), fault.to_string())
+            }
+            Some(Err(fault @ Fault::Silent(_))) => (silent(), fault.to_string()),
+            None => (silent(), format!("no answer before the call's {} s were up", HISTORY.as_secs())),
+        };
+        if let Some(times) = self.unsourced.happened() {
+            warn!(times, hash, "cannot give a task's source: {why}");
+        }
+        Err(refused)
+    }
 }
 
 fn did_not_answer() -> Status {
     Status::unavailable("history did not answer")
+}
+
+/// The key of the object that holds the source whose SHA-256 is `hash`.
+pub fn source_key(hash: &str) -> String {
+    format!("source/{hash}")
+}
+
+/// Whether it is a SHA-256 as the compiler writes one, and so can name a task's source.
+pub fn is_code_hash(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Empty asks for any; anything else is held to what a name can be.
@@ -660,6 +738,7 @@ mod tests {
     use axum::body::{Body, Bytes, to_bytes};
     use axum::http::request::Builder;
     use axum::http::{Method, Version};
+    use ostro_blob::testing;
     use ostro_proto::prost::Message;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -734,6 +813,11 @@ mod tests {
         }
 
         async fn get_task_data(&self, _: Request<console::GetTaskDataRequest>) -> Answered<console::TaskData> {
+            self.called();
+            Ok(Response::new(Default::default()))
+        }
+
+        async fn get_source(&self, _: Request<console::GetSourceRequest>) -> Answered<console::Source> {
             self.called();
             Ok(Response::new(Default::default()))
         }
@@ -1217,7 +1301,7 @@ mod tests {
         // And a database in which no server ever wrote history.
         for (url, at_least) in [(&scratch.url, Duration::ZERO), (&silent, HISTORY)] {
             let history = Some(History::new(url, 0).unwrap());
-            let pages = super::Pages::new(gateway.clone(), "http://node.test".into(), history);
+            let pages = super::Pages::new(gateway.clone(), "http://node.test".into(), history, None);
             // Every turn is taken: a call that wanted one would be told that this server is busy.
             let _turns = pages.turns.acquire_many(TURNS as u32).await.unwrap();
             let listed = pages.list_ended_runs(Request::new(Default::default()));
@@ -1314,7 +1398,7 @@ mod tests {
         let db = sqlx::PgPool::connect(&scratch.url).await.unwrap();
         let (reads, _) = tokio::sync::mpsc::channel(1);
         let gateway = Gateway { store: scratch.store().await, hub: Arc::new(crate::hub::Hub::new(reads)) };
-        let pages = super::Pages::new(gateway, "http://node.test".into(), Some(history));
+        let pages = super::Pages::new(gateway, "http://node.test".into(), Some(history), None);
         Some((scratch, db, pages))
     }
 
@@ -1328,7 +1412,7 @@ mod tests {
         });
         let store = pages.gateway.store.clone();
         let gateway = Gateway { store, hub: Arc::new(crate::hub::Hub::new(reads)) };
-        super::Pages::new(gateway, "http://node.test".into(), history)
+        super::Pages::new(gateway, "http://node.test".into(), history, None)
     }
 
     /// Run 1 ended, run 2 goes on. In both, `b` has read what `a` returned.
@@ -1421,7 +1505,7 @@ mod tests {
         let Some((scratch, _, refusing)) = of_history(&returning(), "data_silent").await else { return };
         let (reads, _asked) = tokio::sync::mpsc::channel(10);
         let gateway = Gateway { hub: Arc::new(crate::hub::Hub::new(reads)), ..refusing.gateway.clone() };
-        let silent = |history| super::Pages::new(gateway.clone(), "http://node.test".into(), history);
+        let silent = |history| super::Pages::new(gateway.clone(), "http://node.test".into(), history, None);
         let with_history = silent(refusing.history.clone());
         let ask = async |pages: &super::Pages, run: i64| {
             let request = console::GetTaskDataRequest { run, task: "a".into() };
@@ -1510,6 +1594,94 @@ mod tests {
         scratch.drop().await;
     }
 
+    /// Each answer of `GetSource`, whatever the node knows: it reads object storage alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn source_is_given_as_stored_under_its_hash_or_not_at_all() {
+        let Some(scratch) = Scratch::new("source").await else { return };
+        let (reads, _asked) = tokio::sync::mpsc::channel(1);
+        let gateway = Gateway { store: scratch.store().await, hub: Arc::new(crate::hub::Hub::new(reads)) };
+        let pages = |storage: Option<Storage>| {
+            super::Pages::new(gateway.clone(), "http://node.test".into(), None, storage.map(Arc::new))
+        };
+        let ask = async |pages: &super::Pages, code_hash: &str| {
+            let request = console::GetSourceRequest { code_hash: code_hash.into() };
+            let answer = timeout(2 * TURN, pages.get_source(Request::new(request))).await;
+            answer.expect("it was never given up").map(|answer| answer.into_inner().text)
+        };
+        let refused = async |pages: &super::Pages, code_hash: &str| {
+            let refused = ask(pages, code_hash).await.unwrap_err();
+            (refused.code(), refused.message().to_owned())
+        };
+        let hash = sha256(b"x");
+
+        // Refused before anything else is looked at.
+        let without = pages(None);
+        let (upper, not_hex, outside) = (hash.to_uppercase(), "g".repeat(64), format!("../{}", &hash[3..]));
+        for wrong in ["", "abc", &hash[1..], &format!("{hash}0"), &upper, &not_hex, &outside] {
+            assert_eq!(refused(&without, wrong).await.0, tonic::Code::InvalidArgument, "{wrong:?}");
+        }
+        let none = (tonic::Code::FailedPrecondition, "this server has no object storage, so it has no source".into());
+        assert_eq!(refused(&without, &hash).await, none);
+
+        // A store that takes the connection and says nothing is given up sooner than the client's own limit.
+        let mute = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent = pages(Some(testing::storage(&format!("http://{}", mute.local_addr().unwrap()))));
+        let unanswered = (tonic::Code::Unavailable, "the store did not answer".to_owned());
+        let start = Instant::now();
+        assert_eq!(refused(&silent, &hash).await, unanswered);
+        let took = start.elapsed();
+        assert!(took >= Duration::from_secs(3) && took < Duration::from_secs(5), "{took:?}");
+        // The connection is closed with it, so calls to a mute store do not collect them.
+        let (mut given_up, _) = mute.accept().await.unwrap();
+        let ended = timeout(Duration::from_secs(1), given_up.read_to_end(&mut Vec::new())).await;
+        ended.expect("the connection stayed open").unwrap();
+        // It takes no turn of the pages: with all of them taken it asks the store as ever.
+        let turns = silent.turns.acquire_many(TURNS as u32).await.unwrap();
+        assert_eq!(refused(&silent, &hash).await, unanswered);
+        drop(turns);
+        // With every place for reads of the store taken, it waits for one no longer than it would for the store.
+        let places = silent.store_reads.acquire_many(STORE_READS as u32).await.unwrap();
+        let busy = (tonic::Code::Unavailable, "this server's readers of the store are busy".to_owned());
+        let start = Instant::now();
+        assert_eq!(refused(&silent, &hash).await, busy);
+        let took = start.elapsed();
+        assert!(took >= Duration::from_secs(3) && took < Duration::from_secs(5), "{took:?}");
+        drop(places);
+
+        let Some(store) = testing::store() else { return scratch.drop().await };
+        let bucket = testing::bucket(&store, "get-source", true);
+        let put = async |key: &str, body: &[u8]| {
+            testing::real(&store, &bucket).put(&source_key(key), body.to_vec(), SystemTime::now()).await.unwrap();
+        };
+        let stored = pages(Some(testing::real(&store, &bucket)));
+        let nothing = (tonic::Code::NotFound, "no source is stored under this hash".into());
+        assert_eq!(refused(&stored, &hash).await, nothing);
+        let text = "def f() -> None:\n    print('\u{e9}')\n";
+        let of_text = sha256(text.as_bytes());
+        put(&of_text, text.as_bytes()).await;
+        assert_eq!(ask(&stored, &of_text).await.unwrap(), text);
+
+        // Not what was published: other bytes, bytes that are no text, and more than is ever stored.
+        put(&hash, b"other").await;
+        let binary = [0xff, 0xfe];
+        put(&sha256(&binary), &binary).await;
+        let long = vec![b'x'; MOST_SOURCE_BYTES + 1];
+        put(&sha256(&long), &long).await;
+        for damaged in [&hash, &sha256(&binary), &sha256(&long)] {
+            let what = "what is stored under this hash is not its source".to_owned();
+            assert_eq!(refused(&stored, damaged).await, (tonic::Code::DataLoss, what));
+        }
+        let longest = vec![b'x'; MOST_SOURCE_BYTES];
+        put(&sha256(&longest), &longest).await;
+        assert_eq!(ask(&stored, &sha256(&longest)).await.unwrap().len(), MOST_SOURCE_BYTES);
+
+        // The store answers with an error: what it said stays in the log.
+        let wrong = pages(Some(testing::with_secret(&store, &bucket, "not-the-secret")));
+        let error = (tonic::Code::Unavailable, "the store refused the request".to_owned());
+        assert_eq!(refused(&wrong, &of_text).await, error);
+        scratch.drop().await;
+    }
+
     /// The node's part is played by the test: it takes the questions and answers when it likes.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_page_keeps_its_turn_until_the_node_has_answered() {
@@ -1529,7 +1701,7 @@ mod tests {
 
         let (reads, mut asked) = tokio::sync::mpsc::channel(100);
         let hub = Arc::new(crate::hub::Hub::new(reads));
-        let pages = super::Pages::new(Gateway { store, hub }, "http://node.test".into(), None);
+        let pages = super::Pages::new(Gateway { store, hub }, "http://node.test".into(), None, None);
         let overview = || {
             let pages = pages.clone();
             tokio::spawn(async move { pages.get_overview(Request::new(console::GetOverviewRequest {})).await })

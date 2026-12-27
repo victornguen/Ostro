@@ -35,8 +35,9 @@ the kinds and fields it writes, not about which facts its decisions record (0012
 out, header signing for its own requests, built on the `hmac` and `sha2` crates and `hyper`, all already in the tree
 (no package was added to `Cargo.lock`). No storage SDK. Path-style addressing, `{endpoint}/{bucket}/{key}`. Plain
 HTTP: the endpoint must be `http://HOST[:PORT]`. The store accepting the agent's signatures is the authority for the
-signing code (the store tests below); no fixed vector is kept, because the published example could not be fetched
-when this was built, and one written from memory would prove nothing.
+signing code (the store tests below). One fixed vector is kept, in `crates/blob/tests/fixtures`: a request that the test
+store accepted, its key id and signature replaced by those of a made-up key and secret. It is not the published example,
+which could not be fetched when this was built.
 
 **Settings.** `OSTRO_S3_ENDPOINT`, `OSTRO_S3_BUCKET`, `OSTRO_S3_REGION`, `OSTRO_S3_KEY`, `OSTRO_S3_SECRET`: all or
 none. An agent without them works as before. An error names a setting, never its value. The key and the secret are

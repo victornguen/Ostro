@@ -1,6 +1,7 @@
 """python -m ostro compile MODULE --image DIGEST --pool NAME --out DIR"""
 
 import argparse
+import hashlib
 import importlib
 import json
 import sys
@@ -10,13 +11,17 @@ from .authoring import Flow
 from .compiler import Compiled, CompileError, compile_flow
 
 LIMITS = "limits"  # DIR/limits.json, next to DIR/<flow id>.json
+SOURCE = "source"  # DIR/source/<code_hash>.py, where `ostro-server put-flow` looks
+MOST_SOURCE_BYTES = 1 << 20  # what the server stores; keep this equal to its bound
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m ostro")
     commands = parser.add_subparsers(dest="command", required=True)
     compile_command = commands.add_parser(
-        "compile", help="write DIR/<flow id>.json for every flow in MODULE, and DIR/limits.json"
+        "compile",
+        help="write DIR/<flow id>.json for every flow in MODULE, DIR/limits.json and the "
+        "tasks' source under DIR/source",
     )
     compile_command.add_argument("module")
     compile_command.add_argument("--image", required=True, help="digest of the code image")
@@ -46,6 +51,7 @@ def main(argv: list[str] | None = None) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     for result in compiled:
         write(args.out / f"{result.ir['id']}.json", result.ir)
+        write_sources(args.out / SOURCE, result)
     write(args.out / f"{LIMITS}.json", limits)
     return 0
 
@@ -73,6 +79,23 @@ def find_flows(name: str) -> tuple[list[Flow[..., object]], list[str]]:
     if not flows:
         problems.append(f"module `{name}` defines no flow")
     return flows, problems
+
+
+def write_sources(directory: Path, compiled: Compiled) -> None:
+    """The text behind each Python task's code_hash, in a file named by the hash: tasks that share a
+    function share the file."""
+    for task_id, text in compiled.sources.items():
+        data = text.encode()
+        if len(data) > MOST_SOURCE_BYTES:
+            print(
+                f"flow `{compiled.ir['id']}`, task `{task_id}`: its source is {len(data)} bytes, "
+                f"more than {MOST_SOURCE_BYTES}, so it is not stored",
+                file=sys.stderr,
+            )
+            continue
+        directory.mkdir(exist_ok=True)
+        # The bytes that were hashed: text mode could write others.
+        (directory / f"{hashlib.sha256(data).hexdigest()}.py").write_bytes(data)
 
 
 def write(path: Path, value: object) -> None:
