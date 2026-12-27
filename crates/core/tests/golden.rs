@@ -11,7 +11,8 @@
 //!
 //! A second pair, `feature-*`, is written by a script that enables a feature: it pins the new content and the kind
 //! that enables it. It is written the same way with `OSTRO_WRITE_GOLDEN=feature`, which never touches the first pair.
-//! A third pair, `times-*`, does the same for the times in the state, with `OSTRO_WRITE_GOLDEN=times`.
+//! A third pair, `times-*`, does the same for the times in the state, with `OSTRO_WRITE_GOLDEN=times`, and a fourth,
+//! `pause-*`, for the pause of a flow's schedule, with `OSTRO_WRITE_GOLDEN=pause`.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod bench;
@@ -173,8 +174,13 @@ fn script() -> Bench {
     bench
 }
 
-/// Kinds that only a script that enables a feature records.
-const GATED: [&str; 1] = ["feature_enabled"];
+/// The pairs of the scripts that enable a feature, and the kinds that only such a script records: each pair holds its
+/// own.
+const GATED: [(&str, &[&str]); 3] = [
+    ("feature-", &["feature_enabled"]),
+    ("times-", &["feature_enabled"]),
+    ("pause-", &["feature_enabled", "schedule_paused"]),
+];
 
 /// Flow `h`: one task with three attempts and a second between them.
 fn retrying_flow() -> ostro_core::ir::Flow {
@@ -237,6 +243,32 @@ fn times_script() -> Bench {
     later(&mut bench);
     end(&mut bench, failed());
     trigger_in(&mut bench, "h", "assigned", json!({}));
+    bench
+}
+
+/// `schedule-pause` alone. Flow `s` is paused over a due time and resumed, and its next run comes on time; it is left
+/// with a new version that was published during a second pause. Flow `r` is left resumed, so that the snapshot holds
+/// one of each.
+fn pause_script() -> Bench {
+    let mut bench = Bench::new();
+    let set = |bench: &mut Bench, flow: &str, paused: bool| {
+        bench.send(Input::SetPaused { flow: flow.into(), paused });
+    };
+    bench.send(Input::PutFlow(scheduled_flow()));
+    bench.send(Input::EnableFeature { name: Feature::SchedulePause.name().into() });
+    set(&mut bench, "s", true);
+    bench.wait_until(T0 + HOUR + MINUTE);
+    set(&mut bench, "s", false);
+    bench.wait_until(T0 + 2 * HOUR);
+    set(&mut bench, "s", true);
+    let ir = scheduled_flow().ir().clone();
+    for (id, version) in [("s", "s2"), ("r", "r1")] {
+        let ir = ostro_core::ir::Ir { id: id.into(), version: version.into(), ..ir.clone() };
+        bench.send(Input::PutFlow(ostro_core::ir::Flow::new(ir).unwrap()));
+    }
+    set(&mut bench, "r", true);
+    bench.wait_until(T0 + 3 * HOUR + MINUTE);
+    set(&mut bench, "r", false);
     bench
 }
 
@@ -332,14 +364,20 @@ fn the_times_script_records_the_times_journal_and_snapshot() {
 }
 
 #[test]
+fn the_pause_script_records_the_pause_journal_and_snapshot() {
+    check_pair(&pause_script(), "pause-", "pause");
+}
+
+#[test]
 fn folding_the_golden_journal_gives_the_golden_snapshot() {
-    let ungated: Vec<&str> = KINDS.into_iter().filter(|kind| !GATED.contains(kind)).collect();
+    let ungated: Vec<&str> =
+        KINDS.into_iter().filter(|kind| !GATED.iter().any(|(_, gated)| gated.contains(kind))).collect();
     let mut ungated = ungated.into_iter().map(str::to_owned).collect::<Vec<_>>();
     ungated.sort_unstable();
     assert_eq!(fold_pair(""), ungated, "the golden journal must hold every kind of fact but the gated ones");
-    for prefix in ["feature-", "times-"] {
+    for (prefix, gated) in GATED {
         let with_feature = fold_pair(prefix);
-        for kind in GATED {
+        for kind in gated {
             assert!(with_feature.iter().any(|known| known == kind), "the {prefix} journal lacks {kind}");
         }
     }

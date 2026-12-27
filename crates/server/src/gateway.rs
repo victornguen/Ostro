@@ -160,6 +160,12 @@ impl Control for Gateway {
         self.done(Input::Deactivate { flow }).await
     }
 
+    async fn set_paused(&self, request: Request<proto::SetPausedRequest>) -> Answered<proto::Done> {
+        let proto::SetPausedRequest { flow, paused } = request.into_inner();
+        wire::check_name("flow", &flow)?;
+        self.done(Input::SetPaused { flow, paused }).await
+    }
+
     async fn set_limit(&self, request: Request<proto::SetLimitRequest>) -> Answered<proto::Done> {
         let proto::SetLimitRequest { name, capacity } = request.into_inner();
         wire::check_name("limit", &name)?;

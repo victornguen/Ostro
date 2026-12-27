@@ -64,16 +64,19 @@ pub enum Feature {
     /// The state keeps when each task's latest attempt was assigned, started and ended, and when its run's
     /// cancellation began. The facts already carry these times; only snapshots change.
     AttemptTimes,
+    /// A flow's schedule can be paused and resumed: the fact `SchedulePaused`, and the flag in the state.
+    SchedulePause,
 }
 
 /// Every feature this binary knows.
-pub const FEATURES: [Feature; 2] = [Feature::FailureCause, Feature::AttemptTimes];
+pub const FEATURES: [Feature; 3] = [Feature::FailureCause, Feature::AttemptTimes, Feature::SchedulePause];
 
 impl Feature {
     pub fn name(self) -> &'static str {
         match self {
             Self::FailureCause => "failure-cause",
             Self::AttemptTimes => "attempt-times",
+            Self::SchedulePause => "schedule-pause",
         }
     }
 
@@ -220,10 +223,17 @@ pub enum Fact {
         at: Ms,
         feature: Feature,
     },
+    /// While `paused`, the flow's schedule creates no runs; nothing else about the flow changes. Written only once
+    /// [`Feature::SchedulePause`] is enabled.
+    SchedulePaused {
+        at: Ms,
+        flow: String,
+        paused: bool,
+    },
 }
 
 /// Every kind this binary understands.
-pub const KINDS: [&str; 20] = [
+pub const KINDS: [&str; 21] = [
     "limit_set",
     "flow_registered",
     "flow_activated",
@@ -244,6 +254,7 @@ pub const KINDS: [&str; 20] = [
     "run_cancelling",
     "run_finished",
     "feature_enabled",
+    "schedule_paused",
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -280,6 +291,7 @@ impl Fact {
             Self::RunCancelling { .. } => 17,
             Self::RunFinished { .. } => 18,
             Self::FeatureEnabled { .. } => 19,
+            Self::SchedulePaused { .. } => 20,
         };
         KINDS[index]
     }
@@ -305,7 +317,8 @@ impl Fact {
             | Self::TaskCancelled { at, .. }
             | Self::RunCancelling { at, .. }
             | Self::RunFinished { at, .. }
-            | Self::FeatureEnabled { at, .. } => *at,
+            | Self::FeatureEnabled { at, .. }
+            | Self::SchedulePaused { at, .. } => *at,
         }
     }
 }

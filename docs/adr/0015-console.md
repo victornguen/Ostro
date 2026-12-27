@@ -8,13 +8,13 @@ page and answers it. What it costs is measured in
 
 ## Decision
 
-**A service for the browser, not `Control`.** `ostro.console.v1.Console` (`crates/proto/console.proto`) has eleven
-calls: `GetOverview`, `GetFlow`, `GetRun`, `Trigger` and `Cancel`, `ListEndedRuns`, `GetRecentRuns` and `GetPastRun` for
-the runs that ended, which are read from history (0016), `GetTaskData` for the values of one task (0017), `GetSource` for
-the text of a task's function (0018), and `GetTaskLog` for what an attempt printed (0019). `Control`
-stays with agents and the command line: whoever can call it can attach as an agent, publish a flow, declare an agent
-gone or enable a feature, and a page needs none of that. So the console has a port of its own, which offers this one
-service and the app's files, and a path of `Control` on it is refused. The two contracts also change apart: the
+**A service for the browser, not `Control`.** `ostro.console.v1.Console` (`crates/proto/console.proto`) has twelve
+calls: `GetOverview`, `GetFlow`, `GetRun`, `Trigger`, `Cancel` and `SetPaused` (0021), `ListEndedRuns`, `GetRecentRuns`
+and `GetPastRun` for the runs that ended, which are read from history (0016), `GetTaskData` for the values of one task
+(0017), `GetSource` for the text of a task's function (0018), and `GetTaskLog` for what an attempt printed (0019).
+`Control` stays with agents and the command line: whoever can call it can attach as an agent, publish a flow, declare an
+agent gone or enable a feature, and a page needs none of that. So the console has a port of its own, which offers this
+one service and the app's files, and a path of `Control` on it is refused. The two contracts also change apart: the
 console's messages are pages made for reading.
 
 **Any node answers reads.** A node builds the pages of `GetOverview`, `GetFlow` and `GetRun` from its own fold of the
@@ -51,16 +51,21 @@ for at the page's pace while the attempt runs.
 answer came, the page says so: triggering again with the same key returns the run that exists, and cancelling again is
 safe.
 
+**Pausing a schedule is a change like these.** `SetPaused` pauses a flow's schedule or resumes it (0021). A standby
+passes it on as it passes `Cancel`, and it is safe to repeat: asking for the state the schedule is in changes nothing. A
+flow's row and its page say `paused`, and give no next due time meanwhile. A leader that does not know the call yet, in
+the middle of an upgrade, answers UNIMPLEMENTED.
+
 **"Run again" is a `Trigger`.** A run's page, live or from history, opens the flow's trigger dialog with each field
 holding the run's value, so a new run with the same parameters takes two clicks. It is a new, manual run on the flow's
 current version: the fields are that version's, and a parameter it declares no more is not sent. It has no partition,
 which the dialog says of a scheduled run that had one. The console mints the key, one for each opening of the dialog,
 and a person may type another; the servers have no call of their own for this.
 
-**No sign-in, so loopback.** The console asks nobody who they are: whoever reaches it may read, trigger and cancel.
-A server serves one only when `OSTRO_CONSOLE_LISTEN` is set, and an address that is not loopback also needs
-`OSTRO_NO_AUTH=yes`, as for the other port. The local stack (`compose.yaml`) publishes the three consoles on
-`127.0.0.1` for this reason.
+**No sign-in, so loopback.** The console asks nobody who they are: whoever reaches it may read, trigger, cancel and
+pause. A server serves one only when `OSTRO_CONSOLE_LISTEN` is set, and an address that is not loopback also needs
+`OSTRO_NO_AUTH=yes`, as for the other port. The local stack (`compose.yaml`) publishes the three consoles on `127.0.0.1`
+for this reason.
 
 **Loopback does not keep other web pages out**, since a page from anywhere can make this machine's browser send
 requests to it. So the listener holds every request to these rules, before it reads a file or calls the service:

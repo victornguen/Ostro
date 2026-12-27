@@ -1166,6 +1166,7 @@ dependencies = [
 name = "ostro-sim"
 version = "0.0.0"
 dependencies = [
+ "jiff",
  "ostro-core",
  "serde_json",
 ]

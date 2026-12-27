@@ -633,6 +633,15 @@ impl Console for Pages {
         Ok(Response::new(console::CancelReply {}))
     }
 
+    async fn set_paused(&self, request: Request<console::SetPausedRequest>) -> Answered<console::SetPausedReply> {
+        let console::SetPausedRequest { flow, paused } = request.into_inner();
+        let request = proto::SetPausedRequest { flow, paused };
+        if let Err(refused) = self.gateway.set_paused(Request::new(request.clone())).await {
+            ask(&elsewhere(&refused)?, CHANGE, async |mut control| control.set_paused(request).await).await?;
+        }
+        Ok(Response::new(console::SetPausedReply {}))
+    }
+
     async fn list_ended_runs(&self, request: Request<console::ListEndedRunsRequest>) -> Answered<console::EndedRuns> {
         let history = self.history()?;
         let console::ListEndedRunsRequest { flow, states, key_start, before_ms, before_run } = request.into_inner();
@@ -891,6 +900,11 @@ mod tests {
         }
 
         async fn cancel(&self, _: Request<console::CancelRequest>) -> Answered<console::CancelReply> {
+            self.called();
+            Ok(Response::new(Default::default()))
+        }
+
+        async fn set_paused(&self, _: Request<console::SetPausedRequest>) -> Answered<console::SetPausedReply> {
             self.called();
             Ok(Response::new(Default::default()))
         }

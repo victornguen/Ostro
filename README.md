@@ -40,8 +40,8 @@ allows everything. Write a wrapper script for each job and list that, as `exampl
 ## The console
 
 A page in the browser that shows which runs are unfinished and why, starts a run and cancels one. A server serves it
-when `OSTRO_CONSOLE_LISTEN` is set, a standby too. It has no sign-in: whoever reaches it may trigger and cancel, so an
-address other than loopback also needs `OSTRO_NO_AUTH=yes` (`docs/adr/0015-console.md`). With the local stack of
+when `OSTRO_CONSOLE_LISTEN` is set, a standby too. It has no sign-in: whoever reaches it may trigger, cancel and pause,
+so an address other than loopback also needs `OSTRO_NO_AUTH=yes` (`docs/adr/0015-console.md`). With the local stack of
 `compose.yaml` up, the three servers' consoles are at <http://localhost:7481>, <http://localhost:7482> and
 <http://localhost:7483>.
 

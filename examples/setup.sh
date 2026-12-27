@@ -56,7 +56,8 @@ for name, capacity in json.load(open(sys.argv[1])).items():
         echo "published ${file##*/} of $module"
     done
 done
-# Failures say whether the task or the platform caused them, and the state keeps the times of attempts, which the console
-# draws. Every node here runs the same binary, so it is safe.
+# Failures say whether the task or the platform caused them, the state keeps the times of attempts, which the console
+# draws, and a flow's schedule can be paused. Every node here runs the same binary, so it is safe.
 ostro-server enable-feature failure-cause
 ostro-server enable-feature attempt-times
+ostro-server enable-feature schedule-pause

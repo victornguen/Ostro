@@ -10,7 +10,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 
 import ostro
-from ostro import Ref, Retry, Schema, Table, container, flow, task
+from ostro import Ref, Retry, Schema, Table, container, every, flow, task
 
 log = logging.getLogger("demo")
 
@@ -102,3 +102,15 @@ def mixed(n: int = 7) -> None:
     doubled = double(n)
     squared = square(doubled)
     summary(doubled, squared, add_one(squared))
+
+
+@task
+def report() -> None:
+    _say(f"partition {ostro.context().partition}")
+
+
+@flow(namespace="demo", schedule=every(timedelta(minutes=5)), catch_up="none")
+def tick() -> None:
+    """Runs by itself every five minutes. Its partition is the time it was due, and none in a run
+    that was triggered."""
+    report()

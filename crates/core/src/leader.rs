@@ -66,6 +66,11 @@ pub enum Input {
     Deactivate {
         flow: String,
     },
+    /// Pauses the flow's schedule or resumes it, whether the flow is active or not.
+    SetPaused {
+        flow: String,
+        paused: bool,
+    },
     /// `existing` is the run the store found for a key that [`Leader::knows_key`] did not know.
     Trigger {
         flow: String,
@@ -216,11 +221,15 @@ pub enum Reply {
 pub enum Refusal {
     /// Unknown, or not active.
     Flow,
+    /// Never registered.
+    UnknownFlow,
     UnknownRun,
     /// See [`Leader::ids_left`].
     IdsExhausted,
     /// A feature this binary does not know.
     Feature,
+    /// What was asked needs this feature, which is not enabled.
+    FeatureOff(Feature),
     /// A key in the form of the schedule's: see [`is_scheduled_key`].
     ReservedKey,
     /// The trigger gave no value for these parameters, which the flow declares without a default.
@@ -365,6 +374,7 @@ impl Leader {
             }
             Input::PutFlow(flow) => self.put_flow(flow),
             Input::Deactivate { flow } => self.deactivate(flow),
+            Input::SetPaused { flow, paused } => self.set_paused(flow, paused),
             Input::Trigger { flow, key, params, existing } => self.trigger(flow, key, params, existing),
             Input::Cancel { run } => self.cancel(run),
             Input::EnableFeature { name } => match Feature::named(&name) {
@@ -461,7 +471,9 @@ impl Leader {
             | Fact::AttemptSuspected { run, task, retry_at: Some(at), .. } => {
                 self.timers.insert((*at, Timer::Task(*run, *task)));
             }
-            Fact::FlowActivated { flow, .. } | Fact::Fired { flow, .. } => self.arm_schedule(flow),
+            Fact::FlowActivated { flow, .. } | Fact::Fired { flow, .. } | Fact::SchedulePaused { flow, .. } => {
+                self.arm_schedule(flow);
+            }
             _ => {}
         }
         self.out.facts.push(fact);

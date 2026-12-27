@@ -31,7 +31,7 @@ ROOT = Path(__file__).parent.parent
 # Number of simulations each mutant gets to be caught in.
 DEFAULT_SEEDS = "100000"
 # Only the Rust workspace is needed to build and run the simulator.
-COPIED_PREFIXES = ("crates/", "Cargo", "rust")
+COPIED_PREFIXES = ("crates/", "examples/example-task/", "Cargo", "rust")
 # Seconds one mutant may take: building the copy and running DEFAULT_SEEDS simulations. A release
 # build takes a few minutes and 100,000 simulations about 90 s on a 14-core laptop, so
 # this is several times that, for a slower machine. A mutant that takes longer loops, and that is
@@ -44,6 +44,7 @@ SHOWN_STDERR = 2000
 PANIC_REASON = re.compile(r"panicked at [^\n]+\n(?:assertion[^:\n]+: )?([^:\n]+)")
 LEADER = "crates/core/src/leader.rs"
 ATTEMPTS = "crates/core/src/leader/attempts.rs"
+RUNS = "crates/core/src/leader/runs.rs"
 STATE = "crates/core/src/state.rs"
 FOLD = "crates/core/src/state/fold.rs"
 WAIT = "crates/core/src/state/wait.rs"
@@ -321,6 +322,38 @@ MUTANTS = [
         FOLD,
         "                    row.cancel_at = time;\n",
         "",
+    ),
+    Mutant(
+        "publishing or activating a flow ends the pause of its schedule",
+        FOLD,
+        "                entry.active = true;\n",
+        "                entry.active = true;\n                entry.paused = false;\n",
+    ),
+    Mutant(
+        "a resume does not arm the schedule",
+        LEADER,
+        " | Fact::SchedulePaused { flow, .. } => {",
+        " => {",
+    ),
+    Mutant(
+        "a resume leaves the schedule's cursor where the pause began",
+        FOLD,
+        "                if !paused {\n"
+        "                    entry.cursor = *at;\n"
+        "                }\n",
+        "",
+    ),
+    Mutant(
+        "a schedule goes on while it is paused",
+        STATE,
+        "self.active && !self.paused",
+        "self.active",
+    ),
+    Mutant(
+        "a schedule is paused before the feature is enabled",
+        RUNS,
+        "if !self.state.enabled(feature) =>",
+        "if false =>",
     ),
     Mutant(
         "time may go back: no clamp in the core and no check in fold",

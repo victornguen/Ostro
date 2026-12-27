@@ -31,6 +31,7 @@ impl State {
                     versions: Default::default(),
                     current: None,
                     active: false,
+                    paused: false,
                     cursor: *at,
                     keys: Default::default(),
                     queued: Default::default(),
@@ -53,6 +54,17 @@ impl State {
                 entry.active = true;
             }
             Fact::FlowDeactivated { flow, .. } => self.flow_mut(flow)?.active = false,
+            Fact::SchedulePaused { at, flow, paused } => {
+                let entry = self.flow_mut(flow)?;
+                if entry.paused == *paused {
+                    return Err(format!("the schedule of flow {flow} has paused = {paused} already"));
+                }
+                entry.paused = *paused;
+                // As on activation: a schedule only covers time in which it ran, so nothing is made up for the pause.
+                if !paused {
+                    entry.cursor = *at;
+                }
+            }
             Fact::Fired { flow, due, .. } => {
                 let entry = self.flow_mut(flow)?;
                 if *due <= entry.cursor {

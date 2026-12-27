@@ -352,12 +352,17 @@ fn answer(output: &Output) -> Result<Answer, Status> {
             Ok(Answer::Run { run, existed: !created })
         }
         CoreReply::Refused(Refusal::Flow) => Err(Status::not_found("no such active flow")),
+        CoreReply::Refused(Refusal::UnknownFlow) => Err(Status::not_found("no flow of this name was ever published")),
         CoreReply::Refused(Refusal::UnknownRun) => Err(Status::not_found("no unfinished run with this id")),
         CoreReply::Refused(Refusal::IdsExhausted) => Err(Status::unavailable("the leader is out of run ids")),
         CoreReply::Refused(Refusal::ReservedKey) => {
             Err(Status::invalid_argument("key: this form is reserved for scheduled runs"))
         }
         CoreReply::Refused(Refusal::Feature) => Err(Status::invalid_argument("the leader does not know this feature")),
+        &CoreReply::Refused(Refusal::FeatureOff(feature)) => {
+            let name = feature.name();
+            Err(Status::failed_precondition(format!("the feature {name} is not enabled on this cluster")))
+        }
         CoreReply::Refused(Refusal::MissingParams(names)) => {
             // The message travels in a header: a flow may declare thousands of parameters.
             let (named, more) = names.split_at(names.len().min(10));

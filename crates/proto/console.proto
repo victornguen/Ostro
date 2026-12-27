@@ -6,8 +6,8 @@ package ostro.console.v1;
 //
 // Any node answers the first three reads from its own fold of the journal, and the three of runs that ended from the
 // history database, which follows the journal; GetTaskData uses the one or the other, GetSource reads object storage,
-// and GetTaskLog looks the task up in the one or the other and then reads object storage. Trigger and Cancel are passed
-// to the leader by the node that was asked, so the browser only ever talks to the node that served its page.
+// and GetTaskLog looks the task up in the one or the other and then reads object storage. Trigger, Cancel and SetPaused
+// are passed to the leader by the node that was asked, so the browser only ever talks to the node that served its page.
 //
 // Every time is in milliseconds since the Unix epoch. A time that is absent was not recorded: the console says so
 // and never fills one in. A run's id is text in the browser, where a 64-bit number is awkward as a link or a key.
@@ -62,6 +62,8 @@ service Console {
   // As Control.Trigger: the same checks, the same refusals, word for word.
   rpc Trigger(TriggerRequest) returns (TriggerReply);
   rpc Cancel(CancelRequest) returns (CancelReply);
+  // As Control.SetPaused, refusals included. A leader of a build before this call answers UNIMPLEMENTED.
+  rpc SetPaused(SetPausedRequest) returns (SetPausedReply);
 }
 
 message GetOverviewRequest {}
@@ -88,6 +90,12 @@ message TriggerReply {
 
 message CancelRequest { int64 run = 1 [jstype = JS_STRING]; }
 message CancelReply {}
+
+message SetPausedRequest {
+  string flow = 1;
+  bool paused = 2;
+}
+message SetPausedReply {}
 
 // Where an answer comes from and how fresh it is. Part of every page, so the console can always say both.
 message Head {
@@ -150,12 +158,14 @@ message FlowRow {
   string version = 3;
   string pool = 4;
   Schedule schedule = 5;
-  // The next time the schedule is due, for an active flow with a schedule.
+  // The next time the schedule is due, for an active flow with a schedule that is not paused.
   optional int64 next_due_ms = 6;
   uint32 queued = 7;
   // Running or cancelling: these count towards `max_active_runs`.
   uint32 running = 8;
   uint32 max_active_runs = 9;
+  // Its schedule is paused. Said of any flow, also of one that is not active or has no schedule.
+  bool paused = 10;
 }
 
 message LimitRow {
@@ -444,6 +454,8 @@ message FlowPage {
   repeated string versions = 8;
   // The flow's unfinished runs, and those that ended of which this node still has the tasks.
   FlowRuns runs = 9;
+  // The same as `flow.paused`.
+  bool paused = 10;
 }
 
 message TaskSpec {

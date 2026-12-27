@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ostro_core::fact::{Cause, Data, Fact, Feature, SkipReason, Token, Value};
+use ostro_core::fact::{Cause, Data, Fact, Feature, SkipReason, Token, Trigger, Value};
 use ostro_core::ir::{Flow, Source, TaskIr};
 use ostro_core::leader::{AgentInfo, Leader, Outcome};
 use ostro_core::state::{Place, State, TaskState};
@@ -57,6 +57,13 @@ pub struct Model {
     pub timed: bool,
     /// Failures an agent reported as not the task's that the journal charged to the platform's budget.
     pub infra_reported: usize,
+    /// Schedules can be paused from here on.
+    pausable: bool,
+    /// Flows whose schedule is paused, and when each flow's was last resumed.
+    paused: BTreeSet<String>,
+    resumed: BTreeMap<String, Ms>,
+    pub pauses: usize,
+    pub after_resume: usize,
 }
 
 struct RunModel {
@@ -175,8 +182,28 @@ impl Model {
                 let key = (flow.id().to_owned(), flow.version().to_owned());
                 assert!(self.versions.insert(key, flow.clone()).is_none(), "invariant 4: a version came twice");
             }
-            Fact::FlowActivated { .. } | Fact::FlowDeactivated { .. } | Fact::Fired { .. } => {}
-            Fact::RunCreated { run, flow, version, params, .. } => {
+            Fact::FlowActivated { .. } | Fact::FlowDeactivated { .. } => {}
+            Fact::Fired { flow, due, .. } => self.check_schedule(flow, *due),
+            Fact::SchedulePaused { flow, paused, .. } => {
+                assert!(self.pausable, "a schedule was paused or resumed before its feature");
+                assert!(
+                    self.versions.keys().any(|(known, _)| known == flow),
+                    "invariant 4: an unknown flow was paused"
+                );
+                let changed = if *paused { self.paused.insert(flow.clone()) } else { self.paused.remove(flow) };
+                assert!(changed, "invariant 4: flow {flow} had paused = {paused} already");
+                if *paused {
+                    self.pauses += 1;
+                } else {
+                    self.resumed.insert(flow.clone(), self.time);
+                }
+            }
+            Fact::RunCreated { run, flow, version, params, key, trigger, .. } => {
+                if *trigger == Trigger::Schedule {
+                    let due = key.parse::<jiff::Timestamp>().expect("a scheduled run's key is its due time");
+                    self.check_schedule(flow, due.as_millisecond());
+                    self.after_resume += usize::from(self.resumed.contains_key(flow));
+                }
                 let pinned = self.versions.get(&(flow.clone(), version.clone())).expect("invariant 4: unknown version");
                 for (name, default) in pinned.ir().declared() {
                     assert!(default.is_none() || params.get(name).is_some(), "run {run} lacks the default of {name}");
@@ -330,11 +357,22 @@ impl Model {
                 assert!(!self.timed, "invariant 4: a feature was enabled twice");
                 self.timed = true;
             }
+            Fact::FeatureEnabled { feature: Feature::SchedulePause, .. } => {
+                assert!(!self.pausable, "invariant 4: a feature was enabled twice");
+                self.pausable = true;
+            }
             Fact::FeatureEnabled { feature: Feature::FailureCause, .. } => {
                 assert!(self.enabled_at.is_none(), "invariant 4: a feature was enabled twice");
                 self.enabled_at = Some(seq);
             }
         }
+    }
+
+    /// The schedule may handle this due time: the flow is not paused, and the time is not one that a pause covered.
+    fn check_schedule(&self, flow: &str, due: Ms) {
+        assert!(!self.paused.contains(flow), "a schedule went on while it was paused: flow {flow}, due {due}");
+        let resumed = self.resumed.get(flow).copied().unwrap_or(Ms::MIN);
+        assert!(due > resumed, "a schedule made up for its pause: flow {flow}, due {due}, resumed {resumed}");
     }
 
     /// Before the feature that records it is enabled, a failure is written as binaries without it write it, with
@@ -457,8 +495,11 @@ impl Model {
         uses
     }
 
-    /// The replicas' state agrees with this account on every unfinished run, and on the state and times of each task.
+    /// The replicas' state agrees with this account on every unfinished run, on the state and times of each task, and
+    /// on which flows are paused.
     pub fn compare(&self, state: &State) {
+        let paused = state.flows().iter().filter(|(_, entry)| entry.paused).map(|(flow, _)| flow);
+        assert!(paused.eq(&self.paused), "invariant 4: other flows are paused in the state than in the journal");
         let live: Vec<RunId> = state.runs().keys().copied().collect();
         let mine: Vec<RunId> = self.runs.keys().copied().collect();
         assert_eq!(live, mine, "invariant 4: the folded state has other runs than the journal");
@@ -474,6 +515,21 @@ impl Model {
             let ours = self.runs[id].tasks.iter().map(|task| task.times);
             assert!(theirs.eq(ours), "invariant 4: the times of run {id}'s tasks differ from the journal");
             assert_eq!(run.cancel_at, self.runs[id].cancel_at, "invariant 4: run {id} was cancelled at another time");
+        }
+    }
+}
+
+/// After every decision the leader asks to be woken no later than the next time a schedule that runs is due: nobody
+/// else would notice a schedule that was never armed.
+pub(super) fn check_schedules(leader: &Leader) {
+    for (flow, entry) in leader.state().flows().iter().filter(|(_, entry)| entry.active && !entry.paused) {
+        let schedule = entry.current().and_then(|current| current.ir().schedule.as_ref());
+        if let Some(due) = schedule.and_then(|schedule| schedule.after(entry.cursor)) {
+            let wakeup = leader.next_wakeup();
+            assert!(
+                wakeup.is_some_and(|at| at <= due),
+                "nothing wakes the leader for a schedule: flow {flow}, due {due}, wakeup {wakeup:?}"
+            );
         }
     }
 }

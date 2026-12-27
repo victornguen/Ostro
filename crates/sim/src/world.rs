@@ -72,6 +72,8 @@ pub struct Plan {
     pub times_at: Option<Ms>,
     /// When the second limit is created, after the start: until then tasks that name it wait. With the first if none.
     pub limit_at: Option<Ms>,
+    /// When the operator enables pausing schedules, after the start; never if none.
+    pub pause_at: Option<Ms>,
 }
 
 impl Plan {
@@ -109,6 +111,7 @@ impl Plan {
             feature_at: rng.chance(75).then(|| rng.range(0, 90) * MINUTE),
             times_at: rng.chance(75).then(|| rng.range(0, 90) * MINUTE),
             limit_at: rng.chance(20).then(|| rng.range(1, 30) * MINUTE),
+            pause_at: rng.chance(75).then(|| rng.range(0, 90) * MINUTE),
         }
     }
 
@@ -150,6 +153,7 @@ impl Plan {
             feature_at: None,
             times_at: None,
             limit_at: None,
+            pause_at: None,
             ..Self::chaos(seed)
         }
     }
@@ -183,6 +187,10 @@ pub struct Stats {
     pub timed: usize,
     /// Failures an agent reported as not the task's that the journal charged to the platform's budget.
     pub infra_reported: usize,
+    /// Times the schedule of a flow was paused.
+    pub pauses: usize,
+    /// Runs created by a schedule that had been resumed before.
+    pub after_resume: usize,
     /// A hash of the journal, so two runs of one seed can be compared; over many seeds, their XOR.
     pub journal: u64,
 }
@@ -206,6 +214,8 @@ impl Stats {
         self.enabled += other.enabled;
         self.timed += other.timed;
         self.infra_reported += other.infra_reported;
+        self.pauses += other.pauses;
+        self.after_resume += other.after_resume;
         self.journal ^= other.journal;
     }
 }
@@ -452,6 +462,8 @@ impl World {
         stats.enabled = usize::from(self.model.enabled_at.is_some());
         stats.timed = usize::from(self.model.timed);
         stats.infra_reported = self.model.infra_reported;
+        stats.pauses = self.model.pauses;
+        stats.after_resume = self.model.after_resume;
         stats.journal = self.db.hash();
         // No plan makes the core fail to fold its own facts.
         assert_eq!(stats.faults, 0, "invariant 4: a leader made facts it could not fold");

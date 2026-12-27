@@ -156,6 +156,11 @@ impl Script {
         self.add(|at| Fact::FeatureEnabled { at, feature })
     }
 
+    /// The schedule of flow `f`.
+    fn paused(&mut self, paused: bool) -> &mut Self {
+        self.add(|at| Fact::SchedulePaused { at, flow: "f".into(), paused })
+    }
+
     fn registered(&mut self, flow: Flow) -> &mut Self {
         self.add(|at| Fact::FlowRegistered { at, flow })
     }
@@ -469,6 +474,31 @@ async fn the_same_rows_whatever_the_batches() {
         assert!(dumps[0].len() > 10, "journal {n} left nothing");
         assert!(dumps.iter().all(|dump| dump == &dumps[0]), "journal {n}");
     }
+    scratch.drop().await;
+}
+
+/// A pause is about what a flow's schedule does next, and history is about runs.
+#[tokio::test]
+async fn a_pause_of_a_schedule_changes_no_row() {
+    let Some(scratch) = Scratch::new("paused").await else { return };
+    let mut script = Script::default();
+    script.enabled(Feature::SchedulePause).registered(flow("1", &["a"])).created(1, "1").started(1).begun(1, 0, 1);
+    let read = script.facts.len();
+    script.paused(true).paused(false);
+    let mut projector = scratch.projector(0).await;
+    project(&mut projector, &script.facts[..read], 100).await;
+    // How far history has read is a row too, and moves with every fact.
+    let rows = async || {
+        let mut rows = scratch.dump(0).await;
+        rows.retain(|row| !row.starts_with("projected "));
+        rows
+    };
+    let before = rows().await;
+    assert_eq!(before.len(), 4, "a version, a run, a task and an attempt: {before:?}");
+    project(&mut projector, &script.facts[read..], 1).await;
+    assert_eq!(rows().await, before);
+    assert_eq!(projector.cursor(), script.facts.len() as i64);
+    drop(projector);
     scratch.drop().await;
 }
 

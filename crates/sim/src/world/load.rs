@@ -15,9 +15,11 @@ impl World {
         self.after(next, Act::Work);
         let Some(node) = self.leader() else { return };
         // What the workload wants, again: inputs that change nothing make no facts.
-        for (at, feature) in
-            [(self.plan.feature_at, Feature::FailureCause), (self.plan.times_at, Feature::AttemptTimes)]
-        {
+        for (at, feature) in [
+            (self.plan.feature_at, Feature::FailureCause),
+            (self.plan.times_at, Feature::AttemptTimes),
+            (self.plan.pause_at, Feature::SchedulePause),
+        ] {
             if at.is_some_and(|at| self.now >= START + at) {
                 self.feed(node, Input::EnableFeature { name: feature.name().into() });
             }
@@ -61,7 +63,18 @@ impl World {
                 let id = self.flows[flow].id().to_owned();
                 self.feed(node, Input::Deactivate { flow: id });
             }
-            _ => {}
+            // Mostly the other way round than it is, so that a pause ends; sometimes what it may be already. Sent
+            // before the feature is enabled too, which refuses it. Draws nothing, so the draws after it stay as they
+            // were.
+            roll => {
+                let id = self.flows[flow].id().to_owned();
+                let paused = match roll {
+                    98 => true,
+                    99 => false,
+                    _ => self.mirror.flows().get(&id).is_none_or(|entry| !entry.paused),
+                };
+                self.feed(node, Input::SetPaused { flow: id, paused });
+            }
         }
     }
 

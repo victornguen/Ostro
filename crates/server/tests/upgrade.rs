@@ -1,7 +1,8 @@
 //! A rolling upgrade under load, on three real server processes and a real Postgres. Nodes of an older build are
 //! replaced one by one by nodes of this build while runs go on; a roll-back to the older build works while the new
-//! journal content is still off; the content is switched on (`EnableFeature failure-cause`); and a node of the older
-//! build that then meets it, in the journal or in a snapshot, stops following and never leads.
+//! journal content is still off, which refuses the call that would write it (`SetPaused`); the content is switched on
+//! (`EnableFeature failure-cause`); and a node of the older build that then meets it, in the journal or in a snapshot,
+//! stops following and never leads.
 //!
 //! Runs only with `UPGRADE_OLD_SERVER`, the older `ostro-server` as `scripts/old_binary.sh` builds it, in the profile
 //! of this test, and with `TEST_DATABASE_URL`:
@@ -386,6 +387,11 @@ async fn a_rolling_upgrade_under_load_a_roll_back_and_an_old_node_after_activati
     upgrade.start(old, Build::Old);
     upgrade.follows(old).await;
     let new: Vec<String> = (0..3).filter(|&node| node != old).map(|node| addresses[node].clone()).collect();
+    // A pause would be a fact of a kind that the old node does not know, so the leader refuses to record one.
+    let pause = proto::SetPausedRequest { flow: "f".into(), paused: true };
+    let refused = client(&addresses[leader]).set_paused(pause).await.unwrap_err();
+    let off = (tonic::Code::FailedPrecondition, "the feature schedule-pause is not enabled on this cluster");
+    assert_eq!((refused.code(), refused.message()), off);
     lengthen(1).await;
     enable_feature(&new, "failure-cause").await;
     let enabled = upgrade.cluster.count("select seq from fact where kind = 'feature_enabled'").await;

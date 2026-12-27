@@ -118,6 +118,11 @@ pub struct FlowEntry {
     /// The version new runs use.
     pub current: Option<String>,
     pub active: bool,
+    /// An operator paused the schedule. Publishing, activating and deactivating the flow leave it as it is. Left out
+    /// of a snapshot while false, so that one from before [`Feature::SchedulePause`] is enabled has no name that a
+    /// binary without the feature refuses.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
     /// Every due time of the schedule up to here has been handled. Starts at registration.
     pub cursor: Ms,
     /// Keys of unfinished runs, and of runs that finished at most [`RECENT_KEYS_MS`] before the latest finish.
@@ -131,6 +136,11 @@ pub struct FlowEntry {
 impl FlowEntry {
     pub fn current(&self) -> Option<&Flow> {
         self.versions.get(self.current.as_ref()?)
+    }
+
+    /// Whether the flow's schedule, if it has one, creates runs now.
+    pub fn schedule_runs(&self) -> bool {
+        self.active && !self.paused
     }
 }
 

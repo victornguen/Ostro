@@ -143,6 +143,9 @@ impl Control for Fake {
     async fn deactivate(&self, _: Request<proto::DeactivateRequest>) -> Answer<proto::Done> {
         Err(Status::unimplemented("not in tests"))
     }
+    async fn set_paused(&self, _: Request<proto::SetPausedRequest>) -> Answer<proto::Done> {
+        Err(Status::unimplemented("not in tests"))
+    }
     async fn set_limit(&self, _: Request<proto::SetLimitRequest>) -> Answer<proto::Done> {
         Err(Status::unimplemented("not in tests"))
     }

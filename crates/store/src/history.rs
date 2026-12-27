@@ -805,7 +805,8 @@ impl Rows {
             | Fact::FlowActivated { .. }
             | Fact::FlowDeactivated { .. }
             | Fact::Fired { .. }
-            | Fact::FeatureEnabled { .. } => {}
+            | Fact::FeatureEnabled { .. }
+            | Fact::SchedulePaused { .. } => {}
             Fact::RunCreated { at, run, flow, version, key, partition, generation, params, trigger } => {
                 let trigger = match trigger {
                     Trigger::Schedule => "schedule",
@@ -1093,7 +1094,8 @@ fn touched(fact: &Fact) -> Option<(RunId, Option<u16>)> {
         | Fact::FlowActivated { .. }
         | Fact::FlowDeactivated { .. }
         | Fact::Fired { .. }
-        | Fact::FeatureEnabled { .. } => None,
+        | Fact::FeatureEnabled { .. }
+        | Fact::SchedulePaused { .. } => None,
         Fact::RunCreated { run, .. }
         | Fact::RunStarted { run, .. }
         | Fact::RunCancelling { run, .. }

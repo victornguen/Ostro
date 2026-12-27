@@ -7,11 +7,12 @@ use std::path::{Path, PathBuf};
 
 use ostro_blob::testing::{self, store};
 use ostro_blob::{log_chunk, log_key, sha256};
-use ostro_core::fact::Fact;
+use ostro_core::fact::{Fact, Trigger};
 use ostro_core::model::RunId;
 use ostro_proto::console::{
     self, CancelRequest, GetFlowRequest, GetOverviewRequest, GetPastRunRequest, GetRecentRunsRequest, GetRunRequest,
-    GetSourceRequest, GetTaskDataRequest, GetTaskLogRequest, ListEndedRunsRequest, RunState, TriggerRequest,
+    GetSourceRequest, GetTaskDataRequest, GetTaskLogRequest, ListEndedRunsRequest, RunState, SetPausedRequest,
+    TriggerRequest,
 };
 use ostro_proto::v2::{self as proto, AgentInfo, GetAgentsRequest};
 use serde_json::{Value as Json, json};
@@ -19,8 +20,8 @@ use tokio::time::{Duration, Instant, sleep};
 use tonic::{Code, Status};
 
 use crate::cluster::{
-    Browser, Cluster, FakeAgent, HistoryDatabase, SERVER, TestAgent, app, browser, bucket, client, flow, history_seq,
-    put_flow, put_flow_command, set_limit, trigger,
+    Browser, Cluster, FakeAgent, HistoryDatabase, SERVER, TestAgent, app, browser, bucket, client, enable_feature,
+    flow, history_seq, put_flow, put_flow_command, set_limit, trigger,
 };
 
 async fn cluster(name: &str, app: &Path) -> Option<Cluster> {
@@ -134,6 +135,125 @@ async fn a_change_sent_to_a_standbys_console_is_the_leaders() {
             Code::NotFound
         );
     }
+    std::fs::remove_dir_all(&cluster.directory).unwrap();
+    std::fs::remove_dir_all(&app).unwrap();
+}
+
+/// What the command line says, with whether it succeeded.
+#[allow(clippy::disallowed_types)] // runs the server's command line, as the test kit does
+fn command(servers: &[String], arguments: &[&str]) -> (bool, String) {
+    let mut command = std::process::Command::new(SERVER);
+    let output = command.args(arguments).env("OSTRO_SERVERS", servers.join(",")).output().unwrap();
+    (output.status.success(), String::from_utf8_lossy(&output.stderr).into_owned())
+}
+
+/// Answers as a server of a build from before every call: UNIMPLEMENTED, and no words.
+async fn older_node() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let incoming = tonic::transport::server::TcpIncoming::from(listener);
+    let server = tonic::transport::Server::builder().add_routes(tonic::service::Routes::default());
+    tokio::spawn(server.serve_with_incoming(incoming));
+    address
+}
+
+/// In the middle of an upgrade. The end-to-end test below has such a node before the one that leads.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_command_line_says_that_an_older_build_cannot_pause() {
+    let older = older_node().await;
+    for name in ["pause", "resume"] {
+        let (succeeded, told) = command(std::slice::from_ref(&older), &[name, "f"]);
+        assert!(!succeeded && told.contains("the leader runs an older build, which cannot pause a schedule"), "{told}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_schedule_paused_at_a_standbys_console_stays_paused_until_it_is_resumed() {
+    let app = app("paused");
+    let Some(cluster) = cluster("paused", &app).await else { return };
+    let addresses = cluster.addresses();
+    let every_second = |version: &str| {
+        let mut ir: Json = serde_json::from_str(&flow("f", &[("a", &[])], None)).unwrap();
+        ir["schedule"] = json!({"kind": "every", "ms": 1000, "anchor": 0, "interval": false});
+        ir["catch_up"] = json!({"all": {"window_ms": 3_600_000}});
+        ir["version"] = version.into();
+        ir.to_string()
+    };
+    put_flow(&addresses, every_second("v1")).await;
+    let (leader, _) = cluster.lease().await.unwrap();
+    let mut browser = browser(&cluster.consoles()[(leader + 1) % 3], false);
+    let set = |flow: &str, paused| SetPausedRequest { flow: flow.into(), paused };
+    let created = |overview: &console::Overview| !overview.runs.is_empty() && overview.flows[0].next_due_ms.is_some();
+    let seen = overview(&mut browser, "a scheduled run", created).await;
+    assert!(!seen.flows[0].paused);
+
+    // Off, the feature refuses it everywhere in the same words, and nothing is recorded.
+    let refused = browser.set_paused(set("f", true)).await.unwrap_err();
+    let off = "the feature schedule-pause is not enabled on this cluster";
+    assert_eq!(said(&refused), (Code::FailedPrecondition, off));
+    assert!(!refused.metadata().contains_key(ostro_proto::STANDBY), "{refused:?}");
+    let direct = proto::SetPausedRequest { flow: "f".into(), paused: true };
+    let refused = client(&addresses[leader]).set_paused(direct).await.unwrap_err();
+    assert_eq!(said(&refused), (Code::FailedPrecondition, off));
+    for servers in [addresses.clone(), [vec![older_node().await], addresses.clone()].concat()] {
+        let (succeeded, told) = command(&servers, &["pause", "f"]);
+        assert!(!succeeded && told.contains(off), "{told}");
+    }
+    enable_feature(&addresses, "schedule-pause").await;
+    let refused = browser.set_paused(set("g", true)).await.unwrap_err();
+    assert_eq!(said(&refused), (Code::NotFound, "no flow of this name was ever published"));
+    assert_eq!(cluster.count("select count(*) from fact where kind = 'schedule_paused'").await, 0);
+
+    browser.set_paused(set("f", true)).await.unwrap();
+    browser.set_paused(set("f", true)).await.unwrap(); // the state it is in
+    let row = |overview: &console::Overview| overview.flows[0].clone();
+    let seen = row(&overview(&mut browser, "paused", |seen| seen.flows[0].paused).await);
+    assert_eq!((seen.active, seen.next_due_ms), (true, None));
+    assert!(seen.schedule.is_some());
+    let page = browser.get_flow(GetFlowRequest { flow: "f".into() }).await.unwrap().into_inner();
+    let shown = page.flow.unwrap();
+    assert_eq!((page.paused, shown.paused, shown.next_due_ms), (true, true, None));
+
+    // Several due times pass, before and after the flow is published again. A run by hand is created all the same.
+    sleep(Duration::from_secs(2)).await;
+    put_flow(&addresses, every_second("v1")).await;
+    put_flow(&addresses, every_second("v2")).await;
+    let manual = trigger(&addresses, "f", "by hand").await.run;
+    sleep(Duration::from_secs(3)).await;
+    let seen = row(&overview(&mut browser, "published again", |seen| seen.flows[0].version == "v2").await);
+    assert_eq!((seen.paused, seen.active, seen.next_due_ms), (true, true, None));
+
+    assert_eq!(command(&addresses, &["resume", "f"]), (true, String::new()));
+    let resumed = |seen: &console::Overview| !seen.flows[0].paused && seen.flows[0].next_due_ms.is_some();
+    overview(&mut browser, "resumed", resumed).await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let journal = loop {
+        let journal = cluster.journal().await;
+        let end = journal.iter().rposition(|(_, fact)| matches!(fact, Fact::SchedulePaused { .. })).unwrap();
+        if journal[end..].iter().filter(|(_, fact)| matches!(fact, Fact::Fired { .. })).count() >= 2 {
+            break journal;
+        }
+        assert!(Instant::now() < deadline, "the schedule never went on");
+        sleep(Duration::from_millis(50)).await;
+    };
+    let turns: Vec<_> = journal
+        .iter()
+        .enumerate()
+        .filter_map(|(at, (_, fact))| match fact {
+            Fact::SchedulePaused { at: time, paused, .. } => Some((at, *time, *paused)),
+            _ => None,
+        })
+        .collect();
+    let [(from, _, true), (to, resumed_at, false)] = turns[..] else { panic!("{turns:?}") };
+    let of_schedule =
+        |fact: &Fact| matches!(fact, Fact::Fired { .. } | Fact::RunCreated { trigger: Trigger::Schedule, .. });
+    assert!(journal[from..to].iter().all(|(_, fact)| !of_schedule(fact)), "{:?}", &journal[from..to]);
+    assert!(journal[from..to].iter().any(|(_, fact)| matches!(fact, Fact::RunCreated { run, .. } if *run == manual)));
+    let first = journal[to..].iter().find_map(|(_, fact)| match fact {
+        Fact::Fired { due, .. } => Some(*due),
+        _ => None,
+    });
+    assert_eq!(first, Some(resumed_at - resumed_at % 1000 + 1000), "the first due time after the resume");
     std::fs::remove_dir_all(&cluster.directory).unwrap();
     std::fs::remove_dir_all(&app).unwrap();
 }

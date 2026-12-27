@@ -12,6 +12,11 @@ service Control {
   // while the request was in flight: it may or may not have taken effect.
   rpc PutFlow(PutFlowRequest) returns (Done);
   rpc Deactivate(DeactivateRequest) returns (Done);
+  // Pauses the flow's schedule, or resumes it. While paused it creates no runs, and everything else about the flow goes
+  // on: publishing or deactivating the flow leaves it paused. A resumed schedule goes on with the first due time after
+  // the resume. Asking for the state it is in changes nothing. NOT_FOUND for a flow that was never published;
+  // FAILED_PRECONDITION while the feature `schedule-pause` is not enabled.
+  rpc SetPaused(SetPausedRequest) returns (Done);
   rpc SetLimit(SetLimitRequest) returns (Done);
   rpc Trigger(TriggerRequest) returns (TriggerReply);
   rpc Cancel(CancelRequest) returns (Done);
@@ -191,6 +196,11 @@ message PutFlowRequest {
 }
 
 message DeactivateRequest { string flow = 1; }
+
+message SetPausedRequest {
+  string flow = 1;
+  bool paused = 2;
+}
 
 message SetLimitRequest {
   string name = 1;

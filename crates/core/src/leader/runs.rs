@@ -5,7 +5,7 @@ use jiff::Timestamp;
 use serde_json::Value as Json;
 
 use super::{Carry, Effect, Leader, Refusal, Reply, Timer};
-use crate::fact::{Fact, RunEnd, SkipReason, Trigger};
+use crate::fact::{Fact, Feature, RunEnd, SkipReason, Trigger};
 use crate::ir::{CatchUp, Flow, Ir, Rule};
 use crate::model::{Ms, RunId};
 use crate::state::{RunState, TaskState};
@@ -56,6 +56,18 @@ impl Leader {
         match self.state.flows().get(&flow) {
             None => self.out.reply = Reply::Refused(Refusal::Flow),
             Some(entry) if entry.active => self.emit(Fact::FlowDeactivated { at: self.now, flow }),
+            Some(_) => {}
+        }
+    }
+
+    pub(super) fn set_paused(&mut self, flow: String, paused: bool) {
+        let feature = Feature::SchedulePause;
+        match self.state.flows().get(&flow) {
+            None => self.out.reply = Reply::Refused(Refusal::UnknownFlow),
+            Some(_) if !self.state.enabled(feature) => self.out.reply = Reply::Refused(Refusal::FeatureOff(feature)),
+            Some(entry) if entry.paused != paused => {
+                self.emit(Fact::SchedulePaused { at: self.now, flow, paused });
+            }
             Some(_) => {}
         }
     }
@@ -117,7 +129,7 @@ impl Leader {
     }
 
     pub(super) fn arm_schedule(&mut self, flow: &str) {
-        let Some(entry) = self.state.flows().get(flow).filter(|entry| entry.active) else { return };
+        let Some(entry) = self.state.flows().get(flow).filter(|entry| entry.schedule_runs()) else { return };
         let schedule = entry.current().and_then(|current| current.ir().schedule.as_ref());
         if let Some(due) = schedule.and_then(|schedule| schedule.after(entry.cursor)) {
             self.timers.insert((due, Timer::Flow(flow.to_owned())));
@@ -127,7 +139,7 @@ impl Leader {
     /// Creates what the catch-up policy asks for, one run per call: a flow that is far behind catches up over
     /// several timers.
     pub(super) fn schedule_due(&mut self, flow: &str) {
-        let Some(entry) = self.state.flows().get(flow).filter(|entry| entry.active) else { return };
+        let Some(entry) = self.state.flows().get(flow).filter(|entry| entry.schedule_runs()) else { return };
         let Some(current) = entry.current().cloned() else { return };
         let Some(schedule) = &current.ir().schedule else { return };
         let Some(due) = schedule.after(entry.cursor) else { return };

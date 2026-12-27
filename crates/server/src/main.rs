@@ -49,7 +49,7 @@ const USAGE: &str = "usage:
                                         is; on the journal's it shares the disk and the load
                                         and for the browser console, on a port of its own (unset: none):
                                         OSTRO_CONSOLE_LISTEN, an address under the same rule: whoever reaches it
-                                        may read, trigger and cancel; OSTRO_CONSOLE_DIR, the built app;
+                                        may read, trigger, cancel and pause; OSTRO_CONSOLE_DIR, the built app;
                                         OSTRO_CONSOLE_HOSTS (localhost:PORT,127.0.0.1:PORT,[::1]:PORT), what a
                                         browser may have in its address bar, HOST:PORT separated by commas.
                                         On port 80 or 443, or behind a proxy, a browser may send the host alone:
@@ -60,6 +60,9 @@ const USAGE: &str = "usage:
   ostro-server put-flow IR_JSON_FILE        with OSTRO_S3_* set, first stores the tasks' source, which `compile`
                                         wrote in source/ beside the file
   ostro-server deactivate FLOW
+  ostro-server pause FLOW                   its schedule creates no runs until `resume`, also when the flow is
+                                        published again
+  ostro-server resume FLOW                  from the next due time on: none is made up for
   ostro-server set-limit NAME CAPACITY
   ostro-server trigger FLOW KEY [PARAMS_JSON]
   ostro-server cancel RUN
@@ -269,6 +272,10 @@ async fn publish_source(file: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn is_unimplemented(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<tonic::Status>().is_some_and(|status| status.code() == tonic::Code::Unimplemented)
+}
+
 /// Tries every node, because only the leader accepts changes.
 async fn control(command: &str, arguments: &[&str]) -> anyhow::Result<()> {
     // Once, before any node is asked: after a standby's refusal the command is sent again.
@@ -276,7 +283,7 @@ async fn control(command: &str, arguments: &[&str]) -> anyhow::Result<()> {
         publish_source(file).await?;
     }
     let servers = setting("OSTRO_SERVERS", "http://127.0.0.1:7400");
-    let mut last = None;
+    let (mut last, mut older) = (None, false);
     for server in servers.split(',') {
         let client = match ControlClient::connect(server.to_owned()).await {
             Ok(client) => client,
@@ -289,8 +296,13 @@ async fn control(command: &str, arguments: &[&str]) -> anyhow::Result<()> {
             Err(error) if error.downcast_ref::<tonic::Status>().is_some_and(ostro_proto::is_standby) => {
                 last = Some(error);
             }
+            // A build from before the call answers so, with no words, leading or not: the next one may lead.
+            Err(error) if matches!(command, "pause" | "resume") && is_unimplemented(&error) => older = true,
             result => return result,
         }
+    }
+    if older {
+        anyhow::bail!("the leader runs an older build, which cannot pause a schedule");
     }
     Err(last.unwrap_or_else(|| anyhow::anyhow!("OSTRO_SERVERS is empty")))
 }
@@ -303,6 +315,10 @@ async fn ask(mut client: ControlClient<Channel>, command: &str, arguments: &[&st
             client.put_flow(proto::PutFlowRequest { ir_json }).await?;
         }
         ("deactivate", [flow]) => drop(client.deactivate(proto::DeactivateRequest { flow: (*flow).into() }).await?),
+        ("pause" | "resume", [flow]) => {
+            let request = proto::SetPausedRequest { flow: (*flow).into(), paused: command == "pause" };
+            client.set_paused(request).await?;
+        }
         ("set-limit", [name, capacity]) => {
             let request = proto::SetLimitRequest { name: (*name).into(), capacity: capacity.parse()? };
             client.set_limit(request).await?;

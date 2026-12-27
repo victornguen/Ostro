@@ -39,6 +39,7 @@ pub enum Op {
     Limit(u8, u32),
     Put(u8, u8),
     Deactivate(u8),
+    Pause(u8, bool),
     Trigger(u8, u8, f64),
     Cancel(Index),
     Tick(i64),
@@ -79,6 +80,7 @@ pub fn ops(scarce: bool) -> impl Strategy<Value = Vec<Op>> {
         2 => (0..2u8, capacity).prop_map(|(limit, capacity)| Op::Limit(limit, capacity)),
         2 => (0..3u8, 0..2u8).prop_map(|(flow, variant)| Op::Put(flow, variant)),
         1 => (0..3u8).prop_map(Op::Deactivate),
+        2 => (0..3u8, any::<bool>()).prop_map(|(flow, paused)| Op::Pause(flow, paused)),
         4 => (0..3u8, 0..4u8, number()).prop_map(|(flow, key, x)| Op::Trigger(flow, key, x)),
         1 => any::<Index>().prop_map(Op::Cancel),
         4 => tick.prop_map(Op::Tick),
@@ -154,6 +156,7 @@ pub fn apply(bench: &mut Bench, shapes: &[Shape], op: &Op) {
             Input::PutFlow(build(&shapes[id], id, *variant))
         }
         Op::Deactivate(id) => Input::Deactivate { flow: format!("f{id}") },
+        Op::Pause(id, paused) => Input::SetPaused { flow: format!("f{id}"), paused: *paused },
         Op::Trigger(id, key, x) => {
             let params = json!({"x": x, "sum": 0.1 + 0.2});
             Input::Trigger { flow: format!("f{id}"), key: format!("k{key}"), params, existing: None }

@@ -169,6 +169,7 @@ pub fn flow_page(source: &Source<'_>, flow: &str) -> Option<console::FlowPage> {
     let mut page = console::FlowPage {
         head: Some(head(source)),
         flow: Some(flow_row(flow, entry)),
+        paused: entry.paused,
         versions: entry.versions.keys().cloned().collect(),
         runs: Some(console::FlowRuns { runs, ended: view.ended(|row| row.flow == flow) }),
         ..Default::default()
@@ -361,10 +362,11 @@ fn flow_row(id: &str, entry: &FlowEntry) -> console::FlowRow {
         version: entry.current.clone().unwrap_or_default(),
         pool: ir.map(|ir| ir.pool.clone()).unwrap_or_default(),
         schedule: kind.map(|kind| console::Schedule { kind: Some(kind) }),
-        next_due_ms: schedule.filter(|_| entry.active).and_then(|schedule| schedule.after(entry.cursor)),
+        next_due_ms: schedule.filter(|_| entry.schedule_runs()).and_then(|schedule| schedule.after(entry.cursor)),
         queued: count(entry.queued.len()),
         running: count(entry.running.len()),
         max_active_runs: ir.map_or(0, |ir| ir.max_active_runs),
+        paused: entry.paused,
     }
 }
 
@@ -2144,9 +2146,18 @@ pub mod tests {
         assert_eq!(row(&node).schedule.unwrap().kind, Some(schedule::Kind::EveryMs(60_000)));
         node.fold(Fact::Fired { at: 60_000, flow: "f".into(), due: 60_000 });
         assert_eq!(row(&node).next_due_ms, Some(120_000));
-        node.fold(Fact::FlowDeactivated { at: 60_000, flow: "f".into() });
+        assert!(!row(&node).paused);
+        node.fold(Fact::SchedulePaused { at: 60_000, flow: "f".into(), paused: true });
+        assert_eq!((row(&node).next_due_ms, row(&node).active, row(&node).paused), (None, true, true));
+        assert!(row(&node).schedule.is_some());
+        let page = flow_page(&node.source(), "f").unwrap();
+        assert_eq!((page.paused, page.flow), (true, Some(row(&node))));
+        node.fold(Fact::SchedulePaused { at: 150_000, flow: "f".into(), paused: false });
+        assert_eq!((row(&node).next_due_ms, row(&node).paused), (Some(180_000), false));
+        assert!(!flow_page(&node.source(), "f").unwrap().paused);
+        node.fold(Fact::FlowDeactivated { at: 150_000, flow: "f".into() });
         assert_eq!((row(&node).next_due_ms, row(&node).active), (None, false));
-        node.at = 60_000;
+        node.at = 150_000;
         let day = |n: i64| json!({"at": n * 86_400_000, "logical": n, "interval_start": 0, "interval_end": 0});
         node.publish(flow("dates", &[], json!({"schedule": {"kind": "dates", "runs": [day(0), day(1), day(2)]}})));
         node.publish(flow(
