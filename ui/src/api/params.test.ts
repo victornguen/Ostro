@@ -159,7 +159,7 @@ test("a JSON field is parsed before it is sent", () => {
   expect(sent("not a type", "x")).toMatch(/not valid JSON/i);
 });
 
-// The fields of "Trigger another run", filled from the run it is on.
+// The fields of "Run again", filled from the run it is on.
 const flow = [
   param("day", kind("date")),
   param("n", kind("int"), 1000),
@@ -174,21 +174,22 @@ const ran =
   '{"day":"2026-12-24","n":9007199254740993,"seconds":20,"since":null,"least":"0.50","mode":"exact",' +
   '"dry_run":true,"regions":["north","south"],"region":"eu"}';
 
-test("a run's parameters fill the fields, but not where the value is the flow's default", () => {
-  const { values, gone, unfit } = prefill(flow, ran);
+test("a run's parameters fill the fields, and one that is declared no more fills nothing", () => {
+  const { values, unfit } = prefill(flow, ran);
   expect(Object.fromEntries(values)).toStrictEqual({
     day: "2026-12-24",
     // More digits than a number of the browser holds: as the server wrote it.
     n: "9007199254740993",
+    seconds: "20",
+    least: "0.50",
     mode: '"exact"',
     dry_run: "true",
     regions: '["north","south"]',
   });
-  expect(gone).toStrictEqual(["region"]);
   expect(unfit).toStrictEqual([]);
 });
 
-test("what is filled in is sent again as it was, and the defaults are left to the servers", () => {
+test("what is filled in is sent again as it was", () => {
   const { values } = prefill(flow, ran);
   const sentAgain = buildParams(flow, (name) =>
     name === "dry_run" ? (values.get(name) === "true" ? "on" : null) : (values.get(name) ?? ""),
@@ -196,7 +197,8 @@ test("what is filled in is sent again as it was, and the defaults are left to th
   expect(sentAgain.errors.size).toBe(0);
   // `since` has no default: "none" is sent for it, as it was.
   expect(sentAgain.json).toBe(
-    '{"day":"2026-12-24","n":9007199254740993,"since":null,"mode":"exact","dry_run":true,"regions":["north","south"]}',
+    '{"day":"2026-12-24","n":9007199254740993,"seconds":20,"since":null,"least":"0.50","mode":"exact",' +
+      '"dry_run":true,"regions":["north","south"]}',
   );
 });
 
@@ -227,15 +229,18 @@ test("none and empty text are sent as they were where the fields can send them",
     param("b", kind("json"), [1]),
     param("c", optional({ kind: "enum", values: ["x"] })),
     param("d", kind("str"), ""),
+    // What a field cannot hold and is the default is left empty without a word: empty sends it.
+    param("e", optional(kind("int")), null),
+    param("f", kind("str"), "x\ny"),
   ];
-  const { values, unfit } = prefill(params, '{"a":null,"b":null,"c":null,"d":""}');
+  const { values, unfit } = prefill(params, '{"a":null,"b":null,"c":null,"d":"","e":null,"f":"x\\ny"}');
   expect(unfit).toStrictEqual([]);
   expect(buildParams(params, (name) => values.get(name) ?? "").json).toBe('{"a":null,"b":null,"c":null}');
 });
 
 test("parameters that are not an object fill nothing", () => {
   for (const json of ["", "{}", "[1]", "null", "{"])
-    expect(prefill(flow, json)).toStrictEqual({ values: new Map(), gone: [], unfit: [] });
+    expect(prefill(flow, json)).toStrictEqual({ values: new Map(), unfit: [] });
 });
 
 test("a type that declares nothing of its values says so", () => {

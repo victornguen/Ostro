@@ -1,4 +1,4 @@
-// "Trigger run": the run's key, a field for each parameter the flow declares, and the servers' own words when they refuse.
+// "Trigger run", and "Run again" on a run's page: the run's key, a field for each parameter the flow declares, and the servers' own words when they refuse.
 import { ConnectError } from "@connectrpc/connect";
 import { useMutation } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
@@ -16,6 +16,11 @@ const SAFE = "Triggering again with the same key is safe: it returns the run if 
 
 type Errors = { key?: string; whole?: string; params: Map<string, string> };
 
+// The key of a run that is run again, so that nobody has to think one up. Not `randomUUID`, which a page served over
+// plain HTTP from another host than the reader's own does not have.
+const freshKey = () =>
+  `again-${Array.from(crypto.getRandomValues(new Uint8Array(6)), (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+
 // A refusal that begins with a field's name, "key: ...", belongs at that field. Undefined: to none, or no refusal.
 function atField(error: Error | null, page: FlowPage, whole: boolean): Errors | undefined {
   if (!error || !isRefusal(error)) return undefined;
@@ -26,11 +31,30 @@ function atField(error: Error | null, page: FlowPage, whole: boolean): Errors | 
   return page.params.some((param) => param.name === name) ? { params: new Map([[name, rawMessage]]) } : undefined;
 }
 
+// The run that "Run again" was pressed on, as its page had it then. Its parameters, as recorded, fill the fields.
+export type From = {
+  run: string;
+  // Empty where the page has none to show.
+  key: string;
+  params: string;
+  scheduled: boolean;
+  partition?: string;
+};
+
+// A key or a partition in a sentence. It goes to the next line as a whole, with what closes it, and breaks inside only
+// where it is longer than a line: an inline block does both, which `nowrap` would not.
+const Value = ({ text, then }: { text: string; then: string }) => (
+  <span className="inline-block">
+    <span className="mono">{text}</span>
+    {then}
+  </span>
+);
+
 type DialogProps = {
   flow: FlowRow;
   page: FlowPage;
-  // The run to trigger another like: its parameters, as recorded, fill the fields. The key is never copied.
-  from?: { key: string; params: string };
+  // Stays as it was given for as long as the dialog is open.
+  from?: From;
   onClose: () => void;
 };
 
@@ -43,14 +67,17 @@ export function TriggerDialog({ flow, page, from, onClose }: DialogProps) {
   const [errors, setErrors] = useState<Errors>({ params: new Map() });
   const { mutate, isPending, error } = useMutation({ mutationFn: trigger });
   const whole = onlySchema(page.params, page.paramsJson);
-  // As the dialog was opened: a later answer changes nothing in what has been filled in and typed over, and the run
-  // keeps its name here if the servers forget it meanwhile.
-  const [source] = useState(from);
-  const [filled] = useState(() => (source && !whole ? prefill(page.params, source.params) : undefined));
+  // One for each opening: pressing twice, or again after no answer, makes one run.
+  const [minted] = useState(() => (from ? freshKey() : undefined));
+  // As the dialog was opened: a later answer changes nothing in what has been filled in and typed over.
+  const [filled] = useState(() => (from && !whole ? prefill(page.params, from.params) : undefined));
 
   useEffect(() => {
     dialog.current?.showModal();
-    dialog.current?.querySelector<HTMLElement>("[name=key]")?.focus();
+    const key = dialog.current?.querySelector<HTMLInputElement>("[name=key]");
+    key?.focus();
+    // Typing replaces a key that was filled in.
+    key?.select();
   }, []);
   // With the flow's page as it is when the refusal comes: a later answer moves no focus.
   // biome-ignore lint/correctness/useExhaustiveDependencies: see above
@@ -102,19 +129,29 @@ export function TriggerDialog({ flow, page, from, onClose }: DialogProps) {
       ref={dialog}
       className="dialog"
       aria-labelledby={title}
-      aria-describedby={source ? note : undefined}
+      aria-describedby={from ? note : undefined}
       onClose={onClose}
     >
       <form onSubmit={onSubmit} noValidate>
-        <h2 id={title}>Trigger a run of {flow.id}</h2>
-        {source && (
+        <h2 id={title}>{from ? `Run ${flow.id} again` : `Trigger a run of ${flow.id}`}</h2>
+        {from && (
           <div className="from" id={note}>
-            <p>Filled in from run {source.key}. The key is for you to choose.</p>
-            {filled?.gone.map((name) => (
-              <p key={name}>
-                <strong>{name}</strong> is not a parameter of this flow any more.
-              </p>
-            ))}
+            <p>
+              A new run of {flow.id}, on the flow's current version, with the parameters of run{" "}
+              <Value text={from.key || from.run} then="." />
+              {from.scheduled && " It is a manual run: it does not replace the scheduled one"}
+              {from.scheduled &&
+                (from.partition === undefined ? (
+                  "."
+                ) : from.partition === from.key ? (
+                  // Every run that the schedule made: the partition has been said, as its key.
+                  ", and its tasks get no partition."
+                ) : (
+                  <>
+                    , and its tasks get no partition (the scheduled run's was <Value text={from.partition} then=")." />
+                  </>
+                ))}
+            </p>
             {filled?.unfit.map(({ name, said }) => (
               <p key={name}>
                 <strong>{name}</strong> {said}.
@@ -135,7 +172,8 @@ export function TriggerDialog({ flow, page, from, onClose }: DialogProps) {
                 name="key"
                 autoComplete="off"
                 spellCheck={false}
-                placeholder={source?.key}
+                className="mono"
+                defaultValue={minted}
                 {...described}
               />
             )}
@@ -161,7 +199,7 @@ export function TriggerDialog({ flow, page, from, onClose }: DialogProps) {
                   rows={5}
                   spellCheck={false}
                   placeholder="{}"
-                  defaultValue={source?.params}
+                  defaultValue={from?.params}
                   {...described}
                 />
               )}
@@ -175,7 +213,7 @@ export function TriggerDialog({ flow, page, from, onClose }: DialogProps) {
           <Button onClick={() => dialog.current?.close()}>Close</Button>
           {/* Not `disabled`: that would take the focus away from it while the servers answer. */}
           <Button type="submit" variant="primary" aria-disabled={isPending} className="aria-disabled:opacity-60">
-            {isPending ? "Triggering" : "Trigger run"}
+            {from ? (isPending ? "Starting" : "Run again") : isPending ? "Triggering" : "Trigger run"}
           </Button>
         </div>
       </form>

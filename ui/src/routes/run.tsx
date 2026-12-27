@@ -1,5 +1,5 @@
-// One run: what it is, its tasks against the clock, in a table and as a graph, and "Cancel run". Of a run that ended and
-// whose tasks the node no longer has, the page is history's.
+// One run: what it is, its tasks against the clock, in a table and as a graph, "Run again" and "Cancel run". Of a run
+// that ended and whose tasks the node no longer has, the page is history's.
 import { create } from "@bufbuild/protobuf";
 import { Code, ConnectError } from "@connectrpc/connect";
 import { useMutation, useQuery } from "@tanstack/react-query";
@@ -28,7 +28,7 @@ import { TaskLink } from "../components/TaskLink";
 import { RunSheet } from "../components/TaskSheet";
 import { Waits } from "../components/TaskTable";
 import { Since, Time, Took } from "../components/Time";
-import { TriggerDialog } from "../components/TriggerDialog";
+import { type From, TriggerDialog } from "../components/TriggerDialog";
 import { Unanswered } from "../components/Unanswered";
 import { Button } from "../components/ui/button";
 import { Body, Cell, ColumnHead, Head, Row, Table } from "../components/ui/table";
@@ -176,7 +176,7 @@ function OneRun({ id }: { id: string }) {
           )
         }
         // Nothing on history's page changes, so it is not said to be old, unless the node's answer beside it is, which
-        // holds back "Trigger another run".
+        // holds back "Run again".
         live={shown && (!recorded || stale) ? live : undefined}
         tab={shown ? { words: `${runState(row).word}: ${about}`, about } : undefined}
       >
@@ -184,9 +184,15 @@ function OneRun({ id }: { id: string }) {
         {/* Also there when the run no longer is: a dialog that is open stays until the person closes it. */}
         {row && (
           <div className="actions">
-            <TriggerAnother
+            <RunAgain
               flow={row.flow}
-              from={{ key: row.key, params: page?.paramsJson ?? "" }}
+              from={{
+                run: row.run,
+                key: row.key,
+                params: page?.paramsJson ?? "",
+                scheduled: page?.trigger === "schedule",
+                partition: page?.partition,
+              }}
               gone={!whole}
               stale={stale}
             />
@@ -317,17 +323,18 @@ function Note({ run, whole }: { run: string; whole: boolean }) {
   );
 }
 
-type AnotherProps = { flow: string; from: { key: string; params: string }; gone: boolean; stale: boolean };
-function TriggerAnother({ flow, from, gone, stale }: AnotherProps) {
-  // What the dialog was opened with. Asked for once per click, so that no later answer opens it.
-  const [page, setPage] = useState<FlowPage>();
+type AgainProps = { flow: string; from: From; gone: boolean; stale: boolean };
+function RunAgain({ flow, from, gone, stale }: AgainProps) {
+  // What the dialog was opened with: the flow's page, asked for once per click so that no later answer opens it, and the
+  // run as it was at that click, since the node may drop its tasks before the flow's page has come.
+  const [opened, setOpened] = useState<{ page: FlowPage; from: From }>();
   const [opener, giveBack] = useOpener();
   const { mutate, isPending, isError } = useMutation({
-    mutationFn: () => queryClient.fetchQuery(flowQuery(flow)),
-    onSuccess: setPage,
+    mutationFn: (_: From) => queryClient.fetchQuery(flowQuery(flow)),
+    onSuccess: (page, from) => setOpened({ page, from }),
   });
   function onClose() {
-    setPage(undefined);
+    setOpened(undefined);
     giveBack();
   }
   const off = isPending || stale;
@@ -337,14 +344,21 @@ function TriggerAnother({ flow, from, gone, stale }: AnotherProps) {
         {isError && `The parameters of ${flow} could not be asked for.`}
       </span>
       {!gone && (
-        <Button ref={opener} aria-disabled={off} className="aria-disabled:opacity-60" onClick={() => off || mutate()}>
+        <Button
+          ref={opener}
+          aria-disabled={off}
+          className="aria-disabled:opacity-60"
+          onClick={() => off || mutate(from)}
+        >
           <svg viewBox="0 0 14 14" aria-hidden="true">
             <path d="M4 2.6v8.8L11.2 7z" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />
           </svg>
-          {isPending ? "Opening" : "Trigger another run"}
+          {isPending ? "Opening" : "Run again"}
         </Button>
       )}
-      {page?.flow && <TriggerDialog flow={page.flow} page={page} from={from} onClose={onClose} />}
+      {opened?.page.flow && (
+        <TriggerDialog flow={opened.page.flow} page={opened.page} from={opened.from} onClose={onClose} />
+      )}
     </>
   );
 }

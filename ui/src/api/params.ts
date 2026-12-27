@@ -236,36 +236,34 @@ function cannotHold(input: Input, choices: string[], text: string): string | und
   return undefined;
 }
 
-// What the fields start with when a run is triggered like an earlier one, as the fields hold it: numbers are the text
-// the server wrote, so that none loses digits, and a value equal to the flow's present default is left out, so that a
-// later default is not frozen. `gone`: named by the run and declared no more. `unfit`: what a field cannot hold, and
-// what is said of it.
+// What the fields start with when a run is run again: each holds the run's value, numbers as the text the server wrote,
+// so that none loses digits. What the run names and the flow declares no more is dropped. `unfit`: what a field cannot
+// hold, and what is said of it; where that is the flow's default, the empty field sends it and nothing is said.
 export function prefill(params: Param[], json: string) {
   const values = new Map<string, string>();
   const unfit: { name: string; said: string }[] = [];
   const read = parsedType(json);
   const given = typeof read === "object" && read !== null && !Array.isArray(read) ? Object.entries(read) : [];
-  const names = new Set(params.map(({ name }) => name));
   for (const param of params) {
     const found = given.find(([name]) => name === param.name);
     if (!found) continue;
     const [, value] = found;
     const { name, defaultJson } = param;
-    if (defaultJson !== undefined && written(value) === written(parsedType(defaultJson))) continue;
+    const isDefault = defaultJson !== undefined && written(value) === written(parsedType(defaultJson));
     const { input, choices } = paramField(param);
     // "none" is typed only as JSON. An empty field sends it where there is no default, and a tick box never does.
     if (value === null && input !== "json") {
-      if (defaultJson !== undefined || input === "bool")
+      if (!isDefault && (defaultJson !== undefined || input === "bool"))
         unfit.push({ name, said: "was none, which this field cannot hold" });
       continue;
     }
     const asIs = input !== "choice" && input !== "json" && typeof value === "string" && !value.startsWith("\0");
     const text = asIs ? value : written(value);
     const said = cannotHold(input, choices, text);
-    if (said) unfit.push({ name, said });
-    else values.set(name, text);
+    if (!said) values.set(name, text);
+    else if (!isDefault) unfit.push({ name, said });
   }
-  return { values, gone: given.map(([name]) => name).filter((name) => !names.has(name)), unfit };
+  return { values, unfit };
 }
 
 // For a flow whose parameters cannot be listed one by one: the whole object, typed as JSON.

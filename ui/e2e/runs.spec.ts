@@ -71,6 +71,28 @@ test("what only the server refuses is said in the server's words", async ({ page
   expect(calls).toHaveLength(1);
 });
 
+test("Run again on an ended run starts a new one with the same parameters", async ({ page }) => {
+  const key = newKey("again");
+  await trigger(page, ANY, "chain", key, { n: 5, seconds: 0 });
+  await expect(runState(page, "Succeeded")).toBeVisible({ timeout: 30_000 });
+  const parameters = page.getByRole("region", { name: "Run", exact: true }).getByText("n = 5, seconds = 0");
+  await expect(parameters).toBeVisible();
+  const old = page.url();
+
+  await page.getByRole("button", { name: "Run again" }).click();
+  const dialog = page.getByRole("dialog", { name: "Run chain again" });
+  await expect(dialog).toHaveAccessibleDescription(
+    `A new run of chain, on the flow's current version, with the parameters of run ${key}.`,
+  );
+  await expect(dialog.getByLabel(/^n\b/)).toHaveValue("5");
+  await expect(dialog.getByLabel(/^seconds\b/)).toHaveValue("0");
+  await dialog.getByRole("button", { name: "Run again" }).click();
+
+  await expect(page.getByRole("heading", { level: 1, name: /^chain again-[0-9a-f]{12}$/ })).toBeVisible();
+  expect(page.url()).not.toBe(old);
+  await expect(parameters).toBeVisible();
+});
+
 test("a run that is cancelled reads Cancelled", async ({ page }) => {
   const key = newKey("cancel");
   await trigger(page, ANY, "chain", key, { n: 3, seconds: 300 });

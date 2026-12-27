@@ -51,6 +51,12 @@ for at the page's pace while the attempt runs.
 answer came, the page says so: triggering again with the same key returns the run that exists, and cancelling again is
 safe.
 
+**"Run again" is a `Trigger`.** A run's page, live or from history, opens the flow's trigger dialog with each field
+holding the run's value, so a new run with the same parameters takes two clicks. It is a new, manual run on the flow's
+current version: the fields are that version's, and a parameter it declares no more is not sent. It has no partition,
+which the dialog says of a scheduled run that had one. The console mints the key, one for each opening of the dialog,
+and a person may type another; the servers have no call of their own for this.
+
 **No sign-in, so loopback.** The console asks nobody who they are: whoever reaches it may read, trigger and cancel.
 A server serves one only when `OSTRO_CONSOLE_LISTEN` is set, and an address that is not loopback also needs
 `OSTRO_NO_AUTH=yes`, as for the other port. The local stack (`compose.yaml`) publishes the three consoles on

@@ -467,14 +467,14 @@ page is stale or paused, the line of an unfinished run ends "As of HH:MM:SS.", t
 
 A run that ended and whose tasks the node no longer has, or that the node does not know, is shown from history, asked
 for every 5 s, or at the chosen interval if that is longer, and not in a hidden tab, until it answers with the run,
-keeps none, or cannot be read here. The page is a run's page: heading, state, facts, graph, clock, table and "Trigger
-another run". Nothing on it changes, so it is not said to be old, and under the line about its state stands "From
+keeps none, or cannot be read here. The page is a run's page: heading, state, facts, graph, clock, table and "Run
+again". Nothing on it changes, so it is not said to be old, and under the line about its state stands "From
 history.", with no time, since nothing of an ended run changes. The clock's note is "The line stands where the run
 ended. Every attempt that ran is drawn, from history.", or, when the page has no room for some, "The latest attempts are
 drawn; 50 more are not." in place of the second sentence. Of a task without a span there nothing is made: its lane says
 its state and reason, and "Took" is empty. An ended run that never started has no "Started" among its facts. Where the
 node's answer is on screen beside history's and is not refreshed, the page says "This page has not been refreshed since
-HH:MM:SS." and "Trigger another run" waits, as on any run's page.
+HH:MM:SS." and "Run again" waits, as on any run's page.
 
 Until history has answered, the page says "Waiting for history." in the place of the sentence about the run, save while
 a run just triggered is still being asked for; where a call got no answer, "The call for this run's history got no
@@ -906,14 +906,21 @@ Fields are 32px high with 8px corners and an `edge` border that turns `ink-3` un
 select has an arrow of the console's own. The label is weight 500 with "required" after it, the hint below in `ink-3`,
 the error under that in red. A text field shows its default as a placeholder and leaves an empty value to the server.
 
+What is typed into the key field is monospaced, as a key is everywhere.
+
 A date field's hint ends with the form the date is sent in ("Sent as 2026-12-24."), since a browser shows it in the
 reader's own order.
 
-"Trigger another run" on a run's page opens filled in from that run, and says so under the title in `ink-2`. The key
-is left empty and focused, with the old key as its placeholder. A value equal to the flow's present default stays
-empty. What is not carried over is named under it: a parameter the flow declares no more, and a value its field cannot
-hold (a choice not offered now, none or empty text where an empty field sends something else, several lines, no date for
-a date). These lines describe the dialog, so a screen reader says them as it opens.
+"Run again" on a run's page opens the trigger dialog filled in from that run, titled "Run chain again" and sent by
+"Run again". One sentence under the title says so in `ink-2`, the run named by its key, or by its number where the page
+has no key: "A new run of chain, on the flow's current version, with the parameters of run nightly-1." A run that the
+schedule created adds "It is a manual run: it does not replace the scheduled one.", and one with a partition ends that
+sentence "..., and its tasks get no partition", with "(the scheduled run's was 2026-12-24T03:00:00Z)" before the full
+stop only where the key is not the partition. The key and the partition are monospaced, and each wraps as a whole. The
+key field is filled in, a new key for each opening, focused and selected, so that typing replaces it. Each field holds the run's value, also where that is the flow's present default. A parameter the flow
+declares no more is left out without a word. A value its field cannot hold (a choice not offered now, none or empty text
+where an empty field sends something else, several lines, no date for a date) is named under the sentence, unless it is
+the default, which the empty field sends. These lines describe the dialog, so a screen reader says them as it opens.
 
 Dialogs are native modal dialogs, at most 520px wide; a task's sheet is one of another shape (above). The title names
 what will happen to what, the fields scroll and the buttons stay at the foot, right-aligned on the second layer. A

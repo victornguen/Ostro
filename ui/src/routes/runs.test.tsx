@@ -242,7 +242,7 @@ test.each([
   await show("/runs/7", "chain first");
   expect(within(header()).getByText(word)).toBeVisible();
   expect(button("Cancel run") !== null).toBe(cancellable);
-  expect(button("Trigger another run")).toBeVisible();
+  expect(button("Run again")).toBeVisible();
 });
 
 test("a run that is cancelling keeps the button, without a use", async () => {
@@ -491,7 +491,7 @@ test("a page that could not be refreshed says since when, stands still and offer
   expect(lines).toContain(line);
   expect(screen.getByTestId("graph").dataset.frozen).toBe("true");
   expect(document.querySelector(".now b")).toHaveTextContent("03:12:30");
-  for (const name of ["Cancel run", "Trigger another run"]) {
+  for (const name of ["Cancel run", "Run again"]) {
     expect(button(name)).toHaveAttribute("aria-disabled", "true");
     await userEvent.click(button(name) as HTMLElement);
   }
@@ -514,7 +514,7 @@ test("while updates are paused the run's clock and its graph stand still, and no
   expect(screen.queryByText(/has not been refreshed/)).toBeNull();
 });
 
-test("another run is triggered with the flow's parameters, asked for once per click", async () => {
+test("run again asks for the flow's parameters once per click", async () => {
   giveRun();
   const page = create(FlowPageSchema, {
     head: HEAD,
@@ -525,7 +525,7 @@ test("another run is triggered with the flow's parameters, asked for once per cl
   expect(node.calls).toStrictEqual([]);
   node.fails.getFlow = Code.Unavailable;
   node.delay = 20;
-  await userEvent.click(button("Trigger another run") as HTMLElement);
+  await userEvent.click(button("Run again") as HTMLElement);
   await userEvent.click(button("Opening") as HTMLElement);
   expect(button("Opening")).toHaveAttribute("aria-disabled", "true");
   const line = within(header()).getByRole("status");
@@ -536,12 +536,12 @@ test("another run is triggered with the flow's parameters, asked for once per cl
   act(() => void queryClient.setQueryData(flowQuery("chain").queryKey, page));
   await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
   expect(screen.queryByRole("dialog")).toBeNull();
-  await userEvent.click(button("Trigger another run") as HTMLElement);
-  const dialog = within(await screen.findByRole("dialog", { name: "Trigger a run of chain" }));
+  await userEvent.click(button("Run again") as HTMLElement);
+  const dialog = within(await screen.findByRole("dialog", { name: "Run chain again" }));
   expect(dialog.getByLabelText(/^n/)).toBeVisible();
   expect(line).toBeEmptyDOMElement();
   await userEvent.click(dialog.getByRole("button", { name: "Close" }));
-  expect(button("Trigger another run")).toHaveFocus();
+  expect(button("Run again")).toHaveFocus();
 });
 
 async function openCancel() {
@@ -988,66 +988,173 @@ test("created and started in the same second are one fact", async () => {
   expect(region("Run")).not.toHaveTextContent(/Created0|Started/);
 });
 
-test("another run opens filled in from this one, with the key left to choose", async () => {
-  giveRun({ paramsJson: '{"n":3,"mode":"fast","day":"2026-12-24","seconds":20,"size":"xl"}' });
-  const int = '{"kind":"int"}';
+const int = '{"kind":"int"}';
+const sentence = "A new run of chain, on the flow's current version, with the parameters of run first.";
+const manual = `${sentence} It is a manual run: it does not replace the scheduled one`;
+const due = "2026-12-24T03:00:00Z";
+
+async function runAgain() {
+  await userEvent.click(button("Run again") as HTMLElement);
+  return screen.findByRole("dialog", { name: "Run chain again" });
+}
+const chain = (params: object[] = []) => ({ flow: { id: "chain", active: true }, params });
+const giveFlow = (params: object[] = []) =>
+  queryClient.setQueryData(flowQuery("chain").queryKey, create(FlowPageSchema, { head: HEAD, ...chain(params) }));
+const triggers = () => node.calls.filter((call) => call.startsWith("trigger "));
+// The sentence under the title as it reads. Not the dialog's description: jsdom sets a space around each span there,
+// which no browser does.
+const noted = (dialog: HTMLElement) => within(dialog).getByText(/^A new run of/).textContent;
+
+test("run again opens filled in with the run's values, and sends none that the flow declares no more", async () => {
+  const nested = '{"a":[1,9007199254740993]}';
+  giveRun({
+    paramsJson: `{"day":"2026-12-24","n":3,"since":null,"extra":${nested},"seconds":20,"region":"north","mode":"fast","size":"xl"}`,
+  });
   const page = create(FlowPageSchema, {
     head: HEAD,
     flow: { id: "chain", active: true },
     params: [
-      { name: "n", typeJson: int },
-      { name: "seconds", typeJson: int, defaultJson: "20" },
       { name: "day", typeJson: '{"kind":"date"}', defaultJson: '"2026-12-01"' },
+      { name: "n", typeJson: int },
+      { name: "since", typeJson: '{"kind":"optional","of":{"kind":"datetime"}}' },
+      { name: "extra", typeJson: '{"kind":"json"}' },
+      { name: "seconds", typeJson: int, defaultJson: "20" },
       { name: "size", typeJson: '{"kind":"enum","values":["s","m"]}', defaultJson: '"s"' },
+      { name: "region", typeJson: '{"kind":"str"}' },
     ],
   });
   queryClient.setQueryData(flowQuery("chain").queryKey, page);
   await show("/runs/7", "chain first");
-  await userEvent.click(button("Trigger another run") as HTMLElement);
-  const dialog = within(await screen.findByRole("dialog", { name: "Trigger a run of chain" }));
-  expect(dialog.getByText("Filled in from run first. The key is for you to choose.")).toBeVisible();
-  const key = dialog.getByLabelText(/^Key/);
-  expect(key).toHaveFocus();
-  expect(key).toHaveValue("");
-  expect(key).toHaveAttribute("placeholder", "first");
+  const dialog = within(await runAgain());
+  expect(dialog.getByText(/^A new run of/)).toHaveTextContent(sentence);
+  // Keys are read letter by letter here as everywhere.
+  expect(dialog.getByText("first")).toHaveClass("mono");
+  expect(dialog.getByLabelText(/^region/)).toHaveValue("north");
   expect(dialog.getByLabelText(/^n/)).toHaveValue("3");
-  // The flow's present default is not frozen into the new run.
-  expect(dialog.getByLabelText(/^seconds/)).toHaveValue("");
-  expect(dialog.getByText(/is not a parameter/)).toHaveTextContent("mode is not a parameter of this flow any more.");
+  expect(dialog.getByLabelText(/^since/)).toHaveValue("");
+  expect(dialog.getByLabelText(/^extra/)).toHaveValue(nested);
+  // Also where it is the flow's present default: the field holds what the run had.
+  expect(dialog.getByLabelText(/^seconds/)).toHaveValue("20");
+  expect(dialog.queryByText(/mode/)).toBeNull();
   expect(dialog.getByText(/not a choice/)).toHaveTextContent("size was xl, which is not a choice now.");
   const day = dialog.getByLabelText(/^day/);
   expect(day).toHaveValue("2026-12-24");
   expect(day).toHaveAccessibleDescription(/Sent as 2026-12-24\./);
   fireEvent.change(day, { target: { value: "2026-12-25" } });
   expect(day).toHaveAccessibleDescription(/Sent as 2026-12-25\./);
-  await userEvent.type(key, "again");
-  await userEvent.click(dialog.getByRole("button", { name: "Trigger run" }));
-  await waitFor(() => expect(node.calls).toContain('trigger chain again {"n":3,"day":"2026-12-25"}'));
+  const key = dialog.getByLabelText<HTMLInputElement>(/^Key/);
+  expect(key).toHaveFocus();
+  expect(key.value).toMatch(/^again-[0-9a-f]{12}$/);
+  expect(key).toHaveClass("mono");
+  await userEvent.click(dialog.getByRole("button", { name: "Run again" }));
+  await waitFor(() =>
+    expect(triggers()).toStrictEqual([
+      `trigger chain ${key.value} {"day":"2026-12-25","n":3,"since":null,"extra":${nested},"seconds":20,"region":"north"}`,
+    ]),
+  );
+});
+
+test("run again keeps its key for as long as the dialog is open, and takes another the next time", async () => {
+  giveRun({ paramsJson: "{}" });
+  const page = create(FlowPageSchema, { head: HEAD, flow: { id: "chain", active: true } });
+  queryClient.setQueryData(flowQuery("chain").queryKey, page);
+  await show("/runs/7", "chain first");
+  let dialog = within(await runAgain());
+  const first = dialog.getByLabelText<HTMLInputElement>(/^Key/).value;
+  await userEvent.click(dialog.getByRole("button", { name: "Close" }));
+  expect(button("Run again")).toHaveFocus();
+  dialog = within(await runAgain());
+  const second = dialog.getByLabelText<HTMLInputElement>(/^Key/).value;
+  expect(second).not.toBe(first);
+  node.fails.trigger = Code.Unavailable;
+  node.delay = 20;
+  await userEvent.click(dialog.getByRole("button", { name: "Run again" }));
+  // Said while the servers have not answered.
+  expect(dialog.getByRole("button", { name: "Starting" })).toHaveAttribute("aria-disabled", "true");
+  await dialog.findByText(/Triggering again with the same key is safe/);
+  delete node.fails.trigger;
+  await userEvent.click(dialog.getByRole("button", { name: "Run again" }));
+  await waitFor(() => expect(triggers()).toStrictEqual(Array(2).fill(`trigger chain ${second} {}`)));
+});
+
+test("typing as the dialog opens replaces the key that was filled in", async () => {
+  giveRun({ paramsJson: "{}" });
+  giveFlow();
+  await show("/runs/7", "chain first");
+  const dialog = within(await runAgain());
+  await userEvent.keyboard("mine");
+  expect(dialog.getByLabelText(/^Key/)).toHaveValue("mine");
+  await userEvent.click(dialog.getByRole("button", { name: "Run again" }));
+  await waitFor(() => expect(triggers()).toStrictEqual(["trigger chain mine {}"]));
+});
+
+test.each<[string, RunInit, RunInit["run"], string]>([
+  ["a run triggered by hand", {}, {}, sentence],
+  ["a scheduled run without a partition", { trigger: "schedule" }, {}, `${manual}.`],
+  [
+    "a scheduled run whose key is its partition, as the schedule makes it",
+    { trigger: "schedule", partition: due },
+    { key: due } as never,
+    `${manual}, and its tasks get no partition.`.replace("run first.", `run ${due}.`),
+  ],
+  [
+    "a scheduled run whose key is not its partition",
+    { trigger: "schedule", partition: due },
+    {},
+    `${manual}, and its tasks get no partition (the scheduled run's was ${due}).`,
+  ],
+  ["a run without a key", {}, { key: "" } as never, sentence.replace("run first.", "run 7.")],
+])("run again says what %s gives", async (_name, more, row, said) => {
+  giveRun(more, row);
+  giveFlow();
+  await show("/runs/7", `chain ${(row as { key?: string }).key ?? "first"}`.trim());
+  const dialog = await runAgain();
+  expect(noted(dialog)).toBe(said);
+  expect(dialog).toHaveAccessibleDescription(/^A new run of chain, /);
+  for (const value of within(dialog).queryAllByText(due)) expect(value).toHaveClass("mono");
+});
+
+test("run again takes the run as it was at the click, also when the flow is slow to answer", async () => {
+  giveRun({ paramsJson: '{"n":3}' });
+  node.answers.getFlow = chain([{ name: "n", typeJson: int }]);
+  await show("/runs/7", "chain first");
+  node.delay = 100;
+  await userEvent.click(button("Run again") as HTMLElement);
+  giveRun({ tasksKept: false, tasks: [], paramsJson: "" }, { key: "", state: RunState.SUCCEEDED } as never);
+  await waitFor(() => expect(header()).toHaveTextContent("Run 7"));
+  const dialog = await screen.findByRole("dialog", { name: "Run chain again" });
+  expect(within(dialog).getByLabelText(/^n/)).toHaveValue("3");
+  expect(noted(dialog)).toBe(sentence);
 });
 
 test("the dialog says with its name what was not carried over, and keeps the run it was opened from", async () => {
-  giveRun({ paramsJson: '{"day":"next Tuesday","note":"a\\nb"}' });
+  const paramsJson = '{"day":"next Tuesday","note":"a\\nb","n":3}';
+  giveRun({ paramsJson, trigger: "schedule", partition: due });
   const page = create(FlowPageSchema, {
     head: HEAD,
     flow: { id: "chain", active: true },
     params: [
       { name: "day", typeJson: '{"kind":"date"}', defaultJson: '"2026-12-01"' },
       { name: "note", typeJson: '{"kind":"str"}' },
+      { name: "n", typeJson: int },
     ],
   });
   queryClient.setQueryData(flowQuery("chain").queryKey, page);
   await show("/runs/7", "chain first");
-  await userEvent.click(button("Trigger another run") as HTMLElement);
-  const dialog = await screen.findByRole("dialog", { name: "Trigger a run of chain" });
-  expect(dialog).toHaveAccessibleDescription(/Filled in from run first\./);
+  await userEvent.click(button("Run again") as HTMLElement);
+  const dialog = await screen.findByRole("dialog", { name: "Run chain again" });
+  expect(noted(dialog)).toContain("with the parameters of run first.");
+  expect(dialog).toHaveAccessibleDescription(/^A new run of chain, /);
   expect(dialog).toHaveAccessibleDescription(/day was next Tuesday, which is not a date\./);
   expect(dialog).toHaveAccessibleDescription(/note had several lines, which this field cannot hold\./);
   // Nothing is said to be sent that is not.
   expect(within(dialog).getByLabelText(/^day/)).toHaveAccessibleDescription(/Sent as YYYY-MM-DD\./);
-  // The servers forget the run while the dialog is open.
-  giveRun({ tasksKept: false, tasks: [], paramsJson: "" }, { key: "", state: RunState.SUCCEEDED } as never);
+  // The servers forget the run while the dialog is open, and with it its key, how it was made and what it was given.
+  const forgotten = { tasksKept: false, tasks: [], paramsJson: "", trigger: "", partition: undefined };
+  giveRun(forgotten, { key: "", state: RunState.SUCCEEDED } as never);
   await waitFor(() => expect(header()).toHaveTextContent("Run 7"));
-  expect(dialog).toHaveAccessibleDescription(/Filled in from run first\./);
+  expect(noted(dialog)).toBe(`${manual}, and its tasks get no partition (the scheduled run's was ${due}).`);
+  expect(within(dialog).getByLabelText(/^n\b/)).toHaveValue("3");
 });
 
 const quick = {
@@ -2041,11 +2148,20 @@ const lines = () =>
 // A page that names a date writes it before the time.
 const time = (clock: string) => `(\\d{4}-\\d\\d-\\d\\d )?${clock}`;
 
+test("run again on history's page opens filled in from what history holds", async () => {
+  givePast();
+  giveFlow([{ name: "n", typeJson: int }]);
+  await showPast();
+  const dialog = await runAgain();
+  expect(within(dialog).getByLabelText(/^n/)).toHaveValue("3");
+  expect(noted(dialog)).toBe(sentence);
+});
+
 test("a run that the node does not know is shown from history, with every attempt on the clock and in words", async () => {
   givePast();
   await showPast();
   expect(within(header()).getByText("Failed")).toBeVisible();
-  expect(button("Trigger another run")).not.toBeNull();
+  expect(button("Run again")).not.toBeNull();
   expect(button("Cancel run")).toBeNull();
   expect(main()).toHaveTextContent("From history.");
   expect(main()).not.toHaveTextContent(/has not been refreshed|This server knows no run/);
@@ -2083,7 +2199,7 @@ test("a run whose tasks the node does not have is shown from history, and the ba
   await screen.findByRole("heading", { level: 1, name: "chain first" });
   expect(main()).toHaveTextContent("From history.");
   expect(main()).not.toHaveTextContent("Its tasks are not kept yet");
-  expect(button("Trigger another run")).not.toBeNull();
+  expect(button("Run again")).not.toBeNull();
   expect(lines()).toHaveLength(3);
   expect(bar()).toHaveTextContent("Live from server-1");
 });
@@ -2098,7 +2214,7 @@ test("where history's page cannot trigger for want of the node, it says why as a
   node.down = true;
   await again();
   await says(new RegExp(`This page has not been refreshed since ${time("03:12:30")}\\.`));
-  expect(button("Trigger another run")).toHaveAttribute("aria-disabled", "true");
+  expect(button("Run again")).toHaveAttribute("aria-disabled", "true");
   // History's part of the page stands.
   expect(main()).toHaveTextContent("From history.");
 });
