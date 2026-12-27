@@ -30,6 +30,7 @@ import {
 import type { Edge, InputSpec, Param, RunPage, RunRow, Stored, TaskSpec, TaskState } from "../gen/console_pb";
 import { TaskCode } from "./Code";
 import { Copy } from "./Copy";
+import { TaskLog } from "./Log";
 import { focusHeading } from "./PageHead";
 import { StateMark } from "./StateMark";
 import { middle } from "./shape";
@@ -416,6 +417,13 @@ export function RunSheet({ task, page, row, live, facts }: RunSheetProps) {
     >
       {live?.stale && <p className="lead is-warned">Not refreshed since {formatTime(live.since)}.</p>}
       {facts}
+      {/* A task that no worker was given has printed nothing. */}
+      {inRun && inRun.attempt > 0 && (
+        <Part title="Log">
+          {/* Also of the run: which attempt is chosen, and when one was seen over, are that run's. */}
+          <TaskLog key={`${row.run}/${task}`} run={row.run} task={inRun} endedMs={row.endedMs} />
+        </Part>
+      )}
       {spec && inRun ? (
         <Values key={task} spec={spec} page={page} run={row.run} state={inRun.state} />
       ) : spec ? (

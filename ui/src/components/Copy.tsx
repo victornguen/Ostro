@@ -4,7 +4,8 @@ import { Button } from "./ui/button";
 
 const SAID = 2000;
 
-export function Copy({ text, what }: { text: string; what: string }) {
+// `text` as a function: what is long is put together only when it is asked for.
+export function Copy({ text, what }: { text: string | (() => string); what: string }) {
   const [said, setSaid] = useState<"" | "Copied" | "Not copied">("");
   useEffect(() => {
     if (!said) return;
@@ -21,7 +22,7 @@ export function Copy({ text, what }: { text: string; what: string }) {
         aria-label={name}
         title={name}
         onClick={() =>
-          navigator.clipboard.writeText(text).then(
+          navigator.clipboard.writeText(typeof text === "string" ? text : text()).then(
             () => setSaid("Copied"),
             () => setSaid("Not copied"),
           )

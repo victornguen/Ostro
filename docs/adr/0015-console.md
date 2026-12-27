@@ -8,10 +8,10 @@ page and answers it. What it costs is measured in
 
 ## Decision
 
-**A service for the browser, not `Control`.** `ostro.console.v1.Console` (`crates/proto/console.proto`) has ten calls:
-`GetOverview`, `GetFlow`, `GetRun`, `Trigger` and `Cancel`, `ListEndedRuns`, `GetRecentRuns` and `GetPastRun` for the
-runs that ended, which are read from history (0016), `GetTaskData` for the values of one task (0017), and `GetSource`
-for the text of a task's function (0018). `Control`
+**A service for the browser, not `Control`.** `ostro.console.v1.Console` (`crates/proto/console.proto`) has eleven
+calls: `GetOverview`, `GetFlow`, `GetRun`, `Trigger` and `Cancel`, `ListEndedRuns`, `GetRecentRuns` and `GetPastRun` for
+the runs that ended, which are read from history (0016), `GetTaskData` for the values of one task (0017), `GetSource` for
+the text of a task's function (0018), and `GetTaskLog` for what an attempt printed (0019). `Control`
 stays with agents and the command line: whoever can call it can attach as an agent, publish a flow, declare an agent
 gone or enable a feature, and a page needs none of that. So the console has a port of its own, which offers this one
 service and the app's files, and a path of `Control` on it is refused. The two contracts also change apart: the
@@ -43,7 +43,8 @@ in the background keeps asking, every 15 s or at the chosen interval if that is 
 pace, so that its title follows the run; shown again, it is judged and asks at once. A server that answers and says
 why it cannot serve the page is quoted in its own words; "not answering" is said only when no server's words arrived.
 `GetSource` counts neither way, being the object store's to answer: a task's sheet asks for it when it opens, keeps a
-text for the session, and says in that place why there is none.
+text for the session, and says in that place why there is none. The same holds for `GetTaskLog`, which the sheet asks
+for at the page's pace while the attempt runs.
 
 **Changes go to the leader.** The browser talks only to the node its page came from. A standby passes `Trigger` and
 `Cancel` on to the leader, once, with a deadline of 5 s, and a refusal comes back with its code and in its words. If no

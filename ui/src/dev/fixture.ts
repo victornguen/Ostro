@@ -9,6 +9,7 @@
 // has read the journal no further than 01:00:00. `localStorage.source = "none"` is a store with no source in it, `"off"`
 // a node without object storage, `"silent"` one whose store does not answer, `"damaged"` one whose stored bytes are not
 // the source, `"slow"` one whose store takes 8 s, and `"long"` gives every task a source of 20,000 lines.
+// `localStorage.log` picks what attempts printed: see `logs.ts`.
 import type { MessageInitShape } from "@bufbuild/protobuf";
 import { Code, ConnectError, createRouterTransport, type Interceptor } from "@connectrpc/connect";
 import {
@@ -26,6 +27,7 @@ import {
 } from "../gen/console_pb";
 import { SAYS, says } from "../test/says";
 import { flowPage, flowRows, sourceText, taskData, trigger } from "./flows";
+import { taskLog } from "./logs";
 import { canceller, NOT_KEPT, NOT_KEPT_ENDED, onePage, pastPage } from "./runs";
 
 // The times below are those of an imagined 03:12:30 and are moved to when the page was loaded.
@@ -580,6 +582,11 @@ export function createGrpcWebTransport({ interceptors = [] }: { interceptors?: I
         getPastRun,
         getFlow: ({ flow }) => flowPage(flow, overview.flows, runs, ended, head()),
         getRun: ({ run }) => onePage(run, runs, ended, head()),
+        getTaskLog: (asked) =>
+          taskLog(
+            asked,
+            onePage(asked.run, runs, ended, head()).tasks?.find(({ id }) => id === asked.task),
+          ),
         // Of a run that only history has nothing was kept.
         getTaskData: ({ run, task }) =>
           [...runs, ...ended].some((each) => each.run === run)

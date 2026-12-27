@@ -787,8 +787,9 @@ Over a flow's page it has parts, each a heading at 0.875rem and what stands unde
 a link above them opens the task in that run.
 
 Over a run's page the head is followed, on the second layer, by the facts Attempt, Agent, Since and Took and under them
-the task's remark, its earlier failures and its attempts, in the words of its row. The parts are then "Given",
-"Returned", "Code" and "Declared settings". A task of a run that made none is shown as declared, and the sheet says so.
+the task's remark, its earlier failures and its attempts, in the words of its row. The parts are then "Log", of a task
+that has had an attempt, "Given", "Returned", "Code" and "Declared settings". A task of a run that made none is shown as
+declared, and the sheet says so.
 
 A row of the first two parts has the name (weight 600) with its type in words after it in `ink-3`, and under it where it
 comes from; a task named there is a link to that task's sheet. A result that is the task's only one has no name: its
@@ -836,6 +837,66 @@ shown:" followed by the server's words (the store did not answer or refused the 
 busy), or, where no server answered, "The call for the source got no answer." While it is asked again the button reads
 "Trying again" and keeps the focus. A failure is not kept: the sheet opened again asks again. The top bar and the page's age say nothing of this
 call.
+
+"Log" is one box of the same kind: what one attempt printed. Its head has the attempt and its outcome ("Attempt 1 ·
+failed"; "running" or "cancelling" while it runs, and the number alone where the page cannot tell how it came out), a
+select of them where there were several; then, while the attempt runs, a dot in the running colour with "Live", or
+"Paused" while updates are paused; and the copy button, which takes what the box shows. Under the rule stands the text,
+monospaced at the size of the code, wrapped and without numbers. The box is six lines high at the least and about 60% of
+the window's height at the most, then it scrolls, down only, takes the focus so that the keyboard can scroll it, and
+keeps the wheel to itself; a log that does not scroll lets the wheel move the sheet.
+
+The attempt shown is the latest. A new one takes its place only while the reader is at the newest lines of the one
+shown, with nothing selected there, and has not chosen an attempt by hand since the sheet was opened; this is judged
+once, as the new one starts. Otherwise the text stays, the select gains the attempt and "Attempt 2 is newer" stands in
+the head.
+
+The text is the attempt's as bytes, decoded as UTF-8 with U+FFFD for what is not, and drawn as text, never as markup.
+Terminal colour, title, link and other escape sequences are taken out. A carriage return acts as on a terminal that
+writes over a whole line: a line shows what was written after its last one, so a progress bar stays one line. Tabs and
+line feeds are kept; other control characters, and those that change the order in which text is drawn, are drawn as
+U+FFFD. The text is the same however the log was fetched.
+
+The page holds one unbroken run of the log's chunks, the window, of 2 MiB at most, and moves it only as follows. It
+opens at the newest lines and follows them: while the box stands at its bottom, what arrives keeps it there, and what is
+over 2 MiB goes from the top. Once the reader is elsewhere in it, by wheel, keys, touch or the bar, or has text in it
+selected, nothing moves under them and nothing is dropped from above them: what arrives is added below, and a "Newest"
+button at the box's foot, outside the text, takes them down. "Show earlier" at the top of the text reads the chunks
+before the window and keeps the lines being read where they are; where there is nothing earlier it gives way to "The
+beginning of the log.".
+
+The window leaves the newest lines in two ways: "Show earlier" passed 2 MiB and text went from the bottom, or an answer
+did not fit beside a reader who is elsewhere and was not taken. The log is then not asked for by itself, the foot says
+"Later lines are not shown here." and two buttons stand there. "Show later" reads the chunks after the window, dropping
+from the top where needed, and the lines being read stay where they are; "Newest" reads the newest lines anew and keeps
+what is shown until it has them. Both are the reader's own, so they ask at once, also while updates are paused. Where
+"Show later" reaches the end, or a further question brings nothing, the window is at the newest lines again and can be
+followed. Reading down to the window's end does nothing by itself.
+
+The most the page holds of one log is 2 MiB of the log's bytes, the window, with the text drawn from them, and one
+answer on its way, 1 MiB at most. Nothing else keeps log text, whatever is made of the Updates setting: the query that
+asks keeps none of its answers, and the copy button puts the text together only when pressed. What is added leaves what
+is already drawn as it is, so a selection lasts, and a long log is a few elements and not one to a line. Where the box
+scrolls, its foot keeps the height of a button, so that nothing below moves as "Newest" comes and goes.
+
+The words for where there is no text stand in the middle of the box: "Waiting for the log.", "No output yet." (the
+attempt runs), "This attempt printed nothing.", "Nothing more has arrived from the worker for this attempt.", "This
+server has no object storage, so it has no logs.", "What the store holds as this log is damaged, so it is not shown.",
+and "The log cannot be shown:" with the server's words or "The call for the log got no answer.", followed by "The page
+keeps asking." or, while updates are paused, that it does not, with "Try again". What a server says it lacks (no object
+storage, no history) is said at once, not asked for again by itself, and offered to "Try again", also under text. That
+the log is not found is not said at all: the run's page says that the attempt exists, so it is nothing yet. Where some
+text is shown, the foot says what concerns it in `ink-3`: "The log is longer than 16 MiB: only its first 16 MiB were
+kept.", that nothing more has arrived, "Not refreshed since 14:02:11:" with the server's words, under text that stays,
+or that lines asked for by hand could not be read.
+
+The log is asked for at the page's pace, so pausing and a hidden tab stop it; at once again while an answer brought
+text, or while the end is stored and not reached. It stops at the log's end. An attempt that is over is asked about for
+30 s after it ended, then given up with the words above; one that ended before the sheet was opened is counted from its
+end, so an old run whose log was never stored says so after one question. Where the run does not tell when an attempt
+ended, the run's end stands for it, or the moment the sheet first saw it over. A line is read out to a screen reader
+only where the reader asks: a checkbox "Announce new lines" at the foot, seen when the keyboard reaches it, offered
+while the attempt runs. The top bar and the page's age say nothing of this call.
 
 ### Fields and dialogs
 

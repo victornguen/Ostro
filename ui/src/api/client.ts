@@ -1,5 +1,5 @@
 // The console's calls, and how often its pages ask again.
-import type { MessageInitShape } from "@bufbuild/protobuf";
+import { create, type MessageInitShape } from "@bufbuild/protobuf";
 import { Code, ConnectError, createClient, type Interceptor } from "@connectrpc/connect";
 import { createGrpcWebTransport } from "@connectrpc/connect-web";
 import { infiniteQueryOptions, QueryClient, queryOptions } from "@tanstack/react-query";
@@ -9,10 +9,13 @@ import {
   type HistoryHead,
   type RunPage,
   type TaskData,
+  type TaskLog,
+  TaskLogSchema,
   type TriggerRequestSchema,
 } from "../gen/console_pb";
-import { noteAnswer, noteFailure, pace } from "./clock";
+import { noteAnswer, noteFailure, pace, serverNow } from "./clock";
 import { kept, noPast, type PastFilter } from "./history";
+import { type Asked, GIVE_UP_MS, isLive, type Log, logFault, taken } from "./log";
 import { settings, subscribe } from "./settings";
 import type { Standing } from "./task";
 
@@ -41,8 +44,11 @@ const OF_HISTORY: readonly unknown[] = [
 
 // Every call passes here, so what the console says of the servers has one source.
 const observe: Interceptor = (next) => async (request) => {
-  // A task's source is the object store's to give. What this call meets says nothing of the node or of history.
-  if (request.method === Console.method.getSource) return next(request);
+  // A task's source and its log are the object store's to give. What these calls meet says nothing of the node or of
+  // history.
+  if (request.method === Console.method.getSource || request.method === Console.method.getTaskLog) {
+    return next(request);
+  }
   if (OF_HISTORY.includes(request.method)) {
     try {
       const response = await next(request);
@@ -256,6 +262,107 @@ export const sourceQuery = (codeHash: string) =>
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   });
+
+// How the sheet that shows a log stands: whether its reader is at the newest lines, and since when the attempt has
+// been over, by the servers' clock.
+export type LogView = { follows: () => boolean; overSince: () => number | undefined };
+
+// All that the page has of one attempt's log: the window of it, which calls change in place, how many of them have, and
+// whether one that the reader asked for is on its way.
+export type HeldLog = { log?: Log; reads: number; byHand: boolean };
+
+// Right after an answer that brought text: more may be there already.
+const AT_ONCE = 10;
+const logKey = (run: string, task: string, attempt: number) => ["log", run, task, attempt];
+const now = () => serverNow() ?? Date.now();
+
+// What one attempt of a task printed. Each answer is taken into the window that the page holds, and the query keeps
+// none of it: it counts them. The next is asked from where the window ends, with the page's pace and not in a hidden
+// tab, while the window is at the newest lines and until the end is stored or is not going to be.
+export const logQuery = (
+  run: string,
+  task: string,
+  attempt: number,
+  held: HeldLog,
+  { follows, overSince }: LogView,
+) => {
+  const asks = () => !held.byHand && isLive(held.log);
+  return queryOptions({
+    ...polled,
+    refetchIntervalInBackground: false,
+    queryKey: logKey(run, task, attempt),
+    queryFn: async ({ signal }): Promise<number> => {
+      // A window looked at again, a network that is back or a changed pace ask also where nothing is to be asked.
+      if (!asks()) return held.reads;
+      const next = held.log?.next;
+      const where: Asked = next === undefined ? { case: undefined } : { case: "from", value: next };
+      const since = overSince();
+      // Judged as the question goes: an answer to one asked sooner says nothing of what comes after.
+      const over = since !== undefined && now() >= since + GIVE_UP_MS;
+      const answer = await client.getTaskLog({ run, task, attempt, where }, { signal }).catch((error) => {
+        // The run's page says that the attempt exists: a server that does not find it has not heard of it yet.
+        if (ConnectError.from(error).code === Code.NotFound) return create(TaskLogSchema);
+        throw error;
+      });
+      held.log = taken(held.log, answer, where, { drops: follows(), over, at: now() });
+      return ++held.reads;
+    },
+    refetchInterval: ({ state: { error } }) => {
+      const every = pace(settings().updates);
+      if (!every || !asks()) return false;
+      // A store that does not answer is asked more seldom.
+      if (error) return Math.max(every, HISTORY_MS);
+      return held.log?.moved ? AT_ONCE : every;
+    },
+    enabled: ({ state: { error } }) => !(error && logFault(error).final),
+  });
+};
+
+export type ByHand = "earlier" | "later" | "newest";
+
+// What the reader asks for by hand: the chunks before the window, those after it, or the newest ones. It is asked at
+// once, also while updates are paused, and is then the only call for this log on its way. Nothing is asked once
+// `signal` is aborted: the log has left the screen.
+export async function readByHand(
+  run: string,
+  task: string,
+  attempt: number,
+  held: HeldLog,
+  what: ByHand,
+  signal?: AbortSignal,
+) {
+  held.byHand = true;
+  try {
+    await queryClient.cancelQueries({ queryKey: logKey(run, task, attempt), exact: true });
+    const ask = (where: Asked) => {
+      signal?.throwIfAborted();
+      return client.getTaskLog({ run, task, attempt, where }, { signal });
+    };
+    const how = () => ({ drops: true, over: false, at: now() });
+    const take = (answer: TaskLog, where: Asked) => {
+      held.log = taken(held.log, answer, where, how());
+    };
+    if (what === "newest") {
+      const answer = await ask({ case: undefined });
+      // The window gives way to a new one, and only to lines that are there.
+      if (answer.text.length) held.log = taken(undefined, answer, { case: undefined }, how());
+      return;
+    }
+    const value = what === "earlier" ? held.log?.parts[0]?.from : held.log?.next;
+    if (value === undefined) return;
+    const where: Asked = { case: what === "earlier" ? "before" : "from", value };
+    take(await ask(where), where);
+    // Whether those were the last lines only an answer that brings nothing says.
+    const next = held.log?.next;
+    if (what === "later" && held.log?.behind && next !== undefined) {
+      const rest: Asked = { case: "from", value: next };
+      const after = await ask(rest).catch(() => undefined);
+      if (after?.text.length === 0) take(after, rest);
+    }
+  } finally {
+    held.byHand = false;
+  }
+}
 
 // Where history has gaps, for a run that it does not know: a refused call brings no head, so the runs that ended before
 // all time are asked for, which are none.

@@ -47,7 +47,8 @@
     section {
       margin: 0;
       padding: 20px 24px 22px;
-      & + section {
+      /* Between two there may be a line of words that only a screen reader has. */
+      & ~ section {
         border-top: 1px solid var(--rule);
       }
     }
@@ -288,6 +289,89 @@
     margin-top: 6px;
     color: var(--ink-3);
     font-size: 0.8125rem;
+  }
+  /* An attempt's log, one family with the source: its lines are wrapped, and it is 60% of the window high at most. */
+  .log .code-head {
+    .pick select {
+      height: 28px;
+      background-color: var(--sheet);
+    }
+  }
+  .log-newer {
+    color: var(--ink-3);
+  }
+  .log-live {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--ink-3);
+    &::before {
+      content: "";
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--run);
+    }
+  }
+  .log-text {
+    position: relative;
+    max-height: max(60dvh, 6 * 1.125rem + 20px);
+    overflow-x: hidden;
+    /* The console keeps the reader's place itself. */
+    overflow-anchor: none;
+    /* A wheel at either end of a log that scrolls moves nothing behind it. */
+    &.is-tall {
+      overscroll-behavior: contain;
+    }
+    pre {
+      padding: 10px 12px;
+      font: inherit;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+  }
+  .log-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 6px 12px;
+    padding: 10px 12px 0;
+    color: var(--ink-3);
+    font: 400 0.8125rem var(--font);
+    letter-spacing: 0;
+  }
+  .log-foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 12px;
+    padding: 0 8px 0 12px;
+    color: var(--ink-3);
+    font-size: 0.8125rem;
+    /* Its height is the words' and the buttons': without either it takes none, unless it is kept. */
+    &:has(> :not(.sr-only, .log-actions, :empty), > .log-actions > *, > :focus-within),
+    &.is-kept {
+      padding-block: 6px;
+      border-top: 1px solid var(--rule);
+    }
+    &.is-kept {
+      min-height: calc(2rem + 13px);
+    }
+    .log-notes {
+      flex: 1;
+      min-width: 0;
+    }
+    .log-actions {
+      display: flex;
+      gap: 8px;
+      margin-left: auto;
+    }
+  }
+  .log-announce {
+    display: flex;
+    align-items: center;
+    gap: 6px;
   }
   /* Names with what they are, in two columns. */
   .settings {

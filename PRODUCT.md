@@ -51,9 +51,10 @@ Confirmed for the first version:
   ended is known for a short time after; older history is not kept in a form the console can read yet.
 - Trigger a run with parameters, and cancel a run. Nothing else changes state from the console.
 - No sign-in and no roles yet. The console is reachable on the local machine only until they exist.
-- No task logs: a task's output stays on the worker.
+- A task's sheet shows what each attempt printed, while it runs and after, from object storage. No search in a log, no
+  download of the whole of one, and no redaction of secrets: what a task prints is shown.
 
-Undecided, and not to be invented: run history and its store, sign-in and roles, log shipping, alerts.
+Undecided, and not to be invented: run history and its store, sign-in and roles, alerts.
 
 Terms, as the product uses them: flow, version, run, key, task, attempt, pool, slot, agent, leader, epoch, journal,
 fact. Not "DAG", "job", "worker node" or "queue" for these.

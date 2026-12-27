@@ -1,4 +1,6 @@
-import { expect, type Page } from "@playwright/test";
+import { create, fromBinary, toBinary } from "@bufbuild/protobuf";
+import { expect, type Locator, type Page } from "@playwright/test";
+import { GetTaskLogRequestSchema, TaskLogSchema } from "../src/gen/console_pb";
 import { ANY, forget, newKey, runState, test, trigger } from "./stack";
 
 const plate = (page: Page, task: string) =>
@@ -153,8 +155,18 @@ test("a task's sheet shows the source it was published with, and selected whole 
   expect(selected).toBe(text);
 });
 
-// Gives this text for any source from now on: the stack holds none that is long. One frame of gRPC-web with the text as
-// the message's first field, and the trailers.
+// An answer of gRPC-web with this message, as a route gives it.
+function framed(message: Uint8Array) {
+  const frame = (flags: number, body: Uint8Array) => {
+    const head = Buffer.alloc(5, flags);
+    head.writeUInt32BE(body.length, 1);
+    return Buffer.concat([head, body]);
+  };
+  const body = Buffer.concat([frame(0, message), frame(0x80, Buffer.from("grpc-status: 0\r\n"))]);
+  return { status: 200, contentType: "application/grpc-web+proto", body };
+}
+
+// Gives this text for any source from now on: the stack holds none that is long. The text is the message's first field.
 function sends(page: Page, text: string) {
   const bytes = Buffer.from(text);
   const length = [];
@@ -162,18 +174,8 @@ function sends(page: Page, text: string) {
     length.push(rest < 128 ? rest : (rest & 127) | 128);
     if (rest < 128) break;
   }
-  const frame = (flags: number, body: Buffer) => {
-    const head = Buffer.alloc(5, flags);
-    head.writeUInt32BE(body.length, 1);
-    return Buffer.concat([head, body]);
-  };
-  const body = Buffer.concat([
-    frame(0, Buffer.concat([Buffer.from([0x0a, ...length]), bytes])),
-    frame(0x80, Buffer.from("grpc-status: 0\r\n")),
-  ]);
-  return page.route(/\.Console\/GetSource$/, (route) =>
-    route.fulfill({ status: 200, contentType: "application/grpc-web+proto", body }),
-  );
+  const message = Buffer.concat([Buffer.from([0x0a, ...length]), bytes]);
+  return page.route(/\.Console\/GetSource$/, (route) => route.fulfill(framed(message)));
 }
 
 test("a long source stays in a box of 24 lines with a number to each, also with larger text", async ({ page }) => {
@@ -275,4 +277,292 @@ test("on a narrow page the sheet has the whole width and nothing scrolls sideway
   await expect(open).toBeVisible();
   expect(await open.evaluate((element) => [element.clientWidth, element.scrollWidth])).toEqual([390, 390]);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+});
+
+const logOf = (page: Page, task: string, attempt = 1) =>
+  sheet(page, task).getByRole("region", { name: `Log of ${task}, attempt ${attempt}` });
+const newest = (page: Page) => sheet(page, "slow").getByRole("button", { name: "Newest" });
+// So many numbered lines, as one chunk of a log.
+const chunk = (first: number, count: number, wide = 0) =>
+  Array.from({ length: count }, (_, line) => `line ${first + line}${".".repeat(wide)}\n`).join("");
+// How far the box is scrolled, and how much is under what it shows.
+const place = (box: Locator) =>
+  box.evaluate((element) => ({
+    top: element.scrollTop,
+    under: element.scrollHeight - element.scrollTop - element.clientHeight,
+  }));
+
+// Gives any log from these chunks from now on, so many to an answer at most, and no end of it: the stack's own logs
+// are a few lines long. Counts what is asked.
+async function holds(page: Page, chunks: (attempt: number) => string[], most = 64) {
+  const asked: string[] = [];
+  await page.route(/\.Console\/GetTaskLog$/, (route) => {
+    const sent = route.request().postDataBuffer() ?? Buffer.alloc(5);
+    const { attempt, where } = fromBinary(GetTaskLogRequestSchema, sent.subarray(5));
+    asked.push(`${attempt} ${where.case ?? "newest"} ${where.value ?? ""}`);
+    const stored = chunks(attempt);
+    const value = where.value ?? 0;
+    const next = where.case === "from" ? Math.min(stored.length, value + most) : where.case ? value : stored.length;
+    const first = where.case === "from" ? value : Math.max(0, next - most);
+    const text = new TextEncoder().encode(stored.slice(first, next).join(""));
+    const answer = create(TaskLogSchema, { text, first, next: text.length ? next : first });
+    return route.fulfill(framed(toBinary(TaskLogSchema, answer)));
+  });
+  return asked;
+}
+
+// A run of `chain` whose `slow` task goes on for a minute, with the sheet of that task open.
+async function underWay(page: Page) {
+  await trigger(page, ANY, "chain", newKey("log"), { n: 1, seconds: 60 });
+  await page.goto(`${page.url()}?task=slow`);
+  await expect(logOf(page, "slow")).toBeVisible({ timeout: 60_000 });
+}
+
+test("a task's log grows while it runs, and each attempt's is there after the run, a reload and in history", async ({
+  page,
+}) => {
+  await trigger(page, ANY, "chain", newKey("log"), { n: 2, seconds: 15 });
+  const run = page.url();
+  await page.goto(`${run}?task=slow`);
+  const slow = logOf(page, "slow");
+  await expect(slow).toContainText("slow attempt 1] slow(5) sleeps 15 s", { timeout: 60_000 });
+  await expect(sheet(page, "slow").getByText("Live", { exact: true })).toBeVisible();
+  await expect(slow).not.toContainText("slept 15 s");
+  // It grows without a reload.
+  await expect(slow).toContainText("slept 15 s", { timeout: 30_000 });
+
+  const attempts = async () => {
+    await page.goto(`${run}?task=flaky`);
+    await expect(logOf(page, "flaky", 2)).toContainText("flaky attempt 2] flaky(4)");
+    const choice = sheet(page, "flaky").getByRole("combobox", { name: "Attempt" });
+    await expect(choice.locator("option")).toHaveText(["Attempt 1 · failed", "Attempt 2 · succeeded"]);
+    await choice.selectOption("1");
+    await expect(logOf(page, "flaky", 1)).toContainText("Traceback (most recent call last):");
+    await expect(logOf(page, "flaky", 1)).toContainText("RuntimeError: the first attempt fails on purpose");
+  };
+  await page.goto(run);
+  await expect(runState(page, "Succeeded")).toBeVisible({ timeout: 60_000 });
+  await attempts();
+  await page.reload();
+  await attempts();
+  await forget(page);
+  await attempts();
+  await expect(page.getByText("From history.", { exact: true })).toBeAttached();
+});
+
+test("a log follows its newest lines until its reader goes elsewhere in it, and nothing else moves", async ({
+  page,
+}) => {
+  const chunks = [chunk(0, 100), chunk(100, 100), chunk(200, 100)];
+  await holds(page, () => chunks, 2);
+  await underWay(page);
+  const box = logOf(page, "slow");
+  await expect(box).toContainText("line 299");
+  expect((await place(box)).under).toBeLessThan(4);
+  const around = () =>
+    page.evaluate(() => [window.scrollX, window.scrollY, document.querySelector("dialog.task-sheet")?.scrollTop]);
+  const still = await around();
+
+  chunks.push(chunk(300, 20));
+  await expect(box).toContainText("line 319");
+  await expect.poll(async () => (await place(box)).under).toBeLessThan(4);
+  await expect(newest(page)).toBeHidden();
+  const below = () =>
+    sheet(page, "slow")
+      .getByRole("region", { name: "Given" })
+      .evaluate((element) => element.getBoundingClientRect().top);
+  const stood = await below();
+
+  // By the keyboard, up: from then on what is read stays where it is.
+  await box.focus();
+  await page.keyboard.press("PageUp");
+  await page.keyboard.press("PageUp");
+  await expect(newest(page)).toBeVisible();
+  expect(await below()).toBe(stood);
+  // A key scrolls smoothly, so where it ends is waited for: two looks apart that see it at one place.
+  let held = -1;
+  await expect
+    .poll(async () => {
+      const was = held;
+      await page.waitForTimeout(200);
+      held = (await place(box)).top;
+      return held === was;
+    })
+    .toBe(true);
+  // A line that is selected stays selected while more arrives.
+  const selected = await box.evaluate((element) => {
+    const text = element.querySelector("pre span")?.firstChild as Text;
+    getSelection()?.setBaseAndExtent(text, 0, text, 8);
+    return getSelection()?.toString();
+  });
+  expect(selected).toBe("line 100");
+  chunks.push(chunk(320, 20));
+  await expect(box).toContainText("line 339");
+  expect((await place(box)).top).toBe(held);
+  expect(await page.evaluate(() => getSelection()?.toString())).toBe(selected);
+
+  await newest(page).click();
+  await expect(newest(page)).toBeHidden();
+  await expect(box).toBeFocused();
+  expect((await place(box)).under).toBeLessThan(4);
+  chunks.push(chunk(340, 20));
+  await expect(box).toContainText("line 359");
+  await expect.poll(async () => (await place(box)).under).toBeLessThan(4);
+
+  // Text selected at the newest lines is read as well: the box stays, and offers the way down.
+  await box.evaluate((element) => {
+    const text = element.querySelector("pre span:last-child")?.firstChild as Text;
+    getSelection()?.setBaseAndExtent(text, 0, text, 8);
+  });
+  const end = (await place(box)).top;
+  chunks.push(chunk(360, 20));
+  await expect(box).toContainText("line 379");
+  await expect(newest(page)).toBeVisible();
+  expect((await place(box)).top).toBe(end);
+  await newest(page).click();
+
+  // Earlier lines come above without moving what is read.
+  await box.evaluate((element) => {
+    element.scrollTop = 0;
+  });
+  const first = await box.locator("pre span").first().elementHandle();
+  const before = (await first?.boundingBox())?.y ?? 0;
+  await sheet(page, "slow").getByRole("button", { name: "Show earlier" }).click();
+  await expect(box).toContainText("line 0");
+  await expect(sheet(page, "slow").getByText("The beginning of the log.")).toBeAttached();
+  expect(Math.abs(((await first?.boundingBox())?.y ?? 0) - before)).toBeLessThan(1);
+  expect(await around()).toEqual(still);
+});
+
+test("of a long log the page keeps 2 MiB, and takes no more beside a reader who is elsewhere", async ({ page }) => {
+  // About 700 kB a chunk, of 7,000 lines.
+  const big = (number: number) => chunk(number * 10_000, 7_000, 90);
+  const chunks = [big(0), big(1)];
+  const asked = await holds(page, () => chunks, 1);
+  await underWay(page);
+  const box = logOf(page, "slow");
+  await expect(box).toContainText("line 16999");
+  for (const number of [2, 3, 4]) {
+    chunks.push(big(number));
+    await expect(box).toContainText(`line ${number * 10_000 + 6_999}`);
+    await expect.poll(async () => (await place(box)).under).toBeLessThan(4);
+  }
+  // Some 30,000 lines are not so many elements.
+  expect(await box.locator("*").count()).toBeLessThan(20);
+  // Following: what is over the bound has gone from the top.
+  await expect(box).not.toContainText("line 10000.");
+  await expect(sheet(page, "slow").getByRole("button", { name: "Show earlier" })).toBeAttached();
+
+  await box.evaluate((element) => {
+    element.scrollTop = element.scrollHeight / 2;
+  });
+  await expect(newest(page)).toBeVisible();
+  const start = () => box.evaluate((element) => element.querySelector("pre")?.textContent?.slice(0, 20));
+  const from = await start();
+  chunks.push(big(5), big(6), big(7));
+  // What would not fit beside what is read is not taken: the window says that it is not at the newest lines.
+  const later = sheet(page, "slow").getByRole("button", { name: "Show later" });
+  await expect(later).toBeVisible();
+  await expect(sheet(page, "slow").getByText("Later lines are not shown here.")).toBeVisible();
+  const questions = asked.length;
+  await page.waitForTimeout(3000);
+  expect(asked.length).toBe(questions);
+  expect(await start()).toBe(from);
+  await expect(box).not.toContainText("line 50000.");
+  await newest(page).click();
+  await expect(box).toContainText("line 76999");
+  await expect.poll(async () => (await place(box)).under).toBeLessThan(4);
+  await expect(later).toBeHidden();
+});
+
+test("a window that Show earlier moved off the newest lines stays until its reader moves it", async ({ page }) => {
+  // About 700 kB a chunk: the third is one more than the page holds.
+  const big = (number: number) => chunk(number * 10_000, 7_000, 90);
+  const chunks = [0, 1, 2, 3, 4].map(big);
+  const asked = await holds(page, () => chunks, 1);
+  await underWay(page);
+  const box = logOf(page, "slow");
+  await expect(box).toContainText("line 46999");
+  const earlier = sheet(page, "slow").getByRole("button", { name: "Show earlier" });
+  const later = sheet(page, "slow").getByRole("button", { name: "Show later" });
+  for (const line of ["line 30000.", "line 20000."]) {
+    await box.evaluate((element) => {
+      element.scrollTop = 0;
+    });
+    await earlier.click();
+    await expect(box).toContainText(line);
+  }
+  await expect(box).not.toContainText("line 40000.");
+  await expect(sheet(page, "slow").getByText("Later lines are not shown here.")).toBeVisible();
+
+  // Read down to its end: nothing jumps and nothing is asked.
+  await box.evaluate((element) => {
+    element.scrollTop = element.scrollHeight;
+  });
+  const end = (await place(box)).top;
+  const questions = asked.length;
+  await page.waitForTimeout(3000);
+  expect(asked.length).toBe(questions);
+  expect((await place(box)).top).toBe(end);
+  await expect(box).not.toContainText("line 40000.");
+
+  // The next lines come below what is read, which stays where it is.
+  const last = await box.locator("pre span").last().elementHandle();
+  const stood = (await last?.boundingBox())?.y ?? 0;
+  await later.click();
+  await expect(box).toContainText("line 46999");
+  await expect(later).toBeHidden();
+  await expect(box).toBeFocused();
+  expect(Math.abs(((await last?.boundingBox())?.y ?? 0) - stood)).toBeLessThan(1);
+  expect((await place(box)).under).toBeGreaterThan(100);
+  expect(asked.slice(questions, questions + 2)).toStrictEqual(["1 from 4", "1 from 5"]);
+  // At the newest again, what arrives is asked for.
+  chunks.push(chunk(50_000, 3));
+  await expect(box).toContainText("line 50002");
+});
+
+test("the wheel over a log that does not scroll moves the sheet", async ({ page }) => {
+  await holds(page, () => ["one line\n"]);
+  await trigger(page, ANY, "chain", newKey("log"), { n: 1, seconds: 0 });
+  await expect(runState(page, "Succeeded")).toBeVisible({ timeout: 60_000 });
+  await page.setViewportSize({ width: 1440, height: 500 });
+  await page.goto(`${page.url()}?task=double`);
+  const box = logOf(page, "double");
+  await expect(box).toContainText("one line");
+  const scrolled = () => page.evaluate(() => document.querySelector("dialog.task-sheet")?.scrollTop);
+  expect(await scrolled()).toBe(0);
+  await box.hover();
+  await page.mouse.wheel(0, 200);
+  await expect.poll(scrolled).toBeGreaterThan(0);
+});
+
+test("another attempt's log is opened at its newest lines, also from the middle of one", async ({ page }) => {
+  await holds(page, (attempt) => [chunk(attempt * 1000, 200)]);
+  await trigger(page, ANY, "chain", newKey("log"), { n: 1, seconds: 0 });
+  await expect(runState(page, "Succeeded")).toBeVisible({ timeout: 60_000 });
+  await page.goto(`${page.url()}?task=flaky`);
+  await expect(logOf(page, "flaky", 2)).toContainText("line 2199");
+  await logOf(page, "flaky", 2).evaluate((element) => {
+    element.scrollTop = 100;
+  });
+  await sheet(page, "flaky").getByRole("combobox", { name: "Attempt" }).selectOption("1");
+  const box = logOf(page, "flaky", 1);
+  await expect(box).toContainText("line 1199");
+  await expect.poll(async () => (await place(box)).under).toBeLessThan(4);
+});
+
+test("on a narrow page a log's long line is wrapped, and nothing scrolls sideways", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await holds(page, () => [`${"x".repeat(5000)}\n${chunk(0, 3)}`]);
+  await trigger(page, ANY, "chain", newKey("log"), { n: 1, seconds: 0 });
+  await expect(runState(page, "Succeeded")).toBeVisible({ timeout: 60_000 });
+  await page.goto(`${page.url()}?task=double`);
+  const box = logOf(page, "double");
+  await expect(box).toContainText("line 2");
+  const sideways = await page.evaluate(() =>
+    [document.documentElement, ...document.querySelectorAll("dialog.task-sheet, .log, .log-text")].map(
+      (element) => element.scrollWidth - element.clientWidth,
+    ),
+  );
+  expect(sideways).toEqual([0, 0, 0, 0]);
 });

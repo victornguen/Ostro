@@ -4,6 +4,7 @@ import { Console } from "../gen/console_pb";
 import { SAYS, says } from "./says";
 
 type Method = keyof typeof Console.method;
+type LogAsked = { run: string; task: string; attempt: number; where: { case?: "from" | "before"; value?: number } };
 
 export const node = {
   down: false,
@@ -16,6 +17,8 @@ export const node = {
   epoch: 2n as bigint | undefined,
   // What a read of this kind answers beside the head. Absent: the head alone.
   answers: {} as Partial<Record<Method, object>>,
+  // What the store holds of an attempt's log, for each part that is asked for.
+  log: (_asked: LogAsked): object | undefined => undefined,
   // Every call, as "method argument".
   calls: [] as string[],
   // Of each call for a run, the version whose declarations the page said that it has.
@@ -72,6 +75,14 @@ export function createGrpcWebTransport(options: { interceptors?: Interceptor[]; 
             throw new ConnectError("no source is stored under this hash", Code.NotFound, SAYS);
           }
           return node.answers.getSource;
+        },
+        async getTaskLog({ run, task, attempt, where }) {
+          await hear(
+            "getTaskLog",
+            `getTaskLog ${run} ${task} ${attempt} ${where.case ?? "newest"} ${where.value ?? ""}`,
+          );
+          // Nothing is stored unless a test says what.
+          return { ...(await node.log({ run, task, attempt, where })) };
         },
         async listEndedRuns({ flow, states, keyStart, beforeMs, beforeRun }) {
           const before = beforeMs === undefined ? "" : `${beforeMs}/${beforeRun}`;

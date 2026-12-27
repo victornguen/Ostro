@@ -2,12 +2,13 @@
 import "@testing-library/jest-dom/vitest";
 import type { MessageInitShape } from "@bufbuild/protobuf";
 import { Code } from "@connectrpc/connect";
-import { QueryClientProvider } from "@tanstack/react-query";
+import { focusManager, onlineManager, QueryClientProvider } from "@tanstack/react-query";
 import { RouterProvider } from "@tanstack/react-router";
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { queryClient } from "../api/client";
+import { HELD } from "../api/log";
 import { changeSettings } from "../api/settings";
 import {
   type FlowPageSchema,
@@ -448,7 +449,7 @@ describe("a Python task's source", () => {
     await show("/runs/7?task=double");
     await sheet("double");
     await box();
-    expect(parts()).toStrictEqual(["Given", "Returned", "Code", "Declared settings"]);
+    expect(parts()).toStrictEqual(["Log", "Given", "Returned", "Code", "Declared settings"]);
   });
 
   test("is not there for a task without a hash, as a container task is", async () => {
@@ -671,5 +672,748 @@ describe("a Python task's source", () => {
     await sheet("double");
     await box();
     expect(part("Code")).not.toHaveTextContent(warning);
+  });
+});
+
+type Held = { ended?: boolean; most?: number; cut?: boolean };
+describe("an attempt's log", () => {
+  const encode = (text: string) => new TextEncoder().encode(text);
+  // As a server answers: whole chunks, so many at most, and the end if it is stored.
+  const holding =
+    (chunks: string[], { ended = false, most = 64, ...more }: Held = {}) =>
+    ({ where }: { where: { case?: "from" | "before"; value?: number } }) => {
+      const { case: asked, value = 0 } = where;
+      const next = asked === "from" ? Math.min(chunks.length, value + most) : asked ? value : chunks.length;
+      const first = asked === "from" ? value : Math.max(0, next - most);
+      const text = encode(chunks.slice(first, next).join(""));
+      return {
+        ...{ text, first: text.length ? first : value, next: text.length ? next : value },
+        ended: ended && next >= chunks.length,
+        bytes: ended ? BigInt(chunks.join("").length) : 0n,
+        ...more,
+      };
+    };
+  const asked = () => node.calls.filter((call) => call.startsWith("getTaskLog"));
+  const region = () => part("Log");
+  const box = (attempt = 1) => screen.findByRole("region", { name: `Log of double, attempt ${attempt}` });
+  const sentences = () => region().textContent ?? "";
+  const wait = (milliseconds: number) => vi.advanceTimersByTimeAsync(milliseconds);
+  // The run page with `double` as given, the other tasks having run.
+  const running = (more: object = {}, row = {}) => {
+    node.answers.getRun = runPage(
+      [],
+      {
+        tasks: [
+          { id: "double", state: RUNNING, attempt: 1, most: 3, agent: "agent-2", ...more },
+          { id: "rows", state: PENDING, attempt: 0, most: 1 },
+        ],
+      },
+      row,
+    );
+  };
+  const ago = (milliseconds: number) => BigInt(Date.now() - milliseconds);
+  const ended = (attempt: number, kind: SpanKind, before: number) => ({
+    ...{ task: "double", attempt, kind, fromMs: ago(before + 1000), toMs: ago(before) },
+  });
+  const open = async () => {
+    await show("/runs/7?task=double");
+    await sheet("double");
+    await screen.findByRole("region", { name: "Log" });
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    changeSettings({ updates: 1000, times: "utc" });
+    running();
+    node.log = holding(["double(21) returns 42\n"]);
+  });
+  afterEach(() => vi.useRealTimers());
+
+  test("stands after how the task stands and before its values, with what is shown to be copied", async () => {
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    running({ state: SUCCEEDED, spans: [ended(1, SpanKind.SUCCEEDED, 5000)] });
+    node.log = holding(["double(21) returns 42\n"], { ended: true });
+    await open();
+    const text = await box();
+    const parts = [...screen.getByRole("dialog").querySelectorAll("section > h3")].map((each) => each.textContent);
+    expect(parts).toStrictEqual(["Log", "Given", "Returned", "Declared settings"]);
+    expect(region()).toHaveTextContent("Attempt 1 · succeeded");
+    expect(within(region()).queryByRole("combobox")).toBeNull();
+    expect(text).toHaveTextContent("double(21) returns 42");
+    expect(text).toHaveAttribute("tabindex", "0");
+    await user.click(within(region()).getByRole("button", { name: "Copy the log of double, attempt 1" }));
+    expect(await navigator.clipboard.readText()).toBe("double(21) returns 42\n");
+    expect(asked()).toStrictEqual(["getTaskLog 7 double 1 newest "]);
+    // Stored whole: nothing is asked for again.
+    await wait(5000);
+    expect(asked()).toHaveLength(1);
+  });
+
+  test("is not there for a task that has had no attempt", async () => {
+    running({ state: PENDING, attempt: 0 });
+    await show("/runs/7?task=double");
+    await sheet("double");
+    await screen.findByRole("region", { name: "Given" });
+    expect(screen.queryByRole("region", { name: "Log" })).toBeNull();
+    expect(asked()).toStrictEqual([]);
+  });
+
+  test("of a running attempt grows with the page's pace, from where it ended, until its end is stored", async () => {
+    const chunks = ["one\n"];
+    let over = false;
+    node.log = (request) => holding(chunks, { ended: over })(request);
+    await open();
+    const text = await box();
+    expect(region()).toHaveTextContent("Attempt 1 · running");
+    expect(within(region()).getByText("Live")).toBeVisible();
+    const first = text.querySelector("pre span")?.firstChild;
+    chunks.push("two\n");
+    await wait(1100);
+    await waitFor(() => expect(text).toHaveTextContent("one two", { normalizeWhitespace: true }));
+    // What was shown is the same node, so that a selection in it stays.
+    expect(text.querySelector("pre span")?.firstChild).toBe(first);
+    // An answer with text is followed by another question at once, and one without by the pace.
+    expect(asked().slice(0, 4)).toStrictEqual([
+      "getTaskLog 7 double 1 newest ",
+      "getTaskLog 7 double 1 from 1",
+      "getTaskLog 7 double 1 from 1",
+      "getTaskLog 7 double 1 from 2",
+    ]);
+    over = true;
+    await wait(1100);
+    const calls = asked().length;
+    await wait(5000);
+    expect(asked()).toHaveLength(calls);
+    expect(within(region()).queryByText("Live")).toBeNull();
+  });
+
+  test("is not asked for on the interval while updates are paused", async () => {
+    changeSettings({ updates: 0 });
+    await open();
+    await box();
+    await wait(10_000);
+    expect(asked()).toHaveLength(1);
+    expect(region()).toHaveTextContent("Paused");
+  });
+
+  test.each([
+    ["closing the sheet", async () => userEvent.click(screen.getByRole("button", { name: "Close" }))],
+    ["leaving the page", async () => router.navigate({ to: "/runs" })],
+  ])("is not asked for again after %s", async (_how, leave) => {
+    await open();
+    await box();
+    await wait(1100);
+    await leave();
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    const calls = asked().length;
+    await wait(10_000);
+    expect(asked()).toHaveLength(calls);
+  });
+
+  test.each([
+    ["running, with nothing stored", {}, "No output yet."],
+    ["ended, and printed nothing", { ended: true }, "This attempt printed nothing."],
+  ])("of an attempt %s says so", async (_case, more, words) => {
+    node.log = holding([], more);
+    await open();
+    await waitFor(() => expect(sentences()).toContain(words));
+  });
+
+  test("that was cut says that only its first 16 MiB were kept", async () => {
+    node.log = holding(["a\n"], { cut: true });
+    await open();
+    await box();
+    expect(sentences()).toContain("The log is longer than 16 MiB: only its first 16 MiB were kept.");
+  });
+
+  test("of an attempt long over whose end never came is asked for once, and said to have no more", async () => {
+    running({ state: FAILED, spans: [ended(1, SpanKind.FAILED, 3_600_000)] });
+    node.log = holding([]);
+    await open();
+    await waitFor(() => expect(sentences()).toContain("Nothing more has arrived from the worker for this attempt."));
+    await wait(10_000);
+    expect(asked()).toHaveLength(1);
+  });
+
+  test("of an attempt just over is asked for until 30 s have passed, and no longer", async () => {
+    running({ state: FAILED, spans: [ended(1, SpanKind.FAILED, 0)] });
+    node.log = holding(["one\n"]);
+    await open();
+    await box();
+    await wait(25_000);
+    expect(sentences()).not.toContain("Nothing more has arrived");
+    await wait(10_000);
+    expect(sentences()).toContain("Nothing more has arrived from the worker for this attempt.");
+    expect(await box()).toHaveTextContent("one");
+    const calls = asked().length;
+    await wait(10_000);
+    expect(asked()).toHaveLength(calls);
+  });
+
+  test("of a run from history without times of its attempts goes by the end of the run", async () => {
+    node.answers.getRun = { run: { run: "7", state: RunState.SUCCEEDED }, tasksKept: false };
+    node.answers.getPastRun = {
+      history: { nowMs: BigInt(Date.now()), node: "server-1" },
+      page: runPage([SUCCEEDED], {}, { state: RunState.SUCCEEDED, endedMs: ago(3_600_000) }),
+    };
+    node.log = holding([]);
+    await open();
+    await waitFor(() => expect(sentences()).toContain("Nothing more has arrived from the worker for this attempt."));
+    expect(asked()).toHaveLength(1);
+  });
+
+  test("that the store says is damaged is said at once, and not asked for again", async () => {
+    node.fails.getTaskLog = Code.DataLoss;
+    node.says = "what is stored as this attempt's log is damaged";
+    await open();
+    await waitFor(() =>
+      expect(sentences()).toContain("What the store holds as this log is damaged, so it is not shown."),
+    );
+    await wait(10_000);
+    expect(asked()).toHaveLength(1);
+    expect(within(region()).queryByRole("button")).toBeNull();
+  });
+
+  test.each([
+    ["this server has no object storage, so it has no logs", "This server has no object storage, so it has no logs."],
+    ["this server keeps no history", "This server keeps no history."],
+  ])("that is refused (%s) says so at once, and is asked for again only by hand", async (said, words) => {
+    node.fails.getTaskLog = Code.FailedPrecondition;
+    node.says = said;
+    await open();
+    await waitFor(() => expect(sentences()).toContain(words));
+    await wait(10_000);
+    expect(asked()).toHaveLength(1);
+    const again = () => userEvent.click(within(region()).getByRole("button", { name: "Try again" }));
+    await again();
+    await waitFor(() => expect(asked()).toHaveLength(2));
+    expect(sentences()).toContain(words);
+    node.fails = {};
+    await again();
+    expect(await box()).toHaveTextContent("double(21) returns 42");
+    expect(sentences()).not.toContain(words);
+  });
+
+  test("that is refused under what is shown keeps it, and offers to try again there", async () => {
+    await open();
+    const text = await box();
+    node.fails.getTaskLog = Code.FailedPrecondition;
+    node.says = "this server keeps no history";
+    await wait(1100);
+    await waitFor(() => expect(sentences()).toContain("This server keeps no history."));
+    expect(text).toHaveTextContent("double(21) returns 42");
+    const calls = asked().length;
+    await wait(10_000);
+    expect(asked()).toHaveLength(calls);
+    node.fails = {};
+    await userEvent.click(within(region()).getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(within(region()).queryByRole("button", { name: "Try again" })).toBeNull());
+    await wait(1100);
+    expect(asked().length).toBeGreaterThan(calls + 1);
+  });
+
+  // The run's page is what says that an attempt exists: a server that is behind the one that drew it may not know yet.
+  test("that the server does not find is nothing yet while the attempt runs, and asked for at the page's pace", async () => {
+    node.fails.getTaskLog = Code.NotFound;
+    node.says = "the task has had no attempt of this number";
+    await open();
+    await waitFor(() => expect(sentences()).toContain("No output yet."));
+    await wait(10_000);
+    expect(asked().length).toBeGreaterThan(8);
+    node.fails = {};
+    await wait(1100);
+    expect(await box()).toHaveTextContent("double(21) returns 42");
+    node.fails.getTaskLog = Code.NotFound;
+    await wait(10_000);
+    expect(sentences()).not.toContain("cannot be");
+    expect(await box()).toHaveTextContent("double(21) returns 42");
+    node.fails = {};
+    const calls = asked().length;
+    await wait(2000);
+    expect(asked().length).toBeGreaterThan(calls);
+  });
+
+  test("of an attempt long over that the server does not find is said to have no more", async () => {
+    running({ state: FAILED, spans: [ended(1, SpanKind.FAILED, 3_600_000)] });
+    node.fails.getTaskLog = Code.NotFound;
+    await open();
+    await waitFor(() => expect(sentences()).toContain("Nothing more has arrived from the worker for this attempt."));
+    await wait(10_000);
+    expect(asked()).toHaveLength(1);
+  });
+
+  test("that the store does not give is asked for again, and then shown", async () => {
+    node.fails.getTaskLog = Code.Unavailable;
+    node.says = "the store did not answer";
+    await open();
+    await waitFor(() => expect(sentences()).toContain("The log cannot be shown: the store did not answer."));
+    expect(sentences()).toContain("The page keeps asking.");
+    node.fails = {};
+    await wait(6000);
+    expect(await box()).toHaveTextContent("double(21) returns 42");
+  });
+
+  test("keeps what is shown when the store stops answering, and says since when", async () => {
+    vi.setSystemTime("2026-12-27T10:00:00Z");
+    running();
+    await open();
+    const text = await box();
+    node.fails.getTaskLog = Code.Unavailable;
+    node.says = "the store did not answer";
+    await wait(2500);
+    expect(text).toHaveTextContent("double(21) returns 42");
+    expect(sentences()).toMatch(/Not refreshed since 10:00:0\d: the store did not answer\./);
+    expect(within(region()).queryByText("Live")).toBeNull();
+  });
+
+  test("that gets no answer at all says so, and offers to try again while updates are paused", async () => {
+    changeSettings({ updates: 0 });
+    node.fails.getTaskLog = Code.Unavailable;
+    await open();
+    await waitFor(() => expect(sentences()).toContain("The call for the log got no answer."));
+    node.fails = {};
+    await userEvent.click(within(region()).getByRole("button", { name: "Try again" }));
+    expect(await box()).toHaveTextContent("double(21) returns 42");
+  });
+
+  test("is of the latest attempt, or of the one chosen, without the other's text", async () => {
+    const spans = [ended(1, SpanKind.FAILED, 60_000)];
+    running({ attempt: 2, spans });
+    node.log = (request) => holding([`of attempt ${request.attempt}\n`], { ended: request.attempt === 1 })(request);
+    await open();
+    expect(await box(2)).toHaveTextContent("of attempt 2");
+    const choice = () => within(region()).getByRole("combobox", { name: "Attempt" });
+    expect([...choice().querySelectorAll("option")].map((each) => each.textContent)).toStrictEqual([
+      "Attempt 1 · failed",
+      "Attempt 2 · running",
+    ]);
+    await userEvent.selectOptions(choice(), "1");
+    expect(await box(1)).toHaveTextContent("of attempt 1");
+    expect(region()).not.toHaveTextContent("of attempt 2");
+    expect(document.activeElement).toBe(choice());
+    // A new attempt does not take the reader from the one chosen.
+    running({ attempt: 3, spans: [...spans, ended(2, SpanKind.FAILED, 0)] });
+    await wait(2000);
+    await waitFor(() => expect(within(choice()).getAllByRole("option")).toHaveLength(3));
+    expect(choice()).toHaveValue("1");
+    expect(sentences()).toContain("Attempt 3 is newer");
+    await userEvent.selectOptions(choice(), "3");
+    expect(await box(3)).toHaveTextContent("of attempt 3");
+  });
+
+  test("of the latest attempt goes on to the next one that starts", async () => {
+    node.log = (request) => holding([`of attempt ${request.attempt}\n`])(request);
+    await open();
+    await box(1);
+    running({ attempt: 2 });
+    expect(await box(2)).toHaveTextContent("of attempt 2");
+  });
+
+  // jsdom lays nothing out: the box's sizes and place are set by hand.
+  const sized = (element: HTMLElement, top: number) =>
+    Object.defineProperties(element, {
+      scrollHeight: { configurable: true, value: 1000 },
+      clientHeight: { configurable: true, value: 100 },
+      scrollTop: { configurable: true, writable: true, value: top },
+    });
+  const scrollTo = (element: HTMLElement, top: number) => {
+    element.scrollTop = top;
+    fireEvent.scroll(element);
+  };
+  const button = (name: string) => within(region()).queryByRole("button", { name });
+  const press = (name: string) => userEvent.click(button(name) as HTMLElement);
+
+  test("offers Newest once its reader is elsewhere in it, and follows again from there", async () => {
+    const chunks = ["one\n"];
+    node.log = (request) => holding(chunks)(request);
+    await open();
+    const text = await box();
+    sized(text, 900);
+    expect(button("Newest")).toBeNull();
+    scrollTo(text, 0);
+    chunks.push("two\n");
+    await wait(1100);
+    await waitFor(() => expect(text).toHaveTextContent("two"));
+    expect(text.scrollTop).toBe(0);
+    await press("Newest");
+    expect(text.scrollTop).toBe(1000);
+    expect(button("Newest")).toBeNull();
+    expect(document.activeElement).toBe(text);
+    chunks.push("three\n");
+    text.scrollTop = 900;
+    await wait(1100);
+    await waitFor(() => expect(text).toHaveTextContent("three"));
+    expect(text.scrollTop).toBe(1000);
+  });
+
+  test("follows again after a drag of which no release was told", async () => {
+    const chunks = ["one\n"];
+    node.log = (request) => holding(chunks)(request);
+    await open();
+    const text = await box();
+    sized(text, 900);
+    fireEvent.pointerDown(text);
+    window.dispatchEvent(new MouseEvent("pointermove", { buttons: 0 }));
+    chunks.push("two\n");
+    await wait(1100);
+    await waitFor(() => expect(text).toHaveTextContent("two"));
+    expect(text.scrollTop).toBe(1000);
+  });
+
+  test("is not asked for in a hidden tab", async () => {
+    await open();
+    await box();
+    focusManager.setFocused(false);
+    const calls = asked().length;
+    await wait(5000);
+    expect(asked()).toHaveLength(calls);
+    focusManager.setFocused(undefined);
+  });
+
+  // Chunks of which the page holds two at most.
+  const big = (letter: string) => `${letter.repeat(800_000)}\n`;
+  const shown = (text: HTMLElement) => [...text.querySelectorAll("pre span")].map((each) => each.textContent?.[0]);
+  const LATER = "Later lines are not shown here.";
+  // Pages back until what was newest has gone from the window.
+  const off = async (chunks: string[]) => {
+    node.log = (request) => holding(chunks, { most: 1 })(request);
+    await open();
+    const text = await box();
+    for (const letter of ["b", "a"]) {
+      await press("Show earlier");
+      await waitFor(() => expect(shown(text)[0]).toBe(letter));
+    }
+    return text;
+  };
+
+  test("that Show earlier moved off its newest lines says so, and asks nothing by itself", async () => {
+    const text = await off(["a", "b", "c"].map(big));
+    expect(shown(text)).toStrictEqual(["a", "b"]);
+    expect(sentences()).toContain(LATER);
+    expect(button("Show later")).not.toBeNull();
+    expect(button("Newest")).not.toBeNull();
+    expect(within(region()).queryByText("Live")).toBeNull();
+    const calls = asked().length;
+    // Read down to the window's end: nothing moves and nothing is asked.
+    sized(text, 0);
+    scrollTo(text, 900);
+    for (const [away, back] of [
+      [() => focusManager.setFocused(false), () => focusManager.setFocused(true)],
+      [() => onlineManager.setOnline(false), () => onlineManager.setOnline(true)],
+      [() => changeSettings({ updates: 2000 }), () => changeSettings({ updates: 1000 })],
+    ]) {
+      away();
+      back();
+      await wait(3000);
+    }
+    focusManager.setFocused(undefined);
+    expect(asked()).toHaveLength(calls);
+    expect(text.scrollTop).toBe(900);
+    expect(shown(text)).toStrictEqual(["a", "b"]);
+    expect(button("Show later")).not.toBeNull();
+  });
+
+  test("goes on down by Show later, and can be followed once it is at the newest, also while paused", async () => {
+    changeSettings({ updates: 0 });
+    const text = await off(["a", "b", "c"].map(big));
+    sized(text, 900);
+    const calls = asked().length;
+    await press("Show later");
+    await waitFor(() => expect(button("Show later")).toBeNull());
+    expect(shown(text)).toStrictEqual(["b", "c"]);
+    // What came is below what is read: the box has not moved to it, though it stood at the window's end.
+    expect(text.scrollTop).toBe(900);
+    expect(sentences()).not.toContain(LATER);
+    // The one that brought the lines, and one that brought nothing and so says that they were the last.
+    expect(asked().slice(calls)).toStrictEqual(["getTaskLog 7 double 1 from 2", "getTaskLog 7 double 1 from 3"]);
+    expect(document.activeElement).toBe(text);
+    expect(within(region()).getByText("Paused")).toBeVisible();
+  });
+
+  test("keeps what is shown until Newest has the newest lines, and says why where it has not", async () => {
+    changeSettings({ updates: 0 });
+    const text = await off(["a", "b", "c"].map(big));
+    node.fails.getTaskLog = Code.Unavailable;
+    node.says = "the store did not answer";
+    await press("Newest");
+    await waitFor(() => expect(sentences()).toContain("The lines could not be read: the store did not answer."));
+    expect(shown(text)).toStrictEqual(["a", "b"]);
+    node.fails = {};
+    await press("Newest");
+    await waitFor(() => expect(button("Newest")).toBeNull());
+    expect(shown(await box())).toStrictEqual(["c"]);
+    expect(sentences()).not.toContain("could not be read");
+    expect(document.activeElement).toBe(await box());
+    expect(asked().at(-1)).toBe("getTaskLog 7 double 1 newest ");
+  });
+
+  test("is held once, whatever is made of the Updates setting, and none of it in the query cache", async () => {
+    const chunks = [big("a")];
+    node.log = (request) => holding(chunks, { most: 1 })(request);
+    await open();
+    const text = await box();
+    sized(text, 900);
+    scrollTo(text, 0);
+    for (const [index, updates] of ([2000, 0, 5000, 1000, 0, 1000] as const).entries()) {
+      chunks.push(big(`${index}`));
+      changeSettings({ updates });
+      await wait(1100);
+    }
+    expect(text.querySelector("pre")?.textContent?.length).toBeLessThanOrEqual(HELD);
+    await waitFor(() => expect(sentences()).toContain(LATER));
+    const cached = queryClient.getQueryCache().findAll({ queryKey: ["log"] });
+    expect(cached.map((query) => typeof query.state.data)).toStrictEqual(["number"]);
+  });
+
+  test("leaves nothing that holds its text in the query client once the sheet is closed", async () => {
+    node.log = holding(["one\n", "two\n"], { most: 1 });
+    await open();
+    await box();
+    await press("Show earlier");
+    await waitFor(() => expect(sentences()).toContain("one"));
+    await userEvent.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await wait(100);
+    // Both keep the function that asked, and with it the window.
+    expect(queryClient.getQueryCache().findAll({ queryKey: ["log"] })).toHaveLength(0);
+    expect(queryClient.getMutationCache().getAll()).toHaveLength(0);
+  });
+
+  test("asks nothing more once the sheet is closed, also in the middle of Show later", async () => {
+    const chunks = ["a", "b", "c"].map(big);
+    await off(chunks);
+    let answer = () => {};
+    node.log = (request) =>
+      new Promise<object>((resolve) => {
+        answer = () => resolve(holding(chunks, { most: 1 })(request));
+      });
+    const calls = asked().length;
+    await press("Show later");
+    await waitFor(() => expect(asked()).toHaveLength(calls + 1));
+    await userEvent.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    answer();
+    await wait(5000);
+    expect(asked()).toHaveLength(calls + 1);
+  });
+
+  test("asks once for a second click while the first is being answered", async () => {
+    node.log = holding(["one\n", "two\n"], { most: 1 });
+    await open();
+    await box();
+    const earlier = button("Show earlier") as HTMLElement;
+    // Both before anything is drawn anew.
+    act(() => {
+      earlier.click();
+      earlier.click();
+    });
+    await waitFor(() => expect(sentences()).toContain("one"));
+    await wait(100);
+    expect(asked().filter((call) => call.includes(" before "))).toHaveLength(1);
+  });
+
+  test("judges again whether its box scrolls when the box changes size", async () => {
+    // Told by what is observed: other parts of the page watch sizes too.
+    const told = new Map<Element, () => void>();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        tell: () => void;
+        constructor(tell: () => void) {
+          this.tell = tell;
+        }
+        observe(element: Element) {
+          told.set(element, this.tell);
+        }
+        disconnect() {}
+      },
+    );
+    await open();
+    const text = await box();
+    const heights = (scrollHeight: number) => {
+      Object.defineProperties(text, {
+        scrollHeight: { configurable: true, value: scrollHeight },
+        clientHeight: { configurable: true, value: 100 },
+      });
+      act(() => told.get(text)?.());
+    };
+    heights(1000);
+    expect(text).toHaveClass("is-tall");
+    // The window grew: all of the log is in sight.
+    heights(100);
+    expect(text).not.toHaveClass("is-tall");
+  });
+
+  test("does not give way to a new attempt while its reader is elsewhere in it", async () => {
+    node.log = (request) => holding([`of attempt ${request.attempt}\n`])(request);
+    await open();
+    const text = await box();
+    sized(text, 900);
+    scrollTo(text, 0);
+    running({ attempt: 2 });
+    await wait(2000);
+    await waitFor(() => expect(sentences()).toContain("Attempt 2 is newer"));
+    const choice = () => within(region()).getByRole("combobox", { name: "Attempt" });
+    expect(choice()).toHaveValue("1");
+    expect(await box(1)).toBe(text);
+    // Judged once, when it started: reading down to the end of the old one does not swap it either.
+    scrollTo(text, 900);
+    await wait(2000);
+    expect(choice()).toHaveValue("1");
+    await userEvent.selectOptions(choice(), "2");
+    expect(await box(2)).toHaveTextContent("of attempt 2");
+    expect(sentences()).not.toContain("is newer");
+  });
+
+  test("does not give way to a new attempt while text in it is selected", async () => {
+    node.log = (request) => holding([`of attempt ${request.attempt}\n`])(request);
+    await open();
+    const text = await box();
+    document.getSelection()?.selectAllChildren(text.querySelector("pre") as HTMLElement);
+    running({ attempt: 2 });
+    await wait(2000);
+    await waitFor(() => expect(sentences()).toContain("Attempt 2 is newer"));
+    expect(await box(1)).toBe(text);
+    document.getSelection()?.removeAllRanges();
+  });
+
+  test("gives the focus to the choice of attempt when a new one takes over, if the log had it", async () => {
+    node.log = (request) => holding([`of attempt ${request.attempt}\n`])(request);
+    await open();
+    await box();
+    const elsewhere = document.activeElement;
+    running({ attempt: 2 });
+    await wait(2000);
+    const second = await box(2);
+    expect(document.activeElement).toBe(elsewhere);
+    const choice = () => within(region()).getByRole("combobox", { name: "Attempt" });
+    // First from the text, then from the choice itself.
+    second.focus();
+    for (const attempt of [3, 4]) {
+      running({ attempt });
+      await wait(2000);
+      await box(attempt);
+      expect(document.activeElement).toBe(choice());
+    }
+  });
+
+  test.each([
+    ["with lines", ["one\n"]],
+    ["without any", []],
+  ])("keeps the focus at hand when Try again is answered %s", async (how, chunks) => {
+    node.fails.getTaskLog = Code.FailedPrecondition;
+    node.says = "this server keeps no history";
+    await open();
+    await waitFor(() => expect(button("Try again")).not.toBeNull());
+    node.fails = {};
+    node.log = holding(chunks, { ended: true });
+    await press("Try again");
+    await waitFor(() => expect(button("Try again")).toBeNull());
+    const near =
+      how === "with lines" ? await box() : within(region()).getByText("This attempt printed nothing.").parentElement;
+    expect(document.activeElement).toBe(near);
+  });
+
+  test("keeps to the latest attempt that was chosen by hand", async () => {
+    node.log = (request) => holding([`of attempt ${request.attempt}\n`])(request);
+    running({ attempt: 2 });
+    await open();
+    await box(2);
+    const choice = () => within(region()).getByRole("combobox", { name: "Attempt" });
+    await userEvent.selectOptions(choice(), "1");
+    await userEvent.selectOptions(choice(), "2");
+    running({ attempt: 3 });
+    await wait(2000);
+    await waitFor(() => expect(within(choice()).getAllByRole("option")).toHaveLength(3));
+    expect(choice()).toHaveValue("2");
+    expect(sentences()).toContain("Attempt 3 is newer");
+  });
+
+  test("tells a screen reader that asks also the lines that arrive with the end", async () => {
+    const chunks = ["one\n"];
+    let over = false;
+    node.log = (request) => holding(chunks, { ended: over })(request);
+    await open();
+    await box();
+    await userEvent.click(within(region()).getByRole("checkbox", { name: "Announce new lines" }));
+    chunks.push("last\n");
+    over = true;
+    await wait(1100);
+    await waitFor(() => expect(within(region()).getByTestId("said").textContent).toBe("last\n"));
+  });
+
+  test("that looks like a page is shown as the text it is", async () => {
+    node.log = holding(['<img src=x onerror="alert(1)"> <b>no</b>\n']);
+    await open();
+    const text = await box();
+    expect(text).toHaveTextContent('<img src=x onerror="alert(1)"> <b>no</b>');
+    expect(text.querySelector("img, b")).toBeNull();
+  });
+
+  test.each([
+    ["with the store's words", "the store did not answer"],
+    ["without an answer", undefined],
+  ])("that fails %s leaves the top bar live", async (_how, words) => {
+    node.fails.getTaskLog = Code.Unavailable;
+    node.says = words;
+    await open();
+    await waitFor(() => expect(sentences()).not.toContain("Waiting for the log."));
+    const bar = screen.getByRole("banner");
+    expect(bar).toHaveTextContent("Live from server-1");
+    expect(bar).not.toHaveTextContent(/cannot answer|not answering/);
+  });
+
+  test("is read back a part at a time, to its beginning", async () => {
+    changeSettings({ updates: 0 });
+    node.log = holding(["one\n", "two\n", "three\n"], { most: 1, ended: true });
+    await open();
+    const text = await box();
+    expect(text).toHaveTextContent("three");
+    expect(text).not.toHaveTextContent("two");
+    expect(sentences()).not.toContain("The beginning of the log.");
+    await userEvent.click(within(region()).getByRole("button", { name: "Show earlier" }));
+    await waitFor(() => expect(text).toHaveTextContent("two three"));
+    await userEvent.click(within(region()).getByRole("button", { name: "Show earlier" }));
+    await waitFor(() => expect(text).toHaveTextContent("one two three"));
+    expect(within(region()).queryByRole("button", { name: "Show earlier" })).toBeNull();
+    expect(sentences()).toContain("The beginning of the log.");
+    expect(asked().slice(1)).toStrictEqual(["getTaskLog 7 double 1 before 2", "getTaskLog 7 double 1 before 1"]);
+  });
+
+  test("that has nothing earlier to give stops offering it, and says why one could not be read", async () => {
+    changeSettings({ updates: 0 });
+    node.log = holding(["one\n", "two\n"], { most: 1 });
+    await open();
+    await box();
+    const earlier = () => within(region()).queryByRole("button", { name: "Show earlier" });
+    node.fails.getTaskLog = Code.Unavailable;
+    node.says = "the store did not answer";
+    await userEvent.click(earlier() as HTMLElement);
+    await waitFor(() => expect(sentences()).toContain("Earlier lines could not be read: the store did not answer."));
+    node.fails = {};
+    node.log = () => ({ text: new Uint8Array() });
+    await userEvent.click(earlier() as HTMLElement);
+    await waitFor(() => expect(earlier()).toBeNull());
+    expect(sentences()).not.toContain("could not be read");
+    expect(asked()).toHaveLength(3);
+  });
+
+  test("says nothing of new lines to a screen reader unless asked", async () => {
+    const chunks = ["one\n"];
+    node.log = (request) => holding(chunks)(request);
+    await open();
+    const text = await box();
+    expect(text.closest("[aria-live], [role=log], [role=status]")).toBeNull();
+    chunks.push("two\n");
+    await wait(1100);
+    await waitFor(() => expect(text).toHaveTextContent("two"));
+    const said = () => within(region()).getByTestId("said").textContent;
+    expect(said()).toBe("");
+    await userEvent.click(within(region()).getByRole("checkbox", { name: "Announce new lines" }));
+    expect(said()).toBe("");
+    chunks.push("three\n");
+    await wait(1100);
+    await waitFor(() => expect(said()).toBe("three\n"));
+    expect(within(region()).getByTestId("said")).toHaveAttribute("role", "status");
   });
 });

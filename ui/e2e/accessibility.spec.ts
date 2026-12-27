@@ -75,8 +75,16 @@ for (const colorScheme of ["light", "dark"] as const) {
       await page.goto(`${page.url()}?task=extract_orders`);
       const open = page.getByRole("dialog", { name: "extract_orders" });
       await expect(open.getByRole("table")).toBeVisible();
+      await expect(open.getByRole("region", { name: "Log of extract_orders, attempt 1" })).toContainText("extract_");
       await checkTheme(page, colorScheme);
       await check(page, testInfo, "a run's task");
+      // A log with a choice of attempt.
+      await trigger(page, ANY, "chain", newKey(`log-${colorScheme}`), { n: 1, seconds: 0 });
+      await expect(runState(page, "Succeeded")).toBeVisible({ timeout: 60_000 });
+      await page.goto(`${page.url()}?task=flaky`);
+      await expect(page.getByRole("combobox", { name: "Attempt" })).toBeVisible();
+      await expect(page.getByRole("region", { name: "Log of flaky, attempt 2" })).toContainText("flaky(2)");
+      await check(page, testInfo, "a log with a choice of attempt");
     });
 
     test("the runs and a past run's page have no serious violation", async ({ page }, testInfo) => {
