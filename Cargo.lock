@@ -1082,20 +1082,29 @@ name = "ostro-agent"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "hmac",
- "http-body-util",
- "hyper",
- "hyper-util",
- "jiff",
+ "ostro-blob",
  "ostro-proto",
  "serde",
  "serde_json",
- "sha2",
  "tokio",
  "tokio-stream",
  "tonic",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "ostro-blob"
+version = "0.0.0"
+dependencies = [
+ "hmac",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "jiff",
+ "sha2",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -1127,6 +1136,7 @@ dependencies = [
  "axum",
  "flate2",
  "hyper-util",
+ "ostro-blob",
  "ostro-core",
  "ostro-proto",
  "ostro-store",

@@ -6,10 +6,11 @@ set -eu
 # How many seconds a service may take to come up.
 PATIENCE=90
 
-# curl with Signature Version 4. The keys go through its standard input, not its command line.
+# curl with Signature Version 4. The keys go through its standard input, not its command line. No `--path-as-is`: curl
+# 8.14.1 refuses it beside `--aws-sigv4`, and a bucket's address has nothing to normalise.
 signed() {
     printf 'user = "%s:%s"\n' "$OSTRO_S3_KEY" "$OSTRO_S3_SECRET" |
-        curl -K - -s -o /dev/null -w '%{http_code}' --path-as-is --aws-sigv4 "aws:amz:$OSTRO_S3_REGION:s3" \
+        curl -K - -s -o /dev/null -w '%{http_code}' --aws-sigv4 "aws:amz:$OSTRO_S3_REGION:s3" \
             -H 'x-amz-content-sha256: UNSIGNED-PAYLOAD' "$@"
 }
 

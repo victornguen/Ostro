@@ -1,0 +1,27 @@
+[package]
+name = "ostro-blob"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# The store helpers that the tests of this crate and of its users share.
+testing = []
+
+[dependencies]
+# Storage requests are signed and sent by hand (AWS Signature Version 4 over plain HTTP): no storage SDK.
+hmac = "0.13.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["client", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+jiff.workspace = true
+sha2 = { version = "0.11.3", default-features = false }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util"] }
+
+[lints]
+workspace = true

@@ -11,6 +11,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
+use ostro_blob::testing::{self, store};
 use ostro_core::fact::{Cause, Fact, Ref, RunEnd, Value};
 use ostro_core::ir::Flow;
 use serde_json::{Value as Json, json};
@@ -319,41 +320,15 @@ async fn warm_starts() {
 
 // Values by reference.
 
-/// The local store of the test kit: endpoint, key and secret. `None` without it, after saying so (which fails in CI).
-fn store() -> Option<(String, String, String)> {
-    let found = ["OSTRO_TEST_S3", "OSTRO_TEST_S3_KEY", "OSTRO_TEST_S3_SECRET"].map(|name| std::env::var(name).ok());
-    if let [Some(endpoint), Some(key), Some(secret)] = found {
-        return Some((endpoint, key, secret));
-    }
-    skip("OSTRO_TEST_S3, OSTRO_TEST_S3_KEY and OSTRO_TEST_S3_SECRET are not set");
-    None
-}
-
-/// `curl` signing with the test keys, as the agent's store tests do: the status, then what it printed. Some curl
-/// versions do not send the payload hash and the store refuses the request without it.
+/// [`testing::signed`], with what it printed as text.
 fn signed(store: &(String, String, String), args: &[&str]) -> (u16, String) {
-    let user = format!("{}:{}", store.1, store.2);
-    let output = Command::new("curl")
-        .args(["-s", "--path-as-is", "-w", "\n%{http_code}", "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", &user])
-        .args(["-H", "x-amz-content-sha256: UNSIGNED-PAYLOAD"])
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "curl failed: {}", String::from_utf8_lossy(&output.stderr));
-    let text = String::from_utf8(output.stdout).unwrap();
-    let (body, status) = text.rsplit_once('\n').unwrap();
-    (status.trim().parse().unwrap(), body.to_owned())
+    let (status, printed) = testing::signed(store, args);
+    (status, String::from_utf8(printed).unwrap())
 }
 
 /// A versioned bucket of the test's own, and the agent's settings for it.
 fn bucket(store: &(String, String, String), name: &str) -> (String, Vec<(&'static str, String)>) {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() % 1_000_000_000;
-    let bucket = format!("ostro-{name}-{}-{nanos}", std::process::id());
-    assert_eq!(signed(store, &["-X", "PUT", &format!("{}/{bucket}", store.0)]).0, 200);
-    let enable = r#"<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>"#;
-    // `versioning=`: curl 7.88.1 signs a query key that has no `=` differently from the store.
-    let versioning = format!("{}/{bucket}?versioning=", store.0);
-    assert_eq!(signed(store, &["-X", "PUT", "--data-binary", enable, &versioning]).0, 200);
+    let bucket = testing::bucket(store, name, true);
     let env = vec![
         ("OSTRO_S3_ENDPOINT", store.0.clone()),
         ("OSTRO_S3_BUCKET", bucket.clone()),

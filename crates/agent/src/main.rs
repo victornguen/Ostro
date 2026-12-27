@@ -19,7 +19,7 @@ use tracing::{info, warn};
 
 use crate::agent::{Agent, MOST_CAPACITY, Settings};
 use crate::spool::{PROCESSES, Spool};
-use crate::storage::Storage;
+use crate::storage::{AgentStorage as _, Storage};
 
 const TABLE_REQUIRED: &str = "the agent must be able to read every process in the process table, process 1 \
 included: on Linux /proc mounted without hidepid (a capability to read past hidepid is not supported)";

@@ -9,6 +9,7 @@ rust-version = "1.100"
 publish = false
 
 [workspace.dependencies]
+ostro-blob = { path = "crates/blob" }
 ostro-core = { path = "crates/core" }
 ostro-proto = { path = "crates/proto" }
 ostro-store = { path = "crates/store" }

@@ -14,6 +14,7 @@ Design decisions are recorded in `docs/adr`; measured results in `docs/evidence`
 | `crates/store` | Postgres schema, batched fenced writes, recovery |
 | `crates/server` | gateway and core in one binary, lease handling |
 | `crates/agent` | process launch, heartbeats, Execution API facade, result spool |
+| `crates/blob` | client for S3-compatible object storage, signed by hand |
 | `crates/sim` | deterministic simulator: controlled time, network and crashes |
 | `python/analyzer` | read-only static DAG analyzer (standard library only) |
 | `python/compiler` | DAG file -> graph JSON, imported in a sandbox |

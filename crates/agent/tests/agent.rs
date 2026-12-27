@@ -9,6 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ostro_blob::testing::{bucket, fetch, store};
 use ostro_proto::prost::Message as _;
 use ostro_proto::v2::control_server::{Control, ControlServer};
 use ostro_proto::v2::{self as proto, FromAgent, ToAgent, from_agent, result::Outcome, to_agent};
@@ -1629,41 +1630,15 @@ async fn connections_that_say_nothing_are_bounded_and_closed_in_time() {
 
 // Values by reference.
 
-/// The local store of the test kit, or `None` after saying why. Fails when `CI` is set: a skipped suite would show
-/// as a pass there.
-fn store() -> Option<(String, String, String)> {
-    let found = ["OSTRO_TEST_S3", "OSTRO_TEST_S3_KEY", "OSTRO_TEST_S3_SECRET"].map(|name| std::env::var(name).ok());
-    if let [Some(endpoint), Some(key), Some(secret)] = found {
-        return Some((endpoint, key, secret));
-    }
-    eprintln!("SKIPPED: OSTRO_TEST_S3, OSTRO_TEST_S3_KEY and OSTRO_TEST_S3_SECRET are not set");
-    assert!(std::env::var_os("CI").is_none(), "SKIPPED: the store is not set (and CI is set, so the suite fails)");
-    None
-}
-
-/// `curl` with `args`: the status, then the headers (with `-D -`) and the body.
+/// [`fetch`], with what it printed as text: the status, then the headers (with `-D -`) and the body.
 fn curl(args: &[&str]) -> (u16, String) {
-    let output = Command::new("curl").args(["-s", "--path-as-is", "-w", "\n%{http_code}"]).args(args).output().unwrap();
-    assert!(output.status.success(), "curl failed: {}", String::from_utf8_lossy(&output.stderr));
-    let text = String::from_utf8(output.stdout).unwrap();
-    let (body, status) = text.rsplit_once('\n').unwrap();
-    (status.trim().parse().unwrap(), body.to_owned())
+    let (status, printed) = fetch(args);
+    (status, String::from_utf8(printed).unwrap())
 }
 
-/// A versioned bucket of the test's own, made with curl's own signing, and the agent's settings for it.
+/// A versioned bucket of the test's own, and the agent's settings for it.
 fn storage_env(store: &(String, String, String), name: &str) -> (String, Vec<(&'static str, String)>) {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() % 1_000_000_000;
-    let bucket = format!("ostro-{name}-{}-{nanos}", std::process::id());
-    let user = format!("{}:{}", store.1, store.2);
-    // Some curl versions do not send the payload hash and the store refuses the request: seen to work with curl 8.7.1
-    // and 7.88.1.
-    let signed =
-        ["--aws-sigv4", "aws:amz:us-east-1:s3", "--user", &user, "-H", "x-amz-content-sha256: UNSIGNED-PAYLOAD"];
-    assert_eq!(curl(&[&signed[..], &["-X", "PUT", &format!("{}/{bucket}", store.0)]].concat()).0, 200);
-    let enable = r#"<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>"#;
-    // `versioning=`: curl 7.88.1 signs a query key that has no `=` differently from the store.
-    let versioning = format!("{}/{bucket}?versioning=", store.0);
-    assert_eq!(curl(&[&signed[..], &["-X", "PUT", "--data-binary", enable, &versioning]].concat()).0, 200);
+    let bucket = bucket(store, name, true);
     let env = vec![
         ("OSTRO_S3_ENDPOINT", store.0.clone()),
         ("OSTRO_S3_BUCKET", bucket.clone()),

@@ -28,7 +28,7 @@ use tracing::{debug, error, info, warn};
 use crate::procs::{self, Proc};
 use crate::runner::{Conn, Event, FromRunner, Output, PENDING_LINES, ToRunner, Writer, line};
 use crate::spool::{self, Key, Record, Spool, Write, Written, key};
-use crate::storage::{Place, Storage, Unstored};
+use crate::storage::{AgentStorage as _, Place, Storage, Unstored};
 
 /// The server refuses an `Up` with more capacity or attempts than these.
 pub const MOST_CAPACITY: u32 = 1_000;

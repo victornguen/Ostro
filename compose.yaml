@@ -72,6 +72,7 @@ services:
   server-1:
     <<: *server
     environment: &server-1
+      <<: *storage
       OSTRO_DATABASE_URL: postgres://postgres:ostro-play@postgres:5432/postgres
       OSTRO_HISTORY_URL: postgres://postgres:ostro-play@postgres:5432/history
       OSTRO_NO_AUTH: "yes"
