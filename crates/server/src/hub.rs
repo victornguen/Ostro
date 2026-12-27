@@ -11,7 +11,7 @@ use ostro_proto::v2::{Agents, GetRunReply, ToAgent};
 use tokio::sync::{mpsc, oneshot};
 use tonic::Status;
 
-use crate::views::Held;
+use crate::views::{Held, Logged};
 
 /// What the node answers. Sent only once everything the answer depends on is committed.
 #[derive(Debug)]
@@ -31,6 +31,7 @@ pub enum Answer {
     Flow(Option<console::FlowPage>),
     RunPage(Option<console::RunPage>),
     TaskData(Held),
+    TaskLog(Held<Logged>),
     Agents(Agents),
 }
 
@@ -49,9 +50,9 @@ pub struct Command {
 /// A read is answered in the node's main loop. On a follower one is answered after each turn of the rest, so it holds up
 /// facts and the lease by one answer at most. On a leader it comes before the commands that wait, which wait for every
 /// read there is. The overview, and what holds ready tasks back, are built once for many reads. The rest of `Flow` and
-/// `RunPage` is built for every read, and grows with the flow's unfinished runs and the run's tasks. `TaskData` is of
-/// one task and takes no agents. The console's listener has two reads in flight at most and keeps no page: other
-/// browsers wait there for their turn, not here.
+/// `RunPage` is built for every read, and grows with the flow's unfinished runs and the run's tasks. `TaskData` and
+/// `TaskLog` are of one task and take no agents. The console's listener has two reads in flight at most and keeps no
+/// page: other browsers wait there for their turn, not here.
 pub enum Read {
     Run { run: RunId, reply: Reply },
     State { reply: Reply },
@@ -59,6 +60,7 @@ pub enum Read {
     Flow { flow: String, leads: Leads, reply: Reply },
     RunPage { run: RunId, specs_of: String, leads: Leads, reply: Reply },
     TaskData { run: RunId, task: String, reply: Reply },
+    TaskLog { run: RunId, task: String, reply: Reply },
     Agents { reply: Reply },
 }
 

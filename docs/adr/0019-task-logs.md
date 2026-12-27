@@ -91,8 +91,38 @@ start, end and report as ever. A stop does not wait for the store either. The ne
 is left, and one without storage settings leaves it where it is and says so. Once `end` is stored the cursor says so,
 and then the file and its cursor go.
 
-**Log bytes go nowhere else.** Not into the journal, not into what agents and servers say to each other, not into a
-server's memory.
+**Log bytes go nowhere else.** Not into the journal, not into what agents and servers say to each other, and into no
+node's state. A server holds a part of a log only while it answers a call for it.
+
+## Reading
+
+`GetTaskLog` of the console's service gives a part of one attempt's log. It reads the chunks from object storage, so
+any server answers, the leader is not asked and nothing is relayed: a log that is followed is the same call made again.
+`console.proto` says what is answered and refused.
+
+**The attempt is looked up first, as a task's data is (0017):** in the node's state, else in history. One thing
+differs. A node also answers for an ended run whose tasks it still keeps, since all that finding a log takes is kept
+there, where a task's values are not. So the last lines of a log that is followed do not wait for history to read that
+the run ended, and a server without history has them. An attempt above the task's count of attempts is NOT_FOUND; from
+history that count is one row. The node's turn is given back before the store is asked.
+
+**The store is asked for `end` first.** Then chunks are read one after another: forward from `from`, or back from
+`before` or from the newest, so that what was read is always a run of chunks without a hole. With `end` the newest is
+known. Without it, it is searched for: since chunk `n` is there only if all before it are, numbers that double are
+asked for and the gap is then halved, 24 requests at most. That finds it in a log of up to 4,094 chunks. Of a longer
+one the answer is from before the newest, and `from` walks on from there.
+
+**An answer is bounded** to whole chunks, 1 MiB and 64 of them. The count is there because a task that prints now and
+then leaves a chunk every 2 to 10 s, and a MiB of those is thousands of requests. The reads share the two places for
+reads of the store with `GetSource` (0018) and have 3 s for the wait and all of them together; what was read when they
+are up, or when a later chunk cannot be read, is the answer.
+
+**What is stored is not believed.** It comes from a worker. `end` is read up to 1 KiB and must have numbers that one
+log can have, a chunk is read up to 257 KiB, and a chunk that `end` counts must be there: otherwise DATA_LOSS. The bytes
+of a chunk are passed on as they are.
+
+The agent and the server build the keys with the same code (`ostro_blob::log_key`, `log_chunk`, `LOG_END`), and the
+test with a real task reads through the server what the agent stored.
 
 ## A process that outlives its attempt
 
@@ -136,6 +166,13 @@ process instead would leave the logs of tasks that start daemons without an end,
 - **Output of a killed task that Python still buffered is lost.** Standard output is flushed at each line, as before.
 - A task runs as the agent's user, so it can change or remove its own log and those of others, as it can the spool
   (0010).
+- **A server without history gives the logs of an ended run only while it keeps the run's tasks**: of 200 ended runs
+  at most.
+- **What reading costs was not measured**, nor how many open logs two places serve. A call is one request for `end`, one
+  for each chunk and, when there is no `end` and the call names no number, the search; each on a connection of its own.
+  A followed log with nothing new is two requests.
+- **A log whose oldest chunks a rule of the bucket has removed is not read back past them**: with `end` that is
+  DATA_LOSS, and without it the search may find no chunk at all.
 - **A slow store makes logs late, not starts.** A task that prints costs the store at least two objects. At 100 short
   tasks per second, a store in a container on the journal's machine did not keep up: after 30 s about 2,200 of 3,000
   logs waited on the worker's disk, which is the time their readers wait too. More places help the logs and cost

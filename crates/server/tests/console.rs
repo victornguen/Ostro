@@ -5,13 +5,13 @@ mod cluster;
 
 use std::path::{Path, PathBuf};
 
-use ostro_blob::sha256;
 use ostro_blob::testing::{self, store};
+use ostro_blob::{log_chunk, log_key, sha256};
 use ostro_core::fact::Fact;
 use ostro_core::model::RunId;
 use ostro_proto::console::{
     self, CancelRequest, GetFlowRequest, GetOverviewRequest, GetPastRunRequest, GetRecentRunsRequest, GetRunRequest,
-    GetSourceRequest, GetTaskDataRequest, ListEndedRunsRequest, RunState, TriggerRequest,
+    GetSourceRequest, GetTaskDataRequest, GetTaskLogRequest, ListEndedRunsRequest, RunState, TriggerRequest,
 };
 use ostro_proto::v2::{self as proto, AgentInfo, GetAgentsRequest};
 use serde_json::{Value as Json, json};
@@ -220,6 +220,40 @@ async fn a_port_that_is_taken_is_named_with_its_setting() {
         let error = String::from_utf8_lossy(&output.stderr).into_owned();
         assert!(!output.status.success() && error.contains(&format!("Error: {setting} {taken}")), "{error}");
         assert!(error.contains("in use"), "{error}");
+    }
+    std::fs::remove_dir_all(&cluster.directory).unwrap();
+    std::fs::remove_dir_all(&app).unwrap();
+}
+
+/// A task's log is in object storage and the task in every node's state: the leader and the standbys give the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_node_gives_a_tasks_log() {
+    let Some(store) = store() else { return };
+    let app = app("logs");
+    let (name, storage) = bucket(&store, "console-log");
+    let mut env = vec![("OSTRO_CONSOLE_DIR", app.to_str().unwrap())];
+    env.extend(storage.iter().map(|(name, value)| (*name, value.as_str())));
+    let Some(cluster) = Cluster::start("logs", &env).await else { return };
+    let addresses = cluster.addresses();
+    let _agent = FakeAgent::attach(&addresses, "fake", 3).await;
+    put_flow(&addresses, flow("f", &[("a", &[])], None)).await;
+    let run = trigger(&addresses, "f", "k").await.run;
+    let key = log_key("test", "f", run, "a", 1, &log_chunk(0)).unwrap();
+    testing::real(&store, &name).put(&key, b"printed\n".to_vec(), std::time::SystemTime::now()).await.unwrap();
+
+    for console in cluster.consoles() {
+        let mut browser = browser(&console, false);
+        let request = GetTaskLogRequest { run, task: "a".into(), attempt: 1, r#where: None };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        // A node may still be behind the journal, which has the task's assignment.
+        let log = loop {
+            match browser.get_task_log(request.clone()).await {
+                Ok(answer) => break answer.into_inner(),
+                Err(refused) => assert!(Instant::now() < deadline, "{console}: {refused}"),
+            }
+            sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!((&log.text[..], log.first, log.next, log.ended), (&b"printed\n"[..], 0, 1, false), "{console}");
     }
     std::fs::remove_dir_all(&cluster.directory).unwrap();
     std::fs::remove_dir_all(&app).unwrap();

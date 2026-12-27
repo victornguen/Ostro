@@ -5,9 +5,9 @@ package ostro.console.v1;
 // What the browser console may ask a node, and nothing else: the console's listener offers only this service.
 //
 // Any node answers the first three reads from its own fold of the journal, and the three of runs that ended from the
-// history database, which follows the journal; GetTaskData uses the one or the other, and GetSource reads object
-// storage. Trigger and Cancel are passed to the leader by the node that was asked, so the browser only ever talks to
-// the node that served its page.
+// history database, which follows the journal; GetTaskData uses the one or the other, GetSource reads object storage,
+// and GetTaskLog looks the task up in the one or the other and then reads object storage. Trigger and Cancel are passed
+// to the leader by the node that was asked, so the browser only ever talks to the node that served its page.
 //
 // Every time is in milliseconds since the Unix epoch. A time that is absent was not recorded: the console says so
 // and never fills one in. A run's id is text in the browser, where a 64-bit number is awkward as a link or a key.
@@ -42,6 +42,17 @@ service Console {
   // page waits for them: the 3 s are for the wait for a place and the read together, and UNAVAILABLE too when no place
   // comes free in them.
   rpc GetSource(GetSourceRequest) returns (Source);
+  // What one attempt of a task printed, as its worker stores it while the attempt runs and after (see `TaskLog`). Any
+  // server answers. The task is looked up as for GetTaskData, but a run that ended is answered for by the node itself
+  // while it still has the run's tasks, as for GetRun. Nothing stored for an attempt is an empty `text` with `ended`
+  // false, not an error: it may not have printed yet, or its log may be lost for good.
+  // FAILED_PRECONDITION "this server has no object storage, so it has no logs", whatever is asked for; or "this server
+  // keeps no history", when only history could tell of the run. NOT_FOUND: no such run or task, or an attempt that the
+  // task has not had. Its reads of the store share the two places of GetSource, with 3 s for the wait for a place and
+  // all of them together: UNAVAILABLE when no place comes free, or the store does not answer in that time or answers
+  // with an error; and, as GetTaskData, when neither the node nor history can say whether there is such a run.
+  // DATA_LOSS when what is stored cannot be a log. Once a chunk was read, what was read is given and not the error.
+  rpc GetTaskLog(GetTaskLogRequest) returns (TaskLog);
   // As Control.Trigger: the same checks, the same refusals, word for word.
   rpc Trigger(TriggerRequest) returns (TriggerReply);
   rpc Cancel(CancelRequest) returns (CancelReply);
@@ -624,3 +635,33 @@ message Stored {
 message GetSourceRequest { string code_hash = 1; }
 
 message Source { string text = 1; }
+
+message GetTaskLogRequest {
+  int64 run = 1 [jstype = JS_STRING];
+  string task = 2;
+  uint32 attempt = 3;        // from 1
+  oneof where {              // neither: the newest chunks
+    uint32 from = 4;         // chunks from this number on
+    uint32 before = 5;       // the chunks just before this number
+  }
+}
+
+// A part of one attempt's log. The worker stores it in chunks numbered from 0, each written once and in order, and
+// after the last of them an object that says how the log ended, which may never come. `text` holds whole chunks, those
+// from number `first` up to but without number `next`, with the bytes as the task wrote them: not always UTF-8.
+//
+// An answer has 1 MiB and 64 chunks at most, and may have fewer than are stored, also when it names none of the two:
+// when the call's time ran out, or a chunk could not be read. `first` above 0: there are earlier chunks, which `before`
+// = `first` asks for. Later ones are asked for with `from` = `next`; a `next` that does not move has nothing new yet.
+// When `text` is empty, `first` and `next` are the same: the number the request named, or 0 if it named none. Once the
+// log's end is stored, a number above the number of its chunks is taken as that number, and `cut` and `bytes` are told,
+// whether or not `text` reaches the end. Of a log with more than 4,094 chunks and no end stored, an answer to a request
+// that names no number may end before the newest chunk: `from` walks on from there.
+message TaskLog {
+  bytes text = 1;            // whole chunks, in order, at most 1 MiB
+  uint32 first = 2;          // number of the first chunk in text
+  uint32 next = 3;           // number to ask `from` with next
+  bool ended = 4;            // the end object is stored and text reaches it
+  bool cut = 5;              // the worker kept only the first 16 MiB
+  uint64 bytes = 6;          // of the whole log; 0 until it ended
+}

@@ -332,6 +332,14 @@ impl History {
         Ok((reach, row.map(|(params_json, graph_json)| Pinned { params_json, graph_json })))
     }
 
+    /// The attempts that the task at this position of a run had: 0 for one of which history has no row, as nothing
+    /// happened to it.
+    pub async fn attempts(&self, run: RunId, position: i32) -> Result<i64, StoreError> {
+        let sql = "select attempts from task where shard = $1 and run = $2 and position = $3";
+        let asked = sqlx::query_scalar(sql).bind(self.shard).bind(run).bind(position);
+        Ok(asked.fetch_optional(&self.pool).await?.unwrap_or(0))
+    }
+
     /// What the tasks at these positions of a run returned, in the order asked for. One that is not in the answer has
     /// nothing recorded. The texts take [`MOST_OUTPUT_BYTES`] together: from the first that does not fit on, they are
     /// left out.

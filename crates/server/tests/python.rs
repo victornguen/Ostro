@@ -14,12 +14,13 @@ use std::time::Duration;
 use ostro_blob::testing::{self, store};
 use ostro_core::fact::{Cause, Fact, Ref, RunEnd, Value};
 use ostro_core::ir::Flow;
-use ostro_proto::console::GetSourceRequest;
+use ostro_proto::console::get_task_log_request::Where;
+use ostro_proto::console::{GetSourceRequest, GetTaskLogRequest, TaskLog};
 use serde_json::{Value as Json, json};
 use tokio::time::{Instant, sleep};
 
 use crate::cluster::{
-    Cluster, RealAgent, Stamp, app, browser, bucket, clock_offset, compile, enable_feature, ends, percentiles,
+    Browser, Cluster, RealAgent, Stamp, app, browser, bucket, clock_offset, compile, enable_feature, ends, percentiles,
     put_flow, put_flow_command, runs_the_runner, set_limit, skip, test_python, trigger_with,
 };
 
@@ -32,12 +33,23 @@ const GRACE: Duration = Duration::from_secs(1);
 /// Three servers with the module's flows and limits, and one real agent with more settings `env`. `None`, after saying
 /// why, without the services.
 async fn start(name: &str, capacity: u32, grace: Duration, env: &[(&str, String)]) -> Option<(Cluster, RealAgent)> {
+    start_with(&[], name, capacity, grace, env).await
+}
+
+/// As `start`, with more settings `servers` for the servers.
+async fn start_with(
+    servers: &[(&str, &str)],
+    name: &str,
+    capacity: u32,
+    grace: Duration,
+    env: &[(&str, String)],
+) -> Option<(Cluster, RealAgent)> {
     if std::env::var_os("TEST_DATABASE_URL").is_none() {
         skip("TEST_DATABASE_URL is not set");
         return None;
     }
     let python = test_python()?;
-    let cluster = Cluster::start(name, &[]).await?;
+    let cluster = Cluster::start(name, servers).await?;
     let addresses = cluster.addresses();
     let (flows, limits) = compile(&python, MODULE, POOL, &cluster.directory.join("ir"));
     for (limit, capacity) in limits {
@@ -557,13 +569,22 @@ async fn inv9_the_next_agent_waits_for_a_process_that_holds_a_tasks_output() {
 }
 
 /// What a real task prints, what it tells `logging` and the traceback it ends with are in the store under a key that
-/// the journal alone gives, with a log for each attempt; and the first of it while the task still runs.
+/// the journal alone gives, with a log for each attempt; and the first of it while the task still runs. The console's
+/// server gives each of them.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tasks_output_is_in_the_store_a_log_for_each_attempt() {
     let Some(store) = store() else { return };
     let (bucket, env) = bucket(&store, "e2e-logs");
-    let Some((cluster, mut agent)) = start("py_logs", 4, GRACE, &env).await else { return };
+    let app = app("py_logs");
+    let mut servers = vec![("OSTRO_CONSOLE_DIR", app.to_str().unwrap())];
+    servers.extend(env.iter().map(|(name, value)| (*name, value.as_str())));
+    let Some((cluster, mut agent)) = start_with(&servers, "py_logs", 4, GRACE, &env).await else { return };
     let directory = cluster.directory.display().to_string();
+    let mut console = browser(&cluster.consoles()[0], false);
+    let mut log = async |run: i64, attempt: u32, wanted: Option<Where>| -> TaskLog {
+        let request = GetTaskLogRequest { run, task: "talk".into(), attempt, r#where: wanted };
+        console.get_task_log(request).await.unwrap().into_inner()
+    };
     let run = trigger_with(&cluster.addresses(), "talks", "one", "").await.run;
     let prefix = |attempt: u32| format!("logs/test/talks/{run}/talk/{attempt}/");
     let names = |attempt: u32| {
@@ -579,6 +600,10 @@ async fn a_tasks_output_is_in_the_store_a_log_for_each_attempt() {
     assert_eq!(names(1), ["000000"], "the task sleeps 6 s after its first line: this one is of a running task");
     let first = testing::object(&store, &bucket, &format!("{}000000", prefix(1)));
     assert_eq!(first, b"before the pause, attempt 1\n");
+    // The console's node may still be behind the journal.
+    console_has_attempt(&mut browser(&cluster.consoles()[0], false), run).await;
+    let under_way = log(run, 1, None).await;
+    assert_eq!((under_way.text, under_way.next, under_way.ended), (first, 1, false));
 
     let (end, _) = finished(&cluster, &mut agent, run, Duration::from_secs(60)).await;
     assert_eq!(end, RunEnd::Failed, "see {directory}");
@@ -597,6 +622,16 @@ async fn a_tasks_output_is_in_the_store_a_log_for_each_attempt() {
         let said = testing::object(&store, &bucket, &format!("{}end", prefix(attempt)));
         let said: Json = serde_json::from_slice(&said).unwrap();
         assert_eq!(said, json!({"chunks": chunks.len(), "bytes": text.len(), "cut": false}));
+        let whole = TaskLog {
+            text: text.clone(),
+            first: 0,
+            next: u32::try_from(chunks.len()).unwrap(),
+            ended: true,
+            cut: false,
+            bytes: text.len() as u64,
+        };
+        assert_eq!(log(run, attempt, None).await, whole);
+        assert_eq!(log(run, attempt, Some(Where::From(0))).await, whole);
         let text = String::from_utf8(text).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[..2], [format!("before the pause, attempt {attempt}").as_str(), "after the pause"], "{text}");
@@ -607,4 +642,15 @@ async fn a_tasks_output_is_in_the_store_a_log_for_each_attempt() {
     let left = agent.stop();
     assert!(left.is_empty(), "left running: {left:?}, see {directory}");
     std::fs::remove_dir_all(&cluster.directory).unwrap();
+    std::fs::remove_dir_all(&app).unwrap();
+}
+
+/// Returns once this console's node has the first attempt of `talk`, which its journal already has.
+async fn console_has_attempt(console: &mut Browser, run: i64) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let request = GetTaskLogRequest { run, task: "talk".into(), attempt: 1, r#where: None };
+    while let Err(refused) = console.get_task_log(request.clone()).await {
+        assert!(Instant::now() < deadline, "{refused}");
+        sleep(Duration::from_millis(50)).await;
+    }
 }

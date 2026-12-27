@@ -5,6 +5,7 @@ mod console;
 mod gateway;
 mod hub;
 mod leader;
+mod logs;
 mod node;
 mod past;
 mod projector;

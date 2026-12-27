@@ -243,10 +243,10 @@ pub fn run_page(source: &Source<'_>, run: RunId, most_spans: usize, specs_of: &s
     })
 }
 
-/// What a node can say of a task's data.
+/// What a node can say of a task of a run: its data, or what else was asked.
 #[derive(Debug)]
-pub enum Held {
-    Data(console::TaskData),
+pub enum Held<T = console::TaskData> {
+    Data(T),
     /// The run's version has no such task.
     NoTask,
     /// The run ended then: a node keeps no values of it, also where it still has the tasks.
@@ -265,6 +265,31 @@ pub fn task_data(state: &State, recent: &Recent, run: RunId, task: &str) -> Held
     };
     let data = flow.position(task).and_then(|position| data_of(flow, position, &row.params, returned));
     data.map_or(Held::NoTask, Held::Data)
+}
+
+/// Where a task's logs are, but for the names the reader has, and how many attempts it has had.
+#[derive(Debug)]
+pub struct Logged {
+    pub namespace: String,
+    pub flow: String,
+    pub attempts: u32,
+}
+
+/// Of an unfinished run, and also of one that ended while the node still has its tasks: unlike its values, all that
+/// finding a log takes is kept.
+pub fn task_log(state: &State, recent: &Recent, run: RunId, task: &str) -> Held<Logged> {
+    let kept = || recent.kept().find(|(id, _)| *id == run).map(|(_, row)| row);
+    let row = state.run(run).or_else(kept);
+    let found = row.and_then(|row| Some((row, state.flows().get(&row.flow)?.versions.get(&row.version)?)));
+    let Some((row, flow)) = found else {
+        return recent.end(run).map_or(Held::Unknown, |(_, at)| Held::Ended(at));
+    };
+    let logged = flow.position(task).map(|position| Logged {
+        namespace: flow.ir().namespace.clone(),
+        flow: row.flow.clone(),
+        attempts: row.tasks.get(usize::from(position)).map_or(0, |task| task.attempts),
+    });
+    logged.map_or(Held::NoTask, Held::Data)
 }
 
 /// The data of the task at `position`, whose inputs are what the leader would send its agent. `returned` tells what a

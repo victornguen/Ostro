@@ -426,6 +426,7 @@ pub fn answer(
         Read::TaskData { run, task, reply } => {
             (reply, Ok(Answer::TaskData(views::task_data(state, recent, run, &task))))
         }
+        Read::TaskLog { run, task, reply } => (reply, Ok(Answer::TaskLog(views::task_log(state, recent, run, &task)))),
         Read::Agents { reply } => {
             (reply, leader.map(|leader| Answer::Agents(views::agents(leader))).ok_or_else(ostro_proto::standby))
         }

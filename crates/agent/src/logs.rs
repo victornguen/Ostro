@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
+use ostro_blob::{LOG_END, log_chunk};
 use serde_json::json;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::{Instant, sleep};
@@ -80,7 +81,7 @@ impl Logs {
     pub fn begin(&self, task: u32, place: Place) -> Option<String> {
         let cursor = Cursor { task, place, ..Cursor::default() };
         // With the longest last segment: every chunk's key must fit the store, not only their prefix.
-        if let Err(error) = cursor.place.log("000000") {
+        if let Err(error) = cursor.place.log(&log_chunk(0)) {
             warn!(key = ?cursor.key(), "its output is not shipped: {error}");
             return None;
         }
@@ -195,7 +196,7 @@ impl Shipper {
         if !log.ended {
             self.tail(&mut log, &path, &prefix, over).await;
             let end = json!({"chunks": log.chunks, "bytes": log.bytes, "cut": log.cut}).to_string();
-            self.put(false, &format!("{prefix}end"), || Ok(Some(end.clone().into_bytes()))).await;
+            self.put(false, &format!("{prefix}{LOG_END}"), || Ok(Some(end.clone().into_bytes()))).await;
             // Before the file goes, or changes under a process that outlived the attempt: the next agent must not count
             // the log again from what is left.
             log.ended = true;
@@ -208,7 +209,7 @@ impl Shipper {
     /// machine went down: neither it nor the log is synced, so either may have lost its end. What is stored stays as it
     /// is, whatever is left of the file; what neither has is lost.
     async fn resume(&self, log: &mut Cursor, path: &Path, prefix: &str) {
-        if self.get(false, &format!("{prefix}end")).await.is_some() {
+        if self.get(false, &format!("{prefix}{LOG_END}")).await.is_some() {
             log.ended = true;
             return;
         }
@@ -222,7 +223,7 @@ impl Shipper {
     async fn stored(&self, live: bool, log: &mut Cursor, prefix: &str) -> u64 {
         let mut of_file = 0;
         while !log.cut {
-            let key = format!("{prefix}{:06}", log.chunks);
+            let key = format!("{prefix}{}", log_chunk(log.chunks));
             let Some(body) = self.get(live, &key).await else { break };
             let bytes = body.len() as u64;
             log.cut = log.bytes >= MOST_LOG_BYTES;
@@ -287,7 +288,7 @@ impl Shipper {
 
     /// Stores the next chunk of what is in the file up to `end`. False if the file no longer has it, since it was emptied.
     async fn chunk(&self, live: bool, log: &mut Cursor, path: &Path, prefix: &str, end: u64) -> bool {
-        let key = format!("{prefix}{:06}", log.chunks);
+        let key = format!("{prefix}{}", log_chunk(log.chunks));
         if log.bytes >= MOST_LOG_BYTES {
             // On a line of its own.
             let before = log.at.saturating_sub(1);

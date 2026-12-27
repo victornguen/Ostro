@@ -181,9 +181,17 @@ pub fn page(past: PastRun) -> anyhow::Result<(console::RunPage, u32)> {
 pub struct Asked {
     flow: Flow,
     params: Json,
-    position: u16,
+    pub position: u16,
     /// The task itself, then those it reads from, each once.
     pub positions: Vec<i32>,
+}
+
+impl Asked {
+    /// Where the task's logs are, of a task with this many attempts.
+    pub fn logged(&self, attempts: i64) -> views::Logged {
+        let ir = self.flow.ir();
+        views::Logged { namespace: ir.namespace.clone(), flow: ir.id.clone(), attempts: count(attempts) }
+    }
 }
 
 /// `None`: the run's version has no such task.

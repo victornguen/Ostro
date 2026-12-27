@@ -8,13 +8,11 @@
 
 use std::time::{Duration, SystemTime};
 
-use ostro_blob::{Answer, Fault, MOST_ANSWER, segment};
+use ostro_blob::{Answer, Fault, LONGEST_KEY, MOST_ANSWER, log_key, segment};
 pub use ostro_blob::{Storage, VARIABLES};
 use serde::{Deserialize, Serialize};
 use tokio::time::sleep;
 
-/// The longest object key a store takes.
-const LONGEST_KEY: usize = 1024;
 /// A request the store did not answer, or answered with 5xx, is tried again this many times in all, the pause
 /// doubling from `FIRST_PAUSE`, each try bounded by the client's 5 s: at most about 29 s. A storage call has bounds
 /// of its own, not the agent's preparing or start deadlines: it runs while the attempt is running and its lease is
@@ -65,7 +63,7 @@ impl Place {
     /// `logs/{namespace}/{flow}/{run}/{task}/{attempt}/{name}`, encoded as `key`. Without the nonce, so that a reader
     /// finds it from what the journal and history say: a committed assignment always has a new attempt number.
     pub fn log(&self, name: &str) -> Result<String, String> {
-        self.under("logs", &self.attempt.to_string(), name)
+        log_key(&self.namespace, &self.flow, self.run, &self.task, self.attempt, name)
     }
 
     fn under(&self, root: &str, attempt: &str, last: &str) -> Result<String, String> {

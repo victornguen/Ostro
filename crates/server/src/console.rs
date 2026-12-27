@@ -17,15 +17,15 @@ use axum::http::{HeaderValue, Method, StatusCode, Uri, response};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response as HttpResponse};
 use axum::routing::get;
-use ostro_blob::{Fault, Storage, longer_than, sha256};
+use ostro_blob::{Fault, Storage, log_chunk, log_key, longer_than, sha256};
 use ostro_core::fact::RunEnd;
 use ostro_core::model::RunId;
 use ostro_proto::MAX_MESSAGE_BYTES;
-use ostro_proto::console::{self, console_server::Console, console_server::ConsoleServer};
+use ostro_proto::console::{self, console_server::Console, console_server::ConsoleServer, get_task_log_request::Where};
 use ostro_proto::v2::control_client::ControlClient;
 use ostro_proto::v2::control_server::Control as _;
 use ostro_proto::v2::{self as proto, Agents};
-use ostro_store::{History, LeaderInfo, Reach, StoreError, Wanted};
+use ostro_store::{History, LeaderInfo, Pinned, Reach, StoreError, Wanted};
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, timeout, timeout_at};
 use tonic::service::Routes;
@@ -42,9 +42,9 @@ use tracing::warn;
 use crate::clock;
 use crate::gateway::{Gateway, unexpected};
 use crate::hub::{Answer, Leads, Read, Reply};
-use crate::past;
 use crate::views::Held;
 use crate::wire::check_name;
+use crate::{logs, past};
 
 /// Pages this listener asks of the node at once. The node answers them in its main loop.
 const TURNS: usize = 2;
@@ -63,8 +63,8 @@ const PACE: Duration = Duration::from_secs(5);
 /// How long a read of history may take, the wait for a connection included. The pool's own limits do not bound it: a
 /// server that has gone silent after connecting is waited for. A read of object storage is given the same.
 const HISTORY: Duration = Duration::from_secs(3);
-/// How long the node may take to say whether it has the run of a task's data, the wait for a turn included. History can
-/// answer for a run that ended also when the node cannot.
+/// How long the node may take to say whether it has the run of a task, the wait for a turn included. History can answer
+/// for a run that ended also when the node cannot.
 const NODE: Duration = Duration::from_secs(1);
 /// Past runs' pages that are built at a time.
 const PAST_PAGES: usize = 2;
@@ -254,12 +254,14 @@ pub struct Pages {
     store_reads: Arc<Semaphore>,
     /// The log's pace for source that the store does not give.
     unsourced: Arc<Paced>,
+    /// And for a task's log that it does not give.
+    unlogged: Arc<Paced>,
 }
 
 impl Pages {
     pub fn new(gateway: Gateway, address: String, history: Option<History>, storage: Option<Arc<Storage>>) -> Self {
         let turns = Arc::new(Semaphore::new(TURNS));
-        let (told, unread, unanswered, unshown, crowded, unsourced) = Default::default();
+        let (told, unread, unanswered, unshown, crowded, unsourced, unlogged) = Default::default();
         let past_pages = Arc::new(Semaphore::new(PAST_PAGES));
         let store_reads = Arc::new(Semaphore::new(STORE_READS));
         Self {
@@ -276,6 +278,7 @@ impl Pages {
             storage,
             store_reads,
             unsourced,
+            unlogged,
         }
     }
 
@@ -369,6 +372,53 @@ impl Pages {
         Err(did_not_answer())
     }
 
+    /// Looks up a task of a run, for its data or its log: `read` asks the node, and `held` takes the node's answer.
+    /// History is read for a run that ended without the node having what is asked, and when the node says nothing.
+    async fn task_of<T>(
+        &self,
+        run: RunId,
+        read: impl FnOnce(Reply) -> Read + Send + 'static,
+        held: impl FnOnce(Answer) -> Result<Held<T>, Status>,
+    ) -> Result<Looked<T>, Status> {
+        let asked = async {
+            let (turn, gateway) = (self.turn().await?, self.gateway.clone());
+            // A task of its own, as for a page.
+            let asked = tokio::spawn(async move {
+                let _turn = turn;
+                gateway.read(read).await
+            });
+            asked.await.map_err(|_| Status::internal("the data could not be read"))?
+        };
+        let late = || Err(Status::unavailable("this server did not say in time whether it has this run"));
+        // When the run ended, if the node knows, or why the node said nothing: history may have the run all the same.
+        let ended = match timeout(NODE, asked).await.unwrap_or_else(|_| late()) {
+            Ok(answer) => match held(answer)? {
+                Held::Data(data) => return Ok(Looked::Node(data)),
+                Held::NoTask => return Err(no_task()),
+                Held::Ended(at) => Ok(Some(at)),
+                Held::Unknown => Ok(None),
+            },
+            Err(silent) => Err(silent),
+        };
+
+        let history = match (self.history(), &ended) {
+            (Err(_), Err(silent)) => return Err(silent.clone()),
+            (history, _) => history?,
+        };
+        // One limit for the wait for a place and for the reads of history.
+        let until = Instant::now() + HISTORY;
+        let place = self.place(until, run).await?;
+        let (reach, pinned) = self.recall(until, history.pinned(run)).await?;
+        let pinned = pinned.ok_or_else(|| match ended {
+            Err(silent) => silent,
+            Ok(Some(at)) if reach.time <= at => {
+                Status::unavailable("history has not read as far as the end of this run yet")
+            }
+            Ok(_) => Status::not_found("this server has no such unfinished run, and history no such run that ended"),
+        })?;
+        Ok(Looked::History { pinned, place, until })
+    }
+
     /// Works on the rows of a past run off the threads that schedule. Work that has begun cannot be stopped, so its
     /// place goes with it and is free when it is done, whether or not the browser still waits.
     async fn build<T: Send + 'static>(
@@ -456,6 +506,18 @@ impl Told {
         };
         said.get_or_init(|| answer).await.1.clone()
     }
+}
+
+/// Where a task of a run was found.
+enum Looked<T> {
+    /// What the node answered.
+    Node(T),
+    /// History has the run: what it is pinned to, a place to build from that, and how long history may still take.
+    History { pinned: Pinned, place: OwnedSemaphorePermit, until: Instant },
+}
+
+fn no_task() -> Status {
+    Status::not_found("the run's version of its flow has no such task")
 }
 
 type Marking = MapResponse<Channel, fn(response::Response<tonic::body::Body>) -> response::Response<tonic::body::Body>>;
@@ -624,46 +686,19 @@ impl Console for Pages {
 
     async fn get_task_data(&self, request: Request<console::GetTaskDataRequest>) -> Answered<console::TaskData> {
         let console::GetTaskDataRequest { run, task } = request.into_inner();
-        let no_task = || Status::not_found("the run's version of its flow has no such task");
         let wanted = task.clone();
-        let held = async {
-            let (turn, gateway) = (self.turn().await?, self.gateway.clone());
-            // A task of its own, as for a page.
-            let held = tokio::spawn(async move {
-                let _turn = turn;
-                gateway.read(|reply| Read::TaskData { run, task: wanted, reply }).await
-            });
-            held.await.map_err(|_| Status::internal("the data could not be read"))?
+        let read = move |reply| Read::TaskData { run, task: wanted, reply };
+        let held = |answer| match answer {
+            Answer::TaskData(held) => Ok(held),
+            other => Err(unexpected(other)),
         };
-        let late = || Err(Status::unavailable("this server did not say in time whether it has this run"));
-        // When the run ended, if the node knows, or why the node said nothing: history may have the run all the same.
-        let ended = match timeout(NODE, held).await.unwrap_or_else(|_| late()) {
-            Ok(Answer::TaskData(Held::Data(data))) => return Ok(Response::new(data)),
-            Ok(Answer::TaskData(Held::NoTask)) => return Err(no_task()),
-            Ok(Answer::TaskData(Held::Ended(at))) => Ok(Some(at)),
-            Ok(Answer::TaskData(Held::Unknown)) => Ok(None),
-            Ok(other) => return Err(unexpected(other)),
-            Err(silent) => Err(silent),
+        let (pinned, place, until) = match self.task_of(run, read, held).await? {
+            Looked::Node(data) => return Ok(Response::new(data)),
+            Looked::History { pinned, place, until } => (pinned, place, until),
         };
-
-        let history = match (self.history(), &ended) {
-            (Err(_), Err(silent)) => return Err(silent.clone()),
-            (history, _) => history?,
-        };
-        // One limit for the wait for a place and for both reads.
-        let until = Instant::now() + HISTORY;
-        let place = self.place(until, run).await?;
-        let (reach, pinned) = self.recall(until, history.pinned(run)).await?;
-        let pinned = pinned.ok_or_else(|| match ended {
-            Err(silent) => silent,
-            Ok(Some(at)) if reach.time <= at => {
-                Status::unavailable("history has not read as far as the end of this run yet")
-            }
-            Ok(_) => Status::not_found("this server has no such unfinished run, and history no such run that ended"),
-        })?;
         let (place, asked) = self.build(place, run, move || past::asked(&pinned, &task)).await?;
         let asked = asked.ok_or_else(no_task)?;
-        let kept = self.recall(until, history.outputs(run, &asked.positions)).await?;
+        let kept = self.recall(until, self.history()?.outputs(run, &asked.positions)).await?;
         let (_, data) = self.build(place, run, move || past::data(&asked, &kept)).await?;
         Ok(Response::new(data))
     }
@@ -696,6 +731,67 @@ impl Console for Pages {
             warn!(times, hash, "cannot give a task's source: {why}");
         }
         Err(refused)
+    }
+
+    async fn get_task_log(&self, request: Request<console::GetTaskLogRequest>) -> Answered<console::TaskLog> {
+        let console::GetTaskLogRequest { run, task, attempt, r#where: wanted } = request.into_inner();
+        let none = || Status::failed_precondition("this server has no object storage, so it has no logs");
+        let storage = self.storage.as_ref().ok_or_else(none)?;
+        let (named, asked_for) = (task.clone(), task.clone());
+        let read = move |reply| Read::TaskLog { run, task: named, reply };
+        let held = |answer| match answer {
+            Answer::TaskLog(held) => Ok(held),
+            other => Err(unexpected(other)),
+        };
+        let logged = match self.task_of(run, read, held).await? {
+            Looked::Node(logged) => logged,
+            Looked::History { pinned, place, until } => {
+                let (_place, asked) = self.build(place, run, move || past::asked(&pinned, &asked_for)).await?;
+                let asked = asked.ok_or_else(no_task)?;
+                let attempts = self.history()?.attempts(run, asked.position.into());
+                asked.logged(self.recall(until, attempts).await?)
+            }
+        };
+        if !(1..=logged.attempts).contains(&attempt) {
+            return Err(Status::not_found("the task has had no attempt of this number"));
+        }
+        let key = |name: &str| log_key(&logged.namespace, &logged.flow, run, &task, attempt, name);
+        // As the agent asks before it gives an attempt a file: with names that cannot be in a key nothing was stored.
+        let Ok(prefix) = key(&log_chunk(0)).and_then(|_| key("")) else {
+            let at = match wanted {
+                Some(Where::From(at) | Where::Before(at)) => at,
+                None => 0,
+            };
+            return Ok(Response::new(console::TaskLog { first: at, next: at, ..Default::default() }));
+        };
+
+        let mut reading = logs::Reading::default();
+        let failed = match self.of_store(reading.read(storage, &prefix, wanted)).await? {
+            Some(read) => read.err(),
+            None => {
+                let late = format!("no answer before the call's {} s were up", HISTORY.as_secs());
+                Some(logs::Failed::Store(Fault::Silent(late)))
+            }
+        };
+        if let Some(failed) = failed {
+            let (refused, why) = match failed {
+                logs::Failed::Damaged(why) => {
+                    (Status::data_loss("what is stored as this attempt's log is damaged"), why.to_owned())
+                }
+                logs::Failed::Store(fault @ Fault::Refused(_)) => {
+                    (Status::unavailable("the store refused the request"), fault.to_string())
+                }
+                logs::Failed::Store(fault) => (Status::unavailable("the store did not answer"), fault.to_string()),
+            };
+            if let Some(times) = self.unlogged.happened() {
+                warn!(times, run, task, attempt, "cannot read a task's log: {why}");
+            }
+            // What was read is worth more to who is waiting than the error, which the next call meets again.
+            if reading.is_empty() {
+                return Err(refused);
+            }
+        }
+        Ok(Response::new(reading.answer()))
     }
 }
 
@@ -738,7 +834,9 @@ mod tests {
     use axum::body::{Body, Bytes, to_bytes};
     use axum::http::request::Builder;
     use axum::http::{Method, Version};
-    use ostro_blob::testing;
+    use ostro_blob::{LOG_END, log_chunk, log_key, testing};
+    use ostro_core::fact::{Fact, SkipReason};
+    use ostro_proto::console::get_task_log_request::Where;
     use ostro_proto::prost::Message;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -818,6 +916,11 @@ mod tests {
         }
 
         async fn get_source(&self, _: Request<console::GetSourceRequest>) -> Answered<console::Source> {
+            self.called();
+            Ok(Response::new(Default::default()))
+        }
+
+        async fn get_task_log(&self, _: Request<console::GetTaskLogRequest>) -> Answered<console::TaskLog> {
             self.called();
             Ok(Response::new(Default::default()))
         }
@@ -1679,6 +1782,455 @@ mod tests {
         let wrong = pages(Some(testing::with_secret(&store, &bucket, "not-the-secret")));
         let error = (tonic::Code::Unavailable, "the store refused the request".to_owned());
         assert_eq!(refused(&wrong, &of_text).await, error);
+        scratch.drop().await;
+    }
+
+    /// Run 1 of flow `f`: `a` failed once and runs again, and `b`, which reads it, has had no attempt.
+    fn logging() -> Node {
+        let reads = serde_json::json!([output_of("x", "a", "return")]);
+        let tasks = [task("a", serde_json::json!({})), task("b", serde_json::json!({"inputs": reads}))];
+        let mut node = Node::new(flow("f", &tasks, serde_json::json!({})));
+        node.start(1);
+        node.run(1, 0, "w");
+        node.fail(1, 0, Some(node.at), None);
+        node.run(1, 0, "w");
+        node
+    }
+
+    /// Pages that ask a node that answers as `node` does, and read logs from `storage`.
+    fn logs_of(pages: &super::Pages, node: Node, history: Option<History>, storage: Option<Storage>) -> super::Pages {
+        super::Pages { storage: storage.map(Arc::new), ..answered_by(pages, node, history) }
+    }
+
+    /// Writes an object of a log of run 1 of flow `f`, as its worker does.
+    async fn stored_by(storage: &Storage, task: &str, attempt: u32, name: &str, body: &[u8]) {
+        let key = log_key("n", "f", 1, task, attempt, name).unwrap();
+        storage.put(&key, body.to_vec(), SystemTime::now()).await.unwrap();
+    }
+
+    fn end_of_log(chunks: u32, bytes: usize, cut: bool) -> Vec<u8> {
+        serde_json::json!({"chunks": chunks, "bytes": bytes, "cut": cut}).to_string().into_bytes()
+    }
+
+    async fn log_of(
+        pages: &super::Pages,
+        run: i64,
+        task: &str,
+        attempt: u32,
+        wanted: Option<Where>,
+    ) -> Result<console::TaskLog, Status> {
+        let request = console::GetTaskLogRequest { run, task: task.into(), attempt, r#where: wanted };
+        let answer = timeout(2 * HISTORY, pages.get_task_log(Request::new(request))).await;
+        answer.expect("it was never given up").map(Response::into_inner)
+    }
+
+    /// `text`, `first`, `next`, `ended`, `cut` and `bytes` of an answer for `a`'s second attempt.
+    async fn part(pages: &super::Pages, wanted: Option<Where>) -> (String, u32, u32, bool, bool, u64) {
+        let log = log_of(pages, 1, "a", 2, wanted).await.unwrap();
+        let text = String::from_utf8_lossy(&log.text).into_owned();
+        (text, log.first, log.next, log.ended, log.cut, log.bytes)
+    }
+
+    async fn no_log(pages: &super::Pages, run: i64, task: &str, attempt: u32) -> (tonic::Code, String) {
+        let refused = log_of(pages, run, task, attempt, None).await.unwrap_err();
+        (refused.code(), refused.message().to_owned())
+    }
+
+    /// Relays to the store at `to`, a connection for each request as the client makes them, and notes the first line of
+    /// each. The `stall`th request and those after it are taken and never answered.
+    async fn relay(to: &str, stall: usize) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (to, noted) = (to.strip_prefix("http://").unwrap().to_owned(), asked.clone());
+        tokio::spawn(async move {
+            let mut unanswered = Vec::new();
+            loop {
+                let (mut client, _) = listener.accept().await.unwrap();
+                let mut head = [0; 4096];
+                let read = client.read(&mut head).await.unwrap();
+                let count = {
+                    let mut noted = noted.lock().unwrap();
+                    noted.push(String::from_utf8_lossy(&head[..read]).lines().next().unwrap().to_owned());
+                    noted.len()
+                };
+                if count >= stall {
+                    unanswered.push(client);
+                    continue;
+                }
+                let to = to.clone();
+                tokio::spawn(async move {
+                    let mut store = tokio::net::TcpStream::connect(to).await.unwrap();
+                    store.write_all(&head[..read]).await.unwrap();
+                    drop(tokio::io::copy_bidirectional(&mut client, &mut store).await);
+                });
+            }
+        });
+        (address, asked)
+    }
+
+    /// The chunks a worker stored, asked for from a number, before one, and as the newest; the end once it is there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_log_is_read_forward_and_back_as_its_worker_stored_it() {
+        let Some(store) = testing::store() else { return };
+        let Some((scratch, _, pages)) = of_history(&logging(), "log_parts").await else { return };
+        let bucket = testing::bucket(&store, "log-parts", true);
+        let worker = testing::real(&store, &bucket);
+        let pages = logs_of(&pages, logging(), None, Some(testing::real(&store, &bucket)));
+        let none = |first| (String::new(), first, first, false, false, 0);
+
+        // Nothing is stored yet.
+        assert_eq!(part(&pages, None).await, none(0));
+        assert_eq!(part(&pages, Some(Where::From(0))).await, none(0));
+        assert_eq!(part(&pages, Some(Where::Before(4))).await, none(4));
+
+        for (number, line) in ["one\n", "two\n", "three\n"].into_iter().enumerate() {
+            stored_by(&worker, "a", 2, &log_chunk(number as u32), line.as_bytes()).await;
+        }
+        let under_way = |text: &str, first, next| (text.to_owned(), first, next, false, false, 0);
+        assert_eq!(part(&pages, None).await, under_way("one\ntwo\nthree\n", 0, 3));
+        assert_eq!(part(&pages, Some(Where::From(1))).await, under_way("two\nthree\n", 1, 3));
+        assert_eq!(part(&pages, Some(Where::Before(2))).await, under_way("one\ntwo\n", 0, 2));
+        assert_eq!(part(&pages, Some(Where::From(3))).await, none(3));
+        assert_eq!(part(&pages, Some(Where::From(9))).await, none(9));
+        assert_eq!(part(&pages, Some(Where::From(u32::MAX))).await, none(u32::MAX));
+        assert_eq!(part(&pages, Some(Where::Before(0))).await, none(0));
+        // The attempt before is a log of its own.
+        assert_eq!(log_of(&pages, 1, "a", 1, None).await.unwrap(), console::TaskLog::default());
+
+        // What the task wrote is given as it is, text or not.
+        let binary = [0xff, 0x00, 0x1b, b'['];
+        stored_by(&worker, "a", 2, &log_chunk(3), &binary).await;
+        assert_eq!(log_of(&pages, 1, "a", 2, Some(Where::From(3))).await.unwrap().text, binary);
+
+        stored_by(&worker, "a", 2, LOG_END, &end_of_log(4, 18, false)).await;
+        let ended = |text: &str, first, next, reached| (text.to_owned(), first, next, reached, false, 18);
+        let tail = String::from_utf8_lossy(&binary).into_owned();
+        let all = format!("one\ntwo\nthree\n{tail}");
+        assert_eq!(part(&pages, None).await, ended(&all, 0, 4, true));
+        assert_eq!(part(&pages, Some(Where::From(2))).await, ended(&format!("three\n{tail}"), 2, 4, true));
+        assert_eq!(part(&pages, Some(Where::From(4))).await, ended("", 4, 4, true));
+        // A number past the end of a log that ended is its end.
+        assert_eq!(part(&pages, Some(Where::From(9))).await, ended("", 4, 4, true));
+        assert_eq!(part(&pages, Some(Where::Before(9))).await, ended(&all, 0, 4, true));
+        // Its size is told as soon as the end is stored, whether or not the answer reaches it.
+        assert_eq!(part(&pages, Some(Where::Before(2))).await, ended("one\ntwo\n", 0, 2, false));
+        assert_eq!(part(&pages, Some(Where::Before(0))).await, ended("", 0, 0, false));
+
+        // An attempt that printed nothing.
+        stored_by(&worker, "a", 1, LOG_END, &end_of_log(0, 0, false)).await;
+        let nothing = console::TaskLog { ended: true, ..Default::default() };
+        assert_eq!(log_of(&pages, 1, "a", 1, None).await.unwrap(), nothing);
+        assert_eq!(log_of(&pages, 1, "a", 1, Some(Where::From(0))).await.unwrap(), nothing);
+        scratch.drop().await;
+    }
+
+    /// Whole chunks, a MiB of them and 64 of them at most, forward and back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_holds_whole_chunks_of_a_mib_and_64_of_them_at_most() {
+        let Some(store) = testing::store() else { return };
+        let Some((scratch, _, pages)) = of_history(&logging(), "log_bounds").await else { return };
+        let bucket = testing::bucket(&store, "log-bounds", true);
+        let worker = testing::real(&store, &bucket);
+        let pages = logs_of(&pages, logging(), None, Some(testing::real(&store, &bucket)));
+        let numbers = async |attempt: u32, wanted: Option<Where>, size: usize| {
+            let log = log_of(&pages, 1, "a", attempt, wanted).await.unwrap();
+            assert_eq!(log.text.len() % size, 0, "half a chunk");
+            let found: Vec<u8> = log.text.chunks(size).map(|chunk| chunk[0]).collect();
+            (found, log.first, log.next, log.ended, log.cut, log.bytes)
+        };
+
+        const CHUNK: usize = 256 * 1024;
+        for number in 0..6u8 {
+            stored_by(&worker, "a", 2, &log_chunk(number.into()), &vec![number; CHUNK]).await;
+        }
+        stored_by(&worker, "a", 2, LOG_END, &end_of_log(6, 6 * CHUNK, true)).await;
+        let size = 6 * CHUNK as u64;
+        assert_eq!(numbers(2, None, CHUNK).await, (vec![2, 3, 4, 5], 2, 6, true, true, size));
+        assert_eq!(numbers(2, Some(Where::Before(2)), CHUNK).await, (vec![0, 1], 0, 2, false, true, size));
+        assert_eq!(numbers(2, Some(Where::From(0)), CHUNK).await, (vec![0, 1, 2, 3], 0, 4, false, true, size));
+        assert_eq!(numbers(2, Some(Where::From(4)), CHUNK).await, (vec![4, 5], 4, 6, true, true, size));
+
+        // Many small ones, as of a task that prints a line now and then.
+        for number in 0..70u8 {
+            stored_by(&worker, "a", 1, &log_chunk(number.into()), &[number]).await;
+        }
+        let of = |first: u8, next: u8| {
+            ((first..next).collect::<Vec<_>>(), u32::from(first), u32::from(next), false, false, 0)
+        };
+        assert_eq!(numbers(1, None, 1).await, of(6, 70));
+        assert_eq!(numbers(1, Some(Where::Before(6)), 1).await, of(0, 6));
+        assert_eq!(numbers(1, Some(Where::From(0)), 1).await, of(0, 64));
+        assert_eq!(numbers(1, Some(Where::From(64)), 1).await, of(64, 70));
+        scratch.drop().await;
+    }
+
+    /// Without an end the newest chunk is searched for, by numbers that double and then halves; with one, not at all.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_newest_chunk_of_a_log_without_an_end_is_found_by_a_few_requests() {
+        let Some(store) = testing::store() else { return };
+        let Some((scratch, _, pages)) = of_history(&logging(), "log_search").await else { return };
+        let bucket = testing::bucket(&store, "log-search", true);
+        let worker = Arc::new(testing::real(&store, &bucket));
+        let (address, asked) = relay(&store.0, usize::MAX).await;
+        let through = testing::real(&(address, store.1.clone(), store.2.clone()), &bucket);
+        let pages = logs_of(&pages, logging(), None, Some(through));
+        let requests = |method: &str| {
+            let asked = asked.lock().unwrap();
+            asked.iter().filter(|line| line.starts_with(method)).count()
+        };
+
+        let mut written = 0;
+        for (chunks, searched) in [(1u32, 3), (2, 3), (5, 5), (1000, 19)] {
+            let mut writing = tokio::task::JoinSet::new();
+            for number in written..chunks {
+                let worker = worker.clone();
+                writing.spawn(async move {
+                    stored_by(&worker, "a", 2, &log_chunk(number), format!("{number}\n").as_bytes()).await;
+                });
+                if writing.len() == 32 {
+                    writing.join_next().await.unwrap().unwrap();
+                }
+            }
+            while let Some(wrote) = writing.join_next().await {
+                wrote.unwrap();
+            }
+            written = chunks;
+
+            asked.lock().unwrap().clear();
+            let (text, first, next, ended, ..) = part(&pages, None).await;
+            let from = chunks.saturating_sub(64);
+            let newest: String = (from..chunks).map(|number| format!("{number}\n")).collect();
+            assert_eq!((text, first, next, ended), (newest, from, chunks, false), "{chunks} chunks");
+            // The end, the search, and the chunks of the answer.
+            let read = (requests("HEAD "), requests("GET "));
+            assert_eq!(read, (searched, 1 + (chunks - from) as usize), "{chunks} chunks");
+        }
+
+        stored_by(&worker, "a", 2, LOG_END, &end_of_log(1000, 3890, false)).await;
+        asked.lock().unwrap().clear();
+        assert_eq!(part(&pages, None).await.1, 936);
+        assert_eq!((requests("HEAD "), requests("GET ")), (0, 65));
+        scratch.drop().await;
+    }
+
+    /// The 3 s are for all the requests together. What was read by then is given, whole chunks and in order; with no
+    /// chunk in hand the store did not answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_was_read_when_the_time_ran_out_is_given() {
+        let Some(store) = testing::store() else { return };
+        let Some((scratch, _, pages)) = of_history(&logging(), "log_late").await else { return };
+        let bucket = testing::bucket(&store, "log-late", true);
+        let worker = testing::real(&store, &bucket);
+        for number in 0..5u32 {
+            stored_by(&worker, "a", 2, &log_chunk(number), format!("{number}\n").as_bytes()).await;
+        }
+        stored_by(&worker, "a", 2, LOG_END, &end_of_log(5, 10, false)).await;
+        // The first request is for the end, then one for each chunk.
+        let stalling = async |stall: usize| {
+            let (address, _) = relay(&store.0, stall).await;
+            let through = testing::real(&(address, store.1.clone(), store.2.clone()), &bucket);
+            logs_of(&pages, logging(), None, Some(through))
+        };
+        let late = async |stall: usize, wanted: Option<Where>| {
+            let pages = stalling(stall).await;
+            let start = Instant::now();
+            let answer = log_of(&pages, 1, "a", 2, wanted).await;
+            let took = start.elapsed();
+            assert!(took >= Duration::from_secs(3) && took < Duration::from_secs(5), "{took:?}");
+            answer
+        };
+        let (newest, forward, only_end, nothing) =
+            tokio::join!(late(4, None), late(4, Some(Where::From(0))), late(2, None), late(1, Some(Where::From(0))));
+        let given = |log: console::TaskLog| (log.text, log.first, log.next, log.ended, log.bytes);
+        assert_eq!(given(newest.unwrap()), (b"3\n4\n".to_vec(), 3, 5, true, 10));
+        assert_eq!(given(forward.unwrap()), (b"0\n1\n".to_vec(), 0, 2, false, 10));
+        for refused in [only_end.unwrap_err(), nothing.unwrap_err()] {
+            let said = (refused.code(), refused.message());
+            assert_eq!(said, (tonic::Code::Unavailable, "the store did not answer"));
+        }
+        scratch.drop().await;
+    }
+
+    /// The end comes from a worker, and is held to what a worker can have stored.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_cannot_be_a_log_is_data_loss() {
+        let Some(store) = testing::store() else { return };
+        let Some((scratch, _, pages)) = of_history(&logging(), "log_damaged").await else { return };
+        let bucket = testing::bucket(&store, "log-damaged", true);
+        let worker = testing::real(&store, &bucket);
+        let pages = logs_of(&pages, logging(), None, Some(testing::real(&store, &bucket)));
+        let damaged = (tonic::Code::DataLoss, "what is stored as this attempt's log is damaged".to_owned());
+        let refused = async |wanted: Option<Where>| {
+            let refused = log_of(&pages, 1, "a", 2, wanted).await.unwrap_err();
+            (refused.code(), refused.message().to_owned())
+        };
+
+        stored_by(&worker, "a", 2, &log_chunk(0), b"one\n").await;
+        let long = format!(r#"{{"chunks": 1, "bytes": 4, "cut": false{}}}"#, " ".repeat(2000));
+        for end in [
+            "",
+            "nonsense",
+            r#"{"chunks": 1}"#,
+            r#"{"chunks": -1, "bytes": 4, "cut": false}"#,
+            r#"{"chunks": 4294967296, "bytes": 4294967296, "cut": false}"#,
+            r#"{"chunks": 5, "bytes": 4, "cut": false}"#,
+            r#"{"chunks": 0, "bytes": 4, "cut": false}"#,
+            r#"{"chunks": 1, "bytes": 300000, "cut": false}"#,
+            r#"{"chunks": 100, "bytes": 17100000, "cut": true}"#,
+            &long,
+        ] {
+            stored_by(&worker, "a", 2, LOG_END, end.as_bytes()).await;
+            assert_eq!(refused(None).await, damaged, "{end}");
+            assert_eq!(refused(Some(Where::From(0))).await, damaged, "{end}");
+        }
+
+        // An end that counts a chunk that is not stored: what is there is given, and the gap is data loss.
+        stored_by(&worker, "a", 2, &log_chunk(1), b"two\n").await;
+        stored_by(&worker, "a", 2, LOG_END, &end_of_log(3, 12, false)).await;
+        assert_eq!(part(&pages, Some(Where::From(0))).await, ("one\ntwo\n".to_owned(), 0, 2, false, false, 12));
+        assert_eq!(part(&pages, Some(Where::Before(2))).await.0, "one\ntwo\n");
+        for wanted in [None, Some(Where::From(2)), Some(Where::Before(3))] {
+            assert_eq!(refused(wanted).await, damaged, "{wanted:?}");
+        }
+
+        // A chunk longer than a worker writes is not read into memory, whatever its end says.
+        stored_by(&worker, "a", 1, &log_chunk(0), b"one\n").await;
+        stored_by(&worker, "a", 1, &log_chunk(1), &vec![b'x'; 257 * 1024 + 1]).await;
+        let log = log_of(&pages, 1, "a", 1, Some(Where::From(0))).await.unwrap();
+        assert_eq!((log.text, log.next), (b"one\n".to_vec(), 1));
+        for wanted in [None, Some(Where::From(1))] {
+            let refused = log_of(&pages, 1, "a", 1, wanted).await.unwrap_err();
+            assert_eq!((refused.code(), refused.message().to_owned()), damaged, "{wanted:?}");
+        }
+        // One just over 256 KiB still is.
+        stored_by(&worker, "a", 1, &log_chunk(1), &vec![b'x'; 257 * 1024]).await;
+        assert_eq!(log_of(&pages, 1, "a", 1, Some(Where::From(1))).await.unwrap().text.len(), 257 * 1024);
+        scratch.drop().await;
+    }
+
+    /// The run and the task are looked up as for a task's data, and an attempt the task never had is none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_log_is_of_an_attempt_the_task_has_had() {
+        let Some((scratch, _, pages)) = of_history(&logging(), "log_lookup").await else { return };
+        // Nothing listens there: what is refused below does not reach it, and what does is told so.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nobody = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let not_found = |message: &str| (tonic::Code::NotFound, message.to_owned());
+        let no_attempt = not_found("the task has had no attempt of this number");
+        let silent = (tonic::Code::Unavailable, "the store did not answer".to_owned());
+
+        let without = logs_of(&pages, logging(), None, None);
+        let no_storage = "this server has no object storage, so it has no logs".to_owned();
+        for run in [1, 7] {
+            let said = (tonic::Code::FailedPrecondition, no_storage.clone());
+            assert_eq!(no_log(&without, run, "a", 1).await, said);
+        }
+
+        let unkept = logs_of(&pages, logging(), None, Some(testing::storage(&nobody)));
+        for attempt in [1, 2] {
+            assert_eq!(no_log(&unkept, 1, "a", attempt).await, silent);
+        }
+        for (task, attempt) in [("a", 0), ("a", 3), ("a", u32::MAX), ("b", 1)] {
+            assert_eq!(no_log(&unkept, 1, task, attempt).await, no_attempt, "{task} {attempt}");
+        }
+        let no_task = not_found("the run's version of its flow has no such task");
+        assert_eq!(no_log(&unkept, 1, "c", 1).await, no_task);
+        let no_history = (tonic::Code::FailedPrecondition, "this server keeps no history".to_owned());
+        assert_eq!(no_log(&unkept, 7, "a", 1).await, no_history);
+        let with = logs_of(&pages, logging(), pages.history.clone(), Some(testing::storage(&nobody)));
+        let no_run = not_found("this server has no such unfinished run, and history no such run that ended");
+        assert_eq!(no_log(&with, 7, "a", 1).await, no_run);
+
+        // A node that still has an ended run answers for its logs itself, with history or without.
+        let kept = logs_of(&pages, returning(), None, Some(testing::storage(&nobody)));
+        assert_eq!(no_log(&kept, 1, "b", 1).await, silent);
+        assert_eq!(no_log(&kept, 1, "b", 2).await, no_attempt);
+        assert_eq!(no_log(&kept, 1, "c", 1).await, no_task);
+
+        // With names that cannot be in a key the worker could store nothing, so there is nothing to ask the store for.
+        let long = "x".repeat(1100);
+        let mut node = Node::new(flow("f", &[task(&long, serde_json::json!({}))], serde_json::json!({})));
+        node.start(1);
+        node.run(1, 0, "w");
+        let unnamed = logs_of(&pages, node, None, Some(testing::storage(&nobody)));
+        for (wanted, first) in [(None, 0), (Some(Where::From(5)), 5), (Some(Where::Before(2)), 2)] {
+            let empty = console::TaskLog { first, next: first, ..Default::default() };
+            assert_eq!(log_of(&unnamed, 1, &long, 1, wanted).await.unwrap(), empty);
+        }
+        scratch.drop().await;
+    }
+
+    /// Of a run that only history has, and of one of which history has no row for the task.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_log_of_a_run_that_only_history_knows_is_given() {
+        let Some(store) = testing::store() else { return };
+        // `a` failed for good at its third attempt, and `b`, after it, was never run.
+        let tasks = [task("a", serde_json::json!({})), task("b", serde_json::json!({"after": ["a"]}))];
+        let mut node = Node::new(flow("f", &tasks, serde_json::json!({})));
+        node.start(1);
+        for retry in [true, true, false] {
+            node.run(1, 0, "w");
+            node.fail(1, 0, retry.then_some(node.at), None);
+        }
+        node.fold(Fact::TaskSkipped { at: node.at, run: 1, task: 1, reason: SkipReason::UpstreamFailed });
+        node.finish(1, RunEnd::Failed);
+        let Some((scratch, _, pages)) = of_history(&node, "log_past").await else { return };
+        let bucket = testing::bucket(&store, "log-past", true);
+        stored_by(&testing::real(&store, &bucket), "a", 3, &log_chunk(0), b"the last\n").await;
+        let empty = Node::new(flow("f", &tasks, serde_json::json!({})));
+        let pages = logs_of(&pages, empty, pages.history.clone(), Some(testing::real(&store, &bucket)));
+
+        assert_eq!(log_of(&pages, 1, "a", 3, None).await.unwrap().text, b"the last\n");
+        assert_eq!(log_of(&pages, 1, "a", 1, None).await.unwrap(), console::TaskLog::default());
+        let no_attempt = (tonic::Code::NotFound, "the task has had no attempt of this number".to_owned());
+        assert_eq!(no_log(&pages, 1, "a", 4).await, no_attempt);
+        assert_eq!(no_log(&pages, 1, "b", 1).await, no_attempt);
+        assert_eq!(no_log(&pages, 1, "c", 1).await.0, tonic::Code::NotFound);
+        assert_eq!(pages.past_pages.available_permits(), PAST_PAGES);
+        scratch.drop().await;
+    }
+
+    /// The node's turn is given back before the store is asked, and the store's places bound what waits for it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_log_waits_for_the_store_in_the_places_of_its_reads_and_holds_no_turn() {
+        let Some((scratch, _, pages)) = of_history(&logging(), "log_mute").await else { return };
+        let mute = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let storage = testing::storage(&format!("http://{}", mute.local_addr().unwrap()));
+        let pages = logs_of(&pages, logging(), None, Some(storage));
+        let start = Instant::now();
+        let call = tokio::spawn({
+            let pages = pages.clone();
+            async move { no_log(&pages, 1, "a", 2).await }
+        });
+        let (mut given_up, _) = timeout(HISTORY, mute.accept()).await.expect("the store was never asked").unwrap();
+        assert_eq!(pages.turns.available_permits(), TURNS);
+        assert_eq!(pages.store_reads.available_permits(), STORE_READS - 1);
+        let silent = (tonic::Code::Unavailable, "the store did not answer".to_owned());
+        assert_eq!(call.await.unwrap(), silent);
+        let took = start.elapsed();
+        assert!(took >= Duration::from_secs(3) && took < Duration::from_secs(5), "{took:?}");
+        let ended = timeout(Duration::from_secs(1), given_up.read_to_end(&mut Vec::new())).await;
+        ended.expect("the connection stayed open").unwrap();
+
+        let places = pages.store_reads.acquire_many(STORE_READS as u32).await.unwrap();
+        let busy = (tonic::Code::Unavailable, "this server's readers of the store are busy".to_owned());
+        assert_eq!(no_log(&pages, 1, "a", 2).await, busy);
+        drop(places);
+        scratch.drop().await;
+    }
+
+    /// The store answers with an error: what it said stays in the log.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_store_that_refuses_a_log_is_unavailable_in_the_servers_own_words() {
+        let Some(store) = testing::store() else { return };
+        let Some((scratch, _, pages)) = of_history(&logging(), "log_refused").await else { return };
+        let bucket = testing::bucket(&store, "log-refused", true);
+        let wrong = testing::with_secret(&store, &bucket, "not-the-secret");
+        let pages = logs_of(&pages, logging(), None, Some(wrong));
+        let refused = (tonic::Code::Unavailable, "the store refused the request".to_owned());
+        assert_eq!(no_log(&pages, 1, "a", 2).await, refused);
         scratch.drop().await;
     }
 

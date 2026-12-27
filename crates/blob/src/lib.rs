@@ -27,6 +27,10 @@ pub const URL_SECONDS: u64 = 15 * 60;
 pub const MOST_ANSWER: usize = 64 * 1024;
 /// One request is bounded by this, the connect included.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// The longest object key a store takes.
+pub const LONGEST_KEY: usize = 1024;
+/// The name of the object that says how an attempt's log ended.
+pub const LOG_END: &str = "end";
 
 /// Why a request gave nothing usable. Neither holds a key, a secret or a URL.
 #[derive(Debug, PartialEq, thiserror::Error)]
@@ -104,6 +108,25 @@ pub fn segment(kind: &str, name: &str) -> Result<String, String> {
         return Err(format!("the {kind} name {name:?} cannot be a segment of a storage key"));
     }
     Ok(encode(name, false))
+}
+
+/// `logs/{namespace}/{flow}/{run}/{task}/{attempt}/{name}`, where an attempt's log is: the agent that writes it and the
+/// server that reads it build it here, so that they cannot disagree. Each of the three names is one [`segment`];
+/// `name` is taken as it is, and empty gives the prefix of all the log's objects. A name that cannot be a segment is
+/// refused, never cleaned, as is a key that the store would not take.
+pub fn log_key(namespace: &str, flow: &str, run: i64, task: &str, attempt: u32, name: &str) -> Result<String, String> {
+    let namespace = segment("namespace", namespace)?;
+    let (flow, task) = (segment("flow", flow)?, segment("task", task)?);
+    let key = format!("logs/{namespace}/{flow}/{run}/{task}/{attempt}/{name}");
+    if key.len() > LONGEST_KEY {
+        return Err(format!("its storage key would be longer than {LONGEST_KEY} bytes"));
+    }
+    Ok(key)
+}
+
+/// The name of chunk `number` of a log, under [`log_key`]'s prefix.
+pub fn log_chunk(number: u32) -> String {
+    format!("{number:06}")
 }
 
 /// Percent-encodes every byte but the unreserved ones (and `/` if `slash`), as Signature Version 4 encodes.
@@ -565,6 +588,24 @@ mod tests {
         let printed = format!("{answer:?} {answer:#?}");
         assert!(printed.contains("403") && printed.contains("41"), "{printed}");
         assert!(!printed.contains("test-key") && !printed.contains("116, 101"), "{printed}");
+    }
+
+    /// The layout that the agent writes and the server reads.
+    #[test]
+    fn a_logs_key_keeps_every_name_in_its_own_segment_or_is_refused() {
+        let key = |flow: &str, task: &str, name: &str| log_key("n", flow, 4_294_967_297, task, 2, name);
+        assert_eq!(key("f", "t", &log_chunk(12)).unwrap(), "logs/n/f/4294967297/t/2/000012");
+        assert_eq!(key("a/b", "é %", LOG_END).unwrap(), "logs/n/a%2Fb/4294967297/%C3%A9%20%25/2/end");
+        assert_eq!(key("f", "t", "").unwrap(), "logs/n/f/4294967297/t/2/");
+        assert_eq!(log_chunk(1_000_000), "1000000");
+        for bad in ["", ".", ".."] {
+            assert!(key(bad, "t", "").is_err(), "flow {bad:?} was taken");
+            assert!(key("f", bad, "").is_err(), "task {bad:?} was taken");
+            assert!(log_key(bad, "f", 1, "t", 1, "").is_err(), "namespace {bad:?} was taken");
+        }
+        let longest = LONGEST_KEY - "logs/n//4294967297/t/2/".len();
+        assert_eq!(key(&"x".repeat(longest), "t", "").unwrap().len(), LONGEST_KEY);
+        assert!(key(&"x".repeat(longest), "t", "0").is_err(), "a key the store refuses was made");
     }
 
     #[test]
