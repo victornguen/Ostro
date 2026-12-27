@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 use std::time::SystemTime;
 
-use ostro_blob::{Fault, LOG_END, Storage, log_chunk, longer_than};
+use ostro_blob::{Fault, LOG_CHUNK, LOG_END, MOST_LOG_BYTES, Storage, log_chunk, longer_than};
 use ostro_proto::console::{self, get_task_log_request::Where};
 use serde::Deserialize;
 
@@ -15,14 +15,13 @@ const MOST_TEXT: usize = 1 << 20;
 /// The most chunks of one answer. A task that prints now and then leaves one for each time it looked, and each is a
 /// request of the store.
 const MOST_CHUNKS: usize = 64;
-/// The most bytes of a chunk, as the agent cuts them.
-const CHUNK: usize = 256 * 1024;
+const CHUNK: usize = LOG_CHUNK as usize;
 /// The most that is read of one: a chunk over this is not the agent's.
 const MOST_CHUNK: usize = CHUNK + 1024;
 /// The end is three numbers.
 const MOST_END: usize = 1024;
-/// The agent keeps 16 MiB of an attempt, and one chunk more that says so.
-const MOST_KEPT: u64 = (16 << 20) + MOST_CHUNK as u64;
+/// What the agent keeps of an attempt, and one chunk more that says that there was more.
+const MOST_KEPT: u64 = MOST_LOG_BYTES + MOST_CHUNK as u64;
 /// The most requests that look for the newest chunk of a log without an end.
 const PROBES: u32 = 24;
 

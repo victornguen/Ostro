@@ -288,8 +288,8 @@ mod tests {
         Max open files            1048576              1048576              files     \n\
         Max locked memory         unlimited            unlimited            bytes     \n";
 
-    /// The soft limit, not the hard one, against 10 descriptors per task plus 72, and 26 with storage; the default capacity fits the
-    /// common soft limit of 1,024, and what the help says matches the bound.
+    /// The soft limit, not the hard one, against 10 descriptors per task plus 72, and 26 with storage; the default
+    /// capacity fits the common soft limit of 1,024, and what the help says matches the bound.
     #[test]
     fn the_soft_open_file_limit_must_cover_the_capacity() {
         let limits =

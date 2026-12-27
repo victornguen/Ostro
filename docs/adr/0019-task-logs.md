@@ -54,17 +54,17 @@ module gave the root logger without a handler is replaced by INFO.
 key, how much is stored, and where the next chunk ends. It is written, to a side file that is then renamed, before the
 chunk goes. A try that failed may have stored the chunk all the same, so every later one sends the same bytes.
 
-**What is stored under a number never changes.** For each log that an earlier agent left, the next one first asks the
-store for `end`, then for the chunks after those that the cursor counts. It counts what it finds and goes on after it.
-So an agent that is killed neither loses output nor doubles it
+**What is stored under a number does not change**, but for one case ("A late request" below). For each log that an
+earlier agent left, the next one first asks the store for `end`, then for the chunks after those that the cursor
+counts. It counts what it finds and goes on after it. So an agent that is killed neither loses output nor doubles it
 (`a_chunk_sent_by_an_agent_that_died_is_not_sent_again`).
 
 Neither the cursor nor the log is synced to the disk. A sync of the cursor alone would protect nothing: when the
 machine itself goes down, the bytes it speaks of may be missing from the log. So a crash of the machine may cost the
 end of a log, and nothing else: what is stored stays, what is still in the file after it follows, and `end` comes as
-ever, unless the cursor is lost or torn ("A log without a cursor" below). A file shorter than what was sent of it has lost its end, and is not read from its beginning
-(`what_is_stored_never_changes_after_the_machine_went_down`). `end` does not say that something is missing, as the
-agent cannot know what the file held.
+ever, unless the cursor is lost or torn ("A log without a cursor" below). A file shorter than what was sent of it has
+lost its end, and is not read from its beginning (`what_is_stored_never_changes_after_the_machine_went_down`). `end`
+does not say that something is missing, as the agent cannot know what the file held.
 
 Syncing each chunk's range was tried, at 100 short tasks per second for 30 s (Apple M4 Pro, macOS, release build, one
 agent of capacity 200, Postgres and the object store in containers on the same machine; the median from `TaskReady` to
@@ -85,11 +85,11 @@ the syncs that starts wait for (0014). On Linux, where a sync costs something el
 **It holds up nothing.** Files are read and sent on a thread of the agent's own for it, with a runtime of its own, for
 at most 8 logs at once. At most 6 of these places go to attempts that are over, so a log that is followed live does
 not wait behind a backlog of finished ones (`a_running_tasks_log_goes_before_a_backlog`). A store that is away is asked
-again after a pause that grows from 250 ms to 30 s, for any fault, and said once for each request in the agent's log.
-Meanwhile the logs stay on disk and no chunk is kept in memory. Attempts
-start, end and report as ever. A stop does not wait for the store either. The next agent on the directory ships what
-is left, and one without storage settings leaves it where it is and says so. Once `end` is stored the cursor says so,
-and then the file and its cursor go.
+again after a pause that grows from 250 ms to 30 s, for any fault. The agent's own log says so at most once a minute
+for all logs together, with how many wait, and once when no request fails any more. Meanwhile the logs stay on disk and
+no chunk is kept in memory. Attempts start, end and report as ever. A stop does not wait for the store either. The next
+agent on the directory ships what is left, and one without storage settings leaves it where it is and says so. Once
+`end` is stored the cursor says so, and then the file and its cursor go.
 
 **Log bytes go nowhere else.** Not into the journal, not into what agents and servers say to each other, and into no
 node's state. A server holds a part of a log only while it answers a call for it.
@@ -121,8 +121,9 @@ are up, or when a later chunk cannot be read, is the answer.
 log can have, a chunk is read up to 257 KiB, and a chunk that `end` counts must be there: otherwise DATA_LOSS. The bytes
 of a chunk are passed on as they are.
 
-The agent and the server build the keys with the same code (`ostro_blob::log_key`, `log_chunk`, `LOG_END`), and the
-test with a real task reads through the server what the agent stored.
+The agent and the server build the keys with the same code (`ostro_blob::log_key`, `log_chunk`, `LOG_END`) and take
+the sizes of a chunk and of a log from there, and the test with a real task reads through the server what the agent
+stored.
 
 ## A process that outlives its attempt
 
@@ -158,11 +159,24 @@ process instead would leave the logs of tasks that start daemons without an end,
   tried first, it goes on from the file's beginning under the next number
   (`a_log_that_its_task_empties_goes_on_after_what_is_stored`, on macOS, where the test empties the file). What was
   printed between its last look and the emptying is lost, and a file that has grown past that point by the next look
-  is not noticed. If the agent dies right after an emptying, the next one takes the short file for one that lost its
-  end, and what was printed in between is lost too.
+  is not noticed. The agent writes the new place to the cursor only with the next chunk, before which it may have to
+  ask the store. If it dies before that, the next one goes on from the old place, or from the file's end if that is
+  shorter, and what the file holds before it is lost too. With a store that answers this is a matter of seconds; with
+  one that is away it can last as long as the outage.
+- **A late request can change one chunk.** A request that stores chunk `n` gets no answer in 5 s. The task then empties
+  its file. The agent asks for `n`, finds nothing and stores what the file holds now under that number. If the store
+  completes the first request after that, `n` has the bytes from before the emptying. A reader then sees those, which
+  were printed, in place of the first chunk from after it, which only an older version of the object still holds. The
+  chunks after it are right, and `bytes` in `end` counts the hidden one. Without an emptied file every try sends the
+  same bytes, and a late one changes nothing. From the code: this was not seen.
 - **A log without a cursor belongs nowhere.** The next agent removes it if it is empty and moves it to `broken/`
   otherwise. It takes an agent killed between the assignment and the first write of the cursor, before the function of
   the task starts, or a machine that went down.
+- **Nothing empties `broken/` or bounds its size.** The directory is in the agent's own, and what other files the agent
+  could not read are there too. Each arrival is a line in the agent's log ("moved to"), a rare one, but such a log can
+  be as long as its task made it, and an agent whose disk is full takes no work. An operator reads what is there or
+  copies it away, then deletes it, which can be done while the agent runs: it never reads the directory. The name of a
+  log says whose it is: `logs-{run}_{task}_{attempt}_{nonce}`, with the task's position in its flow.
 - **Output of a killed task that Python still buffered is lost.** Standard output is flushed at each line, as before.
 - A task runs as the agent's user, so it can change or remove its own log and those of others, as it can the spool
   (0010).
@@ -171,6 +185,17 @@ process instead would leave the logs of tasks that start daemons without an end,
 - **What reading costs was not measured**, nor how many open logs two places serve. A call is one request for `end`, one
   for each chunk and, when there is no `end` and the call names no number, the search; each on a connection of its own.
   A followed log with nothing new is two requests.
+- **A wrong bucket reads as an empty log.** A 404 of the store is taken for an object that is not there, a missing
+  bucket's too. A server given another bucket than the agents answers every log as empty and warns of nothing.
+- **The servers need the right to list the bucket** (on S3, `s3:ListBucket`), without which a missing object answers
+  403 (0013): every log without an `end` is then UNAVAILABLE "the store refused the request", while those with one are
+  read. An agent looks for this when it starts, a server does not.
+- **A slow store can fail the newest-first request at every poll.** `end` and up to 24 requests of the search are made
+  one after another, each on a new connection, before the first chunk. By arithmetic, not measured: at 125 ms a
+  request, a log of some 4,000 chunks without `end` leaves none of the 3 s for a chunk, and is UNAVAILABLE each time,
+  though `from` = 0 gives its chunks.
+- **Two readers of long logs on a slow store hold both places for up to 3 s**, so that a call for source (0018) made
+  meanwhile is refused as busy, or has little of its own 3 s left.
 - **A log whose oldest chunks a rule of the bucket has removed is not read back past them**: with `end` that is
   DATA_LOSS, and without it the search may find no chunk at all.
 - **A slow store makes logs late, not starts.** A task that prints costs the store at least two objects. At 100 short

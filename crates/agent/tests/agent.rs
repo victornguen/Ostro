@@ -2220,7 +2220,7 @@ impl Between {
 }
 
 /// A store that is away costs the attempt nothing: it runs, ends and reports as ever, while its log waits on disk.
-/// Once the store is back all of it arrives, in order.
+/// Once the store is back all of it arrives, in order. The agent says once that logs wait, and once that they go again.
 #[tokio::test]
 async fn a_store_that_is_away_delays_the_log_and_nothing_else() {
     let Some(store) = store() else { return };
@@ -2251,14 +2251,20 @@ async fn a_store_that_is_away_delays_the_log_and_nothing_else() {
     assert!(asked.elapsed() < KILL_ALLOWANCE, "the result waited for the store: {:?}", asked.elapsed());
     let (mut other, _, _) = rig.prepare(2, work(60_000), "sleep 366", 1).await;
     rig.start(2, &mut other).await;
+    append(&log_file(&rig.directory, 2), b"of another task\n");
+    // Its flush time and a try.
+    sleep(Duration::from_secs(1)).await;
     assert_eq!(shipped.names(), ["000000"]);
 
     between.way.send_replace(Way::Open);
     let (chunks, cut) = shipped.whole().await;
     assert!(chunks.concat() == text && !cut, "{:?}", String::from_utf8_lossy(&chunks.concat()));
     assert_eq!(shipped.names().len(), chunks.len() + 1, "an object was written twice");
+    let other = Shipped { store: shipped.store.clone(), bucket: shipped.bucket.clone(), run: 2 };
+    assert_eq!(other.wait("000000").await, b"of another task\n");
+    logged(&rig.directory, "works again").await;
     let said = std::fs::read_to_string(rig.directory.join("agent.log")).unwrap();
-    assert_eq!(said.matches("cannot ship a log").count(), 1, "said for every try");
+    assert_eq!((said.matches("cannot ship a log").count(), said.matches("works again").count()), (1, 1), "{said}");
 }
 
 /// Killed after the store took a chunk and before the agent knew: the next agent asks the store, counts the chunk
@@ -2355,9 +2361,9 @@ async fn the_end_of_a_log_is_not_written_again_from_a_file_that_is_gone() {
     assert_eq!(shipped.names(), ["000000", "end", "end"]);
 }
 
-/// The states that a machine that went down can leave, made by hand: neither the log nor its cursor was synced, so either
-/// may be older than what the store has. What is stored stays as it is under its number, and is counted; the log goes on
-/// after it, or ends there.
+/// The states that a machine that went down can leave, made by hand: neither the log nor its cursor was synced, so
+/// either may be older than what the store has. What is stored stays as it is under its number, and is counted; the
+/// log goes on after it, or ends there.
 #[tokio::test]
 async fn what_is_stored_never_changes_after_the_machine_went_down() {
     let Some(store) = store() else { return };
@@ -2366,7 +2372,8 @@ async fn what_is_stored_never_changes_after_the_machine_went_down() {
     std::fs::create_dir_all(directory.join("a/logs")).unwrap();
     let line = |n: usize| format!("line {n}\n").into_bytes();
     let lines = |range: std::ops::Range<usize>| range.flat_map(line).collect::<Vec<u8>>();
-    // Chunks in the store, one line each; what is left of the log; how many chunks the cursor knows of; the chunks after.
+    // Chunks in the store, one line each; what is left of the log; how many chunks the cursor knows of; the chunks
+    // after.
     // The last one had its `end` stored, and a process that outlived it wrote on.
     let cases = [
         ("the log lost its end", 5, lines(0..3), 4, (0..5).map(line).collect::<Vec<_>>()),
@@ -2374,6 +2381,10 @@ async fn what_is_stored_never_changes_after_the_machine_went_down() {
         ("both", 5, lines(0..3), 1, (0..5).map(line).collect()),
         ("a chunk was fixed, not sent, and lost its end", 4, lines(0..5)[..31].to_vec(), 4, {
             (0..4).map(line).chain([b"lin".to_vec()]).collect()
+        }),
+        ("a chunk was fixed, not stored, and is whole", 4, lines(0..7), 4, {
+            // Up to where it was fixed: the request of the agent before may still arrive.
+            (0..5).map(line).chain([lines(5..7)]).collect()
         }),
         ("a chunk was fixed as empty", 5, lines(0..6), 5, (0..6).map(line).collect()),
         ("it had ended", 5, lines(0..7), 4, (0..5).map(line).collect()),
@@ -2512,8 +2523,8 @@ async fn a_running_tasks_log_goes_before_a_backlog() {
     assert_eq!(shipped.wait_long("000000", Duration::from_secs(4)).await, b"now\n");
 }
 
-/// One object that the store does not take is said once, not for every try, and not taken back whenever another log goes
-/// through.
+/// One object that the store does not take is said once, not for every try, and not taken back whenever another log
+/// goes through.
 #[tokio::test]
 async fn a_log_that_cannot_be_shipped_is_said_once_while_others_can() {
     let Some(store) = store() else { return };

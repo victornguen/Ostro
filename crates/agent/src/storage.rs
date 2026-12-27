@@ -8,7 +8,7 @@
 
 use std::time::{Duration, SystemTime};
 
-use ostro_blob::{Answer, Fault, LONGEST_KEY, MOST_ANSWER, log_key, segment};
+use ostro_blob::{Answer, Fault, MOST_ANSWER, attempt_key, log_key, segment};
 pub use ostro_blob::{Storage, VARIABLES};
 use serde::{Deserialize, Serialize};
 use tokio::time::sleep;
@@ -57,23 +57,14 @@ impl Place {
     /// `artifacts/{namespace}/{flow}/{run}/{task}/{attempt}-{nonce}/{output}`, each name percent-encoded so that it
     /// is one segment: none can add a segment or leave the prefix. A name that cannot be one is refused, never cleaned.
     pub fn key(&self, output: &str) -> Result<String, String> {
-        self.under("artifacts", &format!("{}-{}", self.attempt, self.nonce), &segment("output", output)?)
+        let (attempt, output) = (format!("{}-{}", self.attempt, self.nonce), segment("output", output)?);
+        attempt_key("artifacts", &self.namespace, &self.flow, self.run, &self.task, &attempt, &output)
     }
 
     /// `logs/{namespace}/{flow}/{run}/{task}/{attempt}/{name}`, encoded as `key`. Without the nonce, so that a reader
     /// finds it from what the journal and history say: a committed assignment always has a new attempt number.
     pub fn log(&self, name: &str) -> Result<String, String> {
         log_key(&self.namespace, &self.flow, self.run, &self.task, self.attempt, name)
-    }
-
-    fn under(&self, root: &str, attempt: &str, last: &str) -> Result<String, String> {
-        let namespace = segment("namespace", &self.namespace)?;
-        let (flow, task) = (segment("flow", &self.flow)?, segment("task", &self.task)?);
-        let key = format!("{root}/{namespace}/{flow}/{}/{task}/{attempt}/{last}", self.run);
-        if key.len() > LONGEST_KEY {
-            return Err(format!("its storage key would be longer than {LONGEST_KEY} bytes"));
-        }
-        Ok(key)
     }
 }
 
@@ -160,8 +151,8 @@ impl AgentStorage for Storage {
 
 #[cfg(test)]
 mod tests {
-    use ostro_blob::URL_SECONDS;
     use ostro_blob::testing::{bucket, fetch, real, storage, store, with_secret};
+    use ostro_blob::{LONGEST_KEY, URL_SECONDS};
 
     use super::*;
 

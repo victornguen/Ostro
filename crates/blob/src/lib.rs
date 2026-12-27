@@ -31,6 +31,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 pub const LONGEST_KEY: usize = 1024;
 /// The name of the object that says how an attempt's log ended.
 pub const LOG_END: &str = "end";
+/// The most bytes of one chunk of a log. The agent ends one at a line's end if there is one in it.
+pub const LOG_CHUNK: u64 = 256 * 1024;
+/// The most bytes kept of one attempt's log, before the line that says that there was more.
+pub const MOST_LOG_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Why a request gave nothing usable. Neither holds a key, a secret or a URL.
 #[derive(Debug, PartialEq, thiserror::Error)]
@@ -110,18 +114,32 @@ pub fn segment(kind: &str, name: &str) -> Result<String, String> {
     Ok(encode(name, false))
 }
 
-/// `logs/{namespace}/{flow}/{run}/{task}/{attempt}/{name}`, where an attempt's log is: the agent that writes it and the
-/// server that reads it build it here, so that they cannot disagree. Each of the three names is one [`segment`];
-/// `name` is taken as it is, and empty gives the prefix of all the log's objects. A name that cannot be a segment is
-/// refused, never cleaned, as is a key that the store would not take.
-pub fn log_key(namespace: &str, flow: &str, run: i64, task: &str, attempt: u32, name: &str) -> Result<String, String> {
+/// `{root}/{namespace}/{flow}/{run}/{task}/{attempt}/{last}`, where an object of an attempt is. Each of the three names
+/// is one [`segment`]; `root`, `attempt` and `last` are taken as they are. A name that cannot be a segment is refused,
+/// never cleaned, as is a key that the store would not take.
+pub fn attempt_key(
+    root: &str,
+    namespace: &str,
+    flow: &str,
+    run: i64,
+    task: &str,
+    attempt: &str,
+    last: &str,
+) -> Result<String, String> {
     let namespace = segment("namespace", namespace)?;
     let (flow, task) = (segment("flow", flow)?, segment("task", task)?);
-    let key = format!("logs/{namespace}/{flow}/{run}/{task}/{attempt}/{name}");
+    let key = format!("{root}/{namespace}/{flow}/{run}/{task}/{attempt}/{last}");
     if key.len() > LONGEST_KEY {
         return Err(format!("its storage key would be longer than {LONGEST_KEY} bytes"));
     }
     Ok(key)
+}
+
+/// `logs/{namespace}/{flow}/{run}/{task}/{attempt}/{name}`, where an attempt's log is: the agent that writes it and the
+/// server that reads it build it here, so that they cannot disagree. An empty `name` gives the prefix of all the log's
+/// objects.
+pub fn log_key(namespace: &str, flow: &str, run: i64, task: &str, attempt: u32, name: &str) -> Result<String, String> {
+    attempt_key("logs", namespace, flow, run, task, &attempt.to_string(), name)
 }
 
 /// The name of chunk `number` of a log, under [`log_key`]'s prefix.

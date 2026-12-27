@@ -1951,6 +1951,16 @@ mod tests {
         assert_eq!(numbers(2, Some(Where::From(0)), CHUNK).await, (vec![0, 1, 2, 3], 0, 4, false, true, size));
         assert_eq!(numbers(2, Some(Where::From(4)), CHUNK).await, (vec![4, 5], 4, 6, true, true, size));
 
+        // A chunk a little longer than a worker cuts them does not fit after three of the others, forward or back.
+        let put = async |number: u8, size: usize| {
+            stored_by(&worker, "a", 2, &log_chunk(number.into()), &vec![number; size]).await;
+        };
+        put(3, CHUNK + 1024).await;
+        assert_eq!(numbers(2, Some(Where::From(0)), CHUNK).await, (vec![0, 1, 2], 0, 3, false, true, size));
+        put(3, CHUNK).await;
+        put(2, CHUNK + 1024).await;
+        assert_eq!(numbers(2, None, CHUNK).await, (vec![3, 4, 5], 3, 6, true, true, size));
+
         // Many small ones, as of a task that prints a line now and then.
         for number in 0..70u8 {
             stored_by(&worker, "a", 1, &log_chunk(number.into()), &[number]).await;
@@ -2026,26 +2036,40 @@ mod tests {
             stored_by(&worker, "a", 2, &log_chunk(number), format!("{number}\n").as_bytes()).await;
         }
         stored_by(&worker, "a", 2, LOG_END, &end_of_log(5, 10, false)).await;
-        // The first request is for the end, then one for each chunk.
+        // Another attempt, of a log without an end.
+        stored_by(&worker, "a", 1, &log_chunk(0), b"0\n").await;
+        // The first request is for the end, then one for each chunk, with those of the search before them when there
+        // is no end.
         let stalling = async |stall: usize| {
-            let (address, _) = relay(&store.0, stall).await;
+            let (address, asked) = relay(&store.0, stall).await;
             let through = testing::real(&(address, store.1.clone(), store.2.clone()), &bucket);
-            logs_of(&pages, logging(), None, Some(through))
+            (logs_of(&pages, logging(), None, Some(through)), asked)
         };
         let late = async |stall: usize, wanted: Option<Where>| {
-            let pages = stalling(stall).await;
+            let (pages, _) = stalling(stall).await;
             let start = Instant::now();
             let answer = log_of(&pages, 1, "a", 2, wanted).await;
             let took = start.elapsed();
             assert!(took >= Duration::from_secs(3) && took < Duration::from_secs(5), "{took:?}");
             answer
         };
-        let (newest, forward, only_end, nothing) =
-            tokio::join!(late(4, None), late(4, Some(Where::From(0))), late(2, None), late(1, Some(Where::From(0))));
+        let searching = async {
+            let (pages, asked) = stalling(3).await;
+            let answer = log_of(&pages, 1, "a", 1, None).await;
+            assert!(asked.lock().unwrap()[2].starts_with("HEAD "), "{asked:?}");
+            answer
+        };
+        let (newest, forward, only_end, nothing, searching) = tokio::join!(
+            late(4, None),
+            late(4, Some(Where::From(0))),
+            late(2, None),
+            late(1, Some(Where::From(0))),
+            searching
+        );
         let given = |log: console::TaskLog| (log.text, log.first, log.next, log.ended, log.bytes);
         assert_eq!(given(newest.unwrap()), (b"3\n4\n".to_vec(), 3, 5, true, 10));
         assert_eq!(given(forward.unwrap()), (b"0\n1\n".to_vec(), 0, 2, false, 10));
-        for refused in [only_end.unwrap_err(), nothing.unwrap_err()] {
+        for refused in [only_end.unwrap_err(), nothing.unwrap_err(), searching.unwrap_err()] {
             let said = (refused.code(), refused.message());
             assert_eq!(said, (tonic::Code::Unavailable, "the store did not answer"));
         }
@@ -2218,6 +2242,18 @@ mod tests {
         let busy = (tonic::Code::Unavailable, "this server's readers of the store are busy".to_owned());
         assert_eq!(no_log(&pages, 1, "a", 2).await, busy);
         drop(places);
+
+        // The wait for a place and the reads have one limit: a place that comes late leaves the reads what is left.
+        let places = pages.store_reads.acquire_many(STORE_READS as u32).await.unwrap();
+        let start = Instant::now();
+        let freed = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            drop(places);
+        };
+        let (said, ()) = tokio::join!(no_log(&pages, 1, "a", 2), freed);
+        assert_eq!(said, silent);
+        let took = start.elapsed();
+        assert!(took >= Duration::from_secs(3) && took < Duration::from_millis(4500), "{took:?}");
         scratch.drop().await;
     }
 

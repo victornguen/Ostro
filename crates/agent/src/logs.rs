@@ -10,10 +10,10 @@ use std::fs::{self, File, TryLockError};
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use ostro_blob::{LOG_END, log_chunk};
+use ostro_blob::{LOG_CHUNK, LOG_END, MOST_LOG_BYTES, log_chunk};
 use serde_json::json;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::{Instant, sleep};
@@ -22,10 +22,6 @@ use tracing::{error, info, warn};
 use crate::spool::{Cursor, Key};
 use crate::storage::{Place, Storage};
 
-/// The most bytes of one chunk. It ends at a line's end if there is one in it.
-const LOG_CHUNK: u64 = 256 * 1024;
-/// The most bytes kept of one attempt's log, before the line that says so.
-const MOST_LOG_BYTES: u64 = 16 * 1024 * 1024;
 const CUT: &str = "[the log is longer than 16 MiB: the rest was not kept]\n";
 /// What is unsent waits this many times longer once the attempt is older than `OLD`: a task that runs for hours would
 /// otherwise leave thousands of small objects.
@@ -41,6 +37,8 @@ const FINISHED: usize = 6;
 /// The pause after a failure doubles from the first to the second.
 const PAUSE: Duration = Duration::from_millis(250);
 const PAUSE_MAX: Duration = Duration::from_secs(30);
+/// How often the agent repeats that logs cannot be shipped, while one cannot.
+const FAILING_LOG: Duration = Duration::from_secs(60);
 
 enum Told {
     Began(Cursor),
@@ -66,6 +64,7 @@ impl Logs {
             flush,
             places: Semaphore::new(PLACES),
             finished: Semaphore::new(FINISHED),
+            trouble: Mutex::default(),
         };
         std::thread::Builder::new().name("logs".into()).spawn(move || {
             // Made here: a runtime must not be dropped inside the agent's.
@@ -172,12 +171,44 @@ impl Pauses {
     }
 }
 
+/// What the agent's own log says of a store that does not take logs: for all together, since thousands may wait.
+#[derive(Default)]
+struct Trouble {
+    /// Logs with a request that is not answered yet.
+    waiting: usize,
+    /// Those of them whose request has failed.
+    failing: usize,
+    said: Option<Instant>,
+    /// That it works again is still to be said.
+    told: bool,
+}
+
+impl Trouble {
+    /// A request failed, for the `first` time or once more. How many logs wait, if it is time to say so.
+    fn failed(&mut self, first: bool, now: Instant) -> Option<usize> {
+        self.failing += usize::from(first);
+        if self.said.is_some_and(|said| now - said < FAILING_LOG) {
+            return None;
+        }
+        (self.said, self.told) = (Some(now), true);
+        Some(self.waiting)
+    }
+
+    /// A request was answered, which had `failed` before or not. True if it is to be said that none fails any more.
+    fn answered(&mut self, failed: bool) -> bool {
+        self.waiting -= 1;
+        self.failing -= usize::from(failed);
+        self.failing == 0 && std::mem::take(&mut self.told)
+    }
+}
+
 struct Shipper {
     directory: PathBuf,
     storage: Arc<Storage>,
     flush: Duration,
     places: Semaphore,
     finished: Semaphore,
+    trouble: Mutex<Trouble>,
 }
 
 impl Shipper {
@@ -269,6 +300,8 @@ impl Shipper {
                 if self.chunk(live, log, path, prefix, end).await {
                     pace.sent(log.at, now);
                 } else {
+                    // In memory only: the cursor on disk has the old place until the next chunk is fixed, which takes
+                    // a store that answers. An agent that takes over before that goes on from the old place.
                     emptied = true;
                     // A try that was not answered may have stored the chunk all the same.
                     self.stored(live, log, prefix).await;
@@ -286,7 +319,7 @@ impl Shipper {
         }
     }
 
-    /// Stores the next chunk of what is in the file up to `end`. False if the file no longer has it, since it was emptied.
+    /// Stores the next chunk of what is in the file up to `end`. False if the file has it no more: it was emptied.
     async fn chunk(&self, live: bool, log: &mut Cursor, path: &Path, prefix: &str, end: u64) -> bool {
         let key = format!("{prefix}{}", log_chunk(log.chunks));
         if log.bytes >= MOST_LOG_BYTES {
@@ -370,7 +403,9 @@ impl Shipper {
     /// `live`: for an attempt that still runs.
     async fn ask<T, F: Future<Output = Result<T, String>>>(&self, live: bool, key: &str, request: impl Fn() -> F) -> T {
         let mut pauses = Pauses(PAUSE);
-        let mut said = false;
+        let trouble = || self.trouble.lock().unwrap_or_else(PoisonError::into_inner);
+        trouble().waiting += 1;
+        let mut failed = false;
         loop {
             let turn = if live { None } else { Some(self.finished.acquire().await) };
             let place = self.places.acquire().await;
@@ -378,16 +413,19 @@ impl Shipper {
             drop((place, turn));
             match answer {
                 Ok(answer) => {
-                    if said {
-                        info!("shipping a log works again: {key}");
+                    if trouble().answered(failed) {
+                        info!("shipping logs works again");
                     }
                     return answer;
                 }
-                Err(fault) if !said => {
-                    warn!("cannot ship a log, which is tried again until it can be: {key}: {fault}");
-                    said = true;
+                Err(fault) => {
+                    if let Some(waiting) = trouble().failed(!failed, Instant::now()) {
+                        warn!(
+                            "cannot ship a log, tried again until it can be: {key}: {fault}; logs waiting: {waiting}"
+                        );
+                    }
+                    failed = true;
                 }
-                Err(_) => {}
             }
             pauses.next().await;
         }
@@ -484,6 +522,37 @@ mod tests {
         let old = 10 * 60 * 1000 + 1;
         pace.nothing(at(old));
         assert_eq!(pace.due(7, 8, at(old + 100)), at(old + 10_000));
+    }
+
+    /// A store that is away while thousands of logs wait: one line a minute with their number, however many fail, and
+    /// one once none fails any more. A store that comes and goes does not make it more.
+    #[test]
+    fn that_logs_cannot_be_shipped_is_said_once_a_minute_for_all_of_them() {
+        let began = Instant::now();
+        let at = |s: u64| began + Duration::from_secs(s);
+        let mut trouble = Trouble { waiting: 2_000, ..Trouble::default() };
+        let first: Vec<_> = (0..2_000).filter_map(|_| trouble.failed(true, at(0))).collect();
+        assert_eq!(first, [2_000]);
+        trouble.waiting += 500;
+        let again: Vec<_> =
+            (1..=120).filter_map(|s| trouble.failed(false, at(s)).map(|waiting| (s, waiting))).collect();
+        assert_eq!(again, [(60, 2_500), (120, 2_500)]);
+
+        // Requests that had not failed go through while others still fail.
+        assert!((0..500).all(|_| !trouble.answered(false)));
+        assert!((0..1_999).all(|_| !trouble.answered(true)), "said while one still fails");
+        assert!(trouble.answered(true), "not said once none fails");
+        trouble.waiting += 1;
+        assert!(!trouble.answered(false), "said twice");
+
+        // Away again within the minute, and back before it is said: nothing. Longer: said again.
+        trouble.waiting += 1;
+        assert_eq!(trouble.failed(true, at(130)), None);
+        assert!(!trouble.answered(true));
+        trouble.waiting += 1;
+        assert_eq!(trouble.failed(true, at(170)), None);
+        assert_eq!(trouble.failed(false, at(180)), Some(1));
+        assert!(trouble.answered(true));
     }
 
     /// Of a line that is not whole when a chunk goes, what the first look saw is due still; what came later has a

@@ -578,7 +578,10 @@ async fn a_tasks_output_is_in_the_store_a_log_for_each_attempt() {
     let app = app("py_logs");
     let mut servers = vec![("OSTRO_CONSOLE_DIR", app.to_str().unwrap())];
     servers.extend(env.iter().map(|(name, value)| (*name, value.as_str())));
-    let Some((cluster, mut agent)) = start_with(&servers, "py_logs", 4, GRACE, &env).await else { return };
+    // The first attempt prints a line and then waits for this file, so that it still runs however slow the machine is.
+    let go = app.join("go");
+    let tasks = [env.as_slice(), &[("OSTRO_E2E_GO", go.display().to_string())]].concat();
+    let Some((cluster, mut agent)) = start_with(&servers, "py_logs", 4, GRACE, &tasks).await else { return };
     let directory = cluster.directory.display().to_string();
     let mut console = browser(&cluster.consoles()[0], false);
     let mut log = async |run: i64, attempt: u32, wanted: Option<Where>| -> TaskLog {
@@ -597,13 +600,14 @@ async fn a_tasks_output_is_in_the_store_a_log_for_each_attempt() {
         assert!(Instant::now() < deadline, "no log, see {directory}:\n{}", agent.log());
         sleep(Duration::from_millis(100)).await;
     }
-    assert_eq!(names(1), ["000000"], "the task sleeps 6 s after its first line: this one is of a running task");
+    assert_eq!(names(1), ["000000"], "the task waits after its first line: this one is of a running task");
     let first = testing::object(&store, &bucket, &format!("{}000000", prefix(1)));
     assert_eq!(first, b"before the pause, attempt 1\n");
     // The console's node may still be behind the journal.
     console_has_attempt(&mut browser(&cluster.consoles()[0], false), run).await;
     let under_way = log(run, 1, None).await;
     assert_eq!((under_way.text, under_way.next, under_way.ended), (first, 1, false));
+    std::fs::write(&go, "").unwrap();
 
     let (end, _) = finished(&cluster, &mut agent, run, Duration::from_secs(60)).await;
     assert_eq!(end, RunEnd::Failed, "see {directory}");

@@ -16,6 +16,7 @@ import subprocess
 import time
 from collections.abc import Iterable
 from datetime import timedelta
+from pathlib import Path
 
 import ostro
 from ostro import Limit, Ref, Retry, Schema, Table, flow, task
@@ -185,7 +186,10 @@ def leaves() -> None:
 def talk() -> None:
     attempt = ostro.context().attempt
     print(f"before the pause, attempt {attempt}")
-    time.sleep(6)
+    # The test makes this file once it has asked for the line above while the attempt runs.
+    go, deadline = Path(os.environ["OSTRO_E2E_GO"]), time.monotonic() + 30
+    while not go.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
     print("after the pause")
     logging.getLogger("e2e").info("told by logging")
     raise RuntimeError("it fails on purpose, having said enough")
