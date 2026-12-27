@@ -6,6 +6,10 @@ the agent asks for. A task process connects on its own, gets its inputs, runs th
 function, answers, and lives until the agent closes its socket. The agent's side of the protocol
 decides its messages; they are JSON lines.
 
+Only a function that `task` has made a task runs, and only from a module the host has loaded: a
+MODULE, or what one imported. Nothing is imported for an entrypoint, so publishing a flow cannot run
+the top level of a module that happens to be installed on a worker.
+
 The contract for task code: importing a module has no side effects, because the host imports it
 once and every task process starts from that copy. A task's code is its function's body, and it
 runs only after the agent says `start`. A task's annotations are evaluated before `start`, as
@@ -53,7 +57,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from . import runtime
-from .authoring import Task
+from .authoring import TASK_FUNCTIONS, Task
 from .compiler import I64, OUTPUT, encode, too_big
 from .types import (
     PLAIN_JSON,
@@ -111,12 +115,17 @@ class _RetryError(Exception):
     The task's own failure all the same: nothing a task process says may be the platform's."""
 
 
+# Why a module the host was started with could not be imported, for its tasks to say.
+FAILED: dict[str, str] = {}
+
+
 def host(modules: list[str]) -> None:
     for name in modules:
         try:
             importlib.import_module(name)
-        except BaseException:  # noqa: BLE001 - user code; its own tasks then say why they are broken
+        except BaseException as error:  # noqa: BLE001 - user code; its tasks say why they are broken
             traceback.print_exc()
+            FAILED[name] = _reason(error)
     _empty_work()
     # A child's end interrupts select() through this pipe: a no-op handler alone would not.
     wakeup, wake = os.pipe()
@@ -281,7 +290,7 @@ def _task(id: str, entrypoint: str, logged: bool) -> None:
     _say(agent, {"hello": {"id": id}})
     try:
         run = _prepare(entrypoint, logged)
-    except BaseException as error:  # noqa: BLE001 - importing runs user code
+    except BaseException as error:  # noqa: BLE001 - annotations are user code
         _trace(logged)
         _say(agent, {"broken": {"reason": _reason(error)}})
         _wait_for_close(agent)
@@ -305,7 +314,7 @@ def _task(id: str, entrypoint: str, logged: bool) -> None:
 
 
 def _prepare(entrypoint: str, logged: bool) -> Callable[["_Agent", Message], Message]:
-    """What `start` runs. Nothing of the task runs here but the import of a Python task's module."""
+    """What `start` runs. Of user code, only a Python task's annotations are evaluated here."""
     if _is_command(entrypoint):
         command, program = _program(entrypoint)
         return lambda agent, start: _run_command(agent, command, program, start, logged)
@@ -314,13 +323,26 @@ def _prepare(entrypoint: str, logged: bool) -> Callable[["_Agent", Message], Mes
 
 
 def _is_command(entrypoint: str) -> bool:
-    # A command task's entrypoint is its command as a JSON array; a Python one is `module:name`.
-    return entrypoint.startswith("[")
+    # A command task's entrypoint is `{"command": [...]}`; a Python one is `module:name`.
+    return entrypoint.startswith("{")
+
+
+def _loaded(module: str) -> object:
+    """The module of that name, if the host has loaded it. It is never imported here: whoever can
+    publish a flow names its entrypoints, and importing runs a module's top level."""
+    if (found := sys.modules.get(module)) is not None:
+        return found
+    if module in FAILED:
+        why = "the runner was started with this module and could not import it: " + FAILED[module]
+    else:
+        why = "the runner has not loaded this module: name it when the worker's runner is started"
+    # The name last: it is the flow's, and a long reason loses its end.
+    raise LookupError(f"{why}: `{module}`")
 
 
 def _resolve(entrypoint: str) -> tuple[Callable[..., object], dict[str, object]]:
     module, _, name = entrypoint.partition(":")
-    target: object = importlib.import_module(module)
+    target = _loaded(module)
     for part in name.split("."):
         # Static: a module's __getattr__, a property or a metaclass would run user code.
         target = inspect.getattr_static(target, part)
@@ -330,6 +352,10 @@ def _resolve(entrypoint: str) -> tuple[Callable[..., object], dict[str, object]]
     fn = target.fn if isinstance(target, Task) else target
     if not inspect.isfunction(fn):
         raise LookupError(f"`{entrypoint}` is not a Python task")
+    if fn not in TASK_FUNCTIONS:
+        raise LookupError(
+            f"`{entrypoint}` is not a task: only functions made tasks with `task` run"
+        )
     if (
         inspect.iscoroutinefunction(fn)
         or inspect.isgeneratorfunction(fn)
@@ -778,8 +804,15 @@ def _wrong_size(name: str, read: int, size: int) -> str:
 def _program(entrypoint: str) -> tuple[list[str], str]:
     """The command of a command task and the file of its program, found as a shell finds it. None of
     it runs."""
-    command = json.loads(entrypoint)
-    if not (command and all(isinstance(part, str) for part in command)):
+    written = json.loads(entrypoint)
+    command = written.get("command")
+    # One that names an image is not for this worker's own programs; the agent forks none for it.
+    if not (
+        list(written) == ["command"]
+        and isinstance(command, list)
+        and command
+        and all(isinstance(part, str) for part in command)
+    ):
         raise LookupError(f"the entrypoint is not a command: {entrypoint}")
     found = shutil.which(command[0])
     if found is None:

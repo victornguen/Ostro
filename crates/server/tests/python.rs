@@ -682,7 +682,8 @@ async fn stored_log(store: &(String, String, String), bucket: &str, flow: &str, 
 async fn a_command_task_takes_a_value_from_a_python_task_and_gives_one_to_the_next() {
     let store = store();
     let bucketed = store.as_ref().map(|store| bucket(store, "e2e-command"));
-    let env = bucketed.as_ref().map_or_else(Vec::new, |(_, env)| env.clone());
+    let mut env = bucketed.as_ref().map_or_else(Vec::new, |(_, env)| env.clone());
+    env.push(shell_listed());
     let Some((cluster, mut agent)) = start("py_cmd", 4, GRACE, &env).await else { return };
     let addresses = cluster.addresses();
     let run = trigger_with(&addresses, "commands", "one", "").await.run;
@@ -713,6 +714,37 @@ async fn a_command_task_takes_a_value_from_a_python_task_and_gives_one_to_the_ne
         let counted = succeeded(&journal, &flow, run, "count_sales").unwrap();
         assert!(matches!(&counted[..], [Value::Inline(read)] if read["count"] == 3), "{counted:?}");
     }
+    let left = agent.stop();
+    assert!(left.is_empty(), "left running: {left:?}, see {directory}");
+    std::fs::remove_dir_all(&cluster.directory).unwrap();
+}
+
+/// The commands of the flows here are shell scripts, so that one module holds them. A shell is what an operator must
+/// not list: whoever publishes a flow could then run anything.
+fn shell_listed() -> (&'static str, String) {
+    ("OSTRO_COMMANDS", "sh".into())
+}
+
+/// Nothing of a command runs on a worker whose operator did not list its program: the script of `command_sleeps` would
+/// first of all write a file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_task_does_not_run_where_its_program_is_not_listed() {
+    let pids = std::env::temp_dir().join(format!("ostro_unlisted_pids_{}", std::process::id()));
+    drop(std::fs::remove_file(&pids));
+    // Empty, as unset, whatever the environment of the test holds.
+    let env = [("OSTRO_E2E_PIDS", pids.display().to_string()), ("OSTRO_COMMANDS", String::new())];
+    let Some((cluster, mut agent)) = start("py_cmdlist", 4, GRACE, &env).await else { return };
+    let addresses = cluster.addresses();
+    enable_feature(&addresses, "failure-cause").await;
+    let run = trigger_with(&addresses, "command_sleeps", "one", "").await.run;
+    let (end, journal) = finished(&cluster, &mut agent, run, Duration::from_secs(60)).await;
+    let directory = cluster.directory.display().to_string();
+    assert_eq!(end, RunEnd::Failed, "see {directory}:\n{}", agent.output());
+    let failed = failures(&journal, &registered(&journal, "command_sleeps"), run, "sleeper");
+    let reason = "this worker does not run the program `sh`: its operator lists the programs a task may run in \
+                  OSTRO_COMMANDS";
+    assert_eq!(failed, [(Cause::User, None, Some(reason.to_owned()))]);
+    assert!(!pids.exists(), "the command ran");
     let left = agent.stop();
     assert!(left.is_empty(), "left running: {left:?}, see {directory}");
     std::fs::remove_dir_all(&cluster.directory).unwrap();
@@ -753,7 +785,7 @@ async fn all_end(pids: &[String]) {
 async fn a_command_task_fails_with_its_commands_status_and_ends_with_its_run() {
     let pids = std::env::temp_dir().join(format!("ostro_command_pids_{}", std::process::id()));
     drop(std::fs::remove_file(&pids));
-    let env = [("OSTRO_E2E_PIDS", pids.display().to_string())];
+    let env = [("OSTRO_E2E_PIDS", pids.display().to_string()), shell_listed()];
     let Some((cluster, mut agent)) = start("py_cmdend", 4, GRACE, &env).await else { return };
     let addresses = cluster.addresses();
     enable_feature(&addresses, "failure-cause").await;

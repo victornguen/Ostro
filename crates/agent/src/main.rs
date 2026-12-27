@@ -7,6 +7,7 @@ mod runner;
 mod spool;
 mod storage;
 
+use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -42,6 +43,10 @@ Settings, from the environment:
   OSTRO_SERVERS         http://127.0.0.1:7400   nodes of the control plane, separated by commas
   OSTRO_POOL            default                 pool
   OSTRO_CAPACITY        16                      how many tasks may run at once, at most 1000
+  OSTRO_COMMANDS        none                    the programs a command task may run, names or absolute paths
+                                                separated by spaces, each as the flow writes it; a relative path is
+                                                refused at start. Listing a shell or an interpreter lets a flow run
+                                                anything
   OSTRO_AGAIN_MS        3000                    an unanswered AskStart or renewal is repeated this often
   OSTRO_ACCEPT_MS       8000                    the preparing deadline: a task whose process is not ready this long
                                                 after its assignment arrived fails on Start as its own, and one with
@@ -116,6 +121,7 @@ async fn main() -> anyhow::Result<()> {
         grace: millis("OSTRO_KILL_AFTER_MS", 10_000)?,
         disk_wait: millis("OSTRO_DISK_WAIT_MS", 10_000)?,
         log_flush: millis("OSTRO_LOG_FLUSH_MS", LOG_FLUSH_MS)?,
+        commands: commands(std::env::var_os("OSTRO_COMMANDS").as_deref())?,
         storage: Storage::from(|name| std::env::var(name).ok()).map_err(anyhow::Error::msg)?.map(std::sync::Arc::new),
     };
     // The server would refuse every `Up` of such an agent.
@@ -129,6 +135,12 @@ async fn main() -> anyhow::Result<()> {
     }
     if settings.grace > LONGEST_KILL_AFTER {
         bail!("OSTRO_KILL_AFTER_MS must not exceed {}", LONGEST_KILL_AFTER.as_millis());
+    }
+    // Once, for the operator to see what a flow can have this worker run.
+    if settings.commands.is_empty() {
+        info!("no command task runs here: OSTRO_COMMANDS lists no program");
+    } else {
+        info!("a command task may run: {}", settings.commands.join(" "));
     }
     // Its kills could never be sent or confirmed: it would take work it cannot finish.
     procs::readable().await.context(TABLE_REQUIRED)?;
@@ -260,6 +272,17 @@ fn enough_open_files(limits: &str, capacity: u32, storage: bool) -> anyhow::Resu
     Ok(())
 }
 
+/// The programs of `OSTRO_COMMANDS`. A value that is not what the rule says is refused at start, not left to be found
+/// out from the tasks that it refuses.
+fn commands(value: Option<&OsStr>) -> anyhow::Result<Vec<String>> {
+    let value = value.unwrap_or_default().to_str().context("OSTRO_COMMANDS is not UTF-8")?;
+    let commands: Vec<String> = value.split_whitespace().map(str::to_owned).collect();
+    if let Some(entry) = commands.iter().find(|entry| entry.contains('/') && !entry.starts_with('/')) {
+        bail!("OSTRO_COMMANDS: `{entry}` is neither a program's name nor an absolute path");
+    }
+    Ok(commands)
+}
+
 fn text(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.into())
 }
@@ -276,6 +299,24 @@ fn millis(name: &str, default: u64) -> anyhow::Result<Duration> {
 mod tests {
     /// The core's accept deadline (`ACCEPT_MS` in the core), copied by hand: this crate does not depend on the core.
     const CORE_ACCEPT_MS: u64 = 10_000;
+
+    /// A list that is not what the operator wrote, or not what the rule says, is refused when the agent starts: not
+    /// found out from the tasks that it refuses.
+    #[test]
+    fn the_listed_commands_are_names_or_absolute_paths() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let listed = |value: &str| super::commands(Some(OsStr::new(value)));
+        assert_eq!(listed(" job  /opt/jobs/nightly ").unwrap(), ["job", "/opt/jobs/nightly"]);
+        assert!(listed(" ").unwrap().is_empty() && super::commands(None).unwrap().is_empty());
+        for (value, wrong) in [("./here", "./here"), ("job bin/x", "bin/x"), ("../x job", "../x")] {
+            let said = listed(value).unwrap_err().to_string();
+            assert!(said.contains("OSTRO_COMMANDS") && said.contains(&format!("`{wrong}`")), "{said}");
+        }
+        let said = super::commands(Some(OsStr::from_bytes(b"job \xff"))).unwrap_err().to_string();
+        assert!(said.contains("OSTRO_COMMANDS"), "{said}");
+    }
 
     /// Only the preparing deadline is pinned: at least a second is left for the commit, the assignment and the
     /// `Accepted` with the refusal.

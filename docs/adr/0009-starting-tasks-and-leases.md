@@ -5,7 +5,7 @@ Status: accepted, 2026-12-19. Three points marked provisional below are not yet 
 ## Decision
 
 **Three steps.** An agent never starts the task's function on an assignment alone. Code of the flow does run while an
-attempt is prepared: the runner host imports the flow's modules, and the attempt's process imports its entrypoint and
+attempt is prepared: the runner host imports the flow's modules, and the attempt's process resolves its entrypoint and
 evaluates its annotations, and at-fork hooks run (0012).
 
 1. The core records `TaskAssigned` and, once it is committed, sends `Assign`. The agent prepares the attempt (a process

@@ -9,13 +9,25 @@ pool's own image, started by the runner. It gets its inputs as files and names i
 core, the journal and the protocol between server and agent are as they were: the kind and the entrypoint already
 passed through them.
 
-- **SDK.** `ostro.container(command=[...], inputs={...}, output=..., image=None)`. Without `image` the entrypoint is the
-  command as a JSON array. With it, the entrypoint is `{"image": ..., "command": [...]}`, which the agent tells apart by
-  its form and refuses: the attempt fails on `Start`, without retry, saying that it needs a container runtime.
-  `code_hash` covers image and command either way.
+- **SDK.** `ostro.container(command=[...], inputs={...}, output=..., image=None)`. The entrypoint is an object that says
+  where the command runs: `{"command": [...]}` in the pool's image, `{"image": ..., "command": [...]}` with one of its
+  own. The agent refuses the second: the attempt fails on `Start`, without retry, saying that it needs a container
+  runtime. It refuses in the same way the bare array that the SDK once wrote, which did not say where the command runs,
+  and anything else that the compiler does not write: a `null` image, an empty command, an unknown or repeated key; and
+  a `python` task whose entrypoint starts with `{` or `[`, whatever it names. `code_hash` covers image and command
+  either way.
+- **Which programs run.** Those that the operator of the worker lists in the agent's `OSTRO_COMMANDS`, names or absolute
+  paths separated by spaces; unset or empty, none. The command's first word must be one of them as written: `./x` and
+  `/usr/bin/x` do not match `x`. An entry with a `/` that is not an absolute path, or a value that is not UTF-8, keeps
+  the agent from starting; it logs the list once. A listed program gets whatever arguments a flow gives it: a shell or
+  an interpreter that takes code or a script's path as an argument (`sh`, `bash`, `python`, `env`, `xargs`, ...) allows
+  everything and must not be listed; a wrapper script per job is the way. The agent checks before it asks for a process,
+  and nothing else gives the runner a command. The list does not hold back code that already runs on the worker (0010).
+- **What a flow can run.** On a worker, only functions that `task` made tasks in modules that its runner host loaded
+  (0011), and programs that its operator listed.
 - **Who runs it.** The agent treats the kind as it treats `python`, from assignment to result: the same fork, the same
   `start` line, lease, timeout, kill, log and storage rules. The task process that the runner host forked reads the
-  form of its entrypoint. For an array it says `ready` when the program is found (on its `PATH`, or at the path given),
+  form of its entrypoint. For a command it says `ready` when the program is found (on its `PATH`, or at the path given),
   `broken` otherwise, and runs nothing of it before `start`.
 - **What the command gets.** A new directory of the attempt's own, mode 0700, under `$OSTRO_AGENT_DIR/work/`, with `in/`
   and `out/` inside, is its working directory. It is run without a shell, with stdin from `/dev/null`, its output in
@@ -79,15 +91,18 @@ with a type it accepts. Checking at the command would take the type in the assig
 
 ## Older versions
 
-- A flow compiled by the SDK before this has an array entrypoint also where it named an image: its command now runs in
-  the pool's image. Compile and publish it again for it to be refused.
-- While agents of two versions run, one from before this change fails a command task without retry.
+- A flow compiled by the SDK before this has a bare array as a command task's entrypoint, also where it named an
+  image. The agent refuses it: compile and publish the flow again.
+- While agents of two versions run, one from before commands fails a command task without retry. One from before the
+  list takes the object for an image of its own and refuses it, and runs a bare array whatever its program.
+- A runner from before the checks of 0011 imports any module that a flow names and runs any annotated function in it,
+  `pip`'s included: upgrade a worker's Python package with its agent.
 - A leader from before assignments carried the names of the outputs makes a command that has an output fail, as one
   whose manifest names an output the task does not declare.
 
 Tests: the command cases of `python/tests/test_runner.py` (`Commands`, `CommandsByReference`, `Removal`, `Opening`
 and one in `Lifetime`), the compiler's in `python/tests/test_ostro.py`, the agent's in `crates/agent/tests/agent.rs`,
-and with the real agent and runner the two `a_command_task_...` tests of `crates/server/tests/python.rs`. Not
+and with the real agent and runner the `a_command_task_...` tests of `crates/server/tests/python.rs`. Not
 measured: what a command task costs to start.
 
 ## If reversed

@@ -229,6 +229,8 @@ impl Agent {
         for variable in ["OSTRO_TEST_S3", "OSTRO_TEST_S3_KEY", "OSTRO_TEST_S3_SECRET"] {
             agent.env_remove(variable);
         }
+        // Which programs an agent runs is each test's to say, not that of whoever runs it.
+        agent.env_remove("OSTRO_COMMANDS");
         agent.envs(env.iter().copied()).stdin(Stdio::null()).stderr(log);
         Self { child: Some(agent.spawn().unwrap()), directory: directory.to_owned() }
     }
@@ -666,13 +668,13 @@ async fn attempts_that_cannot_run_are_accepted_and_fail_on_start() {
 /// A command in the pool's image is the runner's to run: it is forked, started and answered for as a Python task is.
 #[tokio::test]
 async fn a_command_task_in_the_pools_image_is_forked_started_and_answered_for_as_a_python_one() {
-    let mut rig = rig("command", &[]).await;
+    let mut rig = rig("command", &[("OSTRO_COMMANDS", "square")]).await;
     let mut command = work(60_000);
     command.kind = proto::Kind::Container.into();
-    command.entrypoint = r#"["square", "--once"]"#.into();
+    command.entrypoint = r#"{"command": ["square", "--once"]}"#.into();
     rig.link.say(EPOCH, assign(1, command)).await;
     let fork = rig.host.hear().await;
-    assert_eq!(fork["fork"]["entrypoint"], r#"["square", "--once"]"#);
+    assert_eq!(fork["fork"]["entrypoint"], r#"{"command": ["square", "--once"]}"#);
     let id = fork["fork"]["id"].as_str().unwrap().to_owned();
     let (root, _) = spawn("sleep 323", 1, &mut rig.pids).await;
     rig.host.say(&json!({"forked": {"id": id, "pid": root}})).await;
@@ -688,6 +690,99 @@ async fn a_command_task_in_the_pools_image_is_forked_started_and_answered_for_as
     let Some(Outcome::Success(success)) = &result.outcome else { panic!("{result:?}") };
     let answered = proto::Data { name: "return".into(), value: Some(proto::data::Value::InlineJson("4".into())) };
     assert_eq!(success.outputs, [answered]);
+}
+
+/// Accepted, started and failed as the task's own, without retry; the runner host is asked for nothing.
+async fn refused(rig: &mut Rig, run: i64, kind: proto::Kind, entrypoint: &str, expected: &str) {
+    let mut command = work(60_000);
+    command.kind = kind.into();
+    command.entrypoint = entrypoint.into();
+    rig.link.say(EPOCH, assign(run, command)).await;
+    assert_eq!(rig.link.accepted().await, token(run), "{entrypoint}");
+    rig.link.say(EPOCH, to_agent::Message::Start(token(run))).await;
+    let mut result = rig.link.result().await;
+    // An earlier result may have been sent again before its Settled arrived.
+    while result.token != Some(token(run)) {
+        result = rig.link.result().await;
+    }
+    assert_eq!((failure(&result), reason(&result)), (Some((false, false)), expected), "{entrypoint}");
+    rig.link.say(EPOCH, to_agent::Message::Settled(token(run))).await;
+}
+
+fn unlisted(program: &str) -> String {
+    format!(
+        "this worker does not run the program `{program}`: its operator lists the programs a task may run in \
+         OSTRO_COMMANDS"
+    )
+}
+
+/// A worker runs the programs its operator listed, each in the very spelling listed, and no other; and a command only
+/// where its entrypoint says that it runs in the pool's image. The runner goes by the entrypoint alone, so a Python task
+/// has none that could be taken for a command, listed or not.
+#[tokio::test]
+async fn a_command_that_the_operator_did_not_list_is_refused_before_anything_is_forked() {
+    use proto::Kind::{Container, Python};
+    let mut rig = rig("unlisted", &[("OSTRO_COMMANDS", "square  /opt/jobs/nightly")]).await;
+    let log = std::fs::read_to_string(rig.directory.join("agent.log")).unwrap();
+    assert!(log.contains("a command task may run: square /opt/jobs/nightly"), "{log}");
+    let older = "this task was compiled by an older SDK, which did not say where a command runs: compile and publish \
+                 its flow again";
+    let unwritten = "this task's entrypoint is not one that the compiler writes";
+    let cases = [
+        (Container, r#"{"command": ["sh", "-c", "true"]}"#, unlisted("sh")),
+        (Container, r#"{"command": ["./square"]}"#, unlisted("./square")),
+        (Container, r#"{"command": ["../square"]}"#, unlisted("../square")),
+        (Container, r#"{"command": ["/usr/bin/square"]}"#, unlisted("/usr/bin/square")),
+        (Container, r#"{"command": ["square "]}"#, unlisted("square ")),
+        (Container, r#"{"command": ["SQUARE"]}"#, unlisted("SQUARE")),
+        (Container, r#"{"command": ["nightly"]}"#, unlisted("nightly")),
+        (Container, r#"{"command": [""]}"#, unlisted("")),
+        // A `python` task with what the runner, this one or the one before, takes for a command.
+        (Python, r#"{"command": ["sh", "-c", "true"]}"#, unwritten.into()),
+        (Python, r#"{"command": ["square"]}"#, unwritten.into()),
+        (Python, r#"["sh", "-c", "true"]"#, unwritten.into()),
+        (Python, r#"{"#, unwritten.into()),
+        (Container, r#"["square"]"#, older.into()),
+        (Container, "module:function", unwritten.into()),
+        (Container, r#" {"command": ["square"]}"#, unwritten.into()),
+        (Container, r#"{"image": null, "command": ["square"]}"#, unwritten.into()),
+        (Container, r#"{"image": 1, "command": ["square"]}"#, unwritten.into()),
+        (Container, r#"{"image": "registry.example/i@sha256:1", "command": []}"#, unwritten.into()),
+        (Container, r#"{"command": []}"#, unwritten.into()),
+        (Container, r#"{"command": "square"}"#, unwritten.into()),
+        (Container, r#"{"command": ["square", 1]}"#, unwritten.into()),
+        (Container, r#"{"command": ["square"], "shell": true}"#, unwritten.into()),
+        // Two parsers may differ in which of two they take.
+        (Container, r#"{"command": ["square"], "command": ["sh"]}"#, unwritten.into()),
+        (Container, r#"{"command": ["sh"], "command": ["square"]}"#, unwritten.into()),
+    ];
+    for (run, (kind, entrypoint, expected)) in (1..).zip(&cases) {
+        refused(&mut rig, run, *kind, entrypoint, expected).await;
+    }
+    // The name is the flow's and may be nearly as long as a flow: at most 200 bytes of it are told, whole characters.
+    let long = json!({"command": [format!("a{}", "é".repeat(150))]}).to_string();
+    refused(&mut rig, 99, Container, &long, &unlisted(&format!("a{}", "é".repeat(99)))).await;
+    assert!(rig.host.hear_within(Duration::from_millis(200)).await.is_none(), "forked a refused command");
+
+    for (run, program) in (100..).zip(["square", "/opt/jobs/nightly"]) {
+        let mut command = work(60_000);
+        command.kind = Container.into();
+        command.entrypoint = json!({"command": [program, "--once"]}).to_string();
+        rig.link.say(EPOCH, assign(run, command.clone())).await;
+        assert_eq!(rig.host.hear().await["fork"]["entrypoint"], command.entrypoint);
+    }
+}
+
+#[tokio::test]
+async fn an_agent_that_lists_no_program_runs_no_command() {
+    for (name, env) in [("nolist", &[] as &[_]), ("emptylist", &[("OSTRO_COMMANDS", " ")])] {
+        let mut rig = rig(name, env).await;
+        let log = std::fs::read_to_string(rig.directory.join("agent.log")).unwrap();
+        assert!(log.contains("no command task runs here"), "{log}");
+        let command = r#"{"command": ["square"]}"#;
+        refused(&mut rig, 1, proto::Kind::Container, command, &unlisted("square")).await;
+        assert!(rig.host.hear_within(Duration::from_millis(100)).await.is_none(), "forked without a list");
+    }
 }
 
 /// Params that are not JSON, or an input without a value, are the task's own: it fails without retry and without
@@ -1212,7 +1307,12 @@ async fn a_standby_sends_the_agent_to_the_leader() {
 async fn a_configuration_the_server_would_refuse_is_refused_at_start() {
     // A zero character cannot come through the environment at all.
     let long = "p".repeat(251);
-    let refused = [("OSTRO_CAPACITY", "1001"), ("OSTRO_AGENT", ""), ("OSTRO_POOL", long.as_str())];
+    let refused = [
+        ("OSTRO_CAPACITY", "1001"),
+        ("OSTRO_AGENT", ""),
+        ("OSTRO_POOL", long.as_str()),
+        ("OSTRO_COMMANDS", "job ./here"),
+    ];
     for (number, (variable, value)) in refused.into_iter().enumerate() {
         let directory = directory(&format!("refused{number}"));
         let mut agent = Agent::start(&directory, &["http://127.0.0.1:1"], &[(variable, value)], &[]);

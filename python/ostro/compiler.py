@@ -347,8 +347,8 @@ def _code(node: Node, c: Compilation) -> tuple[str, str]:
         command = list(command)
         # The IR has no image per task yet, so the hash covers it: a new image is new code.
         code = json.dumps({"image": image, "command": command}, sort_keys=True)
-        # The agent tells the two apart by the form: a list is run in the pool's image.
-        entrypoint = command if image is None else {"image": image, "command": command}
+        # An object, so that it says where the command runs: without `image`, in the pool's image.
+        entrypoint = {"command": command} if image is None else {"image": image, "command": command}
         return json.dumps(entrypoint), _sha256(code)
     fn = task.fn
     if (

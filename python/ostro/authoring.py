@@ -95,6 +95,11 @@ class Task[**P, R]:
         return replace(self, id=task_id, named_by_user=True)
 
 
+# Every function that `task` has made a task. Whoever publishes a flow names its entrypoints, so the
+# runner runs these functions and no other.
+TASK_FUNCTIONS: set[Callable[..., object]] = set()
+
+
 @overload
 def task[**P, R](fn: Callable[P, R], /) -> Task[P, R]: ...
 @overload
@@ -106,6 +111,8 @@ def task[**P, R](
     warm mode, `all_success`, no timeout."""
 
     def wrap(fn: Callable[P, R]) -> Task[P, R]:
+        if inspect.isfunction(fn):
+            TASK_FUNCTIONS.add(fn)
         return Task(fn.__name__, fn, inspect.signature(fn), options)
 
     return wrap if fn is None else wrap(fn)
@@ -124,11 +131,12 @@ def container(
     the type of its one output, None for none. Its id is `name`, `name_2`, ... unless named().
 
     Without `image` the command runs on a worker of the pool, in the pool's own image: its program
-    must be there. It is run without a shell, in a directory of the attempt's own. OSTRO_IN names
-    a directory with an input per file (`x.json` holds the value of `x`; an input passed by
-    reference is the file `x`, described by `x.ref.json`). OSTRO_OUT names the directory where it
-    writes `manifest.json`, `{"outputs": {"return": {"value": ...}}}`, or for a `Ref[...]` output
-    `{"outputs": {"return": {"file": "<a file under OSTRO_OUT>", "schema": {...}}}}`.
+    must be there, and the worker's operator must allow it, by listing the command's first word as
+    written here in OSTRO_COMMANDS. It is run without a shell, in a directory of the attempt's own.
+    OSTRO_IN names a directory with an input per file (`x.json` holds the value of `x`; an input
+    passed by reference is the file `x`, described by `x.ref.json`). OSTRO_OUT names the directory
+    where it writes `manifest.json`, `{"outputs": {"return": {"value": ...}}}`, or for a `Ref[...]`
+    output `{"outputs": {"return": {"file": "<a file under OSTRO_OUT>", "schema": {...}}}}`.
 
     It is also given OSTRO_ATTEMPT, which counts from 1; OSTRO_IDEMPOTENCY_KEY, the same for every
     attempt of this task in this run, by which it can tell a retry of work it has done already; and

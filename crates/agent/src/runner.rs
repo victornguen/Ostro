@@ -16,9 +16,13 @@
 //! socket closes. An input is `{"name", "value"}` with the value inline, or `{"name", "ref": {...}}`. An output is
 //! `{"name", "value"}` inline, or `{"name", "schema"}` for one it wrote to storage: the agent asks storage for the rest.
 //!
-//! The entrypoint is a Python task's `module:function`, or the command of a command task as a JSON array, which the
-//! task process starts as its own child, in its own group. `outputs` of `start` are the declared ones, `{"name",
-//! "inline"}` each, which only a command task needs.
+//! The entrypoint is a Python task's `module:function`, or `{"command": [...]}` for a command task, which the task
+//! process starts as its own child, in its own group. The runner resolves a function only if `task` made it a task, in
+//! a module that the host has loaded. It tells the two apart by the leading `{` alone and does not ask which programs
+//! may run: the agent does (`OSTRO_COMMANDS`), before it forks, and forks for no Python task with an entrypoint that
+//! starts so. Nothing else gives the runner a command: the host forks only on a line of the connection that it opened
+//! to the agent's socket, and a task process is told no other entrypoint than its fork's. `outputs` of `start` are the
+//! declared ones, `{"name", "inline"}` each, which only a command task needs.
 //!
 //! While its code runs, a task process may ask on its connection for `{"write_url": {"output"}}`, for one of its
 //! outputs declared by reference, or `{"read_url": {"input"}}`, for one of its inputs passed by reference. The agent

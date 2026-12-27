@@ -20,7 +20,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import ostro
-from ostro import Ref, Schema, Table, flow, task
+from ostro import Ref, Retry, Schema, Table, flow, task
 
 # Module-level code: the tests check that it ran in the runner host, not in each task process.
 IMPORTED_IN = os.getpid()
@@ -444,6 +444,7 @@ def speak_and_wait(marker: str) -> None:
     time.sleep(3600)
 
 
+@task
 def write_log(text: str) -> None:
     LOG.write(text)
     LOG.flush()
@@ -514,3 +515,24 @@ def tripled(n: int) -> int:
 
 # Not decorated: the compiler writes the entrypoint of the function itself.
 triple = task(tripled)
+
+
+def not_a_task(n: int) -> int:
+    """Annotated and plain, as a task's function is, and never made a task."""
+    return n
+
+
+@task(retry=Retry(max_attempts=2))
+def with_options(n: int) -> int:
+    return n
+
+
+class Jobs:
+    @task
+    def method(n: int) -> int:  # noqa: N805 - a task in a class is called without one
+        return n
+
+    @staticmethod
+    @task
+    def static(n: int) -> int:
+        return n

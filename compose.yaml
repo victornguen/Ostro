@@ -124,6 +124,7 @@ services:
       OSTRO_POOL: default
       OSTRO_CAPACITY: 8
       PYTHONPATH: /opt/ostro:/flows
+      OSTRO_COMMANDS: ostro-example-task add-one.sh
     volumes: [agent-1:/var/lib/ostro, ./examples:/flows:ro]
   agent-2:
     <<: *agent

@@ -35,7 +35,7 @@ safe until the feature is enabled, and not after.
   task's, whether or not the runner host is connected: otherwise user code could choose its budget by exiting, and a
   task can end its own runner host first.
 - Code of the flow runs while an attempt is prepared, before `Start`: the runner host imports the flow's modules,
-  the attempt's process imports its entrypoint and evaluates its annotations, and at-fork hooks run. The task's
+  the attempt's process resolves its entrypoint and evaluates its annotations, and at-fork hooks run. The task's
   function does not run before `Start`. So an attempt whose own process ends before `Start`, or whose identified
   process is not ready within the preparing deadline, is not dropped: it is accepted (if it was not yet) and fails on
   `Start` as the task's own failure, with retry, as an entrypoint that cannot be loaded does. The failure is

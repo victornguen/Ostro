@@ -25,6 +25,18 @@ of the run path imports Airflow.
 belong to the earlier design, which ran Airflow's Task SDK in the workers, and are kept for now. (`python/oracle`
 recorded the answers that the core's cron test compares with.)
 
+## What a flow can run on a worker
+
+Only functions that were made tasks with `task`, in modules that the worker's runner host loaded, and programs that
+the worker's operator listed. The host loads the modules it is started with (`python -m ostro.runner MODULE...`) and
+what they import, and nothing later: a flow in a new module needs the runner restarted with that module named.
+
+A command task names a program that the worker's image holds. A worker runs only the programs that its operator lists
+in the agent's `OSTRO_COMMANDS`, names or absolute paths separated by spaces, each matched as the flow writes it; unset
+or empty, it runs no command task. A listed program gets any arguments a flow gives it, so never list a shell or an
+interpreter that takes code or a script's path as an argument (`sh`, `bash`, `python`, `env`, `xargs`...): listing one
+allows everything. Write a wrapper script for each job and list that, as `examples/add-one.sh` is.
+
 ## The console
 
 A page in the browser that shows which runs are unfinished and why, starts a run and cancels one. A server serves it

@@ -16,6 +16,7 @@ use std::time::{Duration, SystemTime};
 
 use ostro_proto::v2::control_client::ControlClient;
 use ostro_proto::v2::{self as proto, FromAgent, ToAgent, from_agent, result::Outcome, to_agent};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
@@ -57,6 +58,12 @@ const JITTER: Duration = Duration::from_millis(250);
 /// Why a command task with an image is refused, told as the attempt's failure.
 const OWN_IMAGE: &str = "a task with an image of its own needs a container runtime, which this agent has not; leave \
                          `image` out to run the command in the pool's image";
+/// Why a command task whose entrypoint is a bare array is refused: the SDK once wrote the command alone, with an image
+/// of its own or without.
+const OLDER_SDK: &str = "this task was compiled by an older SDK, which did not say where a command runs: compile and \
+                         publish its flow again";
+/// Why any other entrypoint that no compiler writes is refused.
+const UNWRITTEN: &str = "this task's entrypoint is not one that the compiler writes";
 /// Runner connections that have not said who they are, beyond one per task the agent may hold.
 pub const SILENT_SPARE: usize = 8;
 /// How often a spool that refused its latest write is tried again, while the agent takes no work: it would otherwise
@@ -92,6 +99,47 @@ pub struct Settings {
     pub storage: Option<Arc<Storage>>,
     /// How long what a task printed may wait to be sent to storage.
     pub log_flush: Duration,
+    /// The programs a command task may run, each matched as written. Empty: no command task runs.
+    pub commands: Vec<String>,
+}
+
+/// A command task's entrypoint, as the compiler writes it. An unknown or repeated key is refused, so that what is
+/// checked here is what the runner runs.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommandEntrypoint {
+    /// Left out to run in the pool's image. One that is written is text: a null one is not what the compiler writes.
+    #[serde(default, deserialize_with = "written")]
+    image: Option<String>,
+    command: Vec<String>,
+}
+
+fn written<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
+}
+
+/// Why the command of `entrypoint` is not run here, if it is not.
+fn command_refused(entrypoint: &str, listed: &[String]) -> Option<String> {
+    if entrypoint.starts_with('[') {
+        return Some(OLDER_SDK.into());
+    }
+    // The runner goes by the first character, so it must be the object's.
+    let object = Some(entrypoint).filter(|text| text.starts_with('{'));
+    let Some(parsed) = object.and_then(|text| serde_json::from_str::<CommandEntrypoint>(text).ok()) else {
+        return Some(UNWRITTEN.into());
+    };
+    match (parsed.command.first(), parsed.image) {
+        (None, _) => Some(UNWRITTEN.into()),
+        (Some(_), Some(_)) => Some(OWN_IMAGE.into()),
+        (Some(program), None) => (!listed.contains(program)).then(|| {
+            // The word is the flow's, and may be nearly as long as a flow may be.
+            let program = &program[..program.floor_char_boundary(200)];
+            format!(
+                "this worker does not run the program `{program}`: its operator lists the programs a task may run in \
+                 OSTRO_COMMANDS"
+            )
+        }),
+    }
 }
 
 struct Refusal {
@@ -620,11 +668,16 @@ impl Agent {
         // It follows from the assignment alone, so no task can steer it, and another agent may have storage.
         let unstorable =
             self.settings.storage.is_none() && (values.outputs.iter().any(|o| !o.inline) || !values.refs.is_empty());
-        // A command task goes to the runner as a Python one does. Its entrypoint is an object only when it names an
-        // image of its own.
+        // A command task goes to the runner as a Python one does, and the runner tells them apart by the entrypoint.
+        let denied = match work.kind() {
+            proto::Kind::Container => command_refused(&work.entrypoint, &self.settings.commands),
+            // What a runner takes for a command (`[`: the one before this). A Python task's names its function.
+            proto::Kind::Python if work.entrypoint.starts_with(['{', '[']) => Some(UNWRITTEN.into()),
+            _ => None,
+        };
         let (id, start, refusal) = match (work.kind(), secret()) {
-            (proto::Kind::Container, _) if work.entrypoint.starts_with('{') => {
-                (String::new(), None, Some(refusal(OWN_IMAGE.into(), false, false)))
+            (proto::Kind::Python | proto::Kind::Container, _) if denied.is_some() => {
+                (String::new(), None, denied.map(|reason| refusal(reason, false, false)))
             }
             (proto::Kind::Python | proto::Kind::Container, Ok(id)) if unstorable => {
                 (id, None, Some(refusal("this agent has no object storage".into(), true, true)))
@@ -1108,7 +1161,7 @@ impl Agent {
     }
 
     /// Its own process ended, broke the protocol, flooded its queue or was not ready in time, before `Start`. Code
-    /// of the flow already runs while an attempt is prepared (imports, at-fork hooks), so this is the task's failure,
+    /// of the flow already runs while an attempt is prepared (annotations, at-fork hooks), so this is the task's failure,
     /// told on `Start`. It is reported only once the process and all it started are gone: `start` ends it, or
     /// `discard` if no `Start` comes. So a refusal is held, unaccepted, until the process is identified; if the lookup
     /// finds none, fails or has not answered by the preparing deadline, it is accepted without one (see `identified`
@@ -1635,6 +1688,7 @@ mod tests {
             disk_wait: Duration::from_secs(10),
             storage: None,
             log_flush: Duration::from_secs(2),
+            commands: vec![],
         }
     }
 

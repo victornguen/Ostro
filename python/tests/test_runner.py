@@ -48,6 +48,13 @@ def entrypoint(name: str) -> str:
     return f"{MODULE}:{name}"
 
 
+def not_loaded(module: str) -> str:
+    return (
+        "LookupError: the runner has not loaded this module: name it when the worker's runner is "
+        f"started: `{module}`"
+    )
+
+
 class Line:
     """One connection of the agent's socket, read and written as JSON lines."""
 
@@ -518,6 +525,12 @@ class Host(unittest.TestCase):
         agent = Agent(self, "tests.flows.missing", MODULE)
         self.assertEqual(agent.first, {"host": {}})
         self.assertEqual(agent.run("positional", [value("a", 4)]), returned(42))
+        # They say why, though the module was named: nothing more is to be named.
+        self.assertEqual(
+            agent.fork_at("tests.flows.missing:task").first["broken"]["reason"],
+            "LookupError: the runner was started with this module and could not import it: "
+            "ModuleNotFoundError: No module named 'tests.flows.missing': `tests.flows.missing`",
+        )
 
 
 class Values(unittest.TestCase):
@@ -992,7 +1005,7 @@ STORED = [{"name": "return", "inline": False}]
 
 def command(agent: Agent, *argv: str) -> Attempt:
     """A task process for the command task whose command is `argv`, as the compiler writes it."""
-    return agent.fork_at(json.dumps(list(argv)))
+    return agent.fork_at(json.dumps({"command": list(argv)}))
 
 
 def sh(agent: Agent, script: str, inputs=(), outputs=INLINE, **start) -> Attempt:
@@ -1104,9 +1117,16 @@ class Commands(unittest.TestCase):
             with self.subTest(argv):
                 first = command(agent, *argv).first
                 self.assertIn(f"`{argv[0]}` is not a program here", first["broken"]["reason"])
-        for entrypoint in ("[]", "[1]", '["true", 1]'):
+        for entrypoint in (
+            '{"command": []}',
+            '{"command": [1]}',
+            '{"command": ["true", 1]}',
+            '{"command": "true"}',
+            '{"image": "registry.example/i@sha256:1", "command": ["true"]}',
+        ):
             with self.subTest(entrypoint):
-                self.assertIn("broken", agent.fork_at(entrypoint).first)
+                reason = agent.fork_at(entrypoint).first["broken"]["reason"]
+                self.assertIn("the entrypoint is not a command", reason)
         script.chmod(0o755)
         self.assertEqual(command(agent, str(script)).first, {"ready": {}})
 
@@ -1800,10 +1820,48 @@ class Failures(unittest.TestCase):
         id = secrets.token_hex(16)
         agent.host.say({"fork": {"id": id, "entrypoint": "tests.flows.missing:task"}})
         attempt = agent.connected(id, *agent.forked(id))
-        self.assertIn("ModuleNotFoundError", attempt.first["broken"]["reason"])
+        self.assertEqual(attempt.first["broken"]["reason"], not_loaded("tests.flows.missing"))
+
+    def test_only_a_function_made_a_task_runs(self):
+        agent = Agent(self, MODULE)
+        # Annotated plain functions, as a task's is: whoever publishes a flow names its entrypoints,
+        # and could name `main` of any installed package. The runner's own are no exception.
+        for target in (entrypoint("not_a_task"), "__main__:_is_command"):
+            with self.subTest(target):
+                reason = agent.fork_at(target).first["broken"]["reason"]
+                self.assertIn(
+                    f"`{target}` is not a task: only functions made tasks with `task` run", reason
+                )
+
+    def test_a_task_runs_however_it_was_made_one(self):
+        agent = Agent(self, MODULE)
+        for name, argument, given, result in (
+            ("echo_int", "value", 1, 1),
+            ("tripled", "n", 2, 6),
+            ("with_options", "n", 2, 2),
+            ("Jobs.method", "n", 2, 2),
+            ("Jobs.static", "n", 2, 2),
+        ):
+            with self.subTest(name):
+                self.assertEqual(agent.run(name, [value(argument, given)]), returned(result))
+
+    def test_a_module_the_host_was_not_given_is_refused_without_importing_it(self):
+        # Publishing a flow must not run the top level of whatever is installed on a worker.
+        module, line = "tests.flows.runner_unnamed", "runner_unnamed was imported"
+        agent = Agent(self, MODULE)
+        attempt = agent.fork_at(f"{module}:installed")
+        self.assertEqual(attempt.first, {"broken": {"reason": not_loaded(module)}})
+        self.assertNotIn(line, (agent.directory / "output").read_text())
+        named = Agent(self, MODULE, module)
+        self.assertEqual(named.fork_at(f"{module}:installed").first, {"ready": {}})
+        self.assertIn(line, (named.directory / "output").read_text())
+
+    def test_what_a_named_module_imported_is_loaded_too(self):
+        agent = Agent(self, "tests.flows.runner_lazy")
+        self.assertEqual(agent.fork("echo_int").first, {"ready": {}})
 
     def test_resolving_an_entrypoint_runs_no_attribute_hook(self):
-        agent = Agent(self, MODULE)
+        agent = Agent(self, "tests.flows.runner_lazy")
         attempt = agent.fork_at("tests.flows.runner_lazy:lazy")
         self.assertIn("AttributeError", attempt.first["broken"]["reason"])
         self.assertNotIn("module __getattr__ ran", (agent.directory / "output").read_text())

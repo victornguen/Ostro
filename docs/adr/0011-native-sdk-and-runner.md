@@ -93,7 +93,7 @@ connection.
 | From | To | Message | When |
 | --- | --- | --- | --- |
 | host | agent | `host` | first line, once; only from the process the agent started |
-| agent | host | `fork {id, entrypoint}`, with storage also `log` | an assignment arrived; `log` is the file for its output (0019) |
+| agent | host | `fork {id, entrypoint}`, with storage also `log` | an assignment arrived; `entrypoint` is `module:function` or `{"command": [...]}` (0020); `log` is the file for its output (0019) |
 | host | agent | `forked {id, pid}` | the child leads its own process group; the host keeps no `id` |
 | host | agent | `exited {pid, status}` | a task process was reaped, before any later `forked` |
 | task | agent | `hello {id}` | first line of the task process's own connection; `id` is a secret per attempt |
@@ -112,23 +112,36 @@ attempt number, its idempotency key (the same for every attempt of the task), it
 
 ## Provisional: importing modules is not user code, for the rule that user code starts after `TaskRunning`
 
-The host preloads the flow's modules, and a task process may import its entrypoint's module before `Start`. Importing is
-therefore not counted as running user code. The contract that follows for authors, stated in `ostro/runner.py`:
+The host imports the modules it was started with, and a task process imports nothing for its entrypoint: a task
+runs only if its module is loaded, being a `MODULE` or one that a `MODULE` imported. Any other entrypoint is refused
+with nothing imported, and the reason says to name the module when the worker's runner is started, or, for a named
+module that could not be imported, why. There is no sign-in, so whoever reaches the control port can publish a flow,
+and a flow must not run the top level of whatever module is installed on a worker. What it costs: a flow in a new module
+needs its workers' runners restarted with that module named; picking up new code without a restart is not designed.
+
+The refusal is the task's failure, retried as any entrypoint that cannot be loaded is: nothing a task process says
+charges the platform (0012). Another worker of the pool, which may have the module, gets the task only while it has
+attempts left.
+
+Importing at the host's start is therefore not counted as running user code. The contract that follows for authors,
+stated in `ostro/runner.py`:
 
 - importing a module must have no side effects: no thread, no open file or connection, no network call;
 - a task's code is its function body, and that runs only after `start`;
 - a task's annotations are evaluated before `start`, so they must be plain types;
 - a descriptor that a module opens at import points to `/dev/null` in a task process.
 
-The runner finds the entrypoint without running descriptors or module `__getattr__`. It cannot stop other code that a
-module runs on import. If reversed: every attempt would import its module after `Start`, and a warm start would no
-longer be warm.
+The runner finds the entrypoint without running descriptors or module `__getattr__`, and runs a function only if
+`task` made it a task, in whichever form: a flow cannot have it run another, however annotated. The runner cannot stop
+other code that a module runs on import. If reversed: a warm start would no longer be warm, as every attempt would have
+to import its module after `Start`.
 
 ## Not built
 
 - `container` tasks with an image of their own. The compiler and the core accept them; the agent accepts the
   assignment and, on `Start`, fails it without retry and says why. The IR has no image field per task yet, so the image
-  is only in `code_hash` and the entrypoint. Without an image, such a task is a command that the runner runs (0020).
+  is only in `code_hash` and the entrypoint. Without an image, such a task is a command that the runner runs, if the
+  agent lists its program (0020).
 - Log shipping was left out here and was built later (0019). Without storage settings, task output still goes to one
   file of the agent (0010).
 - The runner's failure `reason` goes to the control plane with the result, and the core keeps a reason only once

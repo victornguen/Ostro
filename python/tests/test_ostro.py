@@ -1485,7 +1485,7 @@ class Graph(unittest.TestCase):
         with self.assertRaises(TypeError):
             transform(None)
 
-    def test_a_command_task_without_an_image_keeps_the_command_as_its_entrypoint(self):
+    def test_a_command_task_without_an_image_names_only_its_command(self):
         def compiled(**image):
             square = container(
                 command=["square", "--once"], inputs={"n": int}, output=int, name="square", **image
@@ -1500,7 +1500,7 @@ class Graph(unittest.TestCase):
 
         plain, imaged = compiled(), compiled(image="registry.example/square@sha256:1")
         self.assertEqual((plain["kind"], plain["id"]), ("container", "square"))
-        self.assertEqual(plain["entrypoint"], '["square", "--once"]')
+        self.assertEqual(plain["entrypoint"], '{"command": ["square", "--once"]}')
         self.assertEqual(plain, compiled(image=None))
         self.assertEqual(
             imaged["entrypoint"],
