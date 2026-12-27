@@ -782,13 +782,13 @@ on the way, and the focus returns to what opened the sheet, or to the page's hea
 closes without motion, and the page behind neither scrolls nor marks a row, also where the address names one. While a
 dialog is open, this or any other, the wheel does not move the page behind it.
 
-Over a flow's page it has three parts, each a heading at 0.875rem and rows, with a rule between: "Takes", "Returns" and
-"Declared settings". Where the run that the graph shows is of the same version, a link above them opens the task in that
-run.
+Over a flow's page it has parts, each a heading at 0.875rem and what stands under it, with a rule between: "Takes",
+"Returns", of a Python task "Code", and "Declared settings". Where the run that the graph shows is of the same version,
+a link above them opens the task in that run.
 
 Over a run's page the head is followed, on the second layer, by the facts Attempt, Agent, Since and Took and under them
 the task's remark, its earlier failures and its attempts, in the words of its row. The parts are then "Given",
-"Returned" and "Declared settings". A task of a run that made none is shown as declared, and the sheet says so.
+"Returned", "Code" and "Declared settings". A task of a run that made none is shown as declared, and the sheet says so.
 
 A row of the first two parts has the name (weight 600) with its type in words after it in `ink-3`, and under it where it
 comes from; a task named there is a link to that task's sheet. A result that is the task's only one has no name: its
@@ -813,6 +813,29 @@ answer.", and that the page keeps asking, now at history's pace. Where some are 
 and it says "the missing values". The top bar says nothing of it. Where a server keeps no history the sheet says at once
 that the values of an ended run, or those that are missing, are not known. When the run's page is old the sheet says so
 too.
+
+"Code" is one box on the second layer, framed as a value's box is. Its head has the entrypoint at the left and, at the
+right, the first twelve digits of the SHA-256 of the text in `ink-3`, whole in their title, both monospaced, and once
+the text is there its copy button. Under a rule stands the text, monospaced and never wrapped, with its line numbers in
+`ink-3` at the left behind a rule of their own. The numbers stay where they are however far a long line is scrolled, and
+are in no selection and no copy. Nothing is coloured by syntax. The box is six lines high at the least and 24 at the
+most, then it scrolls both ways, and takes the focus so that the keyboard can scroll it. Under it, in `ink-3`: "The
+function as published with this version. What it calls is not shown." Where the text has characters that change the
+order in which it is drawn (the bidirectional controls), a line on the amber tint stands between the box and that
+sentence: "This source has characters that change the order in which text is drawn, so it may not read as it runs."
+The line height goes with the text's size, so that larger text keeps its lines apart. The focus ring goes around the box
+and not inside it, where the numbers would be painted over it.
+
+The text is asked for when the sheet opens and kept by its hash while the session lasts. Until it comes the box says
+"Waiting for the source." and has the height of a box of six lines, which is all that is held for the text: one of up to
+six lines moves nothing, a longer one makes the box grow once when it arrives, and what is below moves once. Where there
+is no text the middle of the box says why, the sentence under the box is left out, and what is below moves up by its
+lines: "This version was published without its source.", "This server has no object storage, so it cannot show source.",
+"What the store holds as this source is damaged, so it is not shown.", and, each with "Try again", "The source cannot be
+shown:" followed by the server's words (the store did not answer or refused the request, or the server's readers were
+busy), or, where no server answered, "The call for the source got no answer." While it is asked again the button reads
+"Trying again" and keeps the focus. A failure is not kept: the sheet opened again asks again. The top bar and the page's age say nothing of this
+call.
 
 ### Fields and dialogs
 

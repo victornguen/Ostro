@@ -41,6 +41,8 @@ const OF_HISTORY: readonly unknown[] = [
 
 // Every call passes here, so what the console says of the servers has one source.
 const observe: Interceptor = (next) => async (request) => {
+  // A task's source is the object store's to give. What this call meets says nothing of the node or of history.
+  if (request.method === Console.method.getSource) return next(request);
   if (OF_HISTORY.includes(request.method)) {
     try {
       const response = await next(request);
@@ -241,6 +243,18 @@ export const taskDataQuery = (run: string, task: string, standing: Standing) =>
       if (error && ConnectError.from(error).code === Code.FailedPrecondition) return false;
       return !(standing.over && isAnswered(standing, data));
     },
+  });
+
+// The text of a task's function, by its hash. A text once given does not change under its hash, so it is kept while the
+// session lasts. A failure is kept nowhere: the next opening of a sheet asks again, and so does its button.
+export const sourceQuery = (codeHash: string) =>
+  queryOptions({
+    queryKey: ["source", codeHash],
+    queryFn: ({ signal }) => client.getSource({ codeHash }, { signal }),
+    staleTime: "static",
+    gcTime: Number.POSITIVE_INFINITY,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
   });
 
 // Where history has gaps, for a run that it does not know: a refused call brings no head, so the runs that ended before

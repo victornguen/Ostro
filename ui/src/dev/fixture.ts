@@ -6,7 +6,9 @@
 // ended lately. `localStorage.down = "words"` makes every read fail as a server that says these words;
 // `localStorage.down = ""` as one that is silent. `localStorage.history = "none"` makes this a node that keeps no history,
 // `"silent"` one whose history does not answer, `"slow"` one whose history takes 8 s, and `"behind"` one whose history
-// has read the journal no further than 01:00:00.
+// has read the journal no further than 01:00:00. `localStorage.source = "none"` is a store with no source in it, `"off"`
+// a node without object storage, `"silent"` one whose store does not answer, `"damaged"` one whose stored bytes are not
+// the source, `"slow"` one whose store takes 8 s, and `"long"` gives every task a source of 20,000 lines.
 import type { MessageInitShape } from "@bufbuild/protobuf";
 import { Code, ConnectError, createRouterTransport, type Interceptor } from "@connectrpc/connect";
 import {
@@ -23,7 +25,7 @@ import {
   type SpanSchema,
 } from "../gen/console_pb";
 import { SAYS, says } from "../test/says";
-import { flowPage, flowRows, taskData, trigger } from "./flows";
+import { flowPage, flowRows, sourceText, taskData, trigger } from "./flows";
 import { canceller, NOT_KEPT, NOT_KEPT_ENDED, onePage, pastPage } from "./runs";
 
 // The times below are those of an imagined 03:12:30 and are moved to when the page was loaded.
@@ -532,6 +534,24 @@ async function getPastRun({ run }: { run: string }) {
   return { history, page: pastPage(row) };
 }
 
+async function getSource({ codeHash }: { codeHash: string }) {
+  const source = localStorage.getItem("source");
+  if (source === "off") {
+    throw new ConnectError("this server has no object storage, so it has no source", Code.FailedPrecondition, SAYS);
+  }
+  if (source === "silent") throw new ConnectError("the store did not answer", Code.Unavailable, SAYS);
+  if (source === "damaged") {
+    throw new ConnectError("what is stored under this hash is not its source", Code.DataLoss, SAYS);
+  }
+  if (source === "slow") await new Promise((resolve) => setTimeout(resolve, 8000));
+  if (source === "long") {
+    return { text: Array.from({ length: 20_000 }, (_, index) => `    value_${index} = step(${index})\n`).join("") };
+  }
+  const text = source === "none" ? undefined : sourceText(codeHash);
+  if (text === undefined) throw new ConnectError("no source is stored under this hash", Code.NotFound, SAYS);
+  return { text };
+}
+
 function head() {
   const down = localStorage.getItem("down");
   if (down !== null) throw new ConnectError(down, Code.Unavailable, down ? SAYS : {});
@@ -554,6 +574,7 @@ export function createGrpcWebTransport({ interceptors = [] }: { interceptors?: I
     ({ service }) => {
       service(Console, {
         getOverview: () => ({ ...overview, head: head() }),
+        getSource,
         listEndedRuns,
         getRecentRuns,
         getPastRun,

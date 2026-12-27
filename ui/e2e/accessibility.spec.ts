@@ -67,6 +67,8 @@ for (const colorScheme of ["light", "dark"] as const) {
       await page.goto(`${ANY}/flows/chain?task=double`);
       await expect(page.getByRole("dialog", { name: "double" })).toBeVisible();
       await expect(page.getByLabel("Graph of the tasks")).toBeAttached();
+      // The source has come, so that it is looked at too.
+      await expect(page.getByRole("region", { name: "Source of double" })).toContainText("def double");
       await check(page, testInfo, "declared task");
       await trigger(page, ANY, "orders", newKey(`sheet-${colorScheme}`), { day: "2026-12-24" });
       await expect(runState(page, "Succeeded")).toBeVisible({ timeout: 60_000 });

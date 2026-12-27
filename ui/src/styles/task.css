@@ -187,6 +187,108 @@
       margin-top: 4px;
     }
   }
+  /* A task's source: what it is at the head, under it the text, scrolled both ways and never wrapped. */
+  .code {
+    margin-top: 8px;
+    border: 1px solid var(--rule);
+    border-radius: var(--r-control);
+    background: var(--layer);
+  }
+  .code-head {
+    display: flex;
+    align-items: center;
+    gap: 4px 12px;
+    min-height: 37px;
+    padding: 5px 8px 5px 12px;
+    border-bottom: 1px solid var(--rule);
+    font-size: 0.8125rem;
+    .entry {
+      flex: 1;
+      min-width: 0;
+      font-weight: 500;
+      overflow-wrap: anywhere;
+    }
+    .hash {
+      color: var(--ink-3);
+    }
+    .copy {
+      flex: none;
+    }
+  }
+  /* Six lines at the least, so that a short text and the words in its place take the same room: nothing moves when
+     either comes. Twenty-four at the most, and then it scrolls. */
+  .code-text,
+  .code-note {
+    /* The line's height goes with the text's size, so that larger text does not run over itself. */
+    min-height: calc(6 * 1.125rem + 20px);
+  }
+  .code-text {
+    max-height: calc(24 * 1.125rem + 20px);
+    overflow: auto;
+    border-radius: 0 0 var(--r-control) var(--r-control);
+    font: 400 0.78125rem / 1.125rem var(--mono);
+    letter-spacing: -0.01em;
+    tab-size: 4;
+    scrollbar-width: thin;
+    scrollbar-color: var(--rule-2) transparent;
+    /* Around the box and not inside it: the numbers, which stay in place, would be painted over its left side. */
+    &:focus-visible {
+      outline-offset: 0;
+    }
+  }
+  /* As wide as the longest line, so that the numbers stay at the left however far it is scrolled. */
+  .code-lines {
+    display: flex;
+    width: max-content;
+    min-width: 100%;
+    min-height: inherit;
+    pre {
+      flex: none;
+      padding: 10px 16px 10px 12px;
+      font: inherit;
+    }
+  }
+  .code-numbers {
+    position: sticky;
+    left: 0;
+    flex: none;
+    min-width: 40px;
+    padding: 10px 8px 10px 10px;
+    border-right: 1px solid var(--rule);
+    background: var(--layer);
+    color: var(--ink-3);
+    text-align: right;
+    /* The numbers are in no selection as they are generated; this keeps their empty element from adding a line. */
+    user-select: none;
+    &::before {
+      content: attr(data-lines);
+      white-space: pre;
+    }
+  }
+  .code-note {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    gap: 10px;
+    padding: 12px 16px;
+    color: var(--ink-3);
+    font-size: 0.8125rem;
+    text-align: center;
+    text-wrap: balance;
+  }
+  .code-warning {
+    margin-top: 8px;
+    padding: 8px 12px;
+    border-radius: var(--r-control);
+    background: var(--wait-soft);
+    font-size: 0.8125rem;
+  }
+  .code-aside {
+    margin-top: 6px;
+    color: var(--ink-3);
+    font-size: 0.8125rem;
+  }
   /* Names with what they are, in two columns. */
   .settings {
     display: grid;

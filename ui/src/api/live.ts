@@ -49,8 +49,8 @@ export function useOnScreen(): { asOf?: number; error?: Error; recorded?: boolea
   const subscribe = useCallback((listener: () => void) => cache.subscribe(listener), [cache]);
   const parts = () =>
     cache
-      // History's calls say nothing of the node, and what they could not get the page says itself.
-      .findAll({ type: "active", predicate: (query) => query.queryKey[0] !== "history" })
+      // History's calls and the object store's say nothing of the node, and what they could not get the page says itself.
+      .findAll({ type: "active", predicate: ({ queryKey: [kind] }) => kind !== "history" && kind !== "source" })
       .map((query) => {
         const { data, error } = query.state as QueryState<Answer["data"]>;
         if (error) lastErrors.set(query, error);

@@ -42,6 +42,8 @@ the latest call failed, and the actions stay. A page left behind is asked for an
 in the background keeps asking, every 15 s or at the chosen interval if that is longer, and is judged against that
 pace, so that its title follows the run; shown again, it is judged and asks at once. A server that answers and says
 why it cannot serve the page is quoted in its own words; "not answering" is said only when no server's words arrived.
+`GetSource` counts neither way, being the object store's to answer: a task's sheet asks for it when it opens, keeps a
+text for the session, and says in that place why there is none.
 
 **Changes go to the leader.** The browser talks only to the node its page came from. A standby passes `Trigger` and
 `Cancel` on to the leader, once, with a deadline of 5 s, and a refusal comes back with its code and in its words. If no

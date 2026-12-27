@@ -120,6 +120,71 @@ const DECLARED: Record<string, MessageInitShape<typeof TaskSpecSchema>> = {
   combine: { rule: "all_done", timeoutMs: 600_000n },
 };
 
+// Made-up source for the Python tasks: a few written out, to be read and to be scrolled, the others from one mould.
+const WRITTEN: Record<string, string> = {
+  double: `@task
+def double(n: int) -> int:
+    return n * 2
+`,
+  slow: `@task
+def slow(value: int, seconds: int = 20) -> int:
+    """Waits, so that a run can be watched while it is under way."""
+    for passed in range(seconds):
+        time.sleep(1)
+        print(f"slept {passed + 1} of {seconds} s")
+    return value
+`,
+  extract_orders: `@task(limits={"warehouse": 1}, retries=2)
+def extract_orders(day: date, since: datetime | None, least_amount: Decimal, mode: str) -> Table:
+    """One day of orders from the warehouse, the smallest left out."""
+    since = since or datetime.combine(day, time.min, tzinfo=UTC)
+    query = "SELECT id, region, amount, placed_at FROM orders WHERE placed_at >= %(since)s AND placed_at < %(until)s ORDER BY placed_at, id"
+    rows = []
+    with warehouse.connect() as connection, connection.cursor() as cursor:
+        cursor.execute(query, {"since": since, "until": since + timedelta(days=1)})
+        for record in cursor:
+            order = Order(*record)
+            if order.amount < least_amount:
+                continue
+            rows.append(order)
+
+    if not rows:
+        # Nothing to add up: the task after this one is given an empty table and says so.
+        print(f"no orders on {day}")
+        return Table.empty(Order)
+
+    regions = sorted({row.region for row in rows})
+    print(f"{len(rows)} orders in {len(regions)} regions")
+    if mode == "exact":
+        rows = reconcile(rows, ledger.entries(day))
+    note = "<p>Orders of <b>" + str(day) + "</b></p>"
+    reports.attach("orders.html", note)
+    return Table.from_rows(rows, schema=Order)
+`,
+};
+const written = (task: string) =>
+  WRITTEN[task] ??
+  `@task
+def ${task}(value: int) -> int:
+    """Made up for this page."""
+    result = value + ${task.length}
+    print(f"${task}: {result}")
+    return result
+`;
+
+// The hash of a made-up text is made up too: 64 hex digits that are this flow's and task's own.
+const TEXTS = new Map<string, string>();
+function madeHash(flow: string, task: string): string {
+  let seed = 0x811c9dc5;
+  const hash = Array.from({ length: 8 }, (_, round) => {
+    for (const each of `${flow}.${task}.${round}`) seed = Math.imul(seed ^ each.charCodeAt(0), 0x01000193) >>> 0;
+    return seed.toString(16).padStart(8, "0");
+  }).join("");
+  TEXTS.set(hash, written(task));
+  return hash;
+}
+export const sourceText = (hash: string) => TEXTS.get(hash);
+
 const EVERY = 60_000n;
 export function flowRows(at: (clock: string) => bigint, runs: RunInit[]): FlowInit[] {
   const count = (id: string, queued: boolean) =>
@@ -192,6 +257,7 @@ export const specsOf = (flow: string, graph: Graph): MessageInitShape<typeof Tas
     return {
       id: task,
       kind: task === "publish" ? "container" : "python",
+      codeHash: task === "publish" ? "" : madeHash(flow, task),
       entrypoint: task === "publish" ? "registry/publish" : `${flow}.tasks:${task}`,
       attempts: task === "flaky" ? 3 : 1,
       inputs,

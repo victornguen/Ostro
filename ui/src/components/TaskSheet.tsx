@@ -28,6 +28,7 @@ import {
   type Value,
 } from "../api/task";
 import type { Edge, InputSpec, Param, RunPage, RunRow, Stored, TaskSpec, TaskState } from "../gen/console_pb";
+import { TaskCode } from "./Code";
 import { Copy } from "./Copy";
 import { focusHeading } from "./PageHead";
 import { StateMark } from "./StateMark";
@@ -312,6 +313,13 @@ const Parts = ({ spec, declared, given, returned }: PartsProps) => (
     <Part title={returned ? "Returned" : "Returns"}>
       <Outputs spec={spec} returned={returned} />
     </Part>
+    {/* Only a Python task has a hash of its source. */}
+    {spec.codeHash && (
+      <Part title="Code">
+        {/* Anew for each task, and for each text of one: nothing of another's failure or focus stays. */}
+        <TaskCode key={`${spec.id} ${spec.codeHash}`} spec={spec} />
+      </Part>
+    )}
     <Part title="Declared settings">
       <Settings spec={spec} edges={declared.edges} />
     </Part>

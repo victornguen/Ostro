@@ -408,3 +408,268 @@ test("a task whose name is a number is found by the address", async () => {
   expect(router.state.location.pathname).toBe("/runs/7");
   expect(router.state.location.search).toEqual({ task: "42" });
 });
+
+describe("a Python task's source", () => {
+  const HASH = "0123456789abcdef".repeat(4);
+  const SOURCE = "@task\ndef double(n: int) -> int:\n    return n * 2\n";
+  const coded = specs.map((spec) => (spec.id === "double" ? { ...spec, codeHash: HASH } : spec));
+  const asked = () => node.calls.filter((call) => call.startsWith("getSource"));
+  const box = () => screen.findByRole("region", { name: "Source of double" });
+  const parts = () => [...screen.getByRole("dialog").querySelectorAll("section > h3")].map((each) => each.textContent);
+  const aside = "The function as published with this version. What it calls is not shown.";
+
+  beforeEach(() => {
+    node.answers.getFlow = { ...flowPage, tasks: coded };
+    node.answers.getSource = { text: SOURCE };
+  });
+  afterEach(() => vi.useRealTimers());
+
+  test("stands after what the task returns, and its line numbers are in no copy", async () => {
+    const user = userEvent.setup();
+    await show("/flows/chain?task=double");
+    await sheet("double");
+    const source = await box();
+    expect(parts()).toStrictEqual(["Takes", "Returns", "Code", "Declared settings"]);
+    expect(part("Code")).toHaveTextContent("chain:double");
+    expect(part("Code")).toHaveTextContent(HASH.slice(0, 12));
+    expect(part("Code")).not.toHaveTextContent(HASH.slice(0, 13));
+    expect(part("Code")).toHaveTextContent(aside);
+    // All that the box says is the text itself: the numbers are drawn by the stylesheet.
+    expect(source.textContent).toBe(SOURCE);
+    expect(source.querySelector("[data-lines]")?.getAttribute("data-lines")).toBe("1\n2\n3");
+    expect(source).toHaveAttribute("tabindex", "0");
+    await user.click(within(part("Code")).getByRole("button", { name: "Copy the source of double" }));
+    expect(await navigator.clipboard.readText()).toBe(SOURCE);
+    expect(asked()).toStrictEqual([`getSource ${HASH}`]);
+  });
+
+  test("is in a run's sheet too, between what was returned and the settings", async () => {
+    node.answers.getRun = runPage([SUCCEEDED, SUCCEEDED, SUCCEEDED], { specs: coded });
+    await show("/runs/7?task=double");
+    await sheet("double");
+    await box();
+    expect(parts()).toStrictEqual(["Given", "Returned", "Code", "Declared settings"]);
+  });
+
+  test("is not there for a task without a hash, as a container task is", async () => {
+    await show("/flows/chain?task=rows");
+    await sheet("rows");
+    expect(parts()).toStrictEqual(["Takes", "Returns", "Declared settings"]);
+    expect(asked()).toStrictEqual([]);
+  });
+
+  test("is waited for in words", async () => {
+    node.delay = 50;
+    await show("/flows/chain?task=double");
+    await sheet("double");
+    expect(part("Code")).toHaveTextContent("Waiting for the source.");
+    expect(within(part("Code")).getByText(aside)).toBeVisible();
+    await box();
+    expect(part("Code")).not.toHaveTextContent("Waiting");
+  });
+
+  test.each([
+    [Code.NotFound, "This version was published without its source."],
+    // A hash that cannot name a source is none that was ever stored.
+    [Code.InvalidArgument, "This version was published without its source."],
+    [Code.FailedPrecondition, "This server has no object storage, so it cannot show source."],
+    [Code.DataLoss, "What the store holds as this source is damaged, so it is not shown."],
+  ])("that cannot be had (code %s) is said in words, with no use in asking again", async (code, words) => {
+    node.fails.getSource = code;
+    node.says = "the server's own message";
+    await show("/flows/chain?task=double");
+    await sheet("double");
+    await waitFor(() => expect(within(part("Code")).getByRole("status")).toHaveTextContent(words));
+    expect(part("Code")).toHaveTextContent("chain:double");
+    expect(part("Code")).not.toHaveTextContent("own message");
+    // Nothing under the box keeps room for what is not said.
+    expect(part("Code")).not.toHaveTextContent(aside);
+    expect(within(part("Code")).queryByRole("button")).toBeNull();
+  });
+
+  test("that the store does not give is asked for again by a button, which keeps the focus", async () => {
+    node.fails.getSource = Code.Unavailable;
+    node.says = "the store did not answer";
+    await show("/flows/chain?task=double");
+    await sheet("double");
+    const again = await within(part("Code")).findByRole("button", { name: "Try again" });
+    expect(part("Code")).toHaveTextContent("The source cannot be shown: the store did not answer.");
+    // Still refused: the same words, and the same button under the focus.
+    node.delay = 50;
+    await userEvent.click(again);
+    expect(again).toHaveAccessibleName("Trying again");
+    expect(again).toHaveAttribute("aria-disabled", "true");
+    expect(part("Code")).toHaveTextContent("The source cannot be shown: the store did not answer.");
+    // A press while the call is out asks nothing more.
+    await userEvent.click(again);
+    await waitFor(() => expect(again).toHaveAccessibleName("Try again"));
+    expect(asked()).toHaveLength(2);
+    expect(again).toHaveFocus();
+    node.fails = {};
+    await userEvent.click(again);
+    expect((await box()).textContent).toBe(SOURCE);
+    expect(await box()).toHaveFocus();
+  });
+
+  test("that no server answered for says so, and not of the store", async () => {
+    node.fails.getSource = Code.Unavailable;
+    await show("/flows/chain?task=double");
+    await sheet("double");
+    await within(part("Code")).findByRole("button", { name: "Try again" });
+    expect(part("Code")).toHaveTextContent("The call for the source got no answer.");
+  });
+
+  test("is asked for once however often the sheet is opened", async () => {
+    await show("/flows/chain");
+    const table = await screen.findByRole("region", { name: /^Tasks as declared/ });
+    const link = within(table).getByRole("link", { name: "double" });
+    expect(asked()).toStrictEqual([]);
+    for (let times = 0; times < 3; times++) {
+      await userEvent.click(link);
+      await sheet("double");
+      expect((await box()).textContent).toBe(SOURCE);
+      await userEvent.click(screen.getByRole("button", { name: "Close" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    }
+    expect(asked()).toHaveLength(1);
+  });
+
+  test("that was not to be had is asked for again when the sheet is opened again", async () => {
+    node.answers.getSource = undefined;
+    await show("/flows/chain");
+    const table = await screen.findByRole("region", { name: /^Tasks as declared/ });
+    const link = within(table).getByRole("link", { name: "double" });
+    await userEvent.click(link);
+    await sheet("double");
+    await waitFor(() => expect(part("Code")).toHaveTextContent("published without its source"));
+    await userEvent.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    node.answers.getSource = { text: SOURCE };
+    await userEvent.click(link);
+    expect((await box()).textContent).toBe(SOURCE);
+    expect(asked()).toHaveLength(2);
+  });
+
+  test("of one task leaves no words behind on the sheet of the next", async () => {
+    const both = coded.map((spec) => (spec.id === "rows" ? { ...spec, codeHash: "f".repeat(64) } : spec));
+    node.answers.getFlow = { ...flowPage, tasks: both };
+    node.answers.getSource = undefined;
+    await show("/flows/chain?task=rows");
+    const open = await sheet("rows");
+    await waitFor(() => expect(part("Code")).toHaveTextContent("published without its source"));
+    node.delay = 50;
+    await userEvent.click(within(open).getByRole("link", { name: "double" }));
+    await sheet("double");
+    expect(part("Code")).toHaveTextContent("Waiting for the source.");
+  });
+
+  test("that looks like a page is shown as the text it is", async () => {
+    const markup = 'def page():\n    return "<img src=x onerror=alert(1)><b>bold</b> &amp;"\n';
+    node.answers.getSource = { text: markup };
+    await show("/flows/chain?task=double");
+    await sheet("double");
+    const source = await box();
+    expect(source.textContent).toBe(markup);
+    expect(source.querySelector("img, b")).toBeNull();
+  });
+
+  test("of 20,000 lines and 1 MiB takes no more elements than one of three", async () => {
+    const line = `    value = ${"1".repeat(40)}\n`;
+    const long = line.repeat(20_000);
+    expect(long.length).toBeGreaterThan(1_000_000);
+    node.answers.getSource = { text: long };
+    await show("/flows/chain?task=double");
+    await sheet("double");
+    const source = await box();
+    // Not by `toBe`: a failure would print the whole of it.
+    expect(source.textContent === long).toBe(true);
+    expect(source.querySelectorAll("*")).toHaveLength(3);
+    const numbers = source.querySelector("[data-lines]")?.getAttribute("data-lines") ?? "";
+    expect(numbers.startsWith("1\n2\n")).toBe(true);
+    expect(numbers.endsWith("\n19999\n20000")).toBe(true);
+  });
+
+  test.each([
+    ["with the store's words", Code.Unavailable, "the store did not answer"],
+    ["with damaged bytes", Code.DataLoss, "what is stored under this hash is not its source"],
+    ["without an answer", Code.Unavailable, undefined],
+  ])("that fails %s leaves the top bar live", async (_how, code, words) => {
+    changeSettings({ updates: 1000 });
+    node.fails.getSource = code;
+    node.says = words;
+    await show("/flows/chain?task=double");
+    await sheet("double");
+    await waitFor(() => expect(within(part("Code")).getByRole("status")).not.toHaveTextContent("Waiting"));
+    const bar = screen.getByRole("banner");
+    expect(bar).toHaveTextContent("Live from server-1");
+    expect(bar).not.toHaveTextContent(/cannot answer|not answering/);
+  });
+
+  test("of a new version published under its open sheet says nothing of the old one's", async () => {
+    node.answers.getSource = undefined;
+    await show("/flows/chain?task=double");
+    await sheet("double");
+    await waitFor(() => expect(part("Code")).toHaveTextContent("published without its source"));
+    const next = "f".repeat(64);
+    node.answers.getFlow = {
+      ...flowPage,
+      tasks: coded.map((spec) => (spec.id === "double" ? { ...spec, codeHash: next } : spec)),
+    };
+    node.answers.getSource = { text: SOURCE };
+    node.delay = 50;
+    await queryClient.refetchQueries({ queryKey: ["flow", "chain"] });
+    await waitFor(() => expect(part("Code")).toHaveTextContent(next.slice(0, 12)));
+    expect(part("Code")).toHaveTextContent("Waiting for the source.");
+    expect((await box()).textContent).toBe(SOURCE);
+  });
+
+  test("is kept while the page is, also with no sheet open", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    await show("/flows/chain");
+    const table = await screen.findByRole("region", { name: /^Tasks as declared/ });
+    const link = within(table).getByRole("link", { name: "double" });
+    await userEvent.click(link);
+    await sheet("double");
+    await box();
+    await userEvent.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    // Far past the time for which an answer that nothing shows is kept as a rule.
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    await userEvent.click(link);
+    await sheet("double");
+    expect((await box()).textContent).toBe(SOURCE);
+    expect(asked()).toHaveLength(1);
+  });
+
+  test("is asked for once for all that have its hash, over a flow's page and over a run's", async () => {
+    const shared = coded.map((spec) => (spec.id === "rows" ? { ...spec, codeHash: HASH } : spec));
+    node.answers.getFlow = { ...flowPage, tasks: shared };
+    node.answers.getRun = runPage([SUCCEEDED, SUCCEEDED, SUCCEEDED], { specs: shared });
+    await show("/flows/chain?task=rows");
+    const open = await sheet("rows");
+    await screen.findByRole("region", { name: "Source of rows" });
+    await userEvent.click(within(open).getByRole("link", { name: "double" }));
+    await box();
+    cleanup();
+    await show("/runs/7?task=double");
+    await sheet("double");
+    await box();
+    expect(asked()).toHaveLength(1);
+  });
+
+  test("with characters that turn the drawing of text around says so", async () => {
+    const warning = "so it may not read as it runs.";
+    node.answers.getSource = { text: 'if role != "admin\u202e \u2066# only admins\u2069 \u2066":\n' };
+    await show("/flows/chain?task=double");
+    await sheet("double");
+    await box();
+    expect(part("Code")).toHaveTextContent(warning);
+    cleanup();
+    queryClient.clear();
+    node.answers.getSource = { text: SOURCE };
+    await show("/flows/chain?task=double");
+    await sheet("double");
+    await box();
+    expect(part("Code")).not.toHaveTextContent(warning);
+  });
+});

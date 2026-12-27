@@ -14,11 +14,13 @@ import {
   cancel,
   endedRunsQuery,
   flowQuery,
+  historyHeard,
   overviewQuery,
   pastRunQuery,
   queryClient,
   recentRunsQuery,
   runQuery,
+  sourceQuery,
   taskDataQuery,
   trigger,
 } from "./client";
@@ -307,6 +309,28 @@ test("a call of history says nothing of the node, whether it is answered, refuse
   expect(heard().failed).toBe(true);
   node.answers.listEndedRuns = { runs: [] };
   await history();
+  expect(heard().failed).toBe(true);
+});
+
+test("what the call for a task's source meets says nothing of the node, nor of history", async () => {
+  const hash = "a".repeat(64);
+  const source = () => queryClient.fetchQuery({ ...sourceQuery(hash), staleTime: 0 });
+  await queryClient.fetchQuery(overviewQuery());
+  node.answers.listEndedRuns = { history: { node: "server-1" }, runs: [] };
+  await queryClient.fetchInfiniteQuery(endedRunsQuery(EVERY));
+  // UNAVAILABLE would be the node's silence, and FAILED_PRECONDITION that it keeps no history.
+  for (const code of [Code.Unavailable, Code.FailedPrecondition]) {
+    node.fails = { getSource: code };
+    await expect(source()).rejects.toThrow();
+  }
+  expect(heard().failed).toBe(false);
+  expect(historyHeard()?.node).toBe("server-1");
+  // Nor does its answer make up for a page that the node could not read.
+  node.fails = { getOverview: Code.Unavailable };
+  await expect(queryClient.fetchQuery(overviewQuery())).rejects.toThrow();
+  node.fails = {};
+  node.answers.getSource = { text: "def double(n):\n    return n * 2\n" };
+  await source();
   expect(heard().failed).toBe(true);
 });
 

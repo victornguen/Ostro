@@ -65,6 +65,14 @@ export function createGrpcWebTransport(options: { interceptors?: Interceptor[]; 
           await hear("getTaskData", `getTaskData ${run} ${task}`);
           return { ...node.answers.getTaskData };
         },
+        async getSource({ codeHash }) {
+          await hear("getSource", `getSource ${codeHash}`);
+          // A store has no source unless a test gives it one.
+          if (!node.answers.getSource) {
+            throw new ConnectError("no source is stored under this hash", Code.NotFound, SAYS);
+          }
+          return node.answers.getSource;
+        },
         async listEndedRuns({ flow, states, keyStart, beforeMs, beforeRun }) {
           const before = beforeMs === undefined ? "" : `${beforeMs}/${beforeRun}`;
           await hear("listEndedRuns", `listEndedRuns ${flow} [${states}] ${keyStart} ${before}`);
