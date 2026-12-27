@@ -1,12 +1,13 @@
 //! What must survive the agent: results until they are settled, a record of every attempt whose user code was
 //! started, the processes of the runner host, and the newest epoch seen. Every file is written whole: to a side
-//! file, synced, renamed, and the directory synced, so a crash leaves the old content or the new one.
+//! file, synced, renamed, and the directory synced, so a crash leaves the old content or the new one. How much of each
+//! attempt's log is stored is kept here too, with less care (`Cursor::save`).
 //!
 //! The writes run on a thread of their own, in the order they were asked for (see `writer`): a slow or hung disk
 //! must not hold up the agent's timers, since no write is needed to decide a kill.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
@@ -16,9 +17,10 @@ use ostro_proto::v2 as proto;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
-use tracing::error;
+use tracing::{error, warn};
 
 use crate::procs::Proc;
+use crate::storage::Place;
 
 /// An attempt, as its token names it.
 pub type Key = (i64, u32, u32, u64);
@@ -44,17 +46,68 @@ pub struct Record {
     pub process: Proc,
 }
 
+/// How much of an attempt's log the store has. The log is the file of its name in `logs`, this one beside it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Cursor {
+    /// The task's position in its flow: with `place`, the attempt's key.
+    pub task: u32,
+    pub place: Place,
+    /// Chunks stored, and their bytes together.
+    pub chunks: u32,
+    pub bytes: u64,
+    /// Where in the file the next chunk begins, and ends once that is decided. That is on disk before the chunk is
+    /// sent: if the agent dies then, its request may still arrive after the next one asked the store what it has, and
+    /// that one sends the same bytes under the number.
+    pub at: u64,
+    pub next: Option<u64>,
+    /// The log is longer than what is kept of it: the last chunk says so.
+    pub cut: bool,
+    /// The `end` object is stored, and the file only waits for a process that still holds it.
+    pub ended: bool,
+}
+
+impl Cursor {
+    pub fn key(&self) -> Key {
+        (self.place.run, self.task, self.place.attempt, self.place.nonce)
+    }
+
+    /// The log's name in `logs`.
+    pub fn name(&self) -> String {
+        name(self.key())
+    }
+
+    /// The name of its own file there.
+    pub fn own_name(&self) -> String {
+        format!("{}.{CURSOR}", self.name())
+    }
+
+    /// Written whole or not at all, whenever this process is killed; not synced, unlike the rest of the spool. The log
+    /// itself is not either, so after a crash of the machine nothing is certain of it anyway, and syncs of it would
+    /// compete with those that the starts of attempts wait for (0019).
+    pub fn save(&self, logs: &Path) -> io::Result<()> {
+        let path = logs.join(self.own_name());
+        let part = path.with_extension("part");
+        fs::write(&part, serde_json::to_vec(self)?)?;
+        fs::rename(part, path)
+    }
+}
+
 /// Locked by every agent for as long as it lives, so two never share a directory.
 const LOCK: &str = "lock";
 /// Locked by the agent and inherited by the runner host as its output, and so by every process it starts that keeps
 /// that output: an earlier agent's processes are gone once nobody holds it.
 pub const PROCESSES: &str = "processes";
+/// A file for what each attempt prints, locked by its process as `PROCESSES` is by the runner host: a task's process
+/// lets go of that one only once it holds its own.
+const LOGS: &str = "logs";
+const CURSOR: &str = "cursor";
 const HOST: &str = "host";
 const EPOCH: &str = "epoch";
 
 pub struct Spool {
     running: PathBuf,
     results: PathBuf,
+    logs: PathBuf,
     directory: PathBuf,
     _lock: File,
 }
@@ -64,14 +117,16 @@ pub struct Earlier {
     /// Results not settled yet, in the order of their tokens.
     pub results: Vec<proto::Result>,
     pub running: Vec<Record>,
+    /// Logs not whole in the store yet.
+    pub logs: Vec<Cursor>,
     pub host: Option<Proc>,
     pub epoch: i64,
 }
 
 impl Spool {
     pub fn open(directory: &Path) -> io::Result<(Self, Earlier)> {
-        let (running, results) = (directory.join("running"), directory.join("results"));
-        for directory in [&running, &results] {
+        let (running, results, logs) = (directory.join("running"), directory.join("results"), directory.join(LOGS));
+        for directory in [&running, &results, &logs] {
             fs::create_dir_all(directory)?;
         }
         let lock = File::create(directory.join(LOCK))?;
@@ -92,10 +147,57 @@ impl Spool {
                 records.push(record);
             }
         }
+        let mut cursors = Vec::new();
+        for path in whole_files(&logs)?.into_iter().filter(|path| path.extension().is_some()) {
+            let decode = |bytes: &[u8]| serde_json::from_slice::<Cursor>(bytes).ok();
+            if let Some(cursor) = load(&path, &broken, decode, |cursor: &Cursor| Some(cursor.own_name()))? {
+                cursors.push(cursor);
+            }
+        }
         let host = read_json(&directory.join(HOST));
         let epoch = read_epoch(&directory.join(EPOCH))?;
-        let spool = Self { running, results, directory: directory.to_owned(), _lock: lock };
-        Ok((spool, Earlier { results: held.into_values().collect(), running: records, host, epoch }))
+        let spool = Self { running, results, logs, directory: directory.to_owned(), _lock: lock };
+        Ok((spool, Earlier { results: held.into_values().collect(), running: records, logs: cursors, host, epoch }))
+    }
+
+    /// Where the attempts' logs are.
+    pub fn logs(&self) -> &Path {
+        &self.logs
+    }
+
+    /// Whether a process of an earlier agent still holds the file of its attempt's log. To be asked only once
+    /// `PROCESSES` is free: until then a process may be on its way from that file to its own.
+    pub fn log_held(&self) -> io::Result<bool> {
+        for path in log_files(&self.logs)? {
+            match File::open(path)?.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => return Ok(true),
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
+        }
+        Ok(false)
+    }
+
+    /// Puts aside the logs whose cursor is not among `known`: nothing says where they belong. Most are of a process
+    /// forked for an attempt that was given up before, and are empty. To be asked only while none is held.
+    pub fn put_aside(&self, known: &[Cursor]) -> io::Result<()> {
+        let known: HashSet<String> = known.iter().map(Cursor::name).collect();
+        for path in log_files(&self.logs)? {
+            let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+            if known.contains(name) {
+                continue;
+            }
+            if fs::metadata(&path)?.len() == 0 {
+                fs::remove_file(path)?;
+                continue;
+            }
+            let broken = self.directory.join("broken");
+            let aside = broken.join(format!("{LOGS}-{name}"));
+            warn!("{} is the log of no known attempt, moved to {}", path.display(), aside.display());
+            fs::create_dir_all(&broken)?;
+            fs::rename(path, aside)?;
+        }
+        Ok(())
     }
 
     /// Does `writes` in the order asked for, and says how each went, in the same order. They are cut into runs in
@@ -407,12 +509,16 @@ fn load<T>(
     Ok(None)
 }
 
+fn log_files(logs: &Path) -> io::Result<impl Iterator<Item = PathBuf>> {
+    Ok(whole_files(logs)?.into_iter().filter(|path| path.extension().is_none()))
+}
+
 /// Removes what a dying process left half written.
 fn whole_files(directory: &Path) -> io::Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(directory)? {
         let path = entry?.path();
-        if path.extension().is_some() {
+        if path.extension().is_some_and(|extension| extension == "part") {
             fs::remove_file(path)?;
         } else {
             paths.push(path);

@@ -1280,6 +1280,8 @@ pub struct RealAgent {
     child: Child,
     pub directory: PathBuf,
     log: PathBuf,
+    /// The store and the bucket the agent ships its tasks' logs to.
+    storage: Option<((String, String, String), String)>,
     ended: bool,
 }
 
@@ -1324,21 +1326,56 @@ impl RealAgent {
         command.env("OSTRO_CAPACITY", capacity.to_string()).env("OSTRO_KILL_AFTER_MS", grace.as_millis().to_string());
         command.envs(env.iter().map(|(name, value)| (name, value)));
         command.stdin(Stdio::null()).stdout(output.try_clone().unwrap()).stderr(output);
-        Self { child: command.spawn().unwrap(), directory, log, ended: false }
+        // From this process's environment too, which the agent inherits.
+        let given = |name: &str| env.iter().find(|(known, _)| *known == name).map(|(_, value)| value.clone());
+        let [endpoint, bucket, _, key, secret] =
+            ostro_blob::VARIABLES.map(|name| given(name).or_else(|| std::env::var(name).ok()));
+        let storage = endpoint.zip(bucket).zip(key.zip(secret));
+        let storage = storage.map(|((endpoint, bucket), (key, secret))| ((endpoint, key, secret), bucket));
+        Self { child: command.spawn().unwrap(), directory, log, storage, ended: false }
     }
 
     pub fn log(&self) -> String {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
 
-    /// What the runner host and its tasks wrote.
+    /// What the runner host and its tasks wrote: with storage, a part of an attempt's log may be in it twice.
     pub fn output(&self) -> String {
-        std::fs::read_to_string(self.directory.join("processes")).unwrap_or_default()
+        // The store last: a log leaves this machine only once all of it is there.
+        let mut output = self.local_output();
+        if let Some((store, bucket)) = &self.storage {
+            let mut keys = ostro_blob::testing::versions(store, bucket, "logs/");
+            keys.dedup();
+            keys.retain(|key| !key.ends_with("/end"));
+            if !keys.is_empty() {
+                output += &ostro_blob::testing::lines(store, bucket, &keys);
+            }
+        }
+        output
+    }
+
+    /// The files that the runner host and its tasks write to, which lock them.
+    fn output_files(&self) -> Vec<PathBuf> {
+        let logs = std::fs::read_dir(self.directory.join("logs")).into_iter().flatten().flatten();
+        let logs = logs.map(|entry| entry.path()).filter(|path| path.extension().is_none());
+        [self.directory.join("processes")].into_iter().chain(logs).collect()
+    }
+
+    /// Without what is only in the store.
+    fn local_output(&self) -> String {
+        let read = |path: PathBuf| std::fs::read(path).unwrap_or_default();
+        let files = self.output_files().into_iter().map(read);
+        files.map(|bytes| String::from_utf8_lossy(&bytes).into_owned() + "\n").collect()
     }
 
     pub fn stamps(&self) -> Vec<Stamp> {
-        let output = self.output();
-        let stamps = output.lines().filter_map(|line| {
+        Self::stamps_in(&self.output())
+    }
+
+    fn stamps_in(output: &str) -> Vec<Stamp> {
+        // A line has the time in ns: the same line again is the same line.
+        let lines: BTreeSet<&str> = output.lines().collect();
+        let stamps = lines.into_iter().filter_map(|line| {
             let mut words = line.strip_prefix("ostro-e2e ")?.split(' ');
             Some(Stamp {
                 what: words.next()?.into(),
@@ -1348,7 +1385,9 @@ impl RealAgent {
                 pid: words.next()?.parse().ok()?,
             })
         });
-        stamps.collect()
+        let mut stamps: Vec<Stamp> = stamps.collect();
+        stamps.sort_by_key(|stamp| stamp.wall_ns);
+        stamps
     }
 
     /// Fails at once, with the agent's log, if the agent has exited: waiting for its work would only time out.
@@ -1371,6 +1410,13 @@ impl RealAgent {
         }
     }
 
+    /// SIGKILL: no cleanup, and what it started is left. Another agent may take its directory.
+    pub fn crash(mut self) {
+        self.ended = true;
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+    }
+
     /// Stops the agent as a supervisor does. Returns the processes it started that outlived it, which are killed now:
     /// none when all is well.
     pub fn stop(mut self) -> Vec<String> {
@@ -1383,7 +1429,8 @@ impl RealAgent {
         // Taken before the stop: the host's children are reparented once it ends. The stamps name tasks that may
         // have ended since, so a pid is taken for one of ours only while it runs the runner.
         let mut ours = descendants(self.child.id());
-        ours.extend(self.stamps().iter().map(|stamp| stamp.pid));
+        // A log that is only in the store has no process any more.
+        ours.extend(Self::stamps_in(&self.local_output()).iter().map(|stamp| stamp.pid));
         drop(Command::new("kill").args(["-TERM", &self.child.id().to_string()]).status());
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while matches!(self.child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
@@ -1391,8 +1438,8 @@ impl RealAgent {
         }
         drop(self.child.kill());
         drop(self.child.wait());
-        // Every process the agent started inherits its lock on the output file, so the lock also finds a process
-        // whose pid the test never saw.
+        // Every process the agent started holds the lock on a file of output, so the locks also find a process whose
+        // pid the test never saw.
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         loop {
             let left: Vec<u32> = ours.iter().copied().filter(|&pid| runs_the_runner(pid)).collect();
@@ -1406,7 +1453,7 @@ impl RealAgent {
                 }
                 let mut found: Vec<String> = left.iter().map(|pid| format!("runner process {pid}")).collect();
                 if !unlocked {
-                    found.push("a process that holds the agent's output file".into());
+                    found.push("a process that holds a file of output".into());
                 }
                 return found;
             }
@@ -1415,8 +1462,10 @@ impl RealAgent {
     }
 
     fn output_unlocked(&self) -> bool {
-        let Ok(file) = std::fs::File::open(self.directory.join("processes")) else { return true };
-        file.try_lock().is_ok()
+        // One that is not there is held by nobody: the agent did not come that far, or has removed it since.
+        self.output_files()
+            .iter()
+            .all(|path| std::fs::File::open(path).is_ok_and(|file| file.try_lock().is_ok()) || !path.exists())
     }
 }
 

@@ -25,9 +25,10 @@ use tonic::Streaming;
 use tonic::transport::Endpoint;
 use tracing::{debug, error, info, warn};
 
+use crate::logs::Logs;
 use crate::procs::{self, Proc};
 use crate::runner::{Conn, Event, FromRunner, Output, PENDING_LINES, ToRunner, Writer, line};
-use crate::spool::{self, Key, Record, Spool, Write, Written, key};
+use crate::spool::{self, Cursor, Key, Record, Spool, Write, Written, key};
 use crate::storage::{AgentStorage as _, Place, Storage, Unstored};
 
 /// The server refuses an `Up` with more capacity or attempts than these.
@@ -83,8 +84,11 @@ pub struct Settings {
     /// How long a stopping agent waits for the writes it has asked of the disk. Only a hung disk takes this long:
     /// a result not written by then is lost, and the next agent reports its attempt failed.
     pub disk_wait: Duration,
-    /// Where outputs by reference go. Without it, an attempt that has one, or an input by reference, is refused.
+    /// Where outputs by reference and logs go. Without it, an attempt that has such an output, or an input by
+    /// reference, is refused, and what tasks print stays in one file of this machine.
     pub storage: Option<Arc<Storage>>,
+    /// How long what a task printed may wait to be sent to storage.
+    pub log_flush: Duration,
 }
 
 struct Refusal {
@@ -138,6 +142,8 @@ struct Attempt {
     /// A secret: whoever presents it in `hello` gets the attempt's inputs and answers for it. Never logged.
     id: String,
     entrypoint: String,
+    /// The file its process is to write to; without one it writes where the runner host does.
+    log: Option<String>,
     lease: Duration,
     timeout: Option<Duration>,
     start: Option<String>,
@@ -175,6 +181,8 @@ pub struct Agent {
     disk: mpsc::UnboundedSender<Write>,
     written: mpsc::UnboundedReceiver<Written>,
     writing: Option<std::thread::JoinHandle<()>>,
+    /// With storage.
+    logs: Option<Logs>,
     /// Time the monotonic clock left out, such as a suspend. Only grows; added to every instant the agent takes.
     lost: Cell<Duration>,
     /// The wall clock, replaceable in tests.
@@ -231,6 +239,7 @@ impl Agent {
         settings: Settings,
         spool: Spool,
         results: Vec<proto::Result>,
+        logs: Vec<Cursor>,
         epoch: i64,
         supervised: Option<watch::Receiver<Option<u32>>>,
     ) -> std::io::Result<Self> {
@@ -243,6 +252,7 @@ impl Agent {
                 token,
                 id: String::new(),
                 entrypoint: String::new(),
+                log: None,
                 lease: Duration::ZERO,
                 timeout: None,
                 start: None,
@@ -253,13 +263,23 @@ impl Agent {
         });
         let attempts: HashMap<Key, Attempt> = finished.collect();
         let finishes = u64::try_from(attempts.len()).unwrap_or(u64::MAX);
+        let directory = spool.logs().to_owned();
         let disk = spool::writer(spool)?;
+        let logs = match &settings.storage {
+            Some(storage) => Some(Logs::start(&directory, storage.clone(), settings.log_flush, logs)?),
+            None if logs.is_empty() => None,
+            None => {
+                warn!(logs = logs.len(), "an earlier agent left logs, which this one has no storage to send to");
+                None
+            }
+        };
         let told = settings.capacity;
         Ok(Self {
             settings,
             disk: disk.writes,
             written: disk.written,
             writing: Some(disk.thread),
+            logs,
             lost: Cell::new(Duration::ZERO),
             wall: Box::new(SystemTime::now),
             checked: Cell::new((SystemTime::now(), now)),
@@ -621,7 +641,10 @@ impl Agent {
         };
         let (lease, timeout) = (ms(work.lease_ms), work.timeout_ms.map(ms));
         let entrypoint = work.entrypoint;
-        self.attempts.insert(key, Attempt { token, id, entrypoint, lease, timeout, start, values, stage });
+        // One that is refused has no process, so nothing to print.
+        let logs = self.logs.as_ref().filter(|_| matches!(stage, Stage::Preparing { .. }));
+        let log = logs.and_then(|logs| logs.begin(token.task, values.place.clone()));
+        self.attempts.insert(key, Attempt { token, id, entrypoint, log, lease, timeout, start, values, stage });
         self.fork_waiting();
     }
 
@@ -630,7 +653,8 @@ impl Agent {
         let Some((_, host)) = &self.host else { return };
         for attempt in self.attempts.values_mut() {
             if let Stage::Preparing { forked: forked @ false, .. } = &mut attempt.stage {
-                let fork = ToRunner::Fork { id: attempt.id.clone(), entrypoint: attempt.entrypoint.clone() };
+                let (id, entrypoint) = (attempt.id.clone(), attempt.entrypoint.clone());
+                let fork = ToRunner::Fork { id, entrypoint, log: attempt.log.clone() };
                 *forked = host.try_send(line(&fork)).is_ok();
             }
         }
@@ -664,7 +688,7 @@ impl Agent {
                 warn!(?key, infra = refusal.infra, "the attempt fails");
                 debug!(?key, "the attempt fails: {}", refusal.reason);
                 attempt.stage = Stage::Dying { report: Some(failure(refusal.retry, refusal.infra, refusal.reason)) };
-                return self.end(Some(key), process, writer);
+                return self.end(key, true, process, writer);
             }
         };
         // Its lease is kept from now on; its user code starts once the record is on disk (see `wrote`).
@@ -1035,7 +1059,7 @@ impl Agent {
             Some(Stage::Prepared { process: slot @ None, refusal: Some(_), .. }) => *slot = Some(process),
             None | Some(Stage::Dying { .. } | Stage::Finished { .. }) => {
                 info!(?key, "ending a process found after its attempt was given up or ended");
-                self.end(None, Some(process), None);
+                self.end(key, false, Some(process), None);
             }
             // Not reached: one lookup runs per attempt, any process these hold came from it, and an attempt accepted
             // without a process always holds a refusal.
@@ -1126,7 +1150,7 @@ impl Agent {
             }
         };
         self.unanswered.retain(|_, (renewed, _)| *renewed != key);
-        self.end(Some(key), process, writer);
+        self.end(key, true, process, writer);
     }
 
     /// Forgets a prepared attempt the core gave up, or that never had a process, and ends its process.
@@ -1135,14 +1159,15 @@ impl Agent {
         info!(?key, "discarded: {why}");
         self.forget(key);
         if let Stage::Preparing { process, writer, .. } | Stage::Prepared { process, writer, .. } = attempt.stage {
-            self.end(None, process, writer);
+            self.end(key, false, process, writer);
         }
     }
 
-    /// Ends the process and all it started. The connection stays open until then: a task process exits when it
-    /// closes, and what it started would no longer hang together.
-    fn end(&mut self, key: Option<Key>, process: Option<Proc>, writer: Option<Writer>) {
+    /// Ends the process and all it started; the attempt's report, if it `reports`, waits for that. The connection stays
+    /// open until then: a task process exits when it closes, and what it started would no longer hang together.
+    fn end(&mut self, key: Key, reports: bool, process: Option<Proc>, writer: Option<Writer>) {
         let grace = self.settings.grace;
+        let over = self.logs.as_ref().map(Logs::over);
         self.ending.spawn(async move {
             if let Some(process) = process {
                 while let Err(error) = procs::end(std::slice::from_ref(&process), grace).await {
@@ -1151,7 +1176,10 @@ impl Agent {
                 }
             }
             drop(writer);
-            key
+            if let Some(over) = over {
+                over(key);
+            }
+            reports.then_some(key)
         });
     }
 
@@ -1317,7 +1345,7 @@ impl Agent {
                     continue;
                 }
             };
-            self.end(None, ended.0, ended.1);
+            self.end(key, false, ended.0, ended.1);
         }
         // A lookup still running may find a process of an attempt just ended: it is ended too.
         while let Some(found) = self.identifying.join_next().await {
@@ -1334,7 +1362,8 @@ impl Agent {
         // The writer ends once every write asked for is done, unless the disk hangs. Its bound is its own, not the
         // tasks' kill-after: a short kill-after would otherwise lose a result to a write that is merely slow. What it
         // has not written is recovered from what it has: a result not written leaves its record, so the next agent
-        // reports a failure for an attempt whose result was never sent.
+        // reports a failure for an attempt whose result was never sent. Logs that are not in the store yet are left to
+        // it too: a stop does not wait for storage.
         let Self { disk, writing, settings, .. } = self;
         drop(disk);
         let Some(writing) = writing else { return };
@@ -1572,6 +1601,7 @@ mod tests {
             token,
             id: String::new(),
             entrypoint: String::new(),
+            log: None,
             lease: Duration::ZERO,
             timeout: None,
             start: None,
@@ -1594,6 +1624,7 @@ mod tests {
             grace: Duration::from_millis(100),
             disk_wait: Duration::from_secs(10),
             storage: None,
+            log_flush: Duration::from_secs(2),
         }
     }
 
@@ -1601,7 +1632,7 @@ mod tests {
         let directory = std::env::temp_dir().join(format!("ostro-agent-{name}-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&directory));
         let (spool, _) = Spool::open(&directory).unwrap();
-        (Agent::new(settings(), spool, vec![], 0, None).unwrap(), directory)
+        (Agent::new(settings(), spool, vec![], vec![], 0, None).unwrap(), directory)
     }
 
     /// A wall clock the test moves.

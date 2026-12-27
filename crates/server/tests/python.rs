@@ -500,3 +500,111 @@ async fn inv13_a_table_passes_by_reference_and_the_reader_gets_the_accepted_vers
     assert!(left.is_empty(), "left running: {left:?}, see {directory}");
     std::fs::remove_dir_all(&cluster.directory).unwrap();
 }
+
+// What a task prints.
+
+/// Ends the process however the test ends.
+struct Killed(u32);
+
+impl Drop for Killed {
+    fn drop(&mut self) {
+        drop(Command::new("kill").args(["-KILL", &self.0.to_string()]).status());
+    }
+}
+
+/// A process that a task left behind, tied to it by nothing but the output it still holds, keeps the next agent from
+/// starting until it is gone: while it lives, the old worker is not confirmed gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn inv9_the_next_agent_waits_for_a_process_that_holds_a_tasks_output() {
+    let Some(store) = store() else { return };
+    let Some(python) = test_python() else { return };
+    let (bucket, env) = bucket(&store, "e2e-inv9");
+    let Some((cluster, mut agent)) = start("py_inv9", 4, GRACE, &env).await else { return };
+    let run = trigger_with(&cluster.addresses(), "leaves", "one", "").await.run;
+    let (end, journal) = finished(&cluster, &mut agent, run, Duration::from_secs(60)).await;
+    assert_eq!(end, RunEnd::Succeeded, "see {}:\n{}", cluster.directory.display(), agent.output());
+    let left = results(&journal, &registered(&journal, "leaves"), run)["leave"].1.as_u64().unwrap();
+    let left = Killed(u32::try_from(left).unwrap());
+    let lives = || Command::new("kill").args(["-0", &left.0.to_string()]).status().unwrap().success();
+    assert!(lives(), "the test needs a process that outlives its task");
+
+    // Its log ends with its task all the same: what the process prints later is not the task's.
+    let log = format!("logs/test/leaves/{run}/leave/1/");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !testing::versions(&store, &bucket, &log).contains(&format!("{log}end")) {
+        assert!(Instant::now() < deadline, "the log has no end:\n{}", agent.log());
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    let attached = |agent: &RealAgent| agent.log().matches("attached").count();
+    let before = attached(&agent);
+    agent.crash();
+    let mut next = RealAgent::start(&cluster, &python, MODULE, POOL, 4, GRACE, &env);
+    sleep(Duration::from_secs(4)).await;
+    next.check_alive();
+    assert!(lives(), "the process ended by itself");
+    assert_eq!(attached(&next), before, "the next agent started beside a process of the one before");
+    drop(left);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while attached(&next) == before {
+        next.check_alive();
+        assert!(Instant::now() < deadline, "the next agent did not start once the process was gone:\n{}", next.log());
+        sleep(Duration::from_millis(50)).await;
+    }
+    let left = next.stop();
+    assert!(left.is_empty(), "left running: {left:?}, see {}", cluster.directory.display());
+    std::fs::remove_dir_all(&cluster.directory).unwrap();
+}
+
+/// What a real task prints, what it tells `logging` and the traceback it ends with are in the store under a key that
+/// the journal alone gives, with a log for each attempt; and the first of it while the task still runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tasks_output_is_in_the_store_a_log_for_each_attempt() {
+    let Some(store) = store() else { return };
+    let (bucket, env) = bucket(&store, "e2e-logs");
+    let Some((cluster, mut agent)) = start("py_logs", 4, GRACE, &env).await else { return };
+    let directory = cluster.directory.display().to_string();
+    let run = trigger_with(&cluster.addresses(), "talks", "one", "").await.run;
+    let prefix = |attempt: u32| format!("logs/test/talks/{run}/talk/{attempt}/");
+    let names = |attempt: u32| {
+        let keys = testing::versions(&store, &bucket, &prefix(attempt));
+        keys.iter().map(|key| key.strip_prefix(&prefix(attempt)).unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while names(1).is_empty() {
+        agent.check_alive();
+        assert!(Instant::now() < deadline, "no log, see {directory}:\n{}", agent.log());
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(names(1), ["000000"], "the task sleeps 6 s after its first line: this one is of a running task");
+    let first = testing::object(&store, &bucket, &format!("{}000000", prefix(1)));
+    assert_eq!(first, b"before the pause, attempt 1\n");
+
+    let (end, _) = finished(&cluster, &mut agent, run, Duration::from_secs(60)).await;
+    assert_eq!(end, RunEnd::Failed, "see {directory}");
+    for attempt in [1, 2] {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while names(attempt).last().is_none_or(|last| last != "end") {
+            assert!(Instant::now() < deadline, "attempt {attempt}'s log has no end, see {directory}:\n{}", agent.log());
+            sleep(Duration::from_millis(50)).await;
+        }
+        let mut chunks = names(attempt);
+        chunks.pop();
+        let text: Vec<u8> = chunks
+            .iter()
+            .flat_map(|name| testing::object(&store, &bucket, &format!("{}{name}", prefix(attempt))))
+            .collect();
+        let said = testing::object(&store, &bucket, &format!("{}end", prefix(attempt)));
+        let said: Json = serde_json::from_slice(&said).unwrap();
+        assert_eq!(said, json!({"chunks": chunks.len(), "bytes": text.len(), "cut": false}));
+        let text = String::from_utf8(text).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[..2], [format!("before the pause, attempt {attempt}").as_str(), "after the pause"], "{text}");
+        assert!(lines[2].ends_with(" INFO e2e: told by logging"), "{text}");
+        assert_eq!(lines[3], "Traceback (most recent call last):");
+        assert_eq!(lines.last(), Some(&"RuntimeError: it fails on purpose, having said enough"));
+    }
+    let left = agent.stop();
+    assert!(left.is_empty(), "left running: {left:?}, see {directory}");
+    std::fs::remove_dir_all(&cluster.directory).unwrap();
+}

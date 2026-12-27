@@ -93,7 +93,7 @@ connection.
 | From | To | Message | When |
 | --- | --- | --- | --- |
 | host | agent | `host` | first line, once; only from the process the agent started |
-| agent | host | `fork {id, entrypoint}` | an assignment arrived |
+| agent | host | `fork {id, entrypoint}`, with storage also `log` | an assignment arrived; `log` is the file for its output (0019) |
 | host | agent | `forked {id, pid}` | the child leads its own process group; the host keeps no `id` |
 | host | agent | `exited {pid, status}` | a child was reaped, before any later `forked` |
 | task | agent | `hello {id}` | first line of the task process's own connection; `id` is a secret per attempt |
@@ -128,7 +128,8 @@ longer be warm.
 
 - `container` tasks. The compiler and the core accept them; the agent accepts the assignment and, on `Start`, fails it
   without retry and says why in its log. The IR has no image field per task yet, so the image is only in `code_hash`.
-- Log shipping: task output goes to one file of the agent (0010).
+- Log shipping was left out here and was built later (0019). Without storage settings, task output still goes to one
+  file of the agent (0010).
 - The runner's failure `reason` goes to the control plane with the result, and the core keeps a reason only once
   `failure-cause` is enabled (0012). Until then the journal and `GetRun` have none: with the feature off,
   `sdk_tasks_past_their_timeout_end_on_the_soft_signal_or_the_kill` (`crates/server/tests/python.rs`) finds a

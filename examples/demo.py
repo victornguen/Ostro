@@ -1,14 +1,18 @@
 """Flows to try a local stack with (`compose.yaml`). Importing this module does nothing else.
 
-A task's prints land in its agent's file of task output, not in the container's log.
+What a task prints and what it tells `logging` land in a log of its attempt in the object store, not
+in the container's log.
 """
 
+import logging
 import time
 from datetime import date, timedelta
 from decimal import Decimal
 
 import ostro
 from ostro import Ref, Retry, Schema, Table, flow, task
+
+log = logging.getLogger("demo")
 
 
 def _say(text: str) -> None:
@@ -34,6 +38,7 @@ def flaky(n: int) -> int:
 def slow(n: int, seconds: int) -> int:
     _say(f"slow({n}) sleeps {seconds} s")
     time.sleep(seconds)
+    log.info("slept %s s", seconds)
     return n
 
 
@@ -67,6 +72,7 @@ def extract_orders(day: date, n: int) -> Ref[Table[Order]]:
 def order_total(orders: Ref[Table[Order]]) -> Decimal:
     amount = sum((order.amount for order in orders), Decimal(0))
     _say(f"order_total = {amount}")
+    log.info("the total is %s", amount)
     return amount
 
 

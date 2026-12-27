@@ -1,15 +1,18 @@
 """Flows that the server's end-to-end test (`crates/server/tests/python.rs`) runs on three servers
 and a real agent, compiled with `python -m ostro compile`.
 
-Every task's first line prints a stamp to stdout, which lands in the agent's file of task output:
+Every task's first line prints a stamp to stdout, which lands in the agent's file of task output,
+or in the attempt's own log when the agent has storage:
 `ostro-e2e <what> <wall clock in ns> <idempotency key> <attempt> <pid>`. Every task has a timeout,
 so none can hang the test. Importing this module does nothing else.
 """
 
 import hashlib
 import json
+import logging
 import os
 import signal
+import subprocess
 import time
 from collections.abc import Iterable
 from datetime import timedelta
@@ -159,3 +162,36 @@ def by_ref(n: int) -> None:
 @flow(namespace="test")
 def by_ref_drifted(n: int) -> None:
     count_sales(write_sales(n))
+
+
+@task(timeout=LONGEST)
+def leave() -> int:
+    """Leaves a `sleep` that nothing ties to this task any more: its parent has ended, in a session
+    the agent never saw. All it keeps of the task is its output. Returns its pid."""
+    _stamp("leave")
+    script = "sleep 600 2>&1 & echo $! >&2"
+    left = subprocess.run(
+        ["sh", "-c", script], start_new_session=True, stderr=subprocess.PIPE, check=True
+    )
+    return int(left.stderr)
+
+
+@flow(namespace="test")
+def leaves() -> None:
+    leave()
+
+
+@task(timeout=LONGEST, retry=Retry(max_attempts=2, delay=timedelta(0)))
+def talk() -> None:
+    attempt = ostro.context().attempt
+    print(f"before the pause, attempt {attempt}")
+    time.sleep(6)
+    print("after the pause")
+    logging.getLogger("e2e").info("told by logging")
+    raise RuntimeError("it fails on purpose, having said enough")
+
+
+@flow(namespace="test")
+def talks() -> None:
+    """One task, whose two attempts both print, log and fail."""
+    talk()

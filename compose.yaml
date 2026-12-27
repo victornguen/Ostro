@@ -6,7 +6,8 @@
 #   docker compose up -d --build
 #   docker compose run --rm cli trigger chain my-first-run '{"n": 3}'      # prints the run's id
 #   docker compose run --rm cli get-run RUN
-#   docker compose exec agent-1 tail -f /var/lib/ostro/processes           # what the tasks print
+#   docker compose exec agent-1 ls /var/lib/ostro/logs                     # what the tasks running on it print
+#                                                                          # (then it is in the bucket, under logs/)
 #   docker compose run --rm setup && docker compose restart agent-1 agent-2   # after a change to the flows
 #   docker compose down -v                                                 # stops it and forgets everything
 name: ostro-play

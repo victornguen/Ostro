@@ -1,6 +1,7 @@
 //! Runs tasks for the control plane: one agent per worker, user code only in the runner's processes.
 
 mod agent;
+mod logs;
 mod procs;
 mod runner;
 mod spool;
@@ -49,6 +50,8 @@ Settings, from the environment:
                                                 and a started one whose record is not written by then too; should
                                                 cover a takeover of the control plane plus a reconnect
   OSTRO_RESEND_MS       5000                    a result is sent again this often until it is settled
+  OSTRO_LOG_FLUSH_MS    2000                    what a task printed is sent to storage at most this long after, or
+                                                five times this long once the task is older than 10 minutes
   OSTRO_KILL_AFTER_MS   10000                   a stopped task is killed this long after the soft signal, at most 10000
   OSTRO_DISK_WAIT_MS    10000                   on SIGTERM, how long the agent waits for its disk writes once its
                                                 tasks are gone; past it the disk is taken to hang
@@ -56,15 +59,17 @@ Settings, from the environment:
                         all or none             object storage for values by reference: http://HOST[:PORT] (path
                                                 style, no TLS), a bucket with versioning enabled, its region and
                                                 keys, which must be allowed to list the bucket (a missing key must
-                                                answer 404). Without them, a task with a value by reference is
-                                                refused as the platform's failure. They are not given to tasks, but
+                                                answer 404). What each task prints is kept there too. Without
+                                                them, a task with a value by reference is refused as the platform's
+                                                failure, and what tasks print stays in the file `processes` of
+                                                OSTRO_AGENT_DIR. The settings are not given to tasks, but
                                                 a task runs as the agent's user and on Linux can read them from the
                                                 agent's environment.
 Requirements: the agent must be able to read every process in the process table, process 1 included. On Linux,
 /proc is mounted without hidepid (or with hidepid=0 or off); a capability to read past hidepid is not supported.
 A kill program must take `kill -s NAME -- PID -PGID`. On Linux the soft limit of open files must cover the
-capacity: 10 per task plus 72. Otherwise it does not start, as it could never end a task or confirm that its
-processes are gone.";
+capacity: 10 per task plus 72, and 26 more with storage. Otherwise it does not start, as it could never end a task or
+confirm that its processes are gone.";
 
 /// A kill completes within 30 s of the lease's end: the processes get this long after the soft signal, then are
 /// killed, which takes moments. The core suspects an attempt only 60 s after its lease, and its safety rests on that
@@ -84,6 +89,8 @@ const ACCEPT_MS: u64 = 8_000;
 /// `Start` implies a committed `Running`, which the core holds until the lease and its margin end, so a `Start` this
 /// agent drops costs the platform's budget. It should cover a takeover of the control plane plus a reconnect.
 const START_MS: u64 = 10_000;
+/// A reader of a running task's log sees a line at most about this long after it was printed.
+const LOG_FLUSH_MS: u64 = 2_000;
 /// How long a runner connection may take to say who it is.
 const FIRST_LINE: Duration = Duration::from_secs(10);
 
@@ -108,6 +115,7 @@ async fn main() -> anyhow::Result<()> {
         resend: millis("OSTRO_RESEND_MS", 5_000)?,
         grace: millis("OSTRO_KILL_AFTER_MS", 10_000)?,
         disk_wait: millis("OSTRO_DISK_WAIT_MS", 10_000)?,
+        log_flush: millis("OSTRO_LOG_FLUSH_MS", LOG_FLUSH_MS)?,
         storage: Storage::from(|name| std::env::var(name).ok()).map_err(anyhow::Error::msg)?.map(std::sync::Arc::new),
     };
     // The server would refuse every `Up` of such an agent.
@@ -129,7 +137,7 @@ async fn main() -> anyhow::Result<()> {
     // only): it has no /proc/self/limits, and reading the limit there needs a system call that std does not offer
     // and the rule against `unsafe` keeps out.
     #[cfg(target_os = "linux")]
-    enough_open_files(&std::fs::read_to_string("/proc/self/limits")?, settings.capacity)?;
+    enough_open_files(&std::fs::read_to_string("/proc/self/limits")?, settings.capacity, settings.storage.is_some())?;
     if let Some(storage) = &settings.storage {
         let probe = format!("artifacts/probe-{}", agent::secret()?);
         storage.check(&probe, std::time::SystemTime::now()).await.map_err(anyhow::Error::msg)?;
@@ -162,11 +170,14 @@ async fn main() -> anyhow::Result<()> {
     let processes = OpenOptions::new().create(true).append(true).open(directory.join(PROCESSES))?;
     let waiting_since = Instant::now();
     while processes.try_lock().is_err() {
-        if waiting_since.elapsed() > ORPHANS_END {
-            bail!("processes of an earlier agent still run: not safe to start");
-        }
-        sleep(Duration::from_millis(50)).await;
+        orphans_end(waiting_since).await?;
     }
+    // In this order: a task's process holds that file until it holds its attempt's log. Also without storage, for the
+    // agent before may have had it.
+    while spool.log_held()? {
+        orphans_end(waiting_since).await?;
+    }
+    spool.put_aside(&earlier.logs)?;
 
     let (listener, socket) = runner::listen(&directory.join("runner"))?;
     let (events, heard) = mpsc::channel(1024);
@@ -184,10 +195,19 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     info!(agent = settings.name, "started");
-    Agent::new(settings, spool, results, earlier.epoch, supervised)?.run(heard, stop).await;
+    Agent::new(settings, spool, results, earlier.logs, earlier.epoch, supervised)?.run(heard, stop).await;
     // After the tasks: ended first, the host would leave them without a parent, and so their children.
     stopping.send_replace(true);
     host.await?;
+    Ok(())
+}
+
+/// Between two looks at whether a process of the agent before is left, for as long as that may take.
+async fn orphans_end(waiting_since: Instant) -> anyhow::Result<()> {
+    if waiting_since.elapsed() > ORPHANS_END {
+        bail!("processes of an earlier agent still run: not safe to start");
+    }
+    sleep(Duration::from_millis(50)).await;
     Ok(())
 }
 
@@ -197,21 +217,28 @@ async fn main() -> anyhow::Result<()> {
 /// - one of these at a time, the largest counted: a run of `kill` while it starts (8: `/dev/null` for its input, two
 ///   pipes for its output, std's pipe for an error of `exec`, tokio's pidfd on Linux), a read of the process table
 ///   (2: `/proc` and one stat file), a request to the store (1).
+///
+/// Its log takes none here: the file is open in the task's process only, and the few logs that are read or sent at
+/// once are counted below.
 const FILES_PER_ATTEMPT: u64 = 10;
 /// The agent's own, with room: its standard streams (3), its lock and output files (2, and 2 copies while it starts
 /// the runner host), the runner socket (1), the runtime (epoll, its waker, the signal pipe: 4), the leader (2 while
 /// it reconnects), the spool's writer (16 files synced at once and a directory: 17), the store's probe and
-/// `/dev/urandom` (2): 35, doubled and rounded up.
+/// `/dev/urandom` (2): 33, about doubled.
 const FILES_FIXED: u64 = 64;
+/// The logs', with storage only: the requests to the store, one file read, written or looked at, since that takes turns
+/// on their thread, and a runtime of their own (4). Doubled.
+const FILES_LOGS: u64 = 2 * (logs::PLACES as u64 + 1 + 4);
 
-fn open_files_needed(capacity: u32) -> u64 {
-    FILES_PER_ATTEMPT * u64::from(capacity) + agent::SILENT_SPARE as u64 + FILES_FIXED
+fn open_files_needed(capacity: u32, logs: bool) -> u64 {
+    let logs = if logs { FILES_LOGS } else { 0 };
+    FILES_PER_ATTEMPT * u64::from(capacity) + agent::SILENT_SPARE as u64 + FILES_FIXED + logs
 }
 
 /// Fails if the soft limit of open files in `limits`, as `/proc/self/limits` gives it, is below what `capacity`
 /// needs.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "checked on Linux only"))]
-fn enough_open_files(limits: &str, capacity: u32) -> anyhow::Result<()> {
+fn enough_open_files(limits: &str, capacity: u32, logs: bool) -> anyhow::Result<()> {
     let line = limits.lines().find_map(|line| line.strip_prefix("Max open files"));
     let soft =
         line.and_then(|line| line.split_whitespace().next()).context("no open-file limit in /proc/self/limits")?;
@@ -219,13 +246,13 @@ fn enough_open_files(limits: &str, capacity: u32) -> anyhow::Result<()> {
         return Ok(());
     }
     let soft: u64 = soft.parse().with_context(|| format!("an open-file limit that is not a number: {soft}"))?;
-    let needed = open_files_needed(capacity);
+    let needed = open_files_needed(capacity, logs);
     if soft < needed {
         bail!(
             "the soft limit of open files is {soft}, below the {needed} that OSTRO_CAPACITY {capacity} needs ({} per \
              task plus {}): raise it (ulimit -n) or lower the capacity",
             FILES_PER_ATTEMPT,
-            open_files_needed(0)
+            open_files_needed(0, logs)
         );
     }
     Ok(())
@@ -261,24 +288,30 @@ mod tests {
         Max open files            1048576              1048576              files     \n\
         Max locked memory         unlimited            unlimited            bytes     \n";
 
-    /// The soft limit, not the hard one, against 10 descriptors per task plus 72; the default capacity fits the
+    /// The soft limit, not the hard one, against 10 descriptors per task plus 72, and 26 with storage; the default capacity fits the
     /// common soft limit of 1,024, and what the help says matches the bound.
     #[test]
     fn the_soft_open_file_limit_must_cover_the_capacity() {
         let limits =
             |soft: &str| LIMITS.replace("Max open files            1048576 ", &format!("Max open files {soft} "));
-        assert!(super::enough_open_files(LIMITS, super::MOST_CAPACITY).is_ok());
-        assert_eq!(super::open_files_needed(16), 232);
-        assert!(super::enough_open_files(&limits("1024"), 16).is_ok());
-        assert!(super::enough_open_files(&limits("1072"), 100).is_ok());
-        let refused = super::enough_open_files(&limits("1071"), 100).unwrap_err().to_string();
+        assert!(super::enough_open_files(LIMITS, super::MOST_CAPACITY, true).is_ok());
+        assert_eq!((super::open_files_needed(16, false), super::open_files_needed(16, true)), (232, 258));
+        assert!(super::enough_open_files(&limits("1024"), 16, true).is_ok());
+        for (logs, needed) in [(false, 1072), (true, 1098)] {
+            assert!(super::enough_open_files(&limits(&needed.to_string()), 100, logs).is_ok());
+            let short = (needed - 1).to_string();
+            let refused = super::enough_open_files(&limits(&short), 100, logs).unwrap_err().to_string();
+            assert!(
+                refused.contains(&short) && refused.contains(&needed.to_string()) && refused.contains("OSTRO_CAPACITY"),
+                "{refused}"
+            );
+        }
+        assert!(super::enough_open_files(&limits("unlimited"), super::MOST_CAPACITY, true).is_ok());
+        assert!(super::enough_open_files(&limits("lots"), 16, false).is_err(), "took a limit that is not a number");
+        assert!(super::enough_open_files("Max processes 1 1 processes\n", 16, false).is_err(), "took no limit at all");
         assert!(
-            refused.contains("1071") && refused.contains("1072") && refused.contains("OSTRO_CAPACITY"),
-            "{refused}"
+            super::USAGE.contains("10 per task plus 72, and 26 more with storage"),
+            "the help does not say the bound"
         );
-        assert!(super::enough_open_files(&limits("unlimited"), super::MOST_CAPACITY).is_ok());
-        assert!(super::enough_open_files(&limits("lots"), 16).is_err(), "took a limit that is not a number");
-        assert!(super::enough_open_files("Max processes 1 1 processes\n", 16).is_err(), "took no limit at all");
-        assert!(super::USAGE.contains("10 per task plus 72"), "the help does not say the bound");
     }
 }

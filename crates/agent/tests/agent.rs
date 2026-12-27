@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ostro_blob::testing::{bucket, fetch, store};
+use ostro_blob::testing::{bucket, fetch, object, signed, store, versions};
 use ostro_proto::prost::Message as _;
 use ostro_proto::v2::control_server::{Control, ControlServer};
 use ostro_proto::v2::{self as proto, FromAgent, ToAgent, from_agent, result::Outcome, to_agent};
@@ -1965,4 +1965,665 @@ async fn known_gap_a_task_of_the_agents_user_can_read_the_storage_secret_on_linu
     let secret = format!("OSTRO_S3_SECRET={}", store.2);
     let found = read.split(|byte| *byte == 0).any(|variable| variable == secret.as_bytes());
     assert!(found, "the agent's environment was not readable: the gap may be closed, so turn this test around");
+}
+
+// Logs.
+
+/// The log of the attempt `token(run)` in the directory of the agent.
+fn log_file(directory: &Path, run: i64) -> PathBuf {
+    let token = token(run);
+    directory.join(format!("a/logs/{run}_{}_{}_{}", token.task, token.attempt, token.nonce))
+}
+
+fn append(log: &Path, bytes: &[u8]) {
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(log).unwrap();
+    std::io::Write::write_all(&mut file, bytes).unwrap();
+}
+
+/// What the store has of the attempt `token(run)`'s log.
+struct Shipped {
+    store: (String, String, String),
+    bucket: String,
+    run: i64,
+}
+
+impl Shipped {
+    fn prefix(&self) -> String {
+        format!("logs/n/f/{}/t/1/", self.run)
+    }
+
+    /// The last segments of the keys, each as many times as it was written.
+    fn names(&self) -> Vec<String> {
+        let keys = versions(&self.store, &self.bucket, &self.prefix());
+        keys.iter().map(|key| key.strip_prefix(&self.prefix()).unwrap().to_owned()).collect()
+    }
+
+    fn get(&self, name: &str) -> Vec<u8> {
+        object(&self.store, &self.bucket, &format!("{}{name}", self.prefix()))
+    }
+
+    /// Waits for the object `name`.
+    async fn wait(&self, name: &str) -> Vec<u8> {
+        self.wait_long(name, WAIT).await
+    }
+
+    async fn wait_long(&self, name: &str, within: Duration) -> Vec<u8> {
+        let deadline = Instant::now() + within;
+        while !self.names().iter().any(|found| found == name) {
+            assert!(Instant::now() < deadline, "no {name} among {:?}", self.names());
+            sleep(Duration::from_millis(50)).await;
+        }
+        self.get(name)
+    }
+
+    /// Every chunk, once the `end` object is there, which must say what they are; and whether the log was cut.
+    async fn whole(&self) -> (Vec<Vec<u8>>, bool) {
+        let end: Value = serde_json::from_slice(&self.wait_long("end", 3 * WAIT).await).unwrap();
+        let mut names = self.names();
+        names.dedup();
+        let count = usize::try_from(end["chunks"].as_u64().unwrap()).unwrap();
+        let expected: Vec<_> = (0..count).map(|n| format!("{n:06}")).chain(["end".to_owned()]).collect();
+        assert_eq!(names, expected);
+        let chunks: Vec<_> = names[..count].iter().map(|name| self.get(name)).collect();
+        let bytes: usize = chunks.iter().map(Vec::len).sum();
+        assert_eq!(end, json!({"chunks": count, "bytes": bytes, "cut": end["cut"]}));
+        (chunks, end["cut"].as_bool().unwrap())
+    }
+}
+
+const CHUNK: usize = 256 * 1024;
+const FLUSH: (&str, &str) = ("OSTRO_LOG_FLUSH_MS", "200");
+
+/// An agent that ships logs, soon after they are written.
+async fn shipping(name: &str, store: &(String, String, String)) -> (Rig, String, Vec<(&'static str, String)>) {
+    let (bucket, mut env) = storage_env(store, name);
+    env.push((FLUSH.0, FLUSH.1.to_owned()));
+    (rig(name, &borrowed(&env)).await, bucket, env)
+}
+
+/// Waits until nothing is left of the attempt's log on the agent's disk.
+async fn log_gone(directory: &Path) {
+    let deadline = Instant::now() + WAIT;
+    while std::fs::read_dir(directory.join("a/logs")).unwrap().count() > 0 {
+        assert!(Instant::now() < deadline, "a log is left on disk");
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+const DONE: &str = r#"{"result": {"outputs": [{"name": "return", "value": 1}]}}"#;
+
+/// While the attempt runs, what it printed goes out within the flush time, up to the end of a line and then the rest;
+/// once it is over, what is left and the `end` object. Every object is written once, and the file goes.
+#[tokio::test]
+async fn a_log_goes_out_while_its_attempt_runs_and_ends_with_it() {
+    let Some(store) = store() else { return };
+    let (mut rig, bucket, _) = shipping("logs", &store).await;
+    rig.link.say(EPOCH, assign(1, work(60_000))).await;
+    let fork = rig.host.hear().await["fork"].clone();
+    let log = log_file(&std::path::absolute(&rig.directory).unwrap(), 1);
+    assert_eq!(fork["log"], json!(log.to_str().unwrap()));
+    let id = fork["id"].clone();
+    let (root, _) = spawn("sleep 360", 1, &mut rig.pids).await;
+    rig.host.say(&json!({"forked": {"id": id, "pid": root}})).await;
+    let mut task = Line::connect(&rig.agent.socket()).await;
+    task.say(&json!({"hello": {"id": id}})).await;
+    task.say(&json!({"ready": {}})).await;
+    rig.link.accepted().await;
+    rig.start(1, &mut task).await;
+
+    let shipped = Shipped { store, bucket, run: 1 };
+    append(&log, b"one\ntwo\nthr");
+    assert_eq!(shipped.wait("000000").await, b"one\ntwo\n");
+    assert_eq!(shipped.wait("000001").await, b"thr");
+    append(&log, b"ee\n");
+    assert_eq!(shipped.wait("000002").await, b"ee\n");
+    sleep(Duration::from_millis(600)).await;
+    assert_eq!(shipped.names(), ["000000", "000001", "000002"], "more than what was printed, or an end while it runs");
+
+    append(&log, b"last, \xff and no line end");
+    task.raw(format!("{DONE}\n").as_bytes()).await;
+    assert!(matches!(rig.link.result().await.outcome, Some(Outcome::Success(_))));
+    let (chunks, cut) = shipped.whole().await;
+    assert_eq!(chunks.concat(), b"one\ntwo\nthree\nlast, \xff and no line end");
+    assert!(!cut);
+    let names = shipped.names();
+    assert_eq!(names.len(), chunks.len() + 1, "written twice: {names:?}");
+    log_gone(&rig.directory).await;
+}
+
+/// Nothing printed is a log of no chunk, and an attempt that never started has one too: a reader is told that there
+/// is no more to wait for.
+#[tokio::test]
+async fn an_attempt_that_prints_nothing_or_never_starts_has_an_empty_log() {
+    let Some(store) = store() else { return };
+    let (mut rig, bucket, _) = shipping("nologs", &store).await;
+    let (mut task, _, _) = rig.prepare(1, work(60_000), "sleep 361", 1).await;
+    rig.start(1, &mut task).await;
+    task.raw(format!("{DONE}\n").as_bytes()).await;
+    let (_abandoned, _, _) = rig.prepare(2, work(60_000), "sleep 362", 1).await;
+    rig.link.say(EPOCH, to_agent::Message::Abandon(token(2))).await;
+    for run in [1, 2] {
+        let shipped = Shipped { store: store.clone(), bucket: bucket.clone(), run };
+        assert_eq!(shipped.whole().await, (vec![], false));
+    }
+    log_gone(&rig.directory).await;
+}
+
+/// A line longer than a chunk is split at the chunk's bound, and the lines around it stay whole.
+#[tokio::test]
+async fn a_line_of_10_mib_is_split_into_full_chunks() {
+    let Some(store) = store() else { return };
+    let (mut rig, bucket, _) = shipping("longline", &store).await;
+    let (mut task, _, _) = rig.prepare(1, work(60_000), "sleep 363", 1).await;
+    rig.start(1, &mut task).await;
+    let long = 10 * 1024 * 1024;
+    let text = [b"before\n".as_slice(), &vec![b'x'; long], b"\nafter\n"].concat();
+    append(&log_file(&rig.directory, 1), &text);
+    task.raw(format!("{DONE}\n").as_bytes()).await;
+    let (chunks, cut) = Shipped { store, bucket, run: 1 }.whole().await;
+    let sizes: Vec<usize> = chunks.iter().map(Vec::len).collect();
+    let expected: Vec<usize> = [7].into_iter().chain([CHUNK; 40]).chain([1 + 6]).collect();
+    assert_eq!(sizes, expected);
+    assert!(chunks.concat() == text && !cut, "other bytes than were printed");
+}
+
+/// 16 MiB are kept, then a line of its own that says so. The task goes on printing and is not disturbed.
+#[tokio::test]
+async fn a_log_over_16_mib_is_cut_and_says_so() {
+    let Some(store) = store() else { return };
+    let (mut rig, bucket, _) = shipping("cutlog", &store).await;
+    let (mut task, _, _) = rig.prepare(1, work(60_000), "sleep 364", 1).await;
+    rig.start(1, &mut task).await;
+    let most = 16 * 1024 * 1024;
+    // 100 bytes a line: a chunk's bound falls inside a line, and so does the log's.
+    let line = format!("{}\n", "y".repeat(99));
+    let text = line.repeat(most / 100 + 2_000).into_bytes();
+    append(&log_file(&rig.directory, 1), &text);
+    let shipped = Shipped { store, bucket, run: 1 };
+    // Stored in full before the attempt ends: it is still running when the log is cut.
+    shipped.wait_long("000064", 3 * WAIT).await;
+    append(&log_file(&rig.directory, 1), b"more\n");
+    task.raw(format!("{DONE}\n").as_bytes()).await;
+    let (mut chunks, cut) = shipped.whole().await;
+    assert!(cut);
+    let said = String::from_utf8(chunks.pop().unwrap()).unwrap();
+    assert_eq!(said, "\n[the log is longer than 16 MiB: the rest was not kept]\n");
+    assert!(chunks.concat() == text[..most], "not the first 16 MiB");
+    let (_, whole_lines) = chunks.split_last().unwrap();
+    assert!(whole_lines.iter().all(|chunk| chunk.len() <= CHUNK && chunk.ends_with(b"\n")), "a line was split");
+    log_gone(&rig.directory).await;
+}
+
+/// Stands between the agent and the store.
+#[derive(Clone)]
+enum Way {
+    Open,
+    /// Every connection is closed at once.
+    Closed,
+    /// A request whose head contains this reaches the store and is done there; its answer is kept.
+    Unanswered(&'static str),
+}
+
+struct Between {
+    endpoint: String,
+    way: watch::Sender<Way>,
+    /// Told when an answer is kept.
+    kept: Arc<tokio::sync::Notify>,
+}
+
+impl Between {
+    async fn start(store: &str) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (way, open) = watch::channel(Way::Open);
+        let kept = Arc::new(tokio::sync::Notify::new());
+        let (store, told) = (store.strip_prefix("http://").unwrap().to_owned(), kept.clone());
+        tokio::spawn(async move {
+            loop {
+                let (mut agent, _) = listener.accept().await.unwrap();
+                let (way, store, told) = (open.borrow().clone(), store.clone(), told.clone());
+                if matches!(way, Way::Closed) {
+                    continue;
+                }
+                tokio::spawn(async move {
+                    let mut store = tokio::net::TcpStream::connect(store).await.unwrap();
+                    let mut head = Vec::new();
+                    while !head.windows(4).any(|end| end == b"\r\n\r\n") {
+                        if tokio::io::AsyncReadExt::read_buf(&mut agent, &mut head).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                    }
+                    store.write_all(&head).await.unwrap();
+                    let keep = matches!(way, Way::Unanswered(part) if String::from_utf8_lossy(&head).contains(part));
+                    if !keep {
+                        drop(tokio::io::copy_bidirectional(&mut agent, &mut store).await);
+                        return;
+                    }
+                    let (mut from_agent, _to_agent) = agent.split();
+                    let (mut answer, mut to_store) = store.split();
+                    let mut first = [0u8; 12];
+                    tokio::select! {
+                        _ = tokio::io::copy(&mut from_agent, &mut to_store) => {}
+                        read = tokio::io::AsyncReadExt::read_exact(&mut answer, &mut first) => {
+                            read.unwrap();
+                            if &first == b"HTTP/1.1 200" {
+                                told.notify_one();
+                            }
+                            sleep(WAIT).await;
+                        }
+                    }
+                });
+            }
+        });
+        Self { endpoint, way, kept }
+    }
+}
+
+/// A store that is away costs the attempt nothing: it runs, ends and reports as ever, while its log waits on disk.
+/// Once the store is back all of it arrives, in order.
+#[tokio::test]
+async fn a_store_that_is_away_delays_the_log_and_nothing_else() {
+    let Some(store) = store() else { return };
+    let between = Between::start(&store.0).await;
+    let (bucket, mut env) = storage_env(&store, "awaylogs");
+    env[0].1.clone_from(&between.endpoint);
+    env.push((FLUSH.0, FLUSH.1.to_owned()));
+    let mut rig = rig("awaylogs", &borrowed(&env)).await;
+    let shipped = Shipped { store, bucket, run: 1 };
+    let (mut task, _, _) = rig.prepare(1, work(60_000), "sleep 365", 1).await;
+    rig.start(1, &mut task).await;
+    let log = log_file(&rig.directory, 1);
+    append(&log, b"before\n");
+    shipped.wait("000000").await;
+
+    between.way.send_replace(Way::Closed);
+    let mut text = b"before\n".to_vec();
+    for n in 0..20 {
+        let line = format!("while it was away {n}\n");
+        append(&log, line.as_bytes());
+        text.extend_from_slice(line.as_bytes());
+        sleep(Duration::from_millis(50)).await;
+    }
+    logged(&rig.directory, "cannot ship a log").await;
+    let asked = Instant::now();
+    task.raw(format!("{DONE}\n").as_bytes()).await;
+    assert!(matches!(rig.link.result().await.outcome, Some(Outcome::Success(_))));
+    assert!(asked.elapsed() < KILL_ALLOWANCE, "the result waited for the store: {:?}", asked.elapsed());
+    let (mut other, _, _) = rig.prepare(2, work(60_000), "sleep 366", 1).await;
+    rig.start(2, &mut other).await;
+    assert_eq!(shipped.names(), ["000000"]);
+
+    between.way.send_replace(Way::Open);
+    let (chunks, cut) = shipped.whole().await;
+    assert!(chunks.concat() == text && !cut, "{:?}", String::from_utf8_lossy(&chunks.concat()));
+    assert_eq!(shipped.names().len(), chunks.len() + 1, "an object was written twice");
+    let said = std::fs::read_to_string(rig.directory.join("agent.log")).unwrap();
+    assert_eq!(said.matches("cannot ship a log").count(), 1, "said for every try");
+}
+
+/// Killed after the store took a chunk and before the agent knew: the next agent asks the store, counts the chunk
+/// although the file has grown since, and goes on after it. Nothing is written twice and nothing is left out.
+#[tokio::test]
+async fn a_chunk_sent_by_an_agent_that_died_is_not_sent_again() {
+    let Some(store) = store() else { return };
+    let between = Between::start(&store.0).await;
+    let (bucket, mut env) = storage_env(&store, "killedlogs");
+    env[0].1.clone_from(&between.endpoint);
+    env.push((FLUSH.0, FLUSH.1.to_owned()));
+    let mut rig = rig("killedlogs", &borrowed(&env)).await;
+    let shipped = Shipped { store, bucket, run: 1 };
+    let (mut task, _, _) = rig.prepare(1, work(60_000), "sleep 367", 1).await;
+    rig.start(1, &mut task).await;
+    let log = log_file(&rig.directory, 1);
+    append(&log, b"first\n");
+    shipped.wait("000000").await;
+    between.way.send_replace(Way::Unanswered("/logs/n/f/1/t/1/000001"));
+    append(&log, b"second\n");
+    timeout(WAIT, between.kept.notified()).await.expect("no second chunk was sent");
+    rig.agent.crash();
+    append(&log, b"third\n");
+    assert_eq!(shipped.names(), ["000000", "000001"]);
+
+    between.way.send_replace(Way::Open);
+    rig.agent = Agent::start(&rig.directory, &[&rig.leader.address], &borrowed(&env), &[]);
+    rig.link = rig.leader.link().await;
+    assert_eq!(failure(&rig.link.result().await), Some((true, true)));
+    let (chunks, cut) = shipped.whole().await;
+    assert_eq!((chunks, cut), (vec![b"first\n".to_vec(), b"second\n".to_vec(), b"third\n".to_vec()], false));
+    assert_eq!(shipped.names(), ["000000", "000001", "000002", "end"]);
+    log_gone(&rig.directory).await;
+}
+
+/// The same in the middle of a log of several chunks whose attempt is over.
+#[tokio::test]
+async fn the_next_agent_goes_on_within_a_finished_log() {
+    let Some(store) = store() else { return };
+    let between = Between::start(&store.0).await;
+    let (bucket, mut env) = storage_env(&store, "finishedlogs");
+    env[0].1.clone_from(&between.endpoint);
+    let mut rig = rig("finishedlogs", &borrowed(&env)).await;
+    let (mut task, _, _) = rig.prepare(1, work(60_000), "sleep 371", 1).await;
+    rig.start(1, &mut task).await;
+    let lines: Vec<String> = (0..60_000).map(|n| format!("line {n} of a log of several chunks\n")).collect();
+    let text = lines.concat().into_bytes();
+    between.way.send_replace(Way::Unanswered("/logs/n/f/1/t/1/000003"));
+    // The attempt ends with nothing of it sent: the flush time is the usual 2 s, but a full chunk does not wait for it.
+    append(&log_file(&rig.directory, 1), &text);
+    task.raw(format!("{DONE}\n").as_bytes()).await;
+    assert!(matches!(rig.link.result().await.outcome, Some(Outcome::Success(_))));
+    timeout(WAIT, between.kept.notified()).await.expect("no fourth chunk was sent");
+    rig.agent.crash();
+    between.way.send_replace(Way::Open);
+    rig.agent = Agent::start(&rig.directory, &[&rig.leader.address], &borrowed(&env), &[]);
+    let shipped = Shipped { store, bucket, run: 1 };
+    let (chunks, cut) = shipped.whole().await;
+    assert!(chunks.concat() == text && !cut, "other bytes than were printed");
+    assert!(chunks.iter().all(|chunk| chunk.len() <= CHUNK && chunk.ends_with(b"\n")));
+    assert_eq!(shipped.names().len(), chunks.len() + 1, "written twice: {:?}", shipped.names());
+    log_gone(&rig.directory).await;
+}
+
+/// Killed when the file of a log was gone and its cursor was not: the next agent does not take the missing file for an
+/// empty log and write another `end` over the one that counts its chunks.
+#[tokio::test]
+async fn the_end_of_a_log_is_not_written_again_from_a_file_that_is_gone() {
+    let Some(store) = store() else { return };
+    let between = Between::start(&store.0).await;
+    let (bucket, mut env) = storage_env(&store, "gonelogs");
+    env[0].1.clone_from(&between.endpoint);
+    env.push((FLUSH.0, FLUSH.1.to_owned()));
+    let mut rig = rig("gonelogs", &borrowed(&env)).await;
+    let (mut task, _, _) = rig.prepare(1, work(60_000), "sleep 372", 1).await;
+    rig.start(1, &mut task).await;
+    let log = log_file(&rig.directory, 1);
+    append(&log, b"one\n");
+    between.way.send_replace(Way::Unanswered("/logs/n/f/1/t/1/end"));
+    task.raw(format!("{DONE}\n").as_bytes()).await;
+    timeout(WAIT, between.kept.notified()).await.expect("no end was sent");
+    // The agent sends `end` again and then cannot remove what is at the log's place, so that it is killed between the
+    // two.
+    std::fs::remove_file(&log).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    between.way.send_replace(Way::Open);
+    logged(&rig.directory, "cannot remove its log").await;
+    rig.agent.crash();
+    std::fs::remove_dir(&log).unwrap();
+    rig.agent = Agent::start(&rig.directory, &[&rig.leader.address], &borrowed(&env), &[]);
+    log_gone(&rig.directory).await;
+    let shipped = Shipped { store, bucket, run: 1 };
+    assert_eq!(shipped.whole().await, (vec![b"one\n".to_vec()], false));
+    assert_eq!(shipped.names(), ["000000", "end", "end"]);
+}
+
+/// The states that a machine that went down can leave, made by hand: neither the log nor its cursor was synced, so either
+/// may be older than what the store has. What is stored stays as it is under its number, and is counted; the log goes on
+/// after it, or ends there.
+#[tokio::test]
+async fn what_is_stored_never_changes_after_the_machine_went_down() {
+    let Some(store) = store() else { return };
+    let (bucket, env) = storage_env(&store, "crashlogs");
+    let directory = directory("crashlogs");
+    std::fs::create_dir_all(directory.join("a/logs")).unwrap();
+    let line = |n: usize| format!("line {n}\n").into_bytes();
+    let lines = |range: std::ops::Range<usize>| range.flat_map(line).collect::<Vec<u8>>();
+    // Chunks in the store, one line each; what is left of the log; how many chunks the cursor knows of; the chunks after.
+    // The last one had its `end` stored, and a process that outlived it wrote on.
+    let cases = [
+        ("the log lost its end", 5, lines(0..3), 4, (0..5).map(line).collect::<Vec<_>>()),
+        ("the cursor is older than the store", 5, lines(0..7), 1, (0..5).map(line).chain([lines(5..7)]).collect()),
+        ("both", 5, lines(0..3), 1, (0..5).map(line).collect()),
+        ("a chunk was fixed, not sent, and lost its end", 4, lines(0..5)[..31].to_vec(), 4, {
+            (0..4).map(line).chain([b"lin".to_vec()]).collect()
+        }),
+        ("a chunk was fixed as empty", 5, lines(0..6), 5, (0..6).map(line).collect()),
+        ("it had ended", 5, lines(0..7), 4, (0..5).map(line).collect()),
+    ];
+    for (n, (_, stored, log, known, _)) in cases.iter().enumerate() {
+        let run = i64::try_from(n).unwrap() + 1;
+        for chunk in 0..*stored {
+            let url = format!("{}/{bucket}/logs/n/f/{run}/t/1/{chunk:06}", store.0);
+            let body = String::from_utf8(line(chunk)).unwrap();
+            assert_eq!(signed(&store, &["-X", "PUT", "--data-binary", &body, &url]).0, 200);
+        }
+        if n == cases.len() - 1 {
+            let url = format!("{}/{bucket}/logs/n/f/{run}/t/1/end", store.0);
+            let end = json!({"chunks": 5, "bytes": 35, "cut": false}).to_string();
+            assert_eq!(signed(&store, &["-X", "PUT", "--data-binary", &end, &url]).0, 200);
+        }
+        let token = token(run);
+        let place = json!({"namespace": "n", "flow": "f", "run": run, "task": "t", "attempt": 1, "nonce": token.nonce});
+        let (at, next) = (7 * known, if *known == 5 { 35 } else { 7 * (known + 1) });
+        let cursor = json!({
+            "task": token.task, "place": place, "chunks": known, "bytes": at, "at": at, "next": next, "cut": false,
+            "ended": false,
+        });
+        let path = log_file(&directory, run);
+        std::fs::write(&path, log).unwrap();
+        std::fs::write(path.with_extension("cursor"), cursor.to_string()).unwrap();
+    }
+    let mut leader = Leader::start().await;
+    let agent = Agent::start(&directory, &[&leader.address], &borrowed(&env), &[]);
+    leader.link().await;
+    for (n, (case, _, _, _, expected)) in cases.into_iter().enumerate() {
+        let shipped = Shipped { store: store.clone(), bucket: bucket.clone(), run: i64::try_from(n).unwrap() + 1 };
+        assert_eq!(shipped.whole().await, (expected.clone(), false), "{case}");
+        assert_eq!(shipped.names().len(), expected.len() + 1, "{case}: written twice: {:?}", shipped.names());
+    }
+    log_gone(&directory).await;
+    drop(agent);
+    drop(std::fs::remove_dir_all(directory));
+}
+
+/// A program can empty the log while its task runs (on Linux, by opening `/dev/stderr` anew). What it prints then is
+/// kept too, after what is stored: also when a chunk of the emptied part was on its way, taken by the store and not
+/// answered.
+#[tokio::test]
+async fn a_log_that_its_task_empties_goes_on_after_what_is_stored() {
+    let Some(store) = store() else { return };
+    let between = Between::start(&store.0).await;
+    let (bucket, mut env) = storage_env(&store, "emptylogs");
+    env[0].1.clone_from(&between.endpoint);
+    env.push((FLUSH.0, FLUSH.1.to_owned()));
+    let mut rig = rig("emptylogs", &borrowed(&env)).await;
+    let shipped = Shipped { store, bucket, run: 1 };
+    let (mut task, _, _) = rig.prepare(1, work(60_000), "sleep 374", 1).await;
+    rig.start(1, &mut task).await;
+    let log = log_file(&rig.directory, 1);
+    let empty = || std::fs::OpenOptions::new().write(true).truncate(true).open(&log).map(drop).unwrap();
+    append(&log, b"first line\n");
+    shipped.wait("000000").await;
+    empty();
+    sleep(Duration::from_millis(500)).await;
+    append(&log, b"second\n");
+    assert_eq!(shipped.wait("000001").await, b"second\n");
+
+    between.way.send_replace(Way::Unanswered("PUT /"));
+    append(&log, b"on its way\n");
+    timeout(WAIT, between.kept.notified()).await.expect("no third chunk was sent");
+    empty();
+    // More than there was, so that only the bytes tell.
+    append(&log, b"another line, a longer one\n");
+    between.way.send_replace(Way::Open);
+    // Once the agent has given up on the answer.
+    logged(&rig.directory, "cannot ship").await;
+    sleep(Duration::from_secs(1)).await;
+    append(&log, b"last\n");
+    task.raw(format!("{DONE}\n").as_bytes()).await;
+    let (chunks, cut) = shipped.whole().await;
+    assert_eq!(chunks[..3], [b"first line\n".as_slice(), b"second\n", b"on its way\n"]);
+    assert_eq!((chunks[3..].concat(), cut), (b"another line, a longer one\nlast\n".to_vec(), false));
+    assert_eq!(shipped.names().len(), chunks.len() + 1, "written twice: {:?}", shipped.names());
+}
+
+/// A log that nothing says the place of cannot be shipped. It is kept aside if anything is in it.
+#[tokio::test]
+async fn a_log_without_a_cursor_that_can_be_read_is_put_aside() {
+    let directory = directory("asidelogs");
+    let logs = directory.join("a/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    for (name, text) in [("1_2_1_1001", ""), ("2_2_1_1002", "said"), ("3_2_1_1003", "torn"), ("3_2_1_1003.cursor", "{")]
+    {
+        std::fs::write(logs.join(name), text).unwrap();
+    }
+    let mut leader = Leader::start().await;
+    let agent = Agent::start(&directory, &[&leader.address], &[], &[]);
+    leader.link().await;
+    log_gone(&directory).await;
+    let aside = std::fs::read_dir(directory.join("a/broken")).unwrap().map(|entry| entry.unwrap().file_name());
+    let mut aside: Vec<_> = aside.map(|name| name.into_string().unwrap()).collect();
+    aside.sort();
+    assert_eq!(aside, ["logs-2_2_1_1002", "logs-3_2_1_1003", "logs-3_2_1_1003.cursor"]);
+    assert_eq!(std::fs::read(directory.join("a/broken/logs-2_2_1_1002")).unwrap(), b"said");
+    drop(agent);
+    drop(std::fs::remove_dir_all(directory));
+}
+
+/// The backlog that an earlier agent left does not hold up the log of a task that runs now.
+#[tokio::test]
+async fn a_running_tasks_log_goes_before_a_backlog() {
+    let Some(store) = store() else { return };
+    let between = Between::start(&store.0).await;
+    // Every request about the backlog is taken and not answered; those of run 9999 pass.
+    between.way.send_replace(Way::Unanswered("/logs/n/f/8"));
+    let (bucket, mut env) = storage_env(&store, "backlogs");
+    env[0].1.clone_from(&between.endpoint);
+    env.push((FLUSH.0, FLUSH.1.to_owned()));
+    let mut rig = rig("backlogs", &borrowed(&env)).await;
+    rig.agent.crash();
+    for run in 8000..8200 {
+        let token = token(run);
+        let place = json!({"namespace": "n", "flow": "f", "run": run, "task": "t", "attempt": 1, "nonce": token.nonce});
+        let cursor = json!({
+            "task": token.task, "place": place, "chunks": 0, "bytes": 0, "at": 0, "next": null, "cut": false,
+            "ended": false,
+        });
+        std::fs::write(log_file(&rig.directory, run), "left\n").unwrap();
+        std::fs::write(log_file(&rig.directory, run).with_extension("cursor"), cursor.to_string()).unwrap();
+    }
+    rig.agent = Agent::start(&rig.directory, &[&rig.leader.address], &borrowed(&env), &[]);
+    rig.link = rig.leader.link().await;
+    rig.host = host(&rig.agent).await;
+    assert_ne!(rig.link.room().await, 0);
+    let (mut task, _, _) = rig.prepare(9999, work(60_000), "sleep 375", 1).await;
+    rig.start(9999, &mut task).await;
+    append(&log_file(&rig.directory, 9999), b"now\n");
+    let shipped = Shipped { store, bucket, run: 9999 };
+    // Less than the 5 s after which a request that hangs gives its place back.
+    assert_eq!(shipped.wait_long("000000", Duration::from_secs(4)).await, b"now\n");
+}
+
+/// One object that the store does not take is said once, not for every try, and not taken back whenever another log goes
+/// through.
+#[tokio::test]
+async fn a_log_that_cannot_be_shipped_is_said_once_while_others_can() {
+    let Some(store) = store() else { return };
+    let between = Between::start(&store.0).await;
+    between.way.send_replace(Way::Unanswered("PUT /ostro-flaplogs"));
+    let (bucket, mut env) = storage_env(&store, "flaplogs");
+    env[0].1.clone_from(&between.endpoint);
+    env.push((FLUSH.0, FLUSH.1.to_owned()));
+    let mut rig = rig("flaplogs", &borrowed(&env)).await;
+    for run in [1, 2] {
+        let (mut task, _, _) = rig.prepare(run, work(60_000), "sleep 376", 1).await;
+        rig.start(run, &mut task).await;
+        std::mem::forget(task);
+    }
+    append(&log_file(&rig.directory, 1), b"stuck\n");
+    timeout(WAIT, between.kept.notified()).await.expect("no chunk was sent");
+    between.way.send_replace(Way::Unanswered("/logs/n/f/1/"));
+    let shipped = Shipped { store, bucket, run: 2 };
+    // Long enough for two tries that are not answered, each of 5 s.
+    for n in 0..24 {
+        append(&log_file(&rig.directory, 2), b"goes through\n");
+        shipped.wait(&format!("{n:06}")).await;
+        sleep(Duration::from_millis(300)).await;
+    }
+    let said = std::fs::read_to_string(rig.directory.join("agent.log")).unwrap();
+    assert_eq!((said.matches("cannot ship").count(), said.matches("works again").count()), (1, 0), "{said}");
+}
+
+/// `perl` with this file, in a session of its own: it makes the file its stdout and stderr and locks it, as the runner
+/// does, and leaves a `sleep` that nothing but the file ties to it. The pid of the `sleep`.
+async fn holder(log: &Path, seconds: &str, pids: &mut Pids) -> u32 {
+    let told = log.with_file_name("holder").with_extension("part");
+    let script = format!(
+        "use Fcntl qw(:flock); use POSIX; open(STDOUT, '>>', $ARGV[0]); flock(STDOUT, LOCK_EX | LOCK_NB) or die; \
+         open(STDERR, '>&STDOUT'); POSIX::setsid(); if (!fork) {{ open(F, '>', $ARGV[1]); print F $$; close F; \
+         exec qw(sleep {seconds}) }}"
+    );
+    let ran = Command::new("perl").args(["-e", &script]).args([log, &told]).status().unwrap();
+    assert!(ran.success(), "{ran}");
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Ok(pid) = std::fs::read_to_string(&told).unwrap_or_default().parse() {
+            pids.0.push(pid);
+            drop(std::fs::remove_file(&told));
+            return pid;
+        }
+        assert!(Instant::now() < deadline, "no process holds the log");
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// The agent's half of the rule, without storage: a process that holds only a log of an attempt keeps the next agent
+/// from starting, whatever settings that one has. `inv9_the_next_agent_waits_for_a_process_that_holds_a_tasks_output`
+/// of the server's suite has the runner's half, with a real task.
+#[tokio::test]
+async fn inv9_an_agent_does_not_start_while_a_process_holds_a_log() {
+    let directory = directory("inv9");
+    std::fs::create_dir_all(directory.join("a/logs")).unwrap();
+    let mut pids = Pids::default();
+    let holder = holder(&log_file(&directory, 1), "368", &mut pids).await;
+    let mut leader = Leader::start().await;
+    let mut agent = Agent::start(&directory, &[&leader.address], &[], &[]);
+    assert!(timeout(Duration::from_secs(2), leader.links.recv()).await.is_err(), "started beside the process");
+    assert!(agent.child.as_mut().unwrap().try_wait().unwrap().is_none(), "the agent gave up at once");
+    assert!(alive(holder));
+    assert!(Command::new("kill").args(["-9", &holder.to_string()]).status().unwrap().success());
+    leader.link().await;
+    drop(agent);
+    drop(std::fs::remove_dir_all(directory));
+}
+
+/// A process that outlives its attempt still writes: the log ends with the attempt all the same, and the file is
+/// neither removed nor emptied until the process is gone.
+#[tokio::test]
+async fn a_log_that_a_process_still_holds_ends_and_its_file_stays_until_it_is_let_go() {
+    let Some(store) = store() else { return };
+    let (mut rig, bucket, env) = shipping("heldlogs", &store).await;
+    let (mut task, _, _) = rig.prepare(1, work(60_000), "sleep 369", 1).await;
+    rig.start(1, &mut task).await;
+    let log = log_file(&rig.directory, 1);
+    let holder = holder(&log, "370", &mut rig.pids).await;
+    append(&log, b"of the attempt\n");
+    task.raw(format!("{DONE}\n").as_bytes()).await;
+    assert!(matches!(rig.link.result().await.outcome, Some(Outcome::Success(_))));
+    let shipped = Shipped { store, bucket, run: 1 };
+    let expected = (vec![b"of the attempt\n".to_vec()], false);
+    assert_eq!(shipped.whole().await, expected);
+    logged(&rig.directory, "a process outlived its attempt").await;
+    append(&log, b"of the process\n");
+    sleep(Duration::from_secs(2)).await;
+    assert!(alive(holder));
+    assert_eq!(std::fs::read(&log).unwrap(), b"of the attempt\nof the process\n");
+
+    // The next agent knows that the log has ended.
+    rig.agent.crash();
+    assert!(Command::new("kill").args(["-9", &holder.to_string()]).status().unwrap().success());
+    rig.agent = Agent::start(&rig.directory, &[&rig.leader.address], &borrowed(&env), &[]);
+    rig.link = rig.leader.link().await;
+    log_gone(&rig.directory).await;
+    assert_eq!(shipped.whole().await, expected);
+    assert_eq!(shipped.names(), ["000000", "end"]);
+}
+
+/// Without storage the line is the one it was, and no file is asked for: nobody could ship it.
+#[tokio::test]
+async fn without_storage_no_attempt_gets_a_log_of_its_own() {
+    let mut rig = rig("plainlogs", &[]).await;
+    rig.link.say(EPOCH, assign(1, work(60_000))).await;
+    let mut fork = rig.host.hear().await;
+    assert!(fork["fork"]["id"].take().is_string());
+    assert_eq!(fork, json!({"fork": {"id": null, "entrypoint": "module:function"}}));
+    assert_eq!(std::fs::read_dir(rig.directory.join("a/logs")).unwrap().count(), 0);
 }

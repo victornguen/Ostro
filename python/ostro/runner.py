@@ -11,16 +11,21 @@ once and every task process starts from that copy. A task's code is its function
 runs only after the agent says `start`. A task's annotations are evaluated before `start`, as
 they are when the flow is compiled, so they are plain types. A descriptor a module opens at
 import does not work in a task: in a task process it points at /dev/null.
+
+With storage, the agent names a file for each attempt. What the task and its subprocesses print then
+goes there, and so do the traceback of a failure and what `logging` is told from INFO up.
 """
 
 import contextlib
 import enum
+import fcntl
 import http.client
 import importlib
 import inspect
 import io
 import itertools
 import json
+import logging
 import os
 import queue
 import select
@@ -65,8 +70,10 @@ LONGEST_VALUE = 4096
 SCHEMA_MAX = 16384
 LONGEST_REASON = 2000
 CHUNK = 65536
-# stdin, stdout and stderr: a task's output goes where the agent sent the host's.
+# stdin, stdout and stderr: a task's output goes to its attempt's own file, or where the agent sent
+# the host's.
 KEPT = 3
+LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 # So that a lost agent or store fails the task instead of hanging it until its timeout.
 ANSWER_WAIT = 60.0
 HTTP_WAIT = 300.0
@@ -121,7 +128,7 @@ def _serve(agent: socket.socket) -> bool:
         return False
     fork = json.loads(line).get("fork")
     if fork is not None:
-        _fork(agent, fork["id"], fork["entrypoint"])
+        _fork(agent, fork["id"], fork["entrypoint"], fork.get("log"))
     return True
 
 
@@ -137,11 +144,11 @@ def _reap(agent: socket.socket) -> None:
         _say(agent, {"exited": {"pid": pid, "status": os.waitstatus_to_exitcode(status)}})
 
 
-def _fork(agent: socket.socket, id: str, entrypoint: str) -> None:
+def _fork(agent: socket.socket, id: str, entrypoint: str, log: str | None) -> None:
     _flush()  # or the child would write the host's pending output again
     pid = os.fork()
     if pid == 0:
-        _child(agent, id, entrypoint)
+        _child(agent, id, entrypoint, log)
     # The child sets it too; whichever is first, it holds before the agent hears the pid.
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.setpgid(pid, pid)
@@ -164,18 +171,19 @@ def _lead_own_group() -> None:
             time.sleep(GROUP_PAUSE)
 
 
-def _child(host_connection: socket.socket, id: str, entrypoint: str) -> NoReturn:
+def _child(host_connection: socket.socket, id: str, entrypoint: str, log: str | None) -> NoReturn:
     code = 0
     try:
         _lead_own_group()
         signal.set_wakeup_fd(-1)
         signal.signal(signal.SIGCHLD, signal.SIG_DFL)
         host_connection.close()
+        logged = log is not None and _write_to(log)
         _silence_inherited()
         # A task ended by a signal never flushes: each line it prints is written as it goes.
         if isinstance(sys.stdout, io.TextIOWrapper):
             sys.stdout.reconfigure(line_buffering=True)
-        _task(id, entrypoint)
+        _task(id, entrypoint, logged)
     except BaseException:  # noqa: BLE001 - this process must never return into the host's loop
         traceback.print_exc()
         code = 1
@@ -188,6 +196,36 @@ def _flush() -> None:
     with contextlib.suppress(OSError, ValueError):
         sys.stdout.flush()
         sys.stderr.flush()
+
+
+def _write_to(log: str) -> bool:
+    """Makes the attempt's own file this process's stdout and stderr. False if it cannot be: the
+    output then stays where the host's goes, and the task runs all the same.
+
+    An agent starts only once no process of an earlier agent is left, and it knows them by the
+    lock on the file they write to. What this process and its subprocesses hold of the host's file
+    ends here, so the new file is locked first. The lock is the open file's, shared by every copy
+    of it: a subprocess holds it for as long as it keeps either stream."""
+    try:
+        file = os.open(log, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            # Not `lockf`: on Linux that is another kind of lock, which the agent does not see.
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # The agent removes the log of an attempt it has given up: this lock would tell nobody.
+            if os.fstat(file).st_nlink == 0:
+                raise FileNotFoundError(f"{log} was removed")
+            os.dup2(file, 1)
+            os.dup2(file, 2)
+        finally:
+            os.close(file)
+    except OSError as error:
+        # Past the buffer: a line left in it that cannot be written, as on a full disk, would fail
+        # the attempt at the next flush.
+        reason = f"a task's output stays in this file: its own cannot be used: {error}\n"
+        with contextlib.suppress(OSError):
+            os.write(1, reason.encode(errors="replace"))
+        return False
+    return True
 
 
 def _silence_inherited() -> None:
@@ -207,13 +245,14 @@ def _silence_inherited() -> None:
     os.close(null)
 
 
-def _task(id: str, entrypoint: str) -> None:
+def _task(id: str, entrypoint: str, logged: bool) -> None:
     agent = socket.socket(socket.AF_UNIX)
     agent.connect(os.environ[SOCKET])
     _say(agent, {"hello": {"id": id}})
     try:
         fn, hints = _resolve(entrypoint)
     except BaseException as error:  # noqa: BLE001 - importing runs user code
+        _trace(logged)
         _say(agent, {"broken": {"reason": _reason(error)}})
         _wait_for_close(agent)
         return
@@ -224,7 +263,10 @@ def _task(id: str, entrypoint: str) -> None:
     start = json.loads(line)["start"]
     answers: queue.Queue[bytes] = queue.Queue()
     threading.Thread(target=_listen, args=(agent, answers), daemon=True).start()
-    answer = _run(_Agent(agent, answers), fn, hints, start)
+    if logged:
+        # To stderr, unless a module of the flow has set up logging at import.
+        logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
+    answer = _run(_Agent(agent, answers), fn, hints, start, logged)
     # Before the answer: the agent may end the process at once, and os._exit does not flush.
     _flush()
     _say(agent, answer)
@@ -261,7 +303,11 @@ def _resolve(entrypoint: str) -> tuple[Callable[..., object], dict[str, object]]
 
 
 def _run(
-    agent: "_Agent", fn: Callable[..., object], hints: dict[str, object], start: Message
+    agent: "_Agent",
+    fn: Callable[..., object],
+    hints: dict[str, object],
+    start: Message,
+    logged: bool = False,
 ) -> Message:
     returns, inline = unref(hints["return"])
     tables: list[_Rows] = []
@@ -272,6 +318,7 @@ def _run(
         # A later input failed: the tables already opened are not read.
         for table in tables:
             table.close()
+        _trace(logged)
         return _failure(retry=isinstance(error, _RetryError), reason=str(error))
     runtime.enter(
         runtime.Context(
@@ -284,17 +331,34 @@ def _run(
     try:
         value = fn(*bound.args, **bound.kwargs)
         answer = _answer(agent, returns, schema, value)
-    except _UnfitError as error:
-        answer = _failure(retry=False, reason=str(error))
-    except _RetryError as error:
-        answer = _failure(retry=True, reason=str(error))
+    except (_UnfitError, _RetryError) as error:
+        _trace(logged)
+        answer = _failure(retry=isinstance(error, _RetryError), reason=str(error))
     except BaseException as error:  # noqa: BLE001 - whatever the task raises fails the attempt
+        _trace(logged)
         answer = _failure(retry=True, reason=_reason(error))
     finally:
         for table in tables:
             table.close()
     # The runner's own verdict on an input stands even if the task caught what its rows raised.
-    return next((table.verdict for table in tables if table.verdict is not None), answer)
+    verdict = next((table.verdict for table in tables if table.verdict is not None), None)
+    if verdict is None:
+        return answer
+    if logged:
+        # Its traceback is there only if the task let it pass.
+        with contextlib.suppress(Exception):
+            print(verdict["failure"]["reason"], file=sys.stderr)
+    return verdict
+
+
+def _trace(logged: bool) -> None:
+    """The exception being handled, with its traceback, into the attempt's own log."""
+    if logged:
+        # The task may have closed or replaced either stream: that must not cost it its answer.
+        with contextlib.suppress(Exception):
+            sys.stdout.flush()  # what it printed last comes before
+        with contextlib.suppress(Exception):
+            traceback.print_exc()
 
 
 def _answer(agent: "_Agent", returns: object, schema: Message | None, value: object) -> Message:

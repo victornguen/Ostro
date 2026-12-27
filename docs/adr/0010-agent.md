@@ -37,7 +37,7 @@ epoch file that is there but does not parse stops the start, naming the file; no
 A restarted agent first ends everything its records name, and the runner host. A record that has a result next to it
 stands as that result; a record without one is reported as a failure that may be retried, because user code ran and the
 core, which never takes silence for death, would otherwise wait a lease. Then it waits up to 60 s for every process that
-held the task output file, and refuses to start if one remains.
+held a file of task output, the runner host's or that of an attempt's log (0019), and refuses to start if one remains.
 
 ### Room
 
@@ -74,8 +74,8 @@ a process that cannot be read all need that.
 
 - A `kill` program that takes `kill -s NAME -- PID -PGID` (procps-ng's does), through which the agent sends every
   signal; at start it sends signal 0 that way to itself and its own group, and refuses to start if that fails.
-- On Linux, a soft limit of open files of at least 10 per unit of `OSTRO_CAPACITY` plus 72 (derived in `main.rs`),
-  checked at start; not checked on macOS, which is for development only.
+- On Linux, a soft limit of open files of at least 10 per unit of `OSTRO_CAPACITY` plus 72, and 26 more with
+  storage settings (derived in `main.rs`), checked at start; not checked on macOS, which is for development only.
 - An init as the container's first process (`docker run --init`): as the first process the agent would not reap
   orphaned tasks' children, because that needs a system call that the rule against `unsafe` and the dependency list
   do not offer. Whichever process is first, the kernel ends every process of the container when it dies.
@@ -98,7 +98,7 @@ would no longer be counted.
   agent never saw, in a group no tracked process led: it is not found, and it outlives its task, whether the task
   answers, ends by itself or is killed, untracked and past any lease, beside the next attempt
   (`known_gap_a_daemon_of_a_task_outlives_the_end_of_the_task`). If it keeps the task's inherited output, it also
-  holds the lock on the output file: every later start of the agent waits 60 s for it and refuses to start, so
+  holds the lock on that file: every later start of the agent waits 60 s for it and refuses to start, so
   spooled results are not delivered and the worker takes no work until someone ends it. A task process waits for
   its socket to close after it answers, so the agent ends it first; that keeps only a child whose own parent still
   lives. Closing this needs a cgroup per attempt (or a pod): not built.
@@ -126,7 +126,8 @@ would no longer be counted.
   scope of a storage URL holds only against a task that does not do that; closed only by another user, not built.
 - For the same reason a task can read the tokens of every running attempt (the names of the files in `running/`)
   and write a result for any of them into `results/`, which the next start of the agent reports as that result.
-- Task output goes to one file in the agent's directory, with no size bound and no shipping.
+- Without storage settings, task output goes to one file in the agent's directory, with no size bound and no shipping.
+  With them each attempt has a log of its own in the store (0019).
 - A failure says whose it is and why (0012), but the core counts that only once the `failure-cause` feature is enabled:
   before, the failure of an attempt that was lost to a restart is charged to the task's own retries, and its reason is
   dropped. The agent logs a reason the task gave only at debug level: it may quote the task's data.
@@ -163,7 +164,7 @@ would no longer be counted.
   up the user's process limit, so that the `ps` the lookup runs cannot start; and it can start enough processes that
   a read of the table outlasts the deadline (not measured), so that its process may run on beside the next attempt
   until the read answers. On the other routes the lookup never finds it, and it runs on beside the next attempt. The
-  next agent does wait up to 60 s for the task output file it holds, and refuses to start if it remains (above). It
+  next agent does wait up to 60 s for the file of output it holds, and refuses to start if it remains (above). It
   never gets its start line, so the task's function does not run in it, but what its imports started may.
 - A `Start` that arrives after the agent's wait for it (`OSTRO_START_MS`) is dropped. The core then holds the
   attempt's slot until the lease and its margin end, and counts it against the platform's budget.

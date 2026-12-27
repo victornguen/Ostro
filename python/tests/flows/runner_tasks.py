@@ -4,8 +4,10 @@ compiler's own encoding of every type a value may have."""
 import dataclasses
 import enum
 import gc
+import logging
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -356,6 +358,35 @@ def descriptors() -> list[str]:
         else:
             found.append(oct(stat.S_IFMT(mode)))
     return found
+
+
+@task
+def talk() -> None:
+    """Writes in each way that must land in the attempt's log: its own print, a subprocess's, one
+    past Python as a C library writes, and `logging`."""
+    print("printed by the task")
+    subprocess.run(["sh", "-c", "echo a subprocess said; echo and complained >&2"], check=True)
+    os.write(1, b"written to descriptor 1\n")
+    logging.getLogger("tests.talk").info("told by logging")
+    logging.getLogger("tests.talk").debug("too fine to keep")
+
+
+@task
+def leave_a_process() -> int:
+    """Starts a process that outlives the task and is tied to it only by its output."""
+    return subprocess.Popen(["sleep", "300"], start_new_session=True).pid
+
+
+@task
+def fail_within_a_line() -> None:
+    print("50%", end="")
+    raise ValueError("within a line")
+
+
+@task
+def fail_with_stderr_closed() -> None:
+    sys.stderr.close()
+    raise ValueError("said without a stderr")
 
 
 @task

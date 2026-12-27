@@ -7,7 +7,7 @@
 
 use std::time::SystemTime;
 
-use crate::{Storage, VARIABLES};
+use crate::{Storage, VARIABLES, encode};
 
 /// Made-up settings, for what needs no store.
 pub fn settings(endpoint: &str, key: &str, secret: &str) -> impl Fn(&str) -> Option<String> {
@@ -73,6 +73,47 @@ pub fn bucket(store: &(String, String, String), name: &str, versioned: bool) -> 
         assert_eq!(status, 200, "cannot enable versioning");
     }
     bucket
+}
+
+/// The keys under `prefix`, in order, each as many times as it has versions: what was written twice shows.
+pub fn versions(store: &(String, String, String), bucket: &str, prefix: &str) -> Vec<String> {
+    let (mut keys, mut after) = (Vec::<String>::new(), String::new());
+    loop {
+        let (marker, prefix) = (encode(&after, false), encode(prefix, false));
+        let url = format!("{}/{bucket}?key-marker={marker}&prefix={prefix}&versions=", store.0);
+        let (status, listed) = signed(store, &[&url]);
+        let listed = String::from_utf8(listed).unwrap();
+        assert_eq!(status, 200, "cannot list {bucket}: {listed}");
+        let found = listed.split("<Version>").skip(1);
+        keys.extend(found.map(|version| {
+            let (_, key) = version.split_once("<Key>").unwrap();
+            key.split_once("</Key>").unwrap().0.to_owned()
+        }));
+        if !listed.contains("<IsTruncated>true") {
+            return keys;
+        }
+        after = keys.last().unwrap().clone();
+    }
+}
+
+/// The newest version of the object at `key`, which is there.
+pub fn object(store: &(String, String, String), bucket: &str, key: &str) -> Vec<u8> {
+    let (status, body) = signed(store, &[&url(store, bucket, key)]);
+    assert_eq!(status, 200, "no object at {key}");
+    body
+}
+
+/// The lines the store has at `keys`, of one object after another: one `curl` for many. For looking through, not for
+/// comparing: the status that `fetch` has curl print after each object is taken out wherever a line begins with it.
+pub fn lines(store: &(String, String, String), bucket: &str, keys: &[String]) -> String {
+    let urls: Vec<String> = keys.iter().map(|key| url(store, bucket, key)).collect();
+    // A command's arguments have a bound.
+    let batches = urls.chunks(500).map(|urls| signed(store, &urls.iter().map(String::as_str).collect::<Vec<_>>()).1);
+    String::from_utf8_lossy(&batches.collect::<Vec<_>>().join(&b"\n"[..])).replace("\n200", "\n")
+}
+
+fn url(store: &(String, String, String), bucket: &str, key: &str) -> String {
+    format!("{}/{bucket}/{}", store.0, encode(key, true))
 }
 
 /// The client for `bucket` of the test store.

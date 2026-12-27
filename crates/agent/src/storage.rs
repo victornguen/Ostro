@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use ostro_blob::{Answer, Fault, MOST_ANSWER, segment};
 pub use ostro_blob::{Storage, VARIABLES};
+use serde::{Deserialize, Serialize};
 use tokio::time::sleep;
 
 /// The longest object key a store takes.
@@ -40,8 +41,8 @@ pub enum Unstored {
     Unavailable(String),
 }
 
-/// Where an attempt's outputs go: every segment of their keys but the output's name.
-#[derive(Debug, Default, Clone)]
+/// Where an attempt's outputs and its log go: every segment of their keys but the last.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Place {
     pub namespace: String,
     pub flow: String,
@@ -58,15 +59,19 @@ impl Place {
     /// `artifacts/{namespace}/{flow}/{run}/{task}/{attempt}-{nonce}/{output}`, each name percent-encoded so that it
     /// is one segment: none can add a segment or leave the prefix. A name that cannot be one is refused, never cleaned.
     pub fn key(&self, output: &str) -> Result<String, String> {
-        let segments = [
-            segment("namespace", &self.namespace)?,
-            segment("flow", &self.flow)?,
-            self.run.to_string(),
-            segment("task", &self.task)?,
-            format!("{}-{}", self.attempt, self.nonce),
-            segment("output", output)?,
-        ];
-        let key = format!("artifacts/{}", segments.join("/"));
+        self.under("artifacts", &format!("{}-{}", self.attempt, self.nonce), &segment("output", output)?)
+    }
+
+    /// `logs/{namespace}/{flow}/{run}/{task}/{attempt}/{name}`, encoded as `key`. Without the nonce, so that a reader
+    /// finds it from what the journal and history say: a committed assignment always has a new attempt number.
+    pub fn log(&self, name: &str) -> Result<String, String> {
+        self.under("logs", &self.attempt.to_string(), name)
+    }
+
+    fn under(&self, root: &str, attempt: &str, last: &str) -> Result<String, String> {
+        let namespace = segment("namespace", &self.namespace)?;
+        let (flow, task) = (segment("flow", &self.flow)?, segment("task", &self.task)?);
+        let key = format!("{root}/{namespace}/{flow}/{}/{task}/{attempt}/{last}", self.run);
         if key.len() > LONGEST_KEY {
             return Err(format!("its storage key would be longer than {LONGEST_KEY} bytes"));
         }
@@ -183,6 +188,11 @@ mod tests {
             assert!(place.key("return").is_err(), "task {bad:?} was taken");
         }
         assert!(key(&"x".repeat(LONGEST_KEY)).is_err(), "a key the store refuses was made");
+        // A log has the same encoding, and no nonce.
+        assert_eq!(place().log("000000").unwrap(), "logs/n/f/4294967297/t/2/000000");
+        let odd = Place { flow: "a/b".into(), task: "é %".into(), ..place() };
+        assert_eq!(odd.log("end").unwrap(), "logs/n/a%2Fb/4294967297/%C3%A9%20%25/2/end");
+        assert!(Place { task: "..".into(), ..place() }.log("end").is_err());
         // On the wire the path encodes the key once more: a `%` of the key is sent as `%25`.
         let url = storage("http://s").presign("GET", &key("a/b").unwrap(), None, SystemTime::now());
         let sent = "http://s/ostro-bucket/artifacts/n/f/4294967297/t/2-77/a%252Fb?";

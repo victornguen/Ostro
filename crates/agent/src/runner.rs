@@ -1,8 +1,13 @@
 //! The runner protocol: JSON lines over a Unix socket the agent listens on. One connection comes from the runner
 //! host, which forks a process per attempt; one comes from each such task process.
 //!
-//! Runner host: it says `{"host": {}}` first. Agent → `{"fork": {"id", "entrypoint"}}`; host → `{"forked": {"id",
-//! "pid"}}` once the process exists, `{"exited": {"pid", "status"}}` when one of its processes ended.
+//! Runner host: it says `{"host": {}}` first. Agent → `{"fork": {"id", "entrypoint", "log"}}`; host → `{"forked":
+//! {"id", "pid"}}` once the process exists, `{"exited": {"pid", "status"}}` when one of its processes ended.
+//!
+//! `log` is the absolute path of a file for this attempt alone, left out without storage. The process makes the file
+//! if it is not there, locks it (`flock`) while it still holds the lock on the host's output, and from then on has it as
+//! its stdout and stderr and nowhere else. So whatever keeps either stream holds the lock, and a later agent, which
+//! waits for both locks, knows that it is there. A process that cannot use the file writes where the host does.
 //!
 //! Task process: it says `{"hello": {"id"}}` first, then `{"ready": {}}` once its entrypoint is resolved, or
 //! `{"broken": {"reason"}}`. Its user code runs only on `{"start": {"inputs", "params", "partition", "attempt",
@@ -48,11 +53,30 @@ const RESTART_MAX: Duration = Duration::from_secs(10);
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToRunner {
-    Fork { id: String, entrypoint: String },
-    Start { inputs: Vec<Value>, params: Value, partition: Option<String>, attempt: u32, idempotency_key: String },
-    WriteUrl { output: String, url: String },
-    ReadUrl { input: String, url: String },
-    Refused { reason: String },
+    Fork {
+        id: String,
+        entrypoint: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        log: Option<String>,
+    },
+    Start {
+        inputs: Vec<Value>,
+        params: Value,
+        partition: Option<String>,
+        attempt: u32,
+        idempotency_key: String,
+    },
+    WriteUrl {
+        output: String,
+        url: String,
+    },
+    ReadUrl {
+        input: String,
+        url: String,
+    },
+    Refused {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Deserialize)]

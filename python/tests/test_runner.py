@@ -1,6 +1,7 @@
 """The runner, started for real, with the test playing the agent on its Unix socket."""
 
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -126,6 +127,8 @@ class Agent:
         self.host = self.accept()
         self.first = self.host.hear()
         self.pending: list[dict] = []
+        # Whether each attempt gets a file of its own for its output, as from an agent with storage.
+        self.logs = False
 
     def accept(self) -> Line:
         sock, _ = self.listener.accept()
@@ -188,8 +191,14 @@ class Agent:
 
     def fork_at(self, target: str) -> Attempt:
         id = secrets.token_hex(16)
-        self.host.say({"fork": {"id": id, "entrypoint": target}})
+        fork = {"id": id, "entrypoint": target}
+        if self.logs:
+            fork["log"] = str(self.log(id))
+        self.host.say({"fork": fork})
         return self.connected(id, *self.forked(id))
+
+    def log(self, id: str) -> Path:
+        return self.directory / f"log-{id}"
 
     def begin(self, process: Attempt, inputs=(), **start) -> None:
         assert process.first == {"ready": {}}, process.first
@@ -397,9 +406,12 @@ def no_url_in(test: unittest.TestCase, reason: str) -> None:
 
 
 def no_url_in_output(test: unittest.TestCase, agent: Agent, store: Store) -> None:
-    """Nothing the runner host and its task processes wrote to stdout and stderr holds a URL."""
+    """Nothing the runner host and its task processes wrote to stdout and stderr holds a URL. The
+    attempts must have had logs, which have the tracebacks."""
     host, port = store.server.server_address[:2]
-    output = (agent.directory / "output").read_text(errors="replace")
+    logs = [path.read_text(errors="replace") for path in agent.directory.glob("log-*")]
+    test.assertIn("Traceback", "".join(logs))
+    output = "".join([(agent.directory / "output").read_text(errors="replace"), *logs])
     for part in ("X-Amz-", "0123abcd", f"{host}:{port}/bucket"):
         test.assertNotIn(part, output)
 
@@ -743,6 +755,7 @@ class ByReference(unittest.TestCase):
         self.assertEqual(list(self.agent.temporary.iterdir()), [], "a temporary file was left")
 
     def test_no_storage_failure_puts_a_url_in_the_runners_output(self):
+        self.agent.logs = True
         numbers = b"[1,2,3]"
         self.store.objects["/bucket/numbers"] = numbers
         reads = stored("values", {"codec": "json", "type": describe(list[int])}, numbers)
@@ -757,6 +770,7 @@ class ByReference(unittest.TestCase):
         no_url_in_output(self, self.agent, self.store)
 
     def test_a_url_that_cannot_be_used_fails_with_retry_and_is_not_quoted(self):
+        self.agent.logs = True
         numbers = b"[1,2,3]"
         reads = stored("values", {"codec": "json", "type": describe(list[int])}, numbers)
         # Unparsable, a port that is no number, and a space that the request line refuses: the
@@ -883,12 +897,17 @@ class ByReference(unittest.TestCase):
         body = self.write_rows(1) + b'{"id":1,"day":"2026-01-02"}\n'
         self.store.objects["/bucket/out/return"] = body
         given = stored("rows", table_schema(runner_tasks.Row), body)
+        self.agent.logs = True
         for name in ("reads_rows", "swallows"):
             with self.subTest(task=name):
                 answer, _ = self.serve(name, [given], {"rows": "out/return"})
                 retry, reason = failure(answer)
                 self.assertFalse(retry)
                 self.assertIn("input `rows`, row 1: field `name` is missing", reason)
+                log = max(
+                    self.agent.directory.glob("log-*"), key=lambda path: path.stat().st_ctime_ns
+                )
+                self.assertIn(reason, log.read_text(), "its log does not say why it failed")
 
     def test_a_returned_row_that_does_not_fit_fails_without_retry_and_leaves_no_file(self):
         answer, asked = self.serve("gives_bad_rows")
@@ -1061,6 +1080,7 @@ class Waits(unittest.TestCase):
 
     def test_a_store_that_never_answers_fails_the_task_with_retry_not_a_hang(self):
         agent = Agent(self, "tests.flows.runner_short", MODULE)
+        agent.logs = True
         store = Store(self)
         store.silent = True
         process = agent.fork("gives_ref")
@@ -1140,6 +1160,164 @@ class Failures(unittest.TestCase):
         attempt = agent.fork_at("tests.flows.runner_lazy:lazy")
         self.assertIn("AttributeError", attempt.first["broken"]["reason"])
         self.assertNotIn("module __getattr__ ran", (agent.directory / "output").read_text())
+
+
+def held(log: Path) -> bool:
+    """Whether a process holds the lock on this file, asked as the agent asks."""
+    with log.open("rb") as file:
+        try:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
+class Logs(unittest.TestCase):
+    """An attempt's own file for its output."""
+
+    def setUp(self) -> None:
+        self.agent = Agent(self, MODULE)
+        self.agent.logs = True
+
+    def output(self) -> str:
+        return (self.agent.directory / "output").read_text()
+
+    def finished(self, name: str, inputs=()) -> tuple[dict, str]:
+        """The task's answer, and its log once its process has ended."""
+        attempt = self.agent.fork(name)
+        answer = self.agent.start(attempt, inputs)
+        attempt.task.close()
+        self.agent.exited(attempt.pid)
+        return answer, self.agent.log(attempt.id).read_text()
+
+    def test_all_that_a_task_and_its_subprocess_write_lands_in_its_log(self):
+        before = self.output()
+        answer, log = self.finished("talk")
+        self.assertEqual(answer, returned_nothing())
+        *printed, told = log.splitlines()
+        self.assertEqual(
+            printed,
+            [
+                "printed by the task",
+                "a subprocess said",
+                "and complained",
+                "written to descriptor 1",
+            ],
+        )
+        self.assertRegex(told, r"^\d{4}-\d\d-\d\d [\d:,]+ INFO tests\.talk: told by logging$")
+        self.assertEqual(self.output(), before, "some of it went where the host's output goes")
+
+    def test_a_failing_task_leaves_its_traceback_in_its_log(self):
+        answer, log = self.finished("fail", [value("message", "no rows")])
+        self.assertEqual(failure(answer), (True, "ValueError: no rows"))
+        self.assertTrue(log.startswith("Traceback (most recent call last):\n"), log)
+        self.assertIn("runner_tasks.py", log)
+        self.assertTrue(log.endswith("ValueError: no rows\n"), log)
+        # One that never starts says why too.
+        attempt = self.agent.fork("no_such_function")
+        self.assertIn("AttributeError", attempt.first["broken"]["reason"])
+        self.assertIn("AttributeError", self.agent.log(attempt.id).read_text())
+
+    def test_a_line_that_is_not_whole_comes_before_the_traceback(self):
+        _, log = self.finished("fail_within_a_line")
+        self.assertTrue(log.startswith("50%Traceback (most recent call last):\n"), log)
+
+    def test_a_log_removed_before_it_was_locked_is_not_used(self):
+        """The agent removes the log of an attempt it has given up. A lock on a file without a name
+        would tell the next agent nothing."""
+        done = self.redirected(
+            """
+            log = tempfile.mkdtemp() + "/log"
+            with mock.patch.object(runner.fcntl, "flock", lambda *_: os.unlink(log)):
+                print(runner._write_to(log), file=sys.stderr)
+            os.rmdir(os.path.dirname(log))
+            """,
+            stdout=subprocess.PIPE,
+        )
+        self.assertEqual((done.stderr, done.returncode), ("False\n", 0))
+        self.assertIn("a task's output stays in this file", done.stdout)
+
+    def test_a_log_that_cannot_be_used_costs_nothing_when_the_reason_cannot_be_told(self):
+        with Path(os.devnull).open("rb") as unwritable:
+            done = self.redirected(
+                """
+                print(runner._write_to("/nonexistent/log"), file=sys.stderr)
+                sys.stdout.reconfigure(line_buffering=True)
+                """,
+                stdout=unwritable,
+            )
+        self.assertEqual((done.stderr, done.returncode), ("False\n", 0))
+
+    @staticmethod
+    def redirected(script: str, stdout) -> subprocess.CompletedProcess:
+        script = (
+            "import os, sys, tempfile\nfrom unittest import mock\nfrom ostro import runner\n"
+            + (textwrap.dedent(script))
+        )
+        return subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=PYTHON,
+            stdout=stdout,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+
+    def test_a_task_without_a_stderr_still_reports_its_failure(self):
+        answer, _ = self.finished("fail_with_stderr_closed")
+        self.assertEqual(failure(answer), (True, "ValueError: said without a stderr"))
+
+    def test_inv9_the_log_is_locked_while_the_task_or_what_it_started_lives(self):
+        attempt = self.agent.fork("leave_a_process")
+        log = self.agent.log(attempt.id)
+        self.assertTrue(held(log), "not held once the task is ready to start")
+        left = self.agent.start(attempt)["result"]["outputs"][0]["value"]
+        try:
+            attempt.task.close()
+            self.agent.exited(attempt.pid)
+            self.assertTrue(alive(left))
+            self.assertTrue(held(log), "not held by the process that the task left")
+        finally:
+            os.kill(left, signal.SIGKILL)
+        deadline = time.monotonic() + WAIT
+        while held(log):
+            self.assertLess(time.monotonic(), deadline, "held by nobody that is known")
+            time.sleep(0.01)
+
+    def test_a_task_keeps_no_other_descriptor_of_its_log(self):
+        found = self.agent.run("descriptors")["result"]["outputs"][0]["value"]
+        self.assertEqual(found.count("socket"), 1, found)
+        self.assertLessEqual(set(found), {"socket", "null"}, found)
+
+    def test_a_task_whose_log_cannot_be_used_runs_and_prints_where_the_host_does(self):
+        # A directory in its place, and a lock that another holds.
+        for case in ("a directory", "locked"):
+            with self.subTest(case=case), contextlib.ExitStack() as stack:
+                id = secrets.token_hex(16)
+                log = self.agent.log(id)
+                if case == "locked":
+                    fcntl.flock(stack.enter_context(log.open("wb")), fcntl.LOCK_EX)
+                else:
+                    log.mkdir()
+                fork = {"id": id, "entrypoint": entrypoint("talk"), "log": str(log)}
+                before = self.output()
+                self.agent.host.say({"fork": fork})
+                attempt = self.agent.connected(id, *self.agent.forked(id))
+                self.assertEqual(self.agent.start(attempt), returned_nothing())
+                printed = self.output().removeprefix(before)
+                self.assertIn("a task's output stays in this file", printed)
+                self.assertIn("printed by the task\n", printed)
+
+    def test_without_a_log_nothing_is_added_to_what_a_task_prints(self):
+        self.agent.logs = False
+        before = self.output()
+        self.assertEqual(self.agent.run("talk"), returned_nothing())
+        failure(self.agent.run("fail", [value("message", "no rows")]))
+        printed = self.output().removeprefix(before)
+        self.assertEqual(
+            printed,
+            "printed by the task\na subprocess said\nand complained\nwritten to descriptor 1\n",
+        )
 
 
 class Lifetime(unittest.TestCase):
