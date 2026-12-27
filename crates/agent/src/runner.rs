@@ -11,10 +11,14 @@
 //!
 //! Task process: it says `{"hello": {"id"}}` first, then `{"ready": {}}` once its entrypoint is resolved, or
 //! `{"broken": {"reason"}}`. Its user code runs only on `{"start": {"inputs", "params", "partition", "attempt",
-//! "idempotency_key"}}`, and it answers `{"result": {"outputs": [...]}}` or `{"failure": {"retry", "reason"}}`. It
-//! then waits: the agent ends it and everything it started, and closes the socket. It exits when its socket closes.
-//! An input is `{"name", "value"}` with the value inline, or `{"name", "ref": {...}}`. An output is `{"name",
-//! "value"}` inline, or `{"name", "schema"}` for one it wrote to storage: the agent asks storage for the rest.
+//! "idempotency_key", "outputs"}}`, and it answers `{"result": {"outputs": [...]}}` or `{"failure": {"retry",
+//! "reason"}}`. It then waits: the agent ends it and everything it started, and closes the socket. It exits when its
+//! socket closes. An input is `{"name", "value"}` with the value inline, or `{"name", "ref": {...}}`. An output is
+//! `{"name", "value"}` inline, or `{"name", "schema"}` for one it wrote to storage: the agent asks storage for the rest.
+//!
+//! The entrypoint is a Python task's `module:function`, or the command of a command task as a JSON array, which the
+//! task process starts as its own child, in its own group. `outputs` of `start` are the declared ones, `{"name",
+//! "inline"}` each, which only a command task needs.
 //!
 //! While its code runs, a task process may ask on its connection for `{"write_url": {"output"}}`, for one of its
 //! outputs declared by reference, or `{"read_url": {"input"}}`, for one of its inputs passed by reference. The agent
@@ -65,6 +69,8 @@ pub enum ToRunner {
         partition: Option<String>,
         attempt: u32,
         idempotency_key: String,
+        /// What the attempt declared, `{"name", "inline"}` each: a command task has no signature to read it from.
+        outputs: Vec<Value>,
     },
     WriteUrl {
         output: String,

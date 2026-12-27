@@ -16,12 +16,13 @@ use ostro_core::fact::{Cause, Fact, Ref, RunEnd, Value};
 use ostro_core::ir::Flow;
 use ostro_proto::console::get_task_log_request::Where;
 use ostro_proto::console::{GetSourceRequest, GetTaskLogRequest, TaskLog};
+use ostro_proto::v2::CancelRequest;
 use serde_json::{Value as Json, json};
 use tokio::time::{Instant, sleep};
 
 use crate::cluster::{
-    Browser, Cluster, RealAgent, Stamp, app, browser, bucket, clock_offset, compile, enable_feature, ends, percentiles,
-    put_flow, put_flow_command, runs_the_runner, set_limit, skip, test_python, trigger_with,
+    Browser, Cluster, RealAgent, Stamp, app, ask, browser, bucket, clock_offset, compile, enable_feature, ends,
+    percentiles, put_flow, put_flow_command, runs_the_runner, set_limit, skip, test_python, trigger_with,
 };
 
 const MODULE: &str = "tests.flows.end_to_end";
@@ -657,4 +658,136 @@ async fn console_has_attempt(console: &mut Browser, run: i64) {
         assert!(Instant::now() < deadline, "{refused}");
         sleep(Duration::from_millis(50)).await;
     }
+}
+
+// Command tasks.
+
+/// The whole log of attempt 1 of `task`, once it has ended.
+async fn stored_log(store: &(String, String, String), bucket: &str, flow: &str, run: i64, task: &str) -> String {
+    let prefix = format!("logs/test/{flow}/{run}/{task}/1/");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !testing::versions(store, bucket, &prefix).contains(&format!("{prefix}end")) {
+        assert!(Instant::now() < deadline, "{task} has no whole log under {prefix}");
+        sleep(Duration::from_millis(100)).await;
+    }
+    let mut chunks = testing::versions(store, bucket, &prefix);
+    chunks.retain(|key| !key.ends_with("/end"));
+    chunks.dedup();
+    testing::lines(store, bucket, &chunks)
+}
+
+/// A command in the pool's image, between two Python tasks: it is given the first one's value and the second is given
+/// its own. With the store, what it printed is in its attempt's log, and a table passes through a command by reference.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_task_takes_a_value_from_a_python_task_and_gives_one_to_the_next() {
+    let store = store();
+    let bucketed = store.as_ref().map(|store| bucket(store, "e2e-command"));
+    let env = bucketed.as_ref().map_or_else(Vec::new, |(_, env)| env.clone());
+    let Some((cluster, mut agent)) = start("py_cmd", 4, GRACE, &env).await else { return };
+    let addresses = cluster.addresses();
+    let run = trigger_with(&addresses, "commands", "one", "").await.run;
+    let (end, journal) = finished(&cluster, &mut agent, run, Duration::from_secs(60)).await;
+    let directory = cluster.directory.display().to_string();
+    assert_eq!(end, RunEnd::Succeeded, "see {directory}:\n{}", agent.output());
+    // n = 5 -> double 10 -> the command 11; total = 10 + 11.
+    let results = results(&journal, &registered(&journal, "commands"), run);
+    assert_eq!((&results["add_one"], &results["total"]), (&(1, json!(11)), &(1, json!(21))));
+    assert_eq!(std::fs::read_dir(agent.directory.join("work")).unwrap().count(), 0, "an attempt left its directory");
+
+    if let (Some(store), Some((bucket, _))) = (&store, &bucketed) {
+        let log = stored_log(store, bucket, "commands", run, "add_one").await;
+        assert_eq!(log, "the command got 10\n");
+
+        let run = trigger_with(&addresses, "commands_by_ref", "one", r#"{"n": 3}"#).await.run;
+        let (end, journal) = finished(&cluster, &mut agent, run, Duration::from_secs(60)).await;
+        assert_eq!(end, RunEnd::Succeeded, "see {directory}:\n{}", agent.output());
+        let flow = registered(&journal, "commands_by_ref");
+        let object = |task: &str| match succeeded(&journal, &flow, run, task).unwrap().as_slice() {
+            [Value::Ref(stored)] => {
+                let key = stored.uri.strip_prefix(&format!("s3://{bucket}/")).unwrap().to_owned();
+                (testing::object(store, bucket, &key), stored.schema.clone())
+            }
+            other => panic!("{task} returned {other:?}"),
+        };
+        assert_eq!(object("copy_rows"), object("write_sales"), "the command did not store what it was given");
+        let counted = succeeded(&journal, &flow, run, "count_sales").unwrap();
+        assert!(matches!(&counted[..], [Value::Inline(read)] if read["count"] == 3), "{counted:?}");
+    }
+    let left = agent.stop();
+    assert!(left.is_empty(), "left running: {left:?}, see {directory}");
+    std::fs::remove_dir_all(&cluster.directory).unwrap();
+}
+
+/// Whether the process is there and has not ended.
+fn alive(pid: &str) -> bool {
+    let output = Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap();
+    let state = String::from_utf8_lossy(&output.stdout);
+    !state.trim().is_empty() && !state.trim_start().starts_with('Z')
+}
+
+/// The two processes a command of the flows says it is, once it has said so.
+async fn said_pids(agent: &mut RealAgent, pids: &Path) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !pids.exists() {
+        agent.check_alive();
+        assert!(Instant::now() < deadline, "the command did not start:\n{}\n{}", agent.log(), agent.output());
+        sleep(Duration::from_millis(50)).await;
+    }
+    let started = std::fs::read_to_string(pids).unwrap();
+    let started: Vec<String> = started.split_whitespace().map(str::to_owned).collect();
+    assert_eq!(started.len(), 2, "{started:?}");
+    started
+}
+
+async fn all_end(pids: &[String]) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while pids.iter().any(|pid| alive(pid)) {
+        assert!(Instant::now() < deadline, "still running: {pids:?}");
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A command that exits with a status fails its task and says which; one that still runs when its run is cancelled is
+/// ended, with what it started, and so is one past its timeout that ignores the soft signal, which needs the kill.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_task_fails_with_its_commands_status_and_ends_with_its_run() {
+    let pids = std::env::temp_dir().join(format!("ostro_command_pids_{}", std::process::id()));
+    drop(std::fs::remove_file(&pids));
+    let env = [("OSTRO_E2E_PIDS", pids.display().to_string())];
+    let Some((cluster, mut agent)) = start("py_cmdend", 4, GRACE, &env).await else { return };
+    let addresses = cluster.addresses();
+    enable_feature(&addresses, "failure-cause").await;
+    let run = trigger_with(&addresses, "exits_three", "one", "").await.run;
+    let (end, journal) = finished(&cluster, &mut agent, run, Duration::from_secs(60)).await;
+    let directory = cluster.directory.display().to_string();
+    assert_eq!(end, RunEnd::Failed, "see {directory}:\n{}", agent.output());
+    let failed = failures(&journal, &registered(&journal, "exits_three"), run, "exit_three");
+    let status = Some("the command exited with status 3".to_owned());
+    assert_eq!(failed, [(Cause::User, None, status)]);
+
+    let run = trigger_with(&addresses, "command_sleeps", "one", "").await.run;
+    let started = said_pids(&mut agent, &pids).await;
+    assert!(started.iter().all(|pid| alive(pid)), "the test needs a command that still runs");
+    ask(&addresses, |mut c| async move { c.cancel(CancelRequest { run }).await }).await;
+    let (end, _) = finished(&cluster, &mut agent, run, Duration::from_secs(60)).await;
+    assert_eq!(end, RunEnd::Cancelled, "see {directory}");
+    all_end(&started).await;
+
+    std::fs::remove_file(&pids).unwrap();
+    let run = trigger_with(&addresses, "command_ignores_the_soft_signal", "one", "").await.run;
+    let started = said_pids(&mut agent, &pids).await;
+    let (end, _) = finished(&cluster, &mut agent, run, Duration::from_secs(60)).await;
+    assert_eq!(end, RunEnd::Failed, "see {directory}:\n{}", agent.output());
+    all_end(&started).await;
+    // No attempt's directory stays: the runner host removes what a killed task process left.
+    let work = agent.directory.join("work");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::read_dir(&work).unwrap().count() > 0 {
+        assert!(Instant::now() < deadline, "a directory stays in {}", work.display());
+        sleep(Duration::from_millis(50)).await;
+    }
+    let left = agent.stop();
+    assert!(left.is_empty(), "left running: {left:?}, see {directory}");
+    std::fs::remove_file(&pids).unwrap();
+    std::fs::remove_dir_all(&cluster.directory).unwrap();
 }

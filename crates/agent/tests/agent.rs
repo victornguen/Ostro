@@ -575,7 +575,8 @@ async fn inv5_user_code_starts_only_on_start_and_an_unanswered_accept_is_asked_a
     assert_eq!(rig.link.ask_start().await, token(1));
     let start = rig.start(1, &mut task).await;
     let expected = json!({"start": {"inputs": [{"name": "a", "value": [1, 2]}], "params": {"p": true},
-                                    "partition": "2026-12-19", "attempt": 1, "idempotency_key": "f/k/1/t"}});
+                                    "partition": "2026-12-19", "attempt": 1, "idempotency_key": "f/k/1/t",
+                                    "outputs": [{"name": "return", "inline": true}]}});
     assert_eq!(start, expected);
 }
 
@@ -615,12 +616,34 @@ async fn attempts_that_cannot_run_are_accepted_and_fail_on_start() {
     let mut rig = rig("cannot", &[]).await;
     let mut container = work(60_000);
     container.kind = proto::Kind::Container.into();
+    container.entrypoint = r#"{"image": "registry.example/i@sha256:1", "command": ["run"]}"#.into();
     rig.link.say(EPOCH, assign(1, container)).await;
     assert_eq!(rig.link.accepted().await, token(1));
     rig.link.say(EPOCH, to_agent::Message::Start(token(1))).await;
-    assert_eq!(failure(&rig.link.result().await), Some((false, false)), "cannot be run as declared: the task's");
+    let result = rig.link.result().await;
+    assert_eq!(failure(&result), Some((false, false)), "cannot be run as declared: the task's");
+    assert_eq!(
+        reason(&result),
+        "a task with an image of its own needs a container runtime, which this agent has not; leave `image` out to run \
+         the command in the pool's image"
+    );
     rig.link.say(EPOCH, to_agent::Message::Settled(token(1))).await;
-    assert!(rig.host.hear_within(Duration::from_millis(100)).await.is_none(), "forked for a container");
+    assert!(rig.host.hear_within(Duration::from_millis(100)).await.is_none(), "forked for an image of its own");
+
+    // A kind of a newer server, which this agent does not know.
+    let mut unknown = work(60_000);
+    unknown.kind = proto::Kind::Unspecified.into();
+    rig.link.say(EPOCH, assign(3, unknown)).await;
+    assert_eq!(rig.link.accepted().await, token(3));
+    rig.link.say(EPOCH, to_agent::Message::Start(token(3))).await;
+    let mut result = rig.link.result().await;
+    // The first result may have been sent again before its Settled arrived.
+    while result.token == Some(token(1)) {
+        result = rig.link.result().await;
+    }
+    assert_eq!((result.token, failure(&result)), (Some(token(3)), Some((false, false))));
+    assert_eq!(reason(&result), "tasks of kind Unspecified are not run by this agent");
+    rig.link.say(EPOCH, to_agent::Message::Settled(token(3))).await;
 
     let id = rig.fork(2, work(60_000)).await;
     let (root, pids) = spawn("sleep 321", 1, &mut rig.pids).await;
@@ -631,13 +654,40 @@ async fn attempts_that_cannot_run_are_accepted_and_fail_on_start() {
     assert_eq!(rig.link.accepted().await, token(2));
     rig.link.say(EPOCH, to_agent::Message::Start(token(2))).await;
     let mut result = rig.link.result().await;
-    // The first result may have been sent again before its Settled arrived.
-    while result.token == Some(token(1)) {
+    // An earlier result may have been sent again before its Settled arrived.
+    while result.token == Some(token(1)) || result.token == Some(token(3)) {
         result = rig.link.result().await;
     }
     assert!(living(&pids).is_empty(), "reported while its process lives");
     assert_eq!((result.token, failure(&result)), (Some(token(2)), Some((true, false))));
     assert_eq!(reason(&result), "no module named module");
+}
+
+/// A command in the pool's image is the runner's to run: it is forked, started and answered for as a Python task is.
+#[tokio::test]
+async fn a_command_task_in_the_pools_image_is_forked_started_and_answered_for_as_a_python_one() {
+    let mut rig = rig("command", &[]).await;
+    let mut command = work(60_000);
+    command.kind = proto::Kind::Container.into();
+    command.entrypoint = r#"["square", "--once"]"#.into();
+    rig.link.say(EPOCH, assign(1, command)).await;
+    let fork = rig.host.hear().await;
+    assert_eq!(fork["fork"]["entrypoint"], r#"["square", "--once"]"#);
+    let id = fork["fork"]["id"].as_str().unwrap().to_owned();
+    let (root, _) = spawn("sleep 323", 1, &mut rig.pids).await;
+    rig.host.say(&json!({"forked": {"id": id, "pid": root}})).await;
+    let mut task = Line::connect(&rig.agent.socket()).await;
+    task.say(&json!({"hello": {"id": id}})).await;
+    task.say(&json!({"ready": {}})).await;
+    assert_eq!(rig.link.accepted().await, token(1));
+    let start = rig.start(1, &mut task).await;
+    assert_eq!(start["start"]["inputs"], json!([{"name": "a", "value": [1, 2]}]));
+    assert_eq!(start["start"]["outputs"], json!([{"name": "return", "inline": true}]));
+    task.say(&json!({"result": {"outputs": [{"name": "return", "value": 4}]}})).await;
+    let result = rig.link.result().await;
+    let Some(Outcome::Success(success)) = &result.outcome else { panic!("{result:?}") };
+    let answered = proto::Data { name: "return".into(), value: Some(proto::data::Value::InlineJson("4".into())) };
+    assert_eq!(success.outputs, [answered]);
 }
 
 /// Params that are not JSON, or an input without a value, are the task's own: it fails without retry and without

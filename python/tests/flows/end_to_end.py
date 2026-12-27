@@ -19,7 +19,8 @@ from datetime import timedelta
 from pathlib import Path
 
 import ostro
-from ostro import Limit, Ref, Retry, Schema, Table, flow, task
+from ostro import Limit, Ref, Retry, Schema, Table, container, flow, task
+from ostro.types import describe
 
 LONGEST = timedelta(seconds=60)
 # How long `slow` runs: well beyond a takeover (a 5 s lease, then the election), so that it still
@@ -199,3 +200,77 @@ def talk() -> None:
 def talks() -> None:
     """One task, whose two attempts both print, log and fail."""
     talk()
+
+
+# Command tasks: they run in the pool's image, as processes of their task process.
+
+# A command is given none of the storage settings, which the agent keeps from its runner host.
+ADD_ONE = """! env | grep -q '^OSTRO_S3_' || exit 9
+n=$(cat "$OSTRO_IN/n.json")
+echo "the command got $n"
+printf '{"outputs": {"return": {"value": %s}}}' "$((n + 1))" > "$OSTRO_OUT/manifest.json"
+"""
+add_one = container(
+    command=["sh", "-c", ADD_ONE], inputs={"n": int}, output=int, name="add_one", timeout=LONGEST
+)
+
+
+@flow(namespace="test")
+def commands(n: int = 5) -> None:
+    """A command between two Python tasks."""
+    doubled = double(n, 2)
+    total(doubled, add_one(doubled))
+
+
+# Copies the table it is given, as bytes, and says it is the same type.
+COPY_ROWS = 'cp "$OSTRO_IN/rows" "$OSTRO_OUT/rows" && printf "%s" "$1" > "$OSTRO_OUT/manifest.json"'
+SALES = {"codec": "jsonl", "type": describe(Table[Sale])}
+COPIED = json.dumps({"outputs": {"return": {"file": "rows", "schema": SALES}}})
+copy_rows = container(
+    command=["sh", "-c", COPY_ROWS, "copy_rows", COPIED],
+    inputs={"rows": Ref[Table[Sale]]},
+    output=Ref[Table[Sale]],
+    name="copy_rows",
+    timeout=LONGEST,
+)
+
+
+@flow(namespace="test")
+def commands_by_ref(n: int) -> None:
+    count_sales(copy_rows(write_sales(n)))
+
+
+exit_three = container(command=["sh", "-c", "exit 3"], inputs={}, name="exit_three")
+
+
+@flow(namespace="test")
+def exits_three() -> None:
+    exit_three()
+
+
+# Says which processes it is, itself and one it started, and waits to be ended.
+SLEEP = """sleep 600 &
+echo "$$ $!" > "$OSTRO_E2E_PIDS.part"
+mv "$OSTRO_E2E_PIDS.part" "$OSTRO_E2E_PIDS"
+wait
+"""
+sleeper = container(command=["sh", "-c", SLEEP], inputs={}, name="sleeper", timeout=LONGEST)
+
+
+@flow(namespace="test")
+def command_sleeps() -> None:
+    sleeper()
+
+
+# The same, but it and what it starts ignore the soft signal, and it runs past its timeout.
+deaf = container(
+    command=["sh", "-c", "trap '' TERM\n" + SLEEP],
+    inputs={},
+    name="deaf",
+    timeout=timedelta(seconds=2),
+)
+
+
+@flow(namespace="test")
+def command_ignores_the_soft_signal() -> None:
+    deaf()

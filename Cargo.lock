@@ -1119,6 +1119,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ostro-example-task"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "serde_json",
+]
+
+[[package]]
 name = "ostro-proto"
 version = "0.0.0"
 dependencies = [

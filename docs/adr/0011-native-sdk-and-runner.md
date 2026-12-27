@@ -43,7 +43,7 @@ Airflow compatibility, if it comes, is a later layer on top of this core, not pa
 - The compiler refuses `bytes` where a value is passed inline (a parameter or an output of type `bytes`, or one that
   holds `bytes` anywhere inside, except in a `dict`), `async def` and generator tasks, and a task that is not defined
   at the top level of an importable module. `bytes` in `Ref[...]` is not refused by the compiler.
-- `container(image=…, command=[…])` compiles to a task of kind `container`.
+- `container(command=[…])`, with `image` or without, compiles to a task of kind `container` (0020).
 - **A flow parameter's default is applied by the leader when it creates the run**, by trigger or by schedule: every
   declared parameter that the run was not given gets its default, and `RunCreated` records the result, so a task gets
   the same value whoever reads the flow later. A value that was given is kept, `null` included, and a default may be
@@ -95,10 +95,10 @@ connection.
 | host | agent | `host` | first line, once; only from the process the agent started |
 | agent | host | `fork {id, entrypoint}`, with storage also `log` | an assignment arrived; `log` is the file for its output (0019) |
 | host | agent | `forked {id, pid}` | the child leads its own process group; the host keeps no `id` |
-| host | agent | `exited {pid, status}` | a child was reaped, before any later `forked` |
+| host | agent | `exited {pid, status}` | a task process was reaped, before any later `forked` |
 | task | agent | `hello {id}` | first line of the task process's own connection; `id` is a secret per attempt |
 | task | agent | `ready`, or `broken {reason}` | its entrypoint is resolved, or could not be |
-| agent | task | `start {inputs, params, partition, attempt, idempotency_key}` | after `Start` and the record on disk |
+| agent | task | `start {inputs, params, partition, attempt, idempotency_key, outputs}` | after `Start` and the record on disk |
 | task | agent | `result {outputs}`, or `failure {retry, reason}` | the function returned or raised |
 
 While its code runs, a task process may also ask for storage URLs for its values by reference, and it answers an
@@ -106,9 +106,9 @@ output it wrote to storage with its name and schema only (0013). A value declare
 from storage by the runner through those URLs; a table travels only that way (0013, the runner's side). A task given
 a table gets an iterator of its rows, read from storage as it is consumed: it can be read once.
 
-After it answers, the task process waits for its socket to close and then exits. The host exits when its connection
-closes. `ostro.context()` gives a running task its attempt number, its idempotency key (the same for every attempt of
-the task), its partition and its parameters.
+After it answers, the task process waits for its socket to close and then exits; a command task's kills its process
+group, itself included (0020). The host exits when its connection closes. `ostro.context()` gives a running task its
+attempt number, its idempotency key (the same for every attempt of the task), its partition and its parameters.
 
 ## Provisional: importing modules is not user code, for the rule that user code starts after `TaskRunning`
 
@@ -126,8 +126,9 @@ longer be warm.
 
 ## Not built
 
-- `container` tasks. The compiler and the core accept them; the agent accepts the assignment and, on `Start`, fails it
-  without retry and says why in its log. The IR has no image field per task yet, so the image is only in `code_hash`.
+- `container` tasks with an image of their own. The compiler and the core accept them; the agent accepts the
+  assignment and, on `Start`, fails it without retry and says why. The IR has no image field per task yet, so the image
+  is only in `code_hash` and the entrypoint. Without an image, such a task is a command that the runner runs (0020).
 - Log shipping was left out here and was built later (0019). Without storage settings, task output still goes to one
   file of the agent (0010).
 - The runner's failure `reason` goes to the control plane with the result, and the core keeps a reason only once

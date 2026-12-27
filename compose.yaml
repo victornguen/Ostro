@@ -5,6 +5,7 @@
 #
 #   docker compose up -d --build
 #   docker compose run --rm cli trigger chain my-first-run '{"n": 3}'      # prints the run's id
+#   docker compose run --rm cli trigger mixed my-second-run               # tasks in Python, Rust and sh
 #   docker compose run --rm cli get-run RUN
 #   docker compose exec agent-1 ls /var/lib/ostro/logs                     # what the tasks running on it print
 #                                                                          # (then it is in the bucket, under logs/)

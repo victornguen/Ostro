@@ -5,6 +5,8 @@
 !rust-toolchain.toml
 !crates
 !python/ostro
+!examples/example-task
+!examples/add-one.sh
 !ui
 ui/node_modules
 ui/dist

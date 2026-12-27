@@ -185,7 +185,9 @@ class Example(unittest.TestCase):
         convert = tasks["convert"]
         self.assertEqual(convert["kind"], "container")
         self.assertEqual(
-            convert["entrypoint"], '["convert", "--from", "/ostro/in", "--to", "/ostro/out"]'
+            convert["entrypoint"],
+            '{"image": "registry.example/convert@sha256:1111", '
+            '"command": ["convert", "--from", "/ostro/in", "--to", "/ostro/out"]}',
         )
         self.assertEqual(
             convert["inputs"],
@@ -1343,7 +1345,9 @@ class Errors(unittest.TestCase):
         for kwargs, expected in [
             ({"image": "i", "command": "echo hi"}, "command must be a non-empty list of strings"),
             ({"image": "i", "command": []}, "command must be a non-empty list of strings"),
-            ({"image": "", "command": ["run"]}, "a container task needs an image"),
+            ({"image": "", "command": ["run"]}, "image is a non-empty string, or left out"),
+            ({"image": 5, "command": ["run"]}, "image is a non-empty string, or left out"),
+            ({"command": "echo hi"}, "command must be a non-empty list of strings"),
         ]:
             [found] = problems(container_flow(container(inputs={}, **kwargs)))
             self.assertIn(expected, found)
@@ -1472,10 +1476,38 @@ class Graph(unittest.TestCase):
         compiled = compile_ir(contained)["tasks"][1]
         self.assertEqual(compiled["id"], "container")
         self.assertEqual(compiled["kind"], "container")
-        self.assertEqual(compiled["entrypoint"], '["transform", "--in", "/ostro/in"]')
+        self.assertEqual(
+            compiled["entrypoint"],
+            '{"image": "registry.example/transform@sha256:1111", '
+            '"command": ["transform", "--in", "/ostro/in"]}',
+        )
         self.assertEqual(compiled["outputs"][0]["inline"], False)
         with self.assertRaises(TypeError):
             transform(None)
+
+    def test_a_command_task_without_an_image_keeps_the_command_as_its_entrypoint(self):
+        def compiled(**image):
+            square = container(
+                command=["square", "--once"], inputs={"n": int}, output=int, name="square", **image
+            )
+
+            @flow(namespace="n")
+            def squared(n: int = 2) -> None:
+                square(n)
+
+            [task_ir] = compile_ir(squared)["tasks"]
+            return task_ir
+
+        plain, imaged = compiled(), compiled(image="registry.example/square@sha256:1")
+        self.assertEqual((plain["kind"], plain["id"]), ("container", "square"))
+        self.assertEqual(plain["entrypoint"], '["square", "--once"]')
+        self.assertEqual(plain, compiled(image=None))
+        self.assertEqual(
+            imaged["entrypoint"],
+            '{"image": "registry.example/square@sha256:1", "command": ["square", "--once"]}',
+        )
+        # The image and the command both make the code.
+        self.assertNotEqual(plain["code_hash"], imaged["code_hash"])
 
     def test_schedules(self):
         cases = [

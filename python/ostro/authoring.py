@@ -62,7 +62,7 @@ class TaskOptions(TypedDict, total=False):
 
 @dataclass(frozen=True)
 class ContainerSpec:
-    image: object  # checked when the flow is compiled
+    image: object  # None: the pool's own. Checked when the flow is compiled, as `command` is.
     command: object
 
 
@@ -113,15 +113,33 @@ def task[**P, R](
 
 def container(
     *,
-    image: str,
     command: Sequence[str],
     inputs: Mapping[str, object],
     output: object = None,
+    image: str | None = None,
     name: str = "container",
     **options: Unpack[TaskOptions],
 ) -> Task[..., Any]:
-    """A task that runs `command` in `image`. `inputs` maps each input to its type, `output` is the
-    type of its one output, None for none. Its id is `name`, `name_2`, ... unless named().
+    """A task that is a program in any language. `inputs` maps each input to its type, `output` is
+    the type of its one output, None for none. Its id is `name`, `name_2`, ... unless named().
+
+    Without `image` the command runs on a worker of the pool, in the pool's own image: its program
+    must be there. It is run without a shell, in a directory of the attempt's own. OSTRO_IN names
+    a directory with an input per file (`x.json` holds the value of `x`; an input passed by
+    reference is the file `x`, described by `x.ref.json`). OSTRO_OUT names the directory where it
+    writes `manifest.json`, `{"outputs": {"return": {"value": ...}}}`, or for a `Ref[...]` output
+    `{"outputs": {"return": {"file": "<a file under OSTRO_OUT>", "schema": {...}}}}`.
+
+    It is also given OSTRO_ATTEMPT, which counts from 1; OSTRO_IDEMPOTENCY_KEY, the same for every
+    attempt of this task in this run, by which it can tell a retry of work it has done already; and
+    OSTRO_PARTITION, when the run has one.
+
+    The command must not exit before everything it started has finished writing: bash does not
+    wait for `> >(gzip > "$OSTRO_OUT/part")`, say. It shares its process group with the process
+    that runs it, so a signal to the group, as `kill 0` sends, ends that one too and fails the
+    attempt.
+
+    With `image` it compiles, but does not run yet: that needs a container runtime.
 
     Typed `Any` because its inputs are only known at run time: flow bodies type-check either way.
     """

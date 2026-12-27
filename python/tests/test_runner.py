@@ -1,6 +1,7 @@
 """The runner, started for real, with the test playing the agent on its Unix socket."""
 
 import contextlib
+import errno
 import fcntl
 import io
 import json
@@ -97,10 +98,13 @@ class Attempt:
 class Agent:
     """Listens where the agent would, and starts the real runner host as the agent does."""
 
-    def __init__(self, test: unittest.TestCase, *modules: str) -> None:
+    def __init__(
+        self, test: unittest.TestCase, *modules: str, env: dict[str, str | None] | None = None
+    ) -> None:
         # A short directory: a socket path is limited to about 104 bytes.
         self.directory = Path(tempfile.mkdtemp(prefix="ostro-", dir="/tmp"))
         test.addCleanup(shutil.rmtree, self.directory, True)
+        test.addCleanup(subprocess.run, ["chmod", "-R", "u+rwx", self.directory], check=False)
         path = self.directory / "sock"
         self.listener = socket.socket(socket.AF_UNIX)
         self.listener.bind(str(path))
@@ -112,10 +116,19 @@ class Agent:
         # The runner's own: what it leaves behind is found here.
         self.temporary = self.directory / "tmp"
         self.temporary.mkdir()
+        # Where a command task's attempts have their directories.
+        self.agent_directory = self.directory / "agent"
+        variables = {
+            **os.environ,
+            "OSTRO_RUNNER_SOCKET": str(path),
+            "TMPDIR": str(self.temporary),
+            "OSTRO_AGENT_DIR": str(self.agent_directory),
+            **(env or {}),
+        }
         self.process = subprocess.Popen(
             [sys.executable, "-m", "ostro.runner", *modules],
             cwd=PYTHON,
-            env={**os.environ, "OSTRO_RUNNER_SOCKET": str(path), "TMPDIR": str(self.temporary)},
+            env={name: value for name, value in variables.items() if value is not None},
             stdin=subprocess.DEVNULL,
             stdout=self.output,
             stderr=self.output,
@@ -257,6 +270,39 @@ def alive(pid: int) -> bool:
         ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False
     ).stdout.strip()
     return bool(state) and not state.startswith("Z")
+
+
+def wait_until(test: unittest.TestCase, holds: typing.Callable[[], bool], otherwise: str) -> None:
+    deadline = time.monotonic() + WAIT
+    while not holds():
+        test.assertLess(time.monotonic(), deadline, otherwise)
+        time.sleep(0.01)
+
+
+def kill_group(group: int) -> None:
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(group, signal.SIGKILL)
+
+
+def removed(test: unittest.TestCase, directory: Path, group: int) -> None:
+    """Waits until the directory of the task whose process group this was is gone."""
+
+    def gone() -> bool:
+        # Where this process is the first of its container, what a task process leaves is handed to
+        # it, and stays in the group until it has waited for it.
+        with contextlib.suppress(ChildProcessError):
+            os.waitpid(-group, os.WNOHANG)
+        return not directory.exists()
+
+    wait_until(test, gone, "the directory stays")
+
+
+def unreaped(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
 
 
 class Store:
@@ -940,6 +986,607 @@ class ByReference(unittest.TestCase):
         self.assertEqual(self.store.objects["/bucket/out/return"], b"[0,1,7,8]")
 
 
+INLINE = [{"name": "return", "inline": True}]
+STORED = [{"name": "return", "inline": False}]
+
+
+def command(agent: Agent, *argv: str) -> Attempt:
+    """A task process for the command task whose command is `argv`, as the compiler writes it."""
+    return agent.fork_at(json.dumps(list(argv)))
+
+
+def sh(agent: Agent, script: str, inputs=(), outputs=INLINE, **start) -> Attempt:
+    """A command task that runs `script`, started."""
+    process = command(agent, "sh", "-c", script)
+    agent.begin(process, inputs, outputs=outputs, **start)
+    return process
+
+
+def answered(agent: Agent, script: str, inputs=(), outputs=INLINE, **start) -> dict:
+    process = sh(agent, script, inputs, outputs, **start)
+    answer = process.task.hear()
+    process.task.close()
+    return answer
+
+
+def writes(manifest: str) -> str:
+    """The shell that writes `manifest`, which holds no single quote."""
+    return f"printf '%s' '{manifest}' > \"$OSTRO_OUT/manifest.json\""
+
+
+def outputs_of(**entries: object) -> str:
+    return writes(json.dumps({"outputs": entries}))
+
+
+def formats(value: str, expression: str) -> str:
+    """The shell that writes a manifest whose output is `value`, a printf format of `expression`."""
+    manifest = '{"outputs": {"return": {"value": ' + value + "}}}"
+    return f'printf \'{manifest}\' "{expression}" > "$OSTRO_OUT/manifest.json"'
+
+
+def appears(path: Path) -> str:
+    """What a command wrote to `path`, waiting for the whole line."""
+    deadline = time.monotonic() + WAIT
+    while not (path.exists() and (text := path.read_text()).endswith("\n")):
+        assert time.monotonic() < deadline, f"nothing was written to {path}"
+        time.sleep(0.01)
+    return text.strip()
+
+
+class Commands(unittest.TestCase):
+    """A command task: the task process starts a program and speaks for it."""
+
+    def test_inline_values_go_in_as_files_and_come_out_of_the_manifest(self):
+        agent = Agent(self, MODULE)
+        script = 'n=$(cat "$OSTRO_IN/n.json"); echo "the command got $n"; '
+        script += formats("%s", "$((n + 1))")
+        self.assertEqual(answered(agent, script, [value("n", 41)]), returned(42))
+        self.assertIn("the command got 41", (agent.directory / "output").read_text())
+        record = {"name": "Zoë", "seen": [None, True, 1.5]}
+        script = formats("%s", '$(cat "$OSTRO_IN/record.json")')
+        self.assertEqual(answered(agent, script, [value("record", record)]), returned(record))
+
+    def test_a_task_that_declares_no_output_needs_no_manifest(self):
+        agent = Agent(self, MODULE)
+        self.assertEqual(answered(agent, "true", outputs=[]), returned_nothing())
+        self.assertEqual(answered(agent, outputs_of(), outputs=[]), returned_nothing())
+        script = outputs_of(y={"value": 1})
+        _, reason = failure(answered(agent, script, outputs=[]))
+        self.assertIn("names the output `y`, which the task does not declare", reason)
+
+    def test_the_command_is_told_its_attempt_in_the_environment(self):
+        # One the agent's own environment holds is not the run's.
+        agent = Agent(self, MODULE, env={"OSTRO_PARTITION": "stale"})
+        asked = [
+            "$OSTRO_ATTEMPT",
+            "$OSTRO_IDEMPOTENCY_KEY",
+            "${OSTRO_PARTITION-none}",
+            "$OSTRO_IN",
+            "$OSTRO_OUT",
+            "$(pwd -P)",
+            "$(ls -ld . | cut -c1-10)",
+            "$(cat)",
+            '$(ps -o pgid= -p $$ | tr -d " ")',
+        ]
+        script = formats('"%s"', "|".join(asked))
+        process = sh(agent, script, attempt=3, partition="2026-12-19")
+        told = process.task.hear()["result"]["outputs"][0]["value"].split("|")
+        process.task.close()
+        attempt, key, partition, inside, out, cwd, mode, stdin, group = told
+        self.assertEqual((attempt, key, partition), ("3", "f/run/t", "2026-12-19"))
+        directory = Path(inside).parent
+        self.assertEqual((inside, out), (f"{directory}/in", f"{directory}/out"))
+        self.assertTrue(directory.is_absolute())
+        self.assertEqual(directory.parent.resolve(), (agent.agent_directory / "work").resolve())
+        self.assertEqual(cwd, str(directory.resolve()))
+        self.assertEqual((mode, stdin), ("drwx------", ""))
+        # The agent's signals to the task's group reach the command.
+        self.assertEqual(int(group), process.pid)
+        script = formats('"%s"', "${OSTRO_PARTITION-none}")
+        self.assertEqual(answered(agent, script), returned("none"))
+
+    def test_nothing_of_the_command_runs_before_start(self):
+        agent = Agent(self, MODULE)
+        marker = agent.directory / "marker"
+        process = command(agent, "sh", "-c", f"touch {marker}")
+        self.assertEqual(process.first, {"ready": {}})
+        self.assertTrue(process.task.silent(0.5))
+        self.assertFalse(marker.exists())
+        agent.begin(process, outputs=[])
+        self.assertEqual(process.task.hear(), returned_nothing())
+        self.assertTrue(marker.exists())
+
+    def test_a_program_that_is_not_there_breaks_the_task_before_start(self):
+        agent = Agent(self, MODULE)
+        script = agent.directory / "not-executable"
+        script.write_text("#!/bin/sh\n")
+        for argv in (["ostro-no-such-program"], [str(script)], [str(agent.directory)], [""]):
+            with self.subTest(argv):
+                first = command(agent, *argv).first
+                self.assertIn(f"`{argv[0]}` is not a program here", first["broken"]["reason"])
+        for entrypoint in ("[]", "[1]", '["true", 1]'):
+            with self.subTest(entrypoint):
+                self.assertIn("broken", agent.fork_at(entrypoint).first)
+        script.chmod(0o755)
+        self.assertEqual(command(agent, str(script)).first, {"ready": {}})
+
+    def test_a_program_that_cannot_be_started_fails_with_the_systems_error(self):
+        agent = Agent(self, MODULE)
+        program = agent.directory / "not-a-program"
+        program.write_bytes(b"\x00\x01")
+        program.chmod(0o755)
+        process = command(agent, str(program))
+        retry, reason = failure(agent.start(process, outputs=[]))
+        self.assertTrue(retry)
+        self.assertIn("OSError", reason)
+
+    def test_each_way_of_not_answering_fails_with_its_reason(self):
+        agent = Agent(self, MODULE)
+        one = {"value": 1}
+        no_document = 'its manifest does not parse: it is not {"outputs": {...}}'
+        not_inline = 'output `return` is inline: its manifest entry is {"value": ...}'
+        cases = [
+            ("exit 3", "the command exited with status 3"),
+            (outputs_of(**{"return": one}) + "; exit 1", "the command exited with status 1"),
+            ("kill -9 $$", "the command was ended by signal 9"),
+            ("true", "it wrote no manifest at $OSTRO_OUT/manifest.json"),
+            (writes("{"), "its manifest does not parse: "),
+            (writes("[]"), no_document),
+            (writes('{"outputs": []}'), no_document),
+            ('mkdir "$OSTRO_OUT/manifest.json"', "its manifest does not parse: "),
+            (outputs_of(), "its manifest lacks the output `return`"),
+            (
+                outputs_of(**{"return": one, "y": one}),
+                "its manifest names the output `y`, which the task does not declare",
+            ),
+            (outputs_of(**{"return": {"file": "x", "schema": {}}}), not_inline),
+            (outputs_of(**{"return": 1}), not_inline),
+            (
+                outputs_of(**{"return": {"value": "x" * 5000}}),
+                "the value of `return` is 5002 bytes of JSON, more than the 4096",
+            ),
+            (
+                writes('{"outputs": {"return": {"value": NaN}}}'),
+                "the value of `return` is not JSON",
+            ),
+            (
+                outputs_of(**{"return": {"value": 2**63}}),
+                "the value of `return` holds an integer outside the 64-bit signed range",
+            ),
+            (
+                writes('{"outputs": {"return": {"value": ' + "[" * 900 + "]" * 900 + "}}}"),
+                "the value of `return` is nested too deeply",
+            ),
+            (
+                "printf '%s%1048576s' '{\"outputs\": {\"return\": {\"value\": 1}}}' ''"
+                ' > "$OSTRO_OUT/manifest.json"',
+                "bytes, more than the 1048576 one may have",
+            ),
+            ('mkfifo "$OSTRO_OUT/manifest.json"', "its manifest does not parse: it is not a file"),
+        ]
+        for script, expected in cases:
+            with self.subTest(expected):
+                retry, reason = failure(answered(agent, script))
+                self.assertIn(expected, reason)
+                self.assertTrue(retry)
+
+    def test_the_commands_output_and_why_it_failed_are_in_the_attempts_log(self):
+        agent = Agent(self, MODULE)
+        agent.logs = True
+        process = command(agent, "sh", "-c", "echo to stdout; echo to stderr >&2; exit 2")
+        failure(agent.start(process, outputs=INLINE))
+        lines = agent.log(process.id).read_text().splitlines()
+        self.assertEqual(lines, ["to stdout", "to stderr", "the command exited with status 2"])
+
+    def test_the_attempts_directory_is_gone_before_the_answer(self):
+        agent = Agent(self, MODULE)
+        work = agent.agent_directory / "work"
+        answering = f"pwd > {agent.directory}/cwd; " + outputs_of(**{"return": {"value": 1}})
+        for script in (answering, "exit 1"):
+            process = sh(agent, script)
+            process.task.hear()
+            self.assertEqual(list(work.iterdir()), [], script)
+            process.task.close()
+        self.assertTrue((agent.directory / "cwd").read_text())
+
+    def test_without_an_agent_directory_it_is_a_temporary_one(self):
+        agent = Agent(self, MODULE, env={"OSTRO_AGENT_DIR": None})
+        script = formats('"%s"', "$(pwd -P)")
+        directory = Path(answered(agent, script)["result"]["outputs"][0]["value"])
+        self.assertEqual(directory.parent, agent.temporary.resolve())
+        self.assertFalse(directory.exists())
+
+    def test_the_next_host_removes_what_an_earlier_one_left(self):
+        first = Agent(self, MODULE)
+        script = f"mkdir d; : > d/f; chmod 500 d; pwd > {first.directory}/%s; exec sleep 60"
+        killed = sh(first, script % "killed")
+        directory = Path(appears(first.directory / "killed"))
+        sh(first, script % "living")
+        living = Path(appears(first.directory / "living"))
+        (first.agent_directory / "work" / "stray").write_text("")
+        # Its host is gone: nobody reaps what ends now, and a task of it may live on.
+        first.process.kill()
+        first.process.wait(WAIT)
+        os.killpg(killed.pid, signal.SIGKILL)
+        self.assertTrue(directory.is_dir(), "nobody was there to remove it")
+
+        Agent(self, MODULE, env={"OSTRO_AGENT_DIR": str(first.agent_directory)})
+        left = (first.agent_directory / "work").iterdir()
+        self.assertEqual([path.resolve() for path in left], [living])
+
+    def test_the_host_removes_what_a_task_process_left_once_it_has_reaped_it(self):
+        agent = Agent(self, MODULE)
+        script = f"pwd > {agent.directory}/%s; exec sleep 60"
+        killed = sh(agent, script % "killed")
+        appears(agent.directory / "killed")
+        sh(agent, script % "living")
+        living = Path(appears(agent.directory / "living"))
+        (directory,) = (
+            path for path in (agent.agent_directory / "work").iterdir() if path.resolve() != living
+        )
+        os.killpg(killed.pid, signal.SIGKILL)
+        agent.exited(killed.pid)
+        removed(self, directory, killed.pid)
+        left = (agent.agent_directory / "work").iterdir()
+        self.assertEqual([path.resolve() for path in left], [living])
+
+    def test_a_command_keeps_its_directory_while_it_acts_on_the_soft_signal(self):
+        agent = Agent(self, MODULE)
+        script = f"trap 'sleep 1; cp state {agent.directory}/saved; "
+        script += f"echo $? > {agent.directory}/copied; exit' TERM; "
+        script += f": > state; pwd > {agent.directory}/cwd; while :; do sleep 0.05; done"
+        process = sh(agent, script)
+        self.addCleanup(kill_group, process.pid)
+        directory = Path(appears(agent.directory / "cwd"))
+        # The agent's soft signal: the task process ends at once, the command acts on it.
+        os.killpg(process.pid, signal.SIGTERM)
+        self.assertEqual(agent.exited(process.pid), -signal.SIGTERM)
+        self.assertEqual(appears(agent.directory / "copied"), "0", "its directory was gone")
+        removed(self, directory, process.pid)
+
+    def test_a_group_that_does_not_empty_leaves_the_directory_and_says_so(self):
+        # The limit is the kill-after time and a margin, which `runner_short` makes none.
+        env = {"OSTRO_KILL_AFTER_MS": "200"}
+        agent = Agent(self, "tests.flows.runner_short", MODULE, env=env)
+        process = sh(agent, f"trap '' TERM; pwd > {agent.directory}/cwd; exec sleep 60")
+        self.addCleanup(kill_group, process.pid)
+        directory = Path(appears(agent.directory / "cwd"))
+        os.killpg(process.pid, signal.SIGTERM)
+        self.assertEqual(agent.exited(process.pid), -signal.SIGTERM)
+        output = agent.directory / "output"
+        wait_until(self, lambda: directory.name in output.read_text(), "nothing was said of it")
+        time.sleep(2 * runner.LEFT_PAUSE)  # it is said once
+        self.assertTrue(directory.is_dir())
+        (line,) = [line for line in output.read_text().splitlines() if directory.name in line]
+        self.assertIn("still runs", line)
+
+    def test_the_host_starts_tasks_while_a_directory_is_removed(self):
+        agent = Agent(self, "tests.flows.runner_held_removal", MODULE)
+        marker = agent.agent_directory / "removing"
+        process = sh(agent, "true", outputs=[])
+        # The task process is at its own removal, and has waited for its command.
+        first = appears(marker)
+        self.addCleanup((agent.agent_directory / "go").touch)  # or a removal would wait on
+        (directory,) = (agent.agent_directory / "work").iterdir()
+        os.killpg(process.pid, signal.SIGKILL)
+        self.assertEqual(agent.exited(process.pid), -signal.SIGKILL)
+        wait_until(self, lambda: appears(marker) != first, "the host removes nothing")
+        remover = int(appears(marker))
+        self.assertEqual(agent.run("nothing"), returned_nothing())
+        self.assertTrue(directory.is_dir(), "the removal was over: nothing was shown")
+        (agent.agent_directory / "go").touch()
+        wait_until(self, lambda: not directory.exists(), "the directory stays")
+        wait_until(self, lambda: not unreaped(remover), "the remover is not reaped")
+        # Of a process that is not a task's, the agent hears nothing.
+        self.assertEqual(agent.run("nothing"), returned_nothing())
+        ended = [line["exited"]["pid"] for line in agent.pending if "exited" in line]
+        self.assertLessEqual(set(ended), set(agent.pids))
+
+    def test_a_directory_the_command_shut_is_removed_before_the_answer(self):
+        agent = Agent(self, MODULE)
+        script = "mkdir -p cache/module shut; : > cache/module/f; chmod 500 cache/module cache; "
+        script += "chmod 0 shut; chmod 500 ."
+        self.assertEqual(answered(agent, script, outputs=[]), returned_nothing())
+        self.assertEqual(list((agent.agent_directory / "work").iterdir()), [])
+
+    def test_the_command_holds_no_descriptor_but_the_standard_three(self):
+        agent = Agent(self, MODULE)
+        agent.logs = True
+        program = textwrap.dedent(
+            """
+            import json, os
+            def held(number):
+                try:
+                    os.fstat(number)
+                except OSError:
+                    return False
+                return True
+            found = [number for number in range(3, 1024) if held(number)]
+            with open(os.environ["OSTRO_OUT"] + "/manifest.json", "w") as file:
+                json.dump({"outputs": {"return": {"value": found}}}, file)
+            """
+        )
+        process = command(agent, sys.executable, "-I", "-c", program)
+        self.assertEqual(agent.start(process, outputs=INLINE), returned([]))
+
+
+class CommandsByReference(unittest.TestCase):
+    SCHEMA: typing.ClassVar = {"codec": "bytes", "type": {"kind": "json"}}
+    BODY = b"\x00\x01 not text, no newline at the end \xff"
+
+    def entry(self, file: str, schema: object = SCHEMA) -> str:
+        return outputs_of(**{"return": {"file": file, "schema": schema}})
+
+    def test_an_output_file_under_out_is_uploaded(self):
+        agent, store = Agent(self, MODULE), Store(self)
+        linked = 'mkdir "$OSTRO_OUT/d"; echo kept > "$OSTRO_OUT/d/part"; '
+        linked += 'ln -s d/part "$OSTRO_OUT/link"; '
+        for script, body in (
+            ('printf "a,b\\n" > "$OSTRO_OUT/part"; ' + self.entry("part"), b"a,b\n"),
+            (': > "$OSTRO_OUT/part"; ' + self.entry("part"), b""),
+            (linked + self.entry("link"), b"kept\n"),
+        ):
+            process = sh(agent, script, outputs=STORED)
+            answer, asked = serve(process, store)
+            self.assertEqual(asked, [{"write_url": {"output": "return"}}])
+            output = {"name": "return", "schema": self.SCHEMA}
+            self.assertEqual(answer, {"result": {"outputs": [output]}})
+            self.assertEqual(store.objects["/bucket/out/return"], body)
+            process.task.close()
+
+    def test_a_file_that_is_not_under_out_is_refused(self):
+        agent = Agent(self, MODULE)
+        cases = [
+            ('echo x > "$OSTRO_IN/x"; ', "../in/x"),
+            ("", "/etc/hosts"),
+            ('ln -s /etc/hosts "$OSTRO_OUT/link"; ', "link"),
+            ('ln -s /etc "$OSTRO_OUT/d"; ', "d/hosts"),
+        ]
+        for script, file in cases:
+            with self.subTest(file):
+                retry, reason = failure(answered(agent, script + self.entry(file), outputs=STORED))
+                self.assertIn(f"the file `{file}` is not under its out directory", reason)
+                self.assertTrue(retry)
+        for script, file in (("", "missing"), ('mkfifo "$OSTRO_OUT/pipe"; ', "pipe")):
+            with self.subTest(file):
+                retry, reason = failure(answered(agent, script + self.entry(file), outputs=STORED))
+                self.assertIn(f"it wrote no file at $OSTRO_OUT/{file}", reason)
+
+    def test_an_output_file_that_changes_while_it_is_uploaded_fails_the_attempt(self):
+        agent, store = Agent(self, MODULE), Store(self)
+        still = 'echo start > "$OSTRO_OUT/part"; '
+        # A writer the command leaves behind, which is what it must not do.
+        growing = still + '(while :; do echo more >> "$OSTRO_OUT/part"; sleep 0.01; done) '
+        growing += "> /dev/null 2>&1 & "
+
+        def grown(part: Path) -> None:
+            size = part.stat().st_size
+            wait_until(self, lambda: part.stat().st_size > size, "it does not grow")
+
+        for name, script, change in (
+            ("grows", growing, grown),
+            ("shrinks", still, lambda part: os.truncate(part, 1)),
+        ):
+            with self.subTest(name):
+                marker = agent.directory / name
+                script_ = f"pwd > {marker}; " + script + self.entry("part")
+                process = sh(agent, script_, outputs=STORED)
+
+                # Asked for the URL, the task process has taken the file's size already.
+                def answer(message, marker=marker, change=change):
+                    change(Path(appears(marker)) / "out" / "part")
+                    return default_answer(store, {}, message)
+
+                told, _ = serve(process, store, answer=answer)
+                retry, reason = failure(told)
+                self.assertIn("the file of output `return` changed while it was read", reason)
+                self.assertTrue(retry)
+                no_url_in(self, reason)
+                process.task.close()
+
+    def test_a_manifest_that_is_a_link_out_of_the_out_directory_is_refused(self):
+        agent = Agent(self, MODULE)
+        empty = "printf '%s' '{\"outputs\": {}}'"
+        script = f'{empty} > m; ln -s ../m "$OSTRO_OUT/manifest.json"'
+        retry, reason = failure(answered(agent, script, outputs=[]))
+        self.assertIn("the file `manifest.json` is not under its out directory", reason)
+        self.assertTrue(retry)
+        # One that stays inside is a file like any other.
+        script = f'{empty} > "$OSTRO_OUT/m"; ln -s m "$OSTRO_OUT/manifest.json"'
+        self.assertEqual(answered(agent, script, outputs=[]), returned_nothing())
+
+    def test_an_entry_that_the_system_or_json_cannot_take_names_the_output(self):
+        agent = Agent(self, MODULE)
+        cases = [
+            (r'{"file": "a\u0000b", "schema": {}}', "cannot read the file of output `return`: "),
+            (
+                r'{"file": "x", "schema": {"s": "\ud800"}}',
+                "the schema of output `return` is not JSON: ",
+            ),
+        ]
+        for entry, expected in cases:
+            with self.subTest(expected):
+                script = 'echo > "$OSTRO_OUT/x"; '
+                script += writes('{"outputs": {"return": ' + entry + "}}")
+                retry, reason = failure(answered(agent, script, outputs=STORED))
+                self.assertIn(expected, reason)
+                self.assertTrue(retry)
+
+    def test_an_entry_that_is_not_a_file_and_a_schema_is_refused(self):
+        agent = Agent(self, MODULE)
+        expected = 'by reference: its manifest entry is {"file": ..., "schema": {...}}'
+        entries = [{"value": 1}, {"file": "x"}, {"file": 1, "schema": {}}]
+        for entry in [*entries, {"file": "x", "schema": "s"}]:
+            with self.subTest(entry):
+                script = 'echo > "$OSTRO_OUT/x"; ' + outputs_of(**{"return": entry})
+                self.assertIn(expected, failure(answered(agent, script, outputs=STORED))[1])
+        schema = {"codec": "json", "type": {"kind": "enum", "values": ["x" * 17000]}}
+        script = 'echo > "$OSTRO_OUT/x"; ' + self.entry("x", schema)
+        retry, reason = failure(answered(agent, script, outputs=STORED))
+        self.assertIn("the schema of output `return` is", reason)
+        self.assertTrue(retry)
+
+    def test_an_input_is_a_file_with_the_objects_bytes_and_what_was_said_of_it(self):
+        agent, store = Agent(self, MODULE), Store(self)
+        store.objects["/bucket/in/blob"] = self.BODY
+        given = stored("blob", self.SCHEMA, self.BODY)
+        script = 'cp "$OSTRO_IN/blob" "$OSTRO_OUT/copy"; ' + self.entry("copy")
+        process = sh(agent, script, [given], STORED)
+        answer, asked = serve(process, store, {"blob": "in/blob"})
+        self.assertIn("result", answer)
+        self.assertEqual(asked[0], {"read_url": {"input": "blob"}})
+        self.assertEqual(store.objects["/bucket/out/return"], self.BODY)
+
+        process = sh(
+            agent,
+            'printf \'{"outputs": {"return": {"value": %s}}}\' "$(cat "$OSTRO_IN/blob.ref.json")" '
+            '> "$OSTRO_OUT/manifest.json"',
+            [given],
+        )
+        answer, _ = serve(process, store, {"blob": "in/blob"})
+        told = answer["result"]["outputs"][0]["value"]
+        expected = {key: given["ref"][key] for key in ("uri", "version_id", "checksum", "size")}
+        self.assertEqual(told, expected | {"schema": self.SCHEMA})
+
+    def test_an_input_that_is_not_what_its_reference_says_fails_before_the_command_runs(self):
+        agent, store = Agent(self, MODULE), Store(self)
+        store.objects["/bucket/in/blob"] = self.BODY
+        marker = agent.directory / "marker"
+        longer = stored("blob", self.SCHEMA, self.BODY, size=3)
+        shorter = stored("blob", self.SCHEMA, self.BODY, size=999)
+        unreadable = stored("blob", "not json", self.BODY)
+        cases = [
+            (longer, True, "storage gave more than 3 bytes of input `blob`"),
+            (shorter, True, "whose reference says 999"),
+            (unreadable, False, "input `blob`: its stored schema does not parse"),
+            (stored("../blob", self.SCHEMA, self.BODY), False, "input `../blob` is not a name"),
+            (value("a/b", 1), False, "input `a/b` is not a name"),
+        ]
+        for given, retried, expected in cases:
+            with self.subTest(expected):
+                process = sh(agent, f"touch {marker}", [given], [])
+                answer, _ = serve(process, store, {"blob": "in/blob"})
+                retry, reason = failure(answer)
+                self.assertIn(expected, reason)
+                self.assertEqual(retry, retried)
+                no_url_in(self, reason)
+                process.task.close()
+        self.assertFalse(marker.exists())
+
+
+class Opening(unittest.TestCase):
+    def test_an_output_is_opened_through_no_link_and_without_waiting_for_a_writer(self):
+        out = Path(os.path.realpath(tempfile.mkdtemp()))
+        self.addCleanup(shutil.rmtree, out, True)
+        os.mkfifo(out / "pipe")
+        opened: list = []
+        opening = threading.Thread(
+            target=lambda: opened.append(runner._open_under(out, "pipe")), daemon=True
+        )
+        opening.start()
+        opening.join(WAIT)
+        self.assertEqual(opened, [None])
+        (out / "link").symlink_to("/etc/hosts")
+        (out / "d").symlink_to("/etc")
+        # As if each had been no link when its path was resolved, and were one by now.
+        with unittest.mock.patch.object(runner.os.path, "realpath", os.path.abspath):
+            for file in ("link", "d/hosts"):
+                with self.subTest(file), self.assertRaises(OSError):
+                    runner._open_under(out, file)
+
+
+class Removal(unittest.TestCase):
+    """What stays of an attempt's directory is said in one line. Nothing portable cannot be
+    removed, so here the removal of a file called `stuck` is made to fail."""
+
+    def setUp(self) -> None:
+        self.agent_directory = Path(os.path.realpath(tempfile.mkdtemp()))
+        self.addCleanup(shutil.rmtree, self.agent_directory, True)
+        unlink = os.unlink
+
+        def refuse(path, *args, **kwargs):
+            if Path(path).name == "stuck":
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+            unlink(path, *args, **kwargs)
+
+        environment = {"OSTRO_AGENT_DIR": str(self.agent_directory)}
+        for patch in (
+            unittest.mock.patch.object(os, "unlink", refuse),
+            unittest.mock.patch.dict(os.environ, environment),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_by_the_task_process_in_the_attempts_log(self):
+        start = {"inputs": [], "outputs": [], "params": {}, "partition": None, "attempt": 1}
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            answer = runner._run_command(
+                None, ["sh", "-c", ": > stuck"], "/bin/sh", start | {"idempotency_key": "k"}, False
+            )
+        self.assertEqual(answer, returned_nothing())
+        (line,) = said.getvalue().splitlines()
+        self.assertIn("/stuck", line)
+
+    def test_a_tree_too_deep_to_remove_is_said_and_does_not_stop_the_host(self):
+        # `rmtree` goes down by calling itself, which no `ignore_errors` covers.
+        left = self.agent_directory / "work" / "ostro-1.deep"
+        left.mkdir(parents=True)
+        with unittest.mock.patch.object(shutil, "rmtree", side_effect=RecursionError):
+            said = runner._discard(left)
+        self.assertIn("it is nested too deeply", str(said))
+
+    def test_by_the_host(self):
+        def left_behind(name: str) -> Path:
+            left = self.agent_directory / "work" / name
+            (left / "d").mkdir(parents=True)
+            (left / "d" / "stuck").write_text("")
+            (left / "goes").write_text("")
+            return left
+
+        said = io.StringIO()
+        left = left_behind("ostro-1.a")
+        with contextlib.redirect_stderr(said):
+            runner._empty_work()
+        (line,) = said.getvalue().splitlines()
+        self.assertIn(str(left / "d" / "stuck"), line)
+        self.assertFalse((left / "goes").exists())
+
+    def live_group(self) -> int:
+        process = subprocess.Popen(["sleep", "60"], process_group=0)
+        self.addCleanup(process.wait, WAIT)
+        self.addCleanup(process.kill)
+        return process.pid
+
+    def test_a_directory_whose_group_lives_is_left_alone_until_the_time_is_up(self):
+        left = self.agent_directory / "work" / "ostro-1.a"
+        left.mkdir(parents=True)
+        (left / "stays").write_text("")
+        group = self.live_group()
+        reaped = {left: (group, time.monotonic() + WAIT)}
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            runner._remove_left(None, reaped, set())
+            self.assertEqual((said.getvalue(), list(reaped)), ("", [left]))
+            reaped[left] = (group, 0.0)
+            runner._remove_left(None, reaped, set())
+        self.assertEqual(reaped, {})
+        (line,) = said.getvalue().splitlines()
+        self.assertIn(str(left), line)
+        self.assertTrue((left / "stays").exists())
+
+    def test_a_host_that_cannot_print_goes_on(self):
+        left = self.agent_directory / "work" / "ostro-1.a"
+        left.mkdir(parents=True)
+        (left / "stuck").write_text("")
+        full = OSError(errno.ENOSPC, "No space left on device")
+        unwritable = unittest.mock.Mock(write=unittest.mock.Mock(side_effect=full))
+        with contextlib.redirect_stderr(unwritable):
+            runner._empty_work()
+            runner._remove_left(None, {left: (self.live_group(), 0.0)}, set())
+        self.assertGreaterEqual(unwritable.write.call_count, 2)
+
+
 class InProcess(unittest.TestCase):
     """The runner's reading functions called in this process, where what they do can be watched."""
 
@@ -1330,6 +1977,21 @@ class Lifetime(unittest.TestCase):
             attempt.task.close()
             self.assertEqual(agent.exited(attempt.pid), 0)
             self.assertFalse(alive(attempt.pid))
+
+    def test_a_commands_group_ends_when_its_socket_closes(self):
+        agent = Agent(self, MODULE)
+        # One whose command runs still, and one whose command left a process behind.
+        running = sh(agent, f"echo $$ > {agent.directory}/running; exec sleep 60")
+        script = f"sleep 60 > /dev/null 2>&1 & echo $! > {agent.directory}/left"
+        answered_ = sh(agent, script, outputs=[])
+        self.assertEqual(answered_.task.hear(), returned_nothing())
+        for name, process in (("running", running), ("left", answered_)):
+            with self.subTest(name):
+                pid = int(appears(agent.directory / name))
+                self.assertTrue(alive(pid))
+                process.task.close()
+                self.assertEqual(agent.exited(process.pid), -signal.SIGKILL)
+                wait_until(self, lambda pid=pid: not alive(pid), "it outlived its task process")
 
     def test_the_child_exits_on_sigterm(self):
         agent = Agent(self, MODULE)

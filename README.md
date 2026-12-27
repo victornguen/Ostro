@@ -4,8 +4,10 @@ A workflow orchestrator built in-house. Early prototype, not usable yet.
 
 A Rust control plane in which one leader decides what happens and records it as facts in a Postgres journal, and
 standbys fold the same journal. Agents run Python tasks, written with the project's own SDK, as processes forked by a
-runner host. An output declared by reference (`Ref[...]`) goes through S3-compatible storage, and only its reference
-travels through the journal. No code of the run path imports Airflow.
+runner host. A task may also be a command, a program in any language that the workers' image holds, which gets its
+inputs as files and names its outputs in a manifest (`docs/adr/0020-command-tasks.md`). An output declared by
+reference (`Ref[...]`) goes through S3-compatible storage, and only its reference travels through the journal. No code
+of the run path imports Airflow.
 
 | Path | Holds |
 | --- | --- |

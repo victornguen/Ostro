@@ -54,6 +54,9 @@ const CLOCK_CHECK: Duration = Duration::from_secs(1);
 /// What the two clocks may differ by in one check without the difference being taken for a suspend: scheduling
 /// delays and the slewing of the wall clock stay far below it.
 const JITTER: Duration = Duration::from_millis(250);
+/// Why a command task with an image is refused, told as the attempt's failure.
+const OWN_IMAGE: &str = "a task with an image of its own needs a container runtime, which this agent has not; leave \
+                         `image` out to run the command in the pool's image";
 /// Runner connections that have not said who they are, beyond one per task the agent may hold.
 pub const SILENT_SPARE: usize = 8;
 /// How often a spool that refused its latest write is tried again, while the agent takes no work: it would otherwise
@@ -617,15 +620,20 @@ impl Agent {
         // It follows from the assignment alone, so no task can steer it, and another agent may have storage.
         let unstorable =
             self.settings.storage.is_none() && (values.outputs.iter().any(|o| !o.inline) || !values.refs.is_empty());
+        // A command task goes to the runner as a Python one does. Its entrypoint is an object only when it names an
+        // image of its own.
         let (id, start, refusal) = match (work.kind(), secret()) {
-            (proto::Kind::Python, Ok(id)) if unstorable => {
+            (proto::Kind::Container, _) if work.entrypoint.starts_with('{') => {
+                (String::new(), None, Some(refusal(OWN_IMAGE.into(), false, false)))
+            }
+            (proto::Kind::Python | proto::Kind::Container, Ok(id)) if unstorable => {
                 (id, None, Some(refusal("this agent has no object storage".into(), true, true)))
             }
-            (proto::Kind::Python, Ok(id)) => match start_line(&work) {
+            (proto::Kind::Python | proto::Kind::Container, Ok(id)) => match start_line(&work) {
                 Ok(start) => (id, Some(start), None),
                 Err(reason) => (id, None, Some(refusal(reason, false, false))),
             },
-            (proto::Kind::Python, Err(error)) => {
+            (proto::Kind::Python | proto::Kind::Container, Err(error)) => {
                 (String::new(), None, Some(refusal(format!("no random id for it: {error}"), true, true)))
             }
             (kind, _) => {
@@ -1546,12 +1554,14 @@ fn start_line(work: &proto::Work) -> Result<String, String> {
     } else {
         serde_json::from_str(&work.params_json).map_err(|error| format!("params: {error}"))?
     };
+    let outputs = work.outputs.iter().map(|declared| json!({"name": declared.name, "inline": declared.inline}));
     Ok(line(&ToRunner::Start {
         inputs: inputs.collect::<Result<_, String>>()?,
         params,
         partition: work.partition.clone(),
         attempt: work.attempt,
         idempotency_key: work.idempotency_key.clone(),
+        outputs: outputs.collect(),
     }))
 }
 

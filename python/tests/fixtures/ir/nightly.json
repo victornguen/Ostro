@@ -80,7 +80,7 @@
         "announce"
       ],
       "code_hash": "9091f04286b130b439adfd5e26de0c0d9a4ec08754640e51c5bc301ce851e438",
-      "entrypoint": "[\"convert\", \"--from\", \"/ostro/in\", \"--to\", \"/ostro/out\"]",
+      "entrypoint": "{\"image\": \"registry.example/convert@sha256:1111\", \"command\": [\"convert\", \"--from\", \"/ostro/in\", \"--to\", \"/ostro/out\"]}",
       "id": "convert",
       "inputs": [
         {
@@ -159,5 +159,5 @@
       "timeout_ms": null
     }
   ],
-  "version": "1219bf3258071aa56ec36ec3d2aae530b1241437a5673af5996f260a898ba2ae"
+  "version": "618f593b9b0e134c2d8d311647990844ad4b34d95ee55d72b3b0cd549842c5dc"
 }

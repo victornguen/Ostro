@@ -10,7 +10,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 
 import ostro
-from ostro import Ref, Retry, Schema, Table, flow, task
+from ostro import Ref, Retry, Schema, Table, container, flow, task
 
 log = logging.getLogger("demo")
 
@@ -80,3 +80,25 @@ def order_total(orders: Ref[Table[Order]]) -> Decimal:
 def orders(day: date, n: int = 1000) -> None:
     """A table that goes through the object store: only its reference is in the journal."""
     order_total(extract_orders(day, n))
+
+
+# Command tasks: programs that the pool's image holds, a compiled one and a shell script, which the
+# image of the local stack builds in (`Dockerfile`).
+square = container(command=["ostro-example-task"], inputs={"n": int}, output=int, name="square")
+add_one = container(command=["add-one.sh"], inputs={"n": int}, output=int, name="add_one")
+
+
+@task
+def summary(doubled: int, squared: int, added: int) -> str:
+    line = f"doubled {doubled}, squared {squared}, plus one {added}"
+    _say(line)
+    return line
+
+
+@flow(namespace="demo")
+def mixed(n: int = 7) -> None:
+    """Python, a compiled program and a shell script in one flow: n is doubled in Python, squared
+    by the program, and the script adds one."""
+    doubled = double(n)
+    squared = square(doubled)
+    summary(doubled, squared, add_one(squared))

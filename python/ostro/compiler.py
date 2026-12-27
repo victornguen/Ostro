@@ -335,8 +335,8 @@ def _code(node: Node, c: Compilation) -> tuple[str, str]:
     if task.fn is None:
         assert task.container is not None
         image, command = task.container.image, task.container.command
-        if not isinstance(image, str) or not image:
-            c.problem("a container task needs an image", node)
+        if image is not None and (not isinstance(image, str) or not image):
+            c.problem("image is a non-empty string, or left out to run in the pool's image", node)
         if (
             not isinstance(command, list | tuple)
             or not command
@@ -347,7 +347,9 @@ def _code(node: Node, c: Compilation) -> tuple[str, str]:
         command = list(command)
         # The IR has no image per task yet, so the hash covers it: a new image is new code.
         code = json.dumps({"image": image, "command": command}, sort_keys=True)
-        return json.dumps(command), _sha256(code)
+        # The agent tells the two apart by the form: a list is run in the pool's image.
+        entrypoint = command if image is None else {"image": image, "command": command}
+        return json.dumps(entrypoint), _sha256(code)
     fn = task.fn
     if (
         inspect.iscoroutinefunction(fn)

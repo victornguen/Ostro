@@ -149,8 +149,8 @@ process instead would leave the logs of tasks that start daemons without an end,
 - **The local file has no bound while its task writes.** `MOST_LOG_BYTES` bounds what is stored. The rest stays on the
   worker's disk until the attempt is over.
 - **A log can stay without an end**: when the agent never comes back on its directory, or comes back without storage
-  settings. An attempt that the agent refuses, such as one of a container task, has no log at all. A reader has to
-  take from the journal that an attempt is over.
+  settings. An attempt that the agent refuses, such as one of a task with an image of its own (0020), has no log at
+  all. A reader has to take from the journal that an attempt is over.
 - **A planned stop leaves the rest for the next agent**: what was printed in the last 2 s or so, `end`, and any
   backlog. They wait on the worker's disk for an agent on the same directory. A worker whose disk goes with it loses
   them. An agent that sends for a few more seconds before it stops can come with the first such workers.
