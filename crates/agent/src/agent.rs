@@ -266,7 +266,7 @@ impl Agent {
         let directory = spool.logs().to_owned();
         let disk = spool::writer(spool)?;
         let logs = match &settings.storage {
-            Some(storage) => Some(Logs::start(&directory, storage.clone(), settings.log_flush, logs)?),
+            Some(storage) => Some(Logs::start(&directory, storage, settings.log_flush, logs)?),
             None if logs.is_empty() => None,
             None => {
                 warn!(logs = logs.len(), "an earlier agent left logs, which this one has no storage to send to");

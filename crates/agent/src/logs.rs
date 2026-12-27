@@ -22,7 +22,6 @@ use tracing::{error, info, warn};
 use crate::spool::{Cursor, Key};
 use crate::storage::{Place, Storage};
 
-const CUT: &str = "[the log is longer than 16 MiB: the rest was not kept]\n";
 /// What is unsent waits this many times longer once the attempt is older than `OLD`: a task that runs for hours would
 /// otherwise leave thousands of small objects.
 const OLD_FACTOR: u32 = 5;
@@ -54,13 +53,13 @@ pub struct Logs {
 
 impl Logs {
     /// Ships the logs in `directory`, first those that an earlier agent `left`.
-    pub fn start(directory: &Path, storage: Arc<Storage>, flush: Duration, left: Vec<Cursor>) -> io::Result<Self> {
+    pub fn start(directory: &Path, storage: &Storage, flush: Duration, left: Vec<Cursor>) -> io::Result<Self> {
         // The runner host need not stay in the directory it was started in.
         let directory = std::path::absolute(directory)?;
         let (tell, told) = mpsc::unbounded_channel();
         let shipper = Shipper {
             directory: directory.clone(),
-            storage,
+            storage: storage.apart(),
             flush,
             places: Semaphore::new(PLACES),
             finished: Semaphore::new(FINISHED),
@@ -194,17 +193,18 @@ impl Trouble {
         Some(self.waiting)
     }
 
-    /// A request was answered, which had `failed` before or not. True if it is to be said that none fails any more.
-    fn answered(&mut self, failed: bool) -> bool {
+    /// A request is over, which had `failed` before or not: `by_the_store`, or because there is nothing to ask any more.
+    /// True if it is to be said that none fails any more.
+    fn answered(&mut self, failed: bool, by_the_store: bool) -> bool {
         self.waiting -= 1;
         self.failing -= usize::from(failed);
-        self.failing == 0 && std::mem::take(&mut self.told)
+        self.failing == 0 && by_the_store && std::mem::take(&mut self.told)
     }
 }
 
 struct Shipper {
     directory: PathBuf,
-    storage: Arc<Storage>,
+    storage: Storage,
     flush: Duration,
     places: Semaphore,
     finished: Semaphore,
@@ -326,7 +326,8 @@ impl Shipper {
             // On a line of its own.
             let before = log.at.saturating_sub(1);
             let whole_line = read(path, before, log.at).is_ok_and(|bytes| matches!(bytes.as_slice(), [] | [b'\n']));
-            let text = format!("{}{CUT}", if whole_line { "" } else { "\n" });
+            let (break_, most) = (if whole_line { "" } else { "\n" }, MOST_LOG_BYTES >> 20);
+            let text = format!("{break_}[the log is longer than {most} MiB: the rest was not kept]\n");
             log.bytes += self.put(live, &key, || Ok(Some(text.clone().into_bytes()))).await.unwrap_or_default();
             log.chunks += 1;
             log.cut = true;
@@ -377,9 +378,13 @@ impl Shipper {
     /// `None` if nothing is stored at `key`.
     async fn get(&self, live: bool, key: &str) -> Option<Vec<u8>> {
         let get = || async {
-            self.storage.get(key, LOG_CHUNK as usize, SystemTime::now()).await.map_err(|fault| fault.to_string())
+            self.storage
+                .get(key, LOG_CHUNK as usize, SystemTime::now())
+                .await
+                .map(Some)
+                .map_err(|fault| fault.to_string())
         };
-        self.ask(live, key, get).await
+        self.ask(live, key, get).await.flatten()
     }
 
     /// Stores what `body` gives at `key` and returns how many bytes that was; `None` if it gives nothing. It is asked
@@ -401,7 +406,13 @@ impl Shipper {
 
     /// Makes a request of the store until it works, with a growing pause in which no place is held.
     /// `live`: for an attempt that still runs.
-    async fn ask<T, F: Future<Output = Result<T, String>>>(&self, live: bool, key: &str, request: impl Fn() -> F) -> T {
+    /// `None` if there was nothing to ask.
+    async fn ask<T, F: Future<Output = Result<Option<T>, String>>>(
+        &self,
+        live: bool,
+        key: &str,
+        request: impl Fn() -> F,
+    ) -> Option<T> {
         let mut pauses = Pauses(PAUSE);
         let trouble = || self.trouble.lock().unwrap_or_else(PoisonError::into_inner);
         trouble().waiting += 1;
@@ -413,7 +424,7 @@ impl Shipper {
             drop((place, turn));
             match answer {
                 Ok(answer) => {
-                    if trouble().answered(failed) {
+                    if trouble().answered(failed, answer.is_some()) {
                         info!("shipping logs works again");
                     }
                     return answer;
@@ -539,20 +550,26 @@ mod tests {
         assert_eq!(again, [(60, 2_500), (120, 2_500)]);
 
         // Requests that had not failed go through while others still fail.
-        assert!((0..500).all(|_| !trouble.answered(false)));
-        assert!((0..1_999).all(|_| !trouble.answered(true)), "said while one still fails");
-        assert!(trouble.answered(true), "not said once none fails");
+        assert!((0..500).all(|_| !trouble.answered(false, true)));
+        assert!((0..1_999).all(|_| !trouble.answered(true, true)), "said while one still fails");
+        assert!(trouble.answered(true, true), "not said once none fails");
         trouble.waiting += 1;
-        assert!(!trouble.answered(false), "said twice");
+        assert!(!trouble.answered(false, true), "said twice");
 
         // Away again within the minute, and back before it is said: nothing. Longer: said again.
         trouble.waiting += 1;
         assert_eq!(trouble.failed(true, at(130)), None);
-        assert!(!trouble.answered(true));
+        assert!(!trouble.answered(true, true));
         trouble.waiting += 1;
         assert_eq!(trouble.failed(true, at(170)), None);
         assert_eq!(trouble.failed(false, at(180)), Some(1));
-        assert!(trouble.answered(true));
+        assert!(trouble.answered(true, true));
+
+        // The only one that fails is given up, as its task emptied the log: the store has not answered. The next one tells.
+        trouble.waiting += 2;
+        assert_eq!(trouble.failed(true, at(240)), Some(2));
+        assert!(!trouble.answered(true, false), "said while the store is away");
+        assert!(trouble.answered(false, true), "not said once it answers");
     }
 
     /// Of a line that is not whole when a chunk goes, what the first look saw is due still; what came later has a

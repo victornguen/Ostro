@@ -4,16 +4,19 @@
 //! presigned URL, and no error holds a key, a secret or a URL.
 
 use std::fmt;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use hmac::{Hmac, KeyInit, Mac};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Bytes;
+use hyper::client::conn::http1::{SendRequest, handshake};
 use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
-use tokio::time::timeout;
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, timeout};
 
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
@@ -25,15 +28,23 @@ pub const VARIABLES: [&str; 5] =
 pub const URL_SECONDS: u64 = 15 * 60;
 /// What an answer that is no object may hold: a few headers or a short XML document.
 pub const MOST_ANSWER: usize = 64 * 1024;
-/// One request is bounded by this, the connect included.
+/// One request is bounded by this, the connect and a second try on another connection included.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// At most this many connections that no request uses are kept.
+pub const MOST_IDLE: usize = 8;
+/// Nor is one used that no request has used for this long: the store, or what is between, may have dropped it.
+const LONGEST_IDLE: Duration = Duration::from_secs(10);
+/// Once an answer is read, how long its connection has to be ready for the next request. It takes a moment, but for an
+/// answer that came before the store had read all of the request.
+const READY: Duration = Duration::from_millis(50);
 /// The longest object key a store takes.
 pub const LONGEST_KEY: usize = 1024;
 /// The name of the object that says how an attempt's log ended.
 pub const LOG_END: &str = "end";
 /// The most bytes of one chunk of a log. The agent ends one at a line's end if there is one in it.
 pub const LOG_CHUNK: u64 = 256 * 1024;
-/// The most bytes kept of one attempt's log, before the line that says that there was more.
+/// The most bytes kept of one attempt's log, before the line that says that there was more. `console.proto`, the
+/// console's words for a log that was cut and ADR 0019 name the size by hand.
 pub const MOST_LOG_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Why a request gave nothing usable. Neither holds a key, a secret or a URL.
@@ -85,6 +96,7 @@ impl Answer {
 }
 
 /// Prints nothing of what it holds.
+#[derive(Clone)]
 struct Hidden(String);
 
 impl fmt::Debug for Hidden {
@@ -93,6 +105,22 @@ impl fmt::Debug for Hidden {
     }
 }
 
+/// One to the store, used by one request at a time.
+#[derive(Debug)]
+struct Connection {
+    sender: SendRequest<Full<Bytes>>,
+    driving: JoinHandle<hyper::Result<()>>,
+}
+
+/// It closes with this, whatever it is in the middle of.
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.driving.abort();
+    }
+}
+
+/// The client. Requests use each other's connections one after another, so that many requests do not use up the
+/// machine's local ports, of which each closed connection holds one for a while.
 #[derive(Debug)]
 pub struct Storage {
     /// `host` or `host:port`, as the `Host` header carries it and the signature covers it.
@@ -103,6 +131,8 @@ pub struct Storage {
     region: String,
     key: Hidden,
     secret: Hidden,
+    /// The connections that wait for a request, with when the latest one of each ended, in that order.
+    idle: Mutex<Vec<(Connection, Instant)>>,
 }
 
 /// `name` as one segment of a key, percent-encoded. Empty, `.` and `..` mean something else in a path, encoded or
@@ -224,7 +254,68 @@ impl Storage {
                 .into());
         }
         let address = if port.is_some() { host.to_owned() } else { format!("{host}:80") };
-        Ok(Some(Self { host: host.to_owned(), address, bucket, region, key: Hidden(key), secret: Hidden(secret) }))
+        let (key, secret, idle) = (Hidden(key), Hidden(secret), Mutex::default());
+        Ok(Some(Self { host: host.to_owned(), address, bucket, region, key, secret, idle }))
+    }
+
+    /// The same store with connections of its own, for use on another runtime: a connection stands still while the
+    /// runtime that made it does.
+    pub fn apart(&self) -> Self {
+        Self {
+            host: self.host.clone(),
+            address: self.address.clone(),
+            bucket: self.bucket.clone(),
+            region: self.region.clone(),
+            key: self.key.clone(),
+            secret: self.secret.clone(),
+            idle: Mutex::default(),
+        }
+    }
+
+    fn idle(&self) -> MutexGuard<'_, Vec<(Connection, Instant)>> {
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The connection used last, if it can still be used. Those before it are older, so they go if it is too old.
+    fn kept(&self) -> Option<Connection> {
+        let mut idle = self.idle();
+        while let Some((connection, since)) = idle.pop() {
+            if since.elapsed() < LONGEST_IDLE && connection.sender.is_ready() {
+                return Some(connection);
+            }
+        }
+        None
+    }
+
+    async fn connect(&self) -> Result<Connection, Fault> {
+        let stream = TcpStream::connect(self.address.as_str()).await.map_err(silent)?;
+        // Otherwise the end of a request may wait for the store to acknowledge its beginning.
+        stream.set_nodelay(true).map_err(silent)?;
+        let (sender, connection) = handshake(TokioIo::new(stream)).await.map_err(silent)?;
+        Ok(Connection { sender, driving: tokio::spawn(connection) })
+    }
+
+    /// One request over `connection`, which is kept if it can carry another.
+    async fn exchange(
+        &self,
+        mut connection: Connection,
+        request: Request<Full<Bytes>>,
+        most: usize,
+    ) -> Result<Answer, Fault> {
+        let response = connection.sender.send_request(request).await.map_err(silent)?;
+        let (parts, body) = response.into_parts();
+        let limit = if parts.status.is_success() { most } else { MOST_ANSWER };
+        let body = Limited::new(body, limit)
+            .collect()
+            .await
+            .map_err(|error| if error.is::<LengthLimitError>() { longer_than(limit) } else { silent(error) })?;
+        if matches!(timeout(READY, connection.sender.ready()).await, Ok(Ok(()))) {
+            let mut idle = self.idle();
+            if idle.len() < MOST_IDLE {
+                idle.push((connection, Instant::now()));
+            }
+        }
+        Ok(Answer { status: parts.status.as_u16(), headers: parts.headers, body: body.to_bytes().to_vec() })
     }
 
     /// `s3://{bucket}/{key}`.
@@ -306,6 +397,10 @@ impl Storage {
     ///
     /// `query` is signed and sent as given, so the caller writes it as Signature Version 4 does: sorted by name,
     /// percent-encoded, and every name with its `=`.
+    ///
+    /// A GET, HEAD or PUT may go out on a connection that an earlier request left, and once more on a new one if that
+    /// one fails: the store may have closed it. That is one try to the caller. A PUT that the store got twice so has
+    /// stored the same bytes twice.
     pub async fn request(
         &self,
         method: &str,
@@ -325,29 +420,24 @@ impl Storage {
         let path = self.path(key);
         let headers = self.signed(&method, &path, query, &body, at);
         let target = if query.is_empty() { path } else { format!("{path}?{query}") };
+        let mut request = Request::builder().method(&method).uri(target).header("host", &self.host);
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        // hyper writes no length for an empty body, and S3 documents that a PUT must carry one.
+        if method == Method::PUT {
+            request = request.header("content-length", body.len());
+        }
+        let request = request.body(Full::new(Bytes::from(body))).map_err(silent)?;
         let exchange = async {
-            let stream = TcpStream::connect(self.address.as_str()).await.map_err(silent)?;
-            let (mut sender, connection) =
-                hyper::client::conn::http1::handshake(TokioIo::new(stream)).await.map_err(silent)?;
-            let driving = tokio::spawn(connection);
-            let mut request = Request::builder().method(&method).uri(target).header("host", &self.host);
-            for (name, value) in headers {
-                request = request.header(name, value);
+            let repeatable = [Method::GET, Method::HEAD, Method::PUT].contains(&method);
+            if let Some(kept) = repeatable.then(|| self.kept()).flatten() {
+                match self.exchange(kept, request.clone(), most).await {
+                    Err(Fault::Silent(_)) => {}
+                    answered => return answered,
+                }
             }
-            // hyper writes no length for an empty body, and S3 documents that a PUT must carry one.
-            if method == Method::PUT {
-                request = request.header("content-length", body.len());
-            }
-            let request = request.body(Full::new(Bytes::from(body))).map_err(silent)?;
-            let response = sender.send_request(request).await.map_err(silent)?;
-            let (parts, body) = response.into_parts();
-            let limit = if parts.status.is_success() { most } else { MOST_ANSWER };
-            let body = Limited::new(body, limit)
-                .collect()
-                .await
-                .map_err(|error| if error.is::<LengthLimitError>() { longer_than(limit) } else { silent(error) })?;
-            driving.abort();
-            Ok(Answer { status: parts.status.as_u16(), headers: parts.headers, body: body.to_bytes().to_vec() })
+            self.exchange(self.connect().await?, request, most).await
         };
         timeout(REQUEST_TIMEOUT, exchange).await.unwrap_or_else(|_| Err(silent("no answer in time")))
     }
@@ -387,7 +477,7 @@ impl Storage {
 mod tests {
     use std::time::Instant;
 
-    use super::testing::{bucket, real, settings, storage, store, with_secret};
+    use super::testing::{Front, bucket, real, settings, storage, store, with_secret};
     use super::*;
 
     const SOURCE: &[u8] = b"def double(n):\n    return n * 2\n";
@@ -516,6 +606,141 @@ mod tests {
         let exists = storage.exists("k", now).await;
         assert!(matches!(exists, Err(Fault::Silent(_))), "{exists:?}");
         assert!(started.elapsed() < REQUEST_TIMEOUT, "{:?}", started.elapsed());
+    }
+
+    /// Puts, reads, looks and answers of every kind, one after another: all on the connection that the first one made.
+    #[tokio::test]
+    async fn requests_in_a_row_share_a_connection() {
+        let Some(store) = store() else { return };
+        let bucket = bucket(&store, "kept", true);
+        let front = Front::start(&store.0).await;
+        let storage = real(&(front.endpoint.clone(), store.1.clone(), store.2.clone()), &bucket);
+        let now = SystemTime::now();
+        let long: Vec<u8> = (0..=u8::MAX).cycle().take(300_000).collect();
+        for n in 0..25 {
+            let key = format!("k/{n}");
+            assert_eq!(storage.exists(&key, now).await, Ok(false));
+            assert_eq!(storage.get(&key, 0, now).await, Ok(None));
+            storage.put(&key, long.clone(), now).await.unwrap();
+            assert_eq!(storage.get(&key, long.len(), now).await, Ok(Some(long.clone())));
+        }
+        assert_eq!(front.connections(), 1, "100 requests");
+    }
+
+    /// Many at once wait for no other's connection, and only so many of theirs are kept.
+    #[tokio::test]
+    async fn requests_at_once_have_a_connection_each_and_few_are_kept() {
+        let Some(store) = store() else { return };
+        let bucket = bucket(&store, "atonce", true);
+        let front = Front::start(&store.0).await;
+        let storage = real(&(front.endpoint.clone(), store.1.clone(), store.2.clone()), &bucket);
+        let storage = std::sync::Arc::new(storage);
+        let mut asked = tokio::task::JoinSet::new();
+        for _ in 0..MOST_IDLE * 3 {
+            let storage = storage.clone();
+            asked.spawn(async move { storage.exists("k", SystemTime::now()).await });
+        }
+        assert!(asked.join_all().await.iter().all(|answer| *answer == Ok(false)));
+        assert!(front.connections() <= MOST_IDLE * 3);
+        assert!(storage.idle().len() <= MOST_IDLE, "{} are kept", storage.idle().len());
+    }
+
+    /// A store that answers what each connection's list says, then does as the list ends: closes it, or reads one more
+    /// request and closes it then. The requests it read, a line for each.
+    async fn scripted(connections: &'static [(usize, bool)]) -> (Storage, std::sync::Arc<Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let storage = storage(&format!("http://{}", listener.local_addr().unwrap()));
+        let heard = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let hears = heard.clone();
+        tokio::spawn(async move {
+            for (n, (answers, reads_on)) in connections.iter().enumerate() {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let hears = hears.clone();
+                tokio::spawn(async move {
+                    for answered in 0..answers + usize::from(*reads_on) {
+                        let mut request = Vec::new();
+                        while !request.ends_with(b"\r\n\r\n") {
+                            if tokio::io::AsyncReadExt::read_buf(&mut stream, &mut request).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                        }
+                        let line = String::from_utf8(request).unwrap().lines().next().unwrap().to_owned();
+                        hears.lock().unwrap().push(format!("{n}: {}", line.replace(" /ostro-bucket", "")));
+                        if answered < *answers {
+                            let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+                            tokio::io::AsyncWriteExt::write_all(&mut stream, answer).await.unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        (storage, heard)
+    }
+
+    /// A store closes a connection that it has not heard on for a while, also just as a request goes out on it. The
+    /// request goes out once more, on a new one, and the caller is told of nothing.
+    #[tokio::test]
+    async fn a_kept_connection_that_the_store_closed_costs_one_try_that_nobody_sees() {
+        let now = SystemTime::now();
+        let (storage, heard) = scripted(&[(1, true), (1, true), (1, false), (1, false)]).await;
+        assert_eq!(storage.exists("a", now).await, Ok(true));
+        assert_eq!(storage.get("b", 0, now).await, Ok(Some(Vec::new())));
+        assert_eq!(storage.put("c", Vec::new(), now).await, Ok(()));
+        // Seen as closed before the next request, or not: no difference to the caller.
+        assert_eq!(storage.exists("d", now).await, Ok(true));
+        let heard = heard.lock().unwrap().clone();
+        let lines = ["0: HEAD/a", "0: GET/b", "1: GET/b", "1: PUT/c", "2: PUT/c", "3: HEAD/d"];
+        assert_eq!(heard, lines.map(|line| format!("{line} HTTP/1.1")));
+    }
+
+    /// Only what may be done twice is sent on a kept connection. And a new connection that fails is the caller's to
+    /// try again.
+    #[tokio::test]
+    async fn a_request_that_is_not_safe_to_repeat_or_failed_on_a_new_connection_is_sent_once() {
+        let now = SystemTime::now();
+        let (storage, heard) = scripted(&[(1, true), (0, true), (0, true), (1, false)]).await;
+        assert_eq!(storage.exists("a", now).await, Ok(true));
+        let deleted = storage.request("DELETE", Some("b"), "", Vec::new(), 0, now).await;
+        assert!(matches!(deleted, Err(Fault::Silent(_))), "{deleted:?}");
+        storage.idle().clear();
+        let get = storage.get("c", 0, now).await;
+        assert!(matches!(get, Err(Fault::Silent(_))), "{get:?}");
+        assert_eq!(heard.lock().unwrap().join(" "), "0: HEAD/a HTTP/1.1 1: DELETE/b HTTP/1.1 2: GET/c HTTP/1.1");
+    }
+
+    /// The limit is for the request, not for each try of it: a kept connection on which the store hangs.
+    #[tokio::test]
+    async fn a_kept_connection_that_hangs_is_silent_at_the_limit_and_not_used_again() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let storage = storage(&format!("http://{}", listener.local_addr().unwrap()));
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buffer = [0u8; 4096];
+                drop(tokio::io::AsyncReadExt::read(&mut stream, &mut buffer).await);
+                let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+                drop(tokio::io::AsyncWriteExt::write_all(&mut stream, answer).await);
+                held.push(stream);
+            }
+        });
+        let now = SystemTime::now();
+        assert_eq!(storage.exists("k", now).await, Ok(true));
+        let started = Instant::now();
+        assert_eq!(storage.exists("k", now).await, Err(Fault::Silent("no answer in time".into())));
+        let took = started.elapsed();
+        assert!(took >= REQUEST_TIMEOUT && took < REQUEST_TIMEOUT * 2, "{took:?}");
+        assert_eq!(storage.exists("k", now).await, Ok(true), "on the connection that hangs");
+    }
+
+    /// Two runtimes have connections of their own: one that stands still holds up no request of the other.
+    #[tokio::test]
+    async fn a_client_set_apart_shares_no_connection() {
+        let (storage, heard) = scripted(&[(1, true), (1, false)]).await;
+        let now = SystemTime::now();
+        assert_eq!(storage.exists("a", now).await, Ok(true));
+        assert_eq!(storage.apart().exists("b", now).await, Ok(true));
+        assert_eq!(heard.lock().unwrap().join(" "), "0: HEAD/a HTTP/1.1 1: HEAD/b HTTP/1.1");
     }
 
     /// A port that takes the connection and says nothing, which only the client's own limit ends.

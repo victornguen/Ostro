@@ -5,7 +5,12 @@
 // does not reach.
 #![allow(clippy::unwrap_used)]
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
+
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 
 use crate::{Storage, VARIABLES, encode};
 
@@ -127,4 +132,52 @@ pub fn with_secret(store: &(String, String, String), bucket: &str, secret: &str)
     Storage::from(move |name| VARIABLES.iter().position(|known| *known == name).map(|n| values[n].clone()))
         .unwrap()
         .unwrap()
+}
+
+/// Has the store close the connection after this request, whose head this is, and so the client make another: for a
+/// stand-in that looks at each request. The signature does not cover this header.
+pub fn closing(head: &mut Vec<u8>) {
+    let line = head.windows(2).position(|end| end == b"\r\n").unwrap();
+    head.splice(line..line, *b"\r\nconnection: close");
+}
+
+/// A port in front of the store, which sees connections and not requests.
+pub struct Front {
+    pub endpoint: String,
+    made: Arc<AtomicUsize>,
+    /// False: the store is away. Every connection is cut, and a new one is closed at once.
+    pub open: watch::Sender<bool>,
+}
+
+impl Front {
+    pub async fn start(store: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (open, opened) = watch::channel(true);
+        let made = Arc::new(AtomicUsize::new(0));
+        let (store, count) = (store.strip_prefix("http://").unwrap().to_owned(), made.clone());
+        tokio::spawn(async move {
+            loop {
+                let (mut client, _) = listener.accept().await.unwrap();
+                let (store, mut opened) = (store.clone(), opened.clone());
+                if !*opened.borrow_and_update() {
+                    continue;
+                }
+                count.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let mut store = TcpStream::connect(store).await.unwrap();
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut client, &mut store) => {}
+                        _ = opened.changed() => {}
+                    }
+                });
+            }
+        });
+        Self { endpoint, made, open }
+    }
+
+    /// How many connections were made while the store was there.
+    pub fn connections(&self) -> usize {
+        self.made.load(Ordering::Relaxed)
+    }
 }

@@ -41,14 +41,14 @@ module gave the root logger without a handler is replaced by INFO.
 
 - Names are encoded as those of `artifacts/` (0013). There is no nonce in the key: a reader knows the rest from the
   journal or the run history and needs no listing, and an attempt number is committed once.
-- A chunk is at most 256 KiB and ends at a line's end if its range has one. It goes when 256 KiB are unsent, or 2 s
-  after the oldest unsent byte (`OSTRO_LOG_FLUSH_MS`; five times that once the attempt is older than 10 minutes), or
-  once the attempt is over. A chunk is never empty.
+- A chunk is at most 256 KiB (`LOG_CHUNK`) and ends at a line's end if its range has one. It goes when that much is
+  unsent, or 2 s after the oldest unsent byte (`OSTRO_LOG_FLUSH_MS`; five times that once the attempt is older than 10
+  minutes), or once the attempt is over. A chunk is never empty.
 - Chunks are stored strictly in order, so chunk `n` is there only if all before it are. `end` comes last, once no
   process of the attempt is known to be left and every chunk is stored. It is there for an attempt that printed
   nothing, or that was given up before it started, too: with 0 chunks.
-- 16 MiB of an attempt are kept. Then one more chunk holds the line `[the log is longer than 16 MiB: the rest was not
-  kept]`, and `cut` is true. `chunks` and `bytes` count what is stored, that line included.
+- 16 MiB of an attempt are kept (`MOST_LOG_BYTES`). Then one more chunk holds a line that says that the log is longer
+  and the rest was not kept, and `cut` is true. `chunks` and `bytes` count what is stored, that line included.
 
 **A chunk's range is in a file before it is sent.** A cursor file next to the log holds the attempt's place in the
 key, how much is stored, and where the next chunk ends. It is written, to a side file that is then renamed, before the
@@ -66,30 +66,36 @@ ever, unless the cursor is lost or torn ("A log without a cursor" below). A file
 lost its end, and is not read from its beginning (`what_is_stored_never_changes_after_the_machine_went_down`). `end`
 does not say that something is missing, as the agent cannot know what the file held.
 
-Syncing each chunk's range was tried, at 100 short tasks per second for 30 s (Apple M4 Pro, macOS, release build, one
-agent of capacity 200, Postgres and the object store in containers on the same machine; the median from `TaskReady` to
-`TaskRunning`, one number for each run):
+Syncing each chunk's range was tried, at 100 short tasks per second for 30 s with one agent of capacity 200
+([what task logs cost](../evidence/task-logs-cost.md) has the method, every run and which build it is of). Synced one at
+a time, the logs fell behind: 1,220 of 3,000 were still waiting when the run was over. Synced up to 8 at once, the
+syncs held up those that starts wait for (0014): the median from `TaskReady` to `TaskRunning` was 1,000 ms, and 4,708 ms
+with a store in memory, one run each. On Linux, where a sync costs something else, this was not measured.
 
-| Cursor | Starts, ms | Logs waiting |
-| --- | --- | --- |
-| not synced | 224, 223, 100, 109, 95 | up to 2,100 of 3,000, falling once the tasks end (last three runs) |
-| synced one at a time | 113, 505, 132, 128 | still rising at the end, 1,220 left (last run) |
-| synced up to 8 at once | 1,000 | 1,679 left |
-| not synced, store in memory | 103, 91, 88 | about 50 for most of the last run |
-| synced up to 8 at once, store in memory | 4,708 | still rising at the end, 403 |
-
-Without storage settings it was 98 ms. The machine was not idle: the first run of all began right after a build and
-had seconds in which no task started, which no later run without syncs had. The syncs either fall behind or hold up
-the syncs that starts wait for (0014). On Linux, where a sync costs something else, this was not measured.
-
-**It holds up nothing.** Files are read and sent on a thread of the agent's own for it, with a runtime of its own, for
-at most 8 logs at once. At most 6 of these places go to attempts that are over, so a log that is followed live does
+**No attempt waits for it.** Files are read and sent on a thread of the agent's own for it, with a runtime of its own,
+for at most 8 logs at once. At most 6 of these places go to attempts that are over, so a log that is followed live does
 not wait behind a backlog of finished ones (`a_running_tasks_log_goes_before_a_backlog`). A store that is away is asked
 again after a pause that grows from 250 ms to 30 s, for any fault. The agent's own log says so at most once a minute
-for all logs together, with how many wait, and once when no request fails any more. Meanwhile the logs stay on disk and
-no chunk is kept in memory. Attempts start, end and report as ever. A stop does not wait for the store either. The next
-agent on the directory ships what is left, and one without storage settings leaves it where it is and says so. Once
-`end` is stored the cursor says so, and then the file and its cursor go.
+for all logs together, with how many wait, and once when the store answers and no request fails any more. Meanwhile the
+logs stay on disk and no chunk is kept in memory. Attempts start, end and report as ever. A stop does not wait for the
+store either. The next agent on the directory ships what is left, and one without storage settings leaves it where it
+is and says so. Once `end` is stored the cursor says so, and then the file and its cursor go.
+
+**It uses few of the machine's local ports.** A connection that this side closes holds its port for a while after, 30 s
+on macOS and 60 s on Linux, and a log takes two requests or more. With a connection for each request, a backlog of 5,000
+logs used up all 16,384 ports of the machine it was measured on
+([what task logs cost](../evidence/task-logs-cost.md)). A task's upload to the same store, or the agent's question what
+it stored, can then fail for want of a port, and with it the attempt. So the client keeps its connections
+(`ostro_blob::Storage`): a request goes out on one that an earlier request left. At most 8 wait for the next request,
+none for longer than 10 s. A GET, HEAD or PUT whose kept connection turns out to be closed goes out once more on a new
+one, within the same 5 s; sent twice, these do what they do sent once. The logs have a client of their own, since a
+connection stands still while the thread that drives it does, and so 8 connections at most at a time. While a backlog of
+600 logs goes out, with the store gone for a moment in the middle, a task's upload succeeds and there are 21 connections
+at most (`a_backlog_takes_few_connections_and_an_upload_beside_it_succeeds`).
+
+**The rest is shared**: the worker's processors, disk and network, and the store. An upload beside a backlog gets the
+part of them that the backlog leaves. How much that is on a slow link was not measured, and an upload that finds too
+little fails as it does on any slow link.
 
 **Log bytes go nowhere else.** Not into the journal, not into what agents and servers say to each other, and into no
 node's state. A server holds a part of a log only while it answers a call for it.
@@ -135,9 +141,12 @@ process instead would leave the logs of tasks that start daemons without an end,
 
 ## Limits known
 
-- **Nothing is redacted.** The SDK has no notion of a secret value, so there is nothing to look for. What a task
-  prints can be read by whoever can read the bucket. The runner itself prints no storage URL.
-- **The local file has no bound while its task writes.** The 16 MiB bound what is stored. The rest stays on the
+- **Nothing is redacted, and whoever reaches the console reads it.** Logs and tracebacks are stored and shown as they
+  were written: a traceback quotes lines of source and the exception's message, which may hold data. The SDK has no
+  notion of a secret value, so there is nothing to look for. The console has no sign-in (0015), so its address is all
+  that keeps readers out, as it is for values (0017) and source (0018); besides, whoever can read the bucket can read
+  the logs. The runner itself prints no storage URL.
+- **The local file has no bound while its task writes.** `MOST_LOG_BYTES` bounds what is stored. The rest stays on the
   worker's disk until the attempt is over.
 - **A log can stay without an end**: when the agent never comes back on its directory, or comes back without storage
   settings. An attempt that the agent refuses, such as one of a container task, has no log at all. A reader has to
@@ -152,6 +161,11 @@ process instead would leave the logs of tasks that start daemons without an end,
   starts a new journal empties `logs/` in the bucket or takes another bucket.
 - **An older agent does not wait for these locks.** After going back to a version from before this decision, a
   process that outlived its agent and holds only its own log is not waited for.
+- **A link that carries less than about 52 KiB a second for each connection ships no full chunk.** One then takes
+  longer than the 5 s that a request has, so the same bytes are sent again and again and the log gets no `end`. By
+  arithmetic.
+- **A file can stay until the next agent starts**: a process forked late, for an attempt given up early, may make its
+  log after the agent found none to remove.
 - **Nothing expires.** Logs stay in the bucket until a rule of the bucket removes them.
 - **A subprocess that sends both its streams elsewhere holds no lock**, as before with the shared file.
 - **On Linux, a program that opens `/dev/stdout` or `/dev/stderr` anew with truncation empties the log**, as a shell's
@@ -183,33 +197,31 @@ process instead would leave the logs of tasks that start daemons without an end,
 - **A server without history gives the logs of an ended run only while it keeps the run's tasks**: of 200 ended runs
   at most.
 - **What reading costs was not measured**, nor how many open logs two places serve. A call is one request for `end`, one
-  for each chunk and, when there is no `end` and the call names no number, the search; each on a connection of its own.
-  A followed log with nothing new is two requests.
+  for each chunk and, when there is no `end` and the call names no number, the search. A
+  followed log with nothing new is two requests.
 - **A wrong bucket reads as an empty log.** A 404 of the store is taken for an object that is not there, a missing
   bucket's too. A server given another bucket than the agents answers every log as empty and warns of nothing.
 - **The servers need the right to list the bucket** (on S3, `s3:ListBucket`), without which a missing object answers
   403 (0013): every log without an `end` is then UNAVAILABLE "the store refused the request", while those with one are
   read. An agent looks for this when it starts, a server does not.
 - **A slow store can fail the newest-first request at every poll.** `end` and up to 24 requests of the search are made
-  one after another, each on a new connection, before the first chunk. By arithmetic, not measured: at 125 ms a
-  request, a log of some 4,000 chunks without `end` leaves none of the 3 s for a chunk, and is UNAVAILABLE each time,
-  though `from` = 0 gives its chunks.
+  one after another, before the first chunk. By arithmetic, not measured: at 125 ms a request, a log of some 4,000
+  chunks without `end` leaves none of the 3 s for a chunk, and is UNAVAILABLE each time, though `from` = 0 gives its
+  chunks.
 - **Two readers of long logs on a slow store hold both places for up to 3 s**, so that a call for source (0018) made
   meanwhile is refused as busy, or has little of its own 3 s left.
 - **A log whose oldest chunks a rule of the bucket has removed is not read back past them**: with `end` that is
   DATA_LOSS, and without it the search may find no chunk at all.
-- **A slow store makes logs late, not starts.** A task that prints costs the store at least two objects. At 100 short
-  tasks per second, a store in a container on the journal's machine did not keep up: after 30 s about 2,200 of 3,000
-  logs waited on the worker's disk, which is the time their readers wait too. More places help the logs and cost
-  starts there, so it stays at 8. Six runs of each, in turns, set up as those above:
-
-  | Places | `TaskReady` to `TaskRunning`, median in ms | 95th percentile in ms | Most logs waiting |
-  | --- | --- | --- | --- |
-  | 8 | 95, 315, 97, 95, 429, 94 | 145, 553, 150, 146, 979, 150 | 2,149, 2,949, 2,190, 2,036, 2,787, 2,229 |
-  | 32 | 103, 570, 103, 171, 100, 121 | 168, 2,275, 202, 536, 152, 205 | 1,451, 2,198, 1,297, 1,848, 1,624, 1,184 |
-
-  A desktop was in use on the machine, which the slow runs of both show. With a store in memory 8 places kept up (the
-  table above).
+- **A slow store makes logs late.** A task that prints costs the store at least two objects. At 100 short tasks per
+  second, a store in a container on the journal's machine did not keep up: after 30 s 1,877 to 2,566 of 3,000 logs
+  waited on the worker's disk in three runs, which is the time their readers wait too. Kept connections did not change
+  that; a store in memory did. More places help the logs and cost starts there, so it stays at 8: 32 places had fewer
+  logs waiting in each of six pairs of runs and a higher median of the starts in five.
+- **What storage costs starts is not settled.** Agent, store and journal shared the machine. No slowdown is shown
+  against the one run before this decision, with a median of 177 ms: of the 21 runs since, 15 had 92 to 109 ms, two of
+  an earlier build 223 and 224 ms, and four 301 to 429 ms. But of the last nine, the three without storage settings had
+  88, 88 and 89 ms, and the three with them and kept connections 94, 109 and 301 ms. [What task logs
+  cost](../evidence/task-logs-cost.md) has every run.
 - The cost of a chunk on a real S3 service was not measured.
 
 ## If reversed

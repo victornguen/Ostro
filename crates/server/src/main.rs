@@ -55,7 +55,7 @@ const USAGE: &str = "usage:
                                         On port 80 or 443, or behind a proxy, a browser may send the host alone:
                                         name it as it is sent, without a port
                                         and OSTRO_S3_ENDPOINT, _BUCKET, _REGION, _KEY, _SECRET (all or none): where
-                                        the console reads the tasks' source
+                                        the console reads the tasks' source and logs
   ostro-server check-flow IR_JSON_FILE ...   needs no server
   ostro-server put-flow IR_JSON_FILE        with OSTRO_S3_* set, first stores the tasks' source, which `compile`
                                         wrote in source/ beside the file

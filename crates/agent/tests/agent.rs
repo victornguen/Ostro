@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ostro_blob::testing::{bucket, fetch, object, signed, store, versions};
+use ostro_blob::testing::{Front, bucket, closing, fetch, object, signed, store, versions};
 use ostro_proto::prost::Message as _;
 use ostro_proto::v2::control_server::{Control, ControlServer};
 use ostro_proto::v2::{self as proto, FromAgent, ToAgent, from_agent, result::Outcome, to_agent};
@@ -503,6 +503,15 @@ impl Rig {
         self.link.cut();
         self.link = self.leader.link().await;
         phases(&self.link.up)
+    }
+
+    /// The next agent after this one, on the same directory.
+    async fn next_agent(&mut self, env: &[(&str, &str)]) {
+        self.agent.crash();
+        self.agent = Agent::start(&self.directory, &[&self.leader.address], env, &[]);
+        self.link = self.leader.link().await;
+        self.host = host(&self.agent).await;
+        assert_ne!(self.link.room().await, 0);
     }
 
     /// Assigned and forked: the id the runner host was given.
@@ -2154,7 +2163,7 @@ async fn a_log_over_16_mib_is_cut_and_says_so() {
     log_gone(&rig.directory).await;
 }
 
-/// Stands between the agent and the store.
+/// Stands between the agent and the store, and looks at each request: it lets none share a connection.
 #[derive(Clone)]
 enum Way {
     Open,
@@ -2193,6 +2202,7 @@ impl Between {
                             return;
                         }
                     }
+                    closing(&mut head);
                     store.write_all(&head).await.unwrap();
                     let keep = matches!(way, Way::Unanswered(part) if String::from_utf8_lossy(&head).contains(part));
                     if !keep {
@@ -2489,6 +2499,73 @@ async fn a_log_without_a_cursor_that_can_be_read_is_put_aside() {
     drop(std::fs::remove_dir_all(directory));
 }
 
+/// The logs of `runs`, one line each and nothing of them stored, as an agent that was killed leaves them.
+fn leave_logs(directory: &Path, runs: std::ops::Range<i64>) {
+    for run in runs {
+        let token = token(run);
+        let place = json!({"namespace": "n", "flow": "f", "run": run, "task": "t", "attempt": 1, "nonce": token.nonce});
+        let cursor = json!({
+            "task": token.task, "place": place, "chunks": 0, "bytes": 0, "at": 0, "next": null, "cut": false,
+            "ended": false,
+        });
+        std::fs::write(log_file(directory, run), "left\n").unwrap();
+        std::fs::write(log_file(directory, run).with_extension("cursor"), cursor.to_string()).unwrap();
+    }
+}
+
+fn logs_left(directory: &Path) -> usize {
+    let logs = std::fs::read_dir(directory.join("a/logs")).unwrap();
+    logs.filter(|entry| entry.as_ref().unwrap().path().extension().is_some_and(|kind| kind == "cursor")).count()
+}
+
+/// A backlog of logs goes out on a few connections, so that it leaves the machine's local ports to others, also when the
+/// store goes away in the middle of it and comes back. All of it arrives. And a task that uploads meanwhile, and the
+/// agent that then looks at what it stored, are not held up.
+#[tokio::test]
+async fn a_backlog_takes_few_connections_and_an_upload_beside_it_succeeds() {
+    const LEFT: i64 = 600;
+    let Some(store) = store() else { return };
+    let front = Front::start(&store.0).await;
+    let (bucket, mut env) = storage_env(&store, "drainlogs");
+    env[0].1.clone_from(&front.endpoint);
+    env.push((FLUSH.0, FLUSH.1.to_owned()));
+    let mut rig = rig("drainlogs", &borrowed(&env)).await;
+    rig.agent.crash();
+    leave_logs(&rig.directory, 8000..8000 + LEFT);
+    let before = front.connections();
+    rig.next_agent(&borrowed(&env)).await;
+
+    let (mut task, _, _) = rig.prepare(1, writes_table(), "sleep 377", 1).await;
+    rig.start(1, &mut task).await;
+    task.say(&json!({"write_url": {"output": TABLE}})).await;
+    let url = task.hear().await["write_url"]["url"].as_str().unwrap().to_owned();
+    // On a thread of its own: this one also passes on what goes through `front`.
+    assert_eq!(tokio::task::spawn_blocking(move || put(&url, "table").0).await.unwrap(), 200);
+    let (asked, left) = (Instant::now(), logs_left(&rig.directory));
+    task.say(&json!({"result": {"outputs": [{"name": TABLE, "schema": {"kind": "table"}}]}})).await;
+    assert_eq!(stored_of(&rig.link.result().await).size, 5);
+    assert!(asked.elapsed() < KILL_ALLOWANCE, "the result waited for the logs: {:?}", asked.elapsed());
+    assert!(left > 100, "the backlog was gone before the upload: {left} left");
+
+    front.open.send_replace(false);
+    let left = logs_left(&rig.directory);
+    assert!(left > 100, "the backlog was gone before the store went away: {left} left");
+    sleep(Duration::from_millis(500)).await;
+    front.open.send_replace(true);
+    log_gone(&rig.directory).await;
+
+    // Of each side before and after the store went away, and what `curl` made.
+    let connections = front.connections() - before;
+    assert!(connections <= 2 * (8 + 2) + 1, "{connections} connections for {LEFT} logs");
+    let mut names = versions(&store, &bucket, "logs/n/f/8");
+    names.extend(versions(&store, &bucket, "logs/n/f/9"));
+    // A request that was cut may have reached the store all the same, and then it goes out again: one for each place.
+    let (stored, all) = (names.len(), usize::try_from(2 * LEFT).unwrap());
+    names.dedup();
+    assert_eq!(names.len(), all);
+    assert!(stored <= all + 8, "{} written twice", stored - all);
+}
+
 /// The backlog that an earlier agent left does not hold up the log of a task that runs now.
 #[tokio::test]
 async fn a_running_tasks_log_goes_before_a_backlog() {
@@ -2501,20 +2578,8 @@ async fn a_running_tasks_log_goes_before_a_backlog() {
     env.push((FLUSH.0, FLUSH.1.to_owned()));
     let mut rig = rig("backlogs", &borrowed(&env)).await;
     rig.agent.crash();
-    for run in 8000..8200 {
-        let token = token(run);
-        let place = json!({"namespace": "n", "flow": "f", "run": run, "task": "t", "attempt": 1, "nonce": token.nonce});
-        let cursor = json!({
-            "task": token.task, "place": place, "chunks": 0, "bytes": 0, "at": 0, "next": null, "cut": false,
-            "ended": false,
-        });
-        std::fs::write(log_file(&rig.directory, run), "left\n").unwrap();
-        std::fs::write(log_file(&rig.directory, run).with_extension("cursor"), cursor.to_string()).unwrap();
-    }
-    rig.agent = Agent::start(&rig.directory, &[&rig.leader.address], &borrowed(&env), &[]);
-    rig.link = rig.leader.link().await;
-    rig.host = host(&rig.agent).await;
-    assert_ne!(rig.link.room().await, 0);
+    leave_logs(&rig.directory, 8000..8200);
+    rig.next_agent(&borrowed(&env)).await;
     let (mut task, _, _) = rig.prepare(9999, work(60_000), "sleep 375", 1).await;
     rig.start(9999, &mut task).await;
     append(&log_file(&rig.directory, 9999), b"now\n");

@@ -7,7 +7,7 @@ publish.workspace = true
 
 [features]
 # The store helpers that the tests of this crate and of its users share.
-testing = []
+testing = ["tokio/io-util", "tokio/sync"]
 
 [dependencies]
 # Storage requests are signed and sent by hand (AWS Signature Version 4 over plain HTTP): no storage SDK.

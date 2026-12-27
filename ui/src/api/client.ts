@@ -267,9 +267,9 @@ export const sourceQuery = (codeHash: string) =>
 // been over, by the servers' clock.
 export type LogView = { follows: () => boolean; overSince: () => number | undefined };
 
-// All that the page has of one attempt's log: the window of it, which calls change in place, how many of them have, and
-// whether one that the reader asked for is on its way.
-export type HeldLog = { log?: Log; reads: number; byHand: boolean };
+// All that the page has of one attempt's log: the window of it, which calls change in place, how many of them have,
+// whether one that the reader asked for is on its way, and since when a log that was given up is asked about again.
+export type HeldLog = { log?: Log; reads: number; byHand: boolean; again?: number };
 
 // Right after an answer that brought text: more may be there already.
 const AT_ONCE = 10;
@@ -298,7 +298,7 @@ export const logQuery = (
       const where: Asked = next === undefined ? { case: undefined } : { case: "from", value: next };
       const since = overSince();
       // Judged as the question goes: an answer to one asked sooner says nothing of what comes after.
-      const over = since !== undefined && now() >= since + GIVE_UP_MS;
+      const over = since !== undefined && now() >= Math.max(since, held.again ?? 0) + GIVE_UP_MS;
       const answer = await client.getTaskLog({ run, task, attempt, where }, { signal }).catch((error) => {
         // The run's page says that the attempt exists: a server that does not find it has not heard of it yet.
         if (ConnectError.from(error).code === Code.NotFound) return create(TaskLogSchema);
@@ -317,6 +317,14 @@ export const logQuery = (
     enabled: ({ state: { error } }) => !(error && logFault(error).final),
   });
 };
+
+// A log that was given up can still arrive: a worker waits before it tries the store again. Taken up, it is asked about
+// for as long as at first where the page asks by itself, and once where it does not.
+export function takeUp(held: HeldLog) {
+  if (!held.log?.lost) return;
+  held.log = { ...held.log, lost: false };
+  held.again = pace(settings().updates) ? now() : undefined;
+}
 
 export type ByHand = "earlier" | "later" | "newest";
 

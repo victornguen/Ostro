@@ -893,10 +893,12 @@ or that lines asked for by hand could not be read.
 The log is asked for at the page's pace, so pausing and a hidden tab stop it; at once again while an answer brought
 text, or while the end is stored and not reached. It stops at the log's end. An attempt that is over is asked about for
 30 s after it ended, then given up with the words above; one that ended before the sheet was opened is counted from its
-end, so an old run whose log was never stored says so after one question. Where the run does not tell when an attempt
-ended, the run's end stands for it, or the moment the sheet first saw it over. A line is read out to a screen reader
-only where the reader asks: a checkbox "Announce new lines" at the foot, seen when the keyboard reaches it, offered
-while the attempt runs. The top bar and the page's age say nothing of this call.
+end, so an old run whose log was never stored says so after one question. A log can still arrive after that, as a worker
+waits before it tries the store again, so those words come with "Try again": it asks at once, also while updates are
+paused, and where the page asks by itself it goes on for 30 s more before it says them again. Where the run does not
+tell when an attempt ended, the run's end stands for it, or the moment the sheet first saw it over. A line is read out
+to a screen reader only where the reader asks: a checkbox "Announce new lines" at the foot, seen when the keyboard
+reaches it, offered while the attempt runs. The top bar and the page's age say nothing of this call.
 
 ### Fields and dialogs
 

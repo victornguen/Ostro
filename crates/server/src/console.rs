@@ -1836,8 +1836,7 @@ mod tests {
         (refused.code(), refused.message().to_owned())
     }
 
-    /// Relays to the store at `to`, a connection for each request as the client makes them, and notes the first line of
-    /// each. The `stall`th request and those after it are taken and never answered.
+    /// Relays to the store at `to`, a connection for each request, and notes the first line of each. The `stall`th request and those after it are taken and never answered.
     async fn relay(to: &str, stall: usize) -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
@@ -1847,11 +1846,12 @@ mod tests {
             let mut unanswered = Vec::new();
             loop {
                 let (mut client, _) = listener.accept().await.unwrap();
-                let mut head = [0; 4096];
-                let read = client.read(&mut head).await.unwrap();
+                let mut head = Vec::with_capacity(4096);
+                client.read_buf(&mut head).await.unwrap();
+                testing::closing(&mut head);
                 let count = {
                     let mut noted = noted.lock().unwrap();
-                    noted.push(String::from_utf8_lossy(&head[..read]).lines().next().unwrap().to_owned());
+                    noted.push(String::from_utf8_lossy(&head).lines().next().unwrap().to_owned());
                     noted.len()
                 };
                 if count >= stall {
@@ -1861,7 +1861,7 @@ mod tests {
                 let to = to.clone();
                 tokio::spawn(async move {
                     let mut store = tokio::net::TcpStream::connect(to).await.unwrap();
-                    store.write_all(&head[..read]).await.unwrap();
+                    store.write_all(&head).await.unwrap();
                     drop(tokio::io::copy_bidirectional(&mut client, &mut store).await);
                 });
             }

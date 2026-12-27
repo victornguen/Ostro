@@ -74,7 +74,7 @@ a process that cannot be read all need that.
 
 - A `kill` program that takes `kill -s NAME -- PID -PGID` (procps-ng's does), through which the agent sends every
   signal; at start it sends signal 0 that way to itself and its own group, and refuses to start if that fails.
-- On Linux, a soft limit of open files of at least 10 per unit of `OSTRO_CAPACITY` plus 72, and 26 more with
+- On Linux, a soft limit of open files of at least 10 per unit of `OSTRO_CAPACITY` plus 72, and 42 more with
   storage settings (derived in `main.rs`), checked at start; not checked on macOS, which is for development only.
 - An init as the container's first process (`docker run --init`): as the first process the agent would not reap
   orphaned tasks' children, because that needs a system call that the rule against `unsafe` and the dependency list

@@ -835,6 +835,75 @@ describe("an attempt's log", () => {
     expect(asked()).toHaveLength(1);
   });
 
+  const LOST = "Nothing more has arrived from the worker for this attempt.";
+  // The attempt ended an hour ago and its log did not: given up at the first answer that brings nothing.
+  const givenUp = async (chunks: string[] = []) => {
+    running({ state: FAILED, spans: [ended(1, SpanKind.FAILED, 3_600_000)] });
+    node.log = holding(chunks);
+    await open();
+    await waitFor(() => expect(sentences()).toContain(LOST));
+  };
+  const again = () => userEvent.click(within(region()).getByRole("button", { name: "Try again" }));
+
+  test.each([
+    ["with nothing shown", [], 1000],
+    ["under the lines shown", ["one\n"], 1000],
+    ["while updates are paused", [], 0],
+  ] as const)(
+    "that was given up offers Try again, which shows what has arrived since, %s",
+    async (_how, had, updates) => {
+      changeSettings({ updates });
+      await givenUp([...had]);
+      node.log = holding([...had, "two\n"], { ended: true });
+      await again();
+      expect(await box()).toHaveTextContent("two");
+      expect(sentences()).not.toContain(LOST);
+      expect(within(region()).queryByRole("button", { name: "Try again" })).toBeNull();
+      expect(document.activeElement).toBe(await box());
+    },
+  );
+
+  test("that was given up and still has nothing when tried again says so after the same wait", async () => {
+    await givenUp();
+    await again();
+    const words = () => within(region()).getByText("No output yet.");
+    await waitFor(() => expect(words()).toBeVisible());
+    expect(document.activeElement).toBe(words().parentElement);
+    await wait(25_000);
+    expect(sentences()).not.toContain(LOST);
+    // At the page's pace, as at first.
+    expect(asked().length).toBeGreaterThan(20);
+    await wait(10_000);
+    expect(sentences()).toContain(LOST);
+    const calls = asked().length;
+    await wait(10_000);
+    expect(asked()).toHaveLength(calls);
+    await again();
+    await waitFor(() => expect(asked()).toHaveLength(calls + 1));
+  });
+
+  test("that was given up is asked once by Try again while updates are paused, and can be asked again", async () => {
+    changeSettings({ updates: 0 });
+    await givenUp();
+    await again();
+    await waitFor(() => expect(asked()).toHaveLength(2));
+    await waitFor(() => expect(sentences()).toContain(LOST));
+    await wait(60_000);
+    expect(asked()).toHaveLength(2);
+    await again();
+    await waitFor(() => expect(asked()).toHaveLength(3));
+  });
+
+  test("that was tried again is not asked for after the sheet closes", async () => {
+    await givenUp();
+    await again();
+    await userEvent.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    const calls = asked().length;
+    await wait(60_000);
+    expect(asked()).toHaveLength(calls);
+  });
+
   test("of an attempt just over is asked for until 30 s have passed, and no longer", async () => {
     running({ state: FAILED, spans: [ended(1, SpanKind.FAILED, 0)] });
     node.log = holding(["one\n"]);

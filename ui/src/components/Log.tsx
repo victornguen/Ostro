@@ -3,7 +3,7 @@
 import { Code } from "@connectrpc/connect";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { type MouseEvent, type ReactNode, type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { type ByHand, type HeldLog, logQuery, readByHand, serverWords } from "../api/client";
+import { type ByHand, type HeldLog, logQuery, readByHand, serverWords, takeUp } from "../api/client";
 import { formatTime, ms, serverNow } from "../api/clock";
 import { taskState } from "../api/flow";
 import { hasEarlier, type Log, logFault, logText, type Part } from "../api/log";
@@ -238,7 +238,7 @@ function AttemptLog({ run, task, endedMs, attempt, reading, children }: AttemptP
   const error = answer.error ?? (log ? undefined : kept);
   const fault = error && logFault(error);
   // Whether the page waits for its reader to ask again.
-  const stopped = fault && (fault.code === Code.FailedPrecondition || (!fault.final && !updates));
+  const stopped = log?.lost || (fault && (fault.code === Code.FailedPrecondition || (!fault.final && !updates)));
 
   const jump = useRef(false);
   const paged = useRef(false);
@@ -305,6 +305,7 @@ function AttemptLog({ run, task, endedMs, attempt, reading, children }: AttemptP
     <Button
       onClick={(event) => {
         button.current = event.currentTarget;
+        takeUp(held);
         void answer.refetch();
       }}
     >

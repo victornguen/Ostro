@@ -68,7 +68,7 @@ Settings, from the environment:
 Requirements: the agent must be able to read every process in the process table, process 1 included. On Linux,
 /proc is mounted without hidepid (or with hidepid=0 or off); a capability to read past hidepid is not supported.
 A kill program must take `kill -s NAME -- PID -PGID`. On Linux the soft limit of open files must cover the
-capacity: 10 per task plus 72, and 26 more with storage. Otherwise it does not start, as it could never end a task or
+capacity: 10 per task plus 72, and 42 more with storage. Otherwise it does not start, as it could never end a task or
 confirm that its processes are gone.";
 
 /// A kill completes within 30 s of the lease's end: the processes get this long after the soft signal, then are
@@ -226,19 +226,21 @@ const FILES_PER_ATTEMPT: u64 = 10;
 /// it reconnects), the spool's writer (16 files synced at once and a directory: 17), the store's probe and
 /// `/dev/urandom` (2): 33, about doubled.
 const FILES_FIXED: u64 = 64;
-/// The logs', with storage only: the requests to the store, one file read, written or looked at, since that takes turns
-/// on their thread, and a runtime of their own (4). Doubled.
-const FILES_LOGS: u64 = 2 * (logs::PLACES as u64 + 1 + 4);
+/// With storage only: the connections to it that the agent keeps between two requests, and the logs' part, which is
+/// their own connections, used or kept, one file read, written or looked at, since that takes turns on their thread,
+/// and a runtime of their own (4). Doubled.
+const FILES_STORAGE: u64 = 2 * (ostro_blob::MOST_IDLE as u64 + logs::PLACES as u64 + 1 + 4);
+const _: () = assert!(logs::PLACES <= ostro_blob::MOST_IDLE, "the logs would close connections that they need again");
 
-fn open_files_needed(capacity: u32, logs: bool) -> u64 {
-    let logs = if logs { FILES_LOGS } else { 0 };
-    FILES_PER_ATTEMPT * u64::from(capacity) + agent::SILENT_SPARE as u64 + FILES_FIXED + logs
+fn open_files_needed(capacity: u32, storage: bool) -> u64 {
+    let storage = if storage { FILES_STORAGE } else { 0 };
+    FILES_PER_ATTEMPT * u64::from(capacity) + agent::SILENT_SPARE as u64 + FILES_FIXED + storage
 }
 
 /// Fails if the soft limit of open files in `limits`, as `/proc/self/limits` gives it, is below what `capacity`
 /// needs.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "checked on Linux only"))]
-fn enough_open_files(limits: &str, capacity: u32, logs: bool) -> anyhow::Result<()> {
+fn enough_open_files(limits: &str, capacity: u32, storage: bool) -> anyhow::Result<()> {
     let line = limits.lines().find_map(|line| line.strip_prefix("Max open files"));
     let soft =
         line.and_then(|line| line.split_whitespace().next()).context("no open-file limit in /proc/self/limits")?;
@@ -246,13 +248,13 @@ fn enough_open_files(limits: &str, capacity: u32, logs: bool) -> anyhow::Result<
         return Ok(());
     }
     let soft: u64 = soft.parse().with_context(|| format!("an open-file limit that is not a number: {soft}"))?;
-    let needed = open_files_needed(capacity, logs);
+    let needed = open_files_needed(capacity, storage);
     if soft < needed {
         bail!(
             "the soft limit of open files is {soft}, below the {needed} that OSTRO_CAPACITY {capacity} needs ({} per \
              task plus {}): raise it (ulimit -n) or lower the capacity",
             FILES_PER_ATTEMPT,
-            open_files_needed(0, logs)
+            open_files_needed(0, storage)
         );
     }
     Ok(())
@@ -288,16 +290,16 @@ mod tests {
         Max open files            1048576              1048576              files     \n\
         Max locked memory         unlimited            unlimited            bytes     \n";
 
-    /// The soft limit, not the hard one, against 10 descriptors per task plus 72, and 26 with storage; the default
+    /// The soft limit, not the hard one, against 10 descriptors per task plus 72, and 42 with storage; the default
     /// capacity fits the common soft limit of 1,024, and what the help says matches the bound.
     #[test]
     fn the_soft_open_file_limit_must_cover_the_capacity() {
         let limits =
             |soft: &str| LIMITS.replace("Max open files            1048576 ", &format!("Max open files {soft} "));
         assert!(super::enough_open_files(LIMITS, super::MOST_CAPACITY, true).is_ok());
-        assert_eq!((super::open_files_needed(16, false), super::open_files_needed(16, true)), (232, 258));
+        assert_eq!((super::open_files_needed(16, false), super::open_files_needed(16, true)), (232, 274));
         assert!(super::enough_open_files(&limits("1024"), 16, true).is_ok());
-        for (logs, needed) in [(false, 1072), (true, 1098)] {
+        for (logs, needed) in [(false, 1072), (true, 1114)] {
             assert!(super::enough_open_files(&limits(&needed.to_string()), 100, logs).is_ok());
             let short = (needed - 1).to_string();
             let refused = super::enough_open_files(&limits(&short), 100, logs).unwrap_err().to_string();
@@ -310,7 +312,7 @@ mod tests {
         assert!(super::enough_open_files(&limits("lots"), 16, false).is_err(), "took a limit that is not a number");
         assert!(super::enough_open_files("Max processes 1 1 processes\n", 16, false).is_err(), "took no limit at all");
         assert!(
-            super::USAGE.contains("10 per task plus 72, and 26 more with storage"),
+            super::USAGE.contains("10 per task plus 72, and 42 more with storage"),
             "the help does not say the bound"
         );
     }
