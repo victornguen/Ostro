@@ -23,12 +23,13 @@ import { node, resetNode } from "../test/transport";
 
 vi.mock("@connectrpc/connect-web", () => import("../test/transport"));
 // The picture has tests of its own; here it says what it was given.
-type Given = { tasks: { id: string; state?: TaskState }[]; run?: string; frozen?: boolean };
+type Given = { tasks: { id: string; kind?: string; state?: TaskState }[]; run?: string; frozen?: boolean };
 vi.mock("../components/FlowGraph", () => ({
   FlowGraph: ({ tasks, run, frozen }: Given) => (
     <p
       data-testid="graph"
       data-frozen={frozen}
+      data-kinds={tasks.map(({ kind }) => kind).join(" ")}
       data-states={tasks.flatMap(({ state }) => (state === undefined ? [] : [TaskState[state]])).join(" ")}
     >
       {run ?? "no run"}: {tasks.map(({ id }) => id).join(" ")}
@@ -424,6 +425,25 @@ test("the table of declared tasks says how each may start, how often, how long a
   const region = screen.getByRole("region", { name: "Tasks as declared 4" });
   const labels = [...region.querySelectorAll("tbody tr:first-child td")].map((cell) => cell.getAttribute("data-label"));
   expect(labels).toStrictEqual([null, "Kind", "Waits for", "Returns", "Attempts", "Timeout", "Limits", "Entrypoint"]);
+});
+
+test("a command task is called a command by its plate and its row, and the row has its command line", async () => {
+  const task = { kind: "container", attempts: 1 };
+  giveFlow({
+    tasks: [
+      { ...task, id: "a", entrypoint: JSON.stringify({ command: ["run-report", "--title", "daily summary"] }) },
+      { ...task, id: "b", entrypoint: JSON.stringify({ image: "report:3", command: ["send"] }) },
+      { ...task, id: "c", entrypoint: '["send"]' },
+    ],
+    edges: [],
+  });
+  await show("/flows/chain", "chain");
+  expect(taskRows().slice(1)).toStrictEqual([
+    "a | command | none | none | 1 | none | none | run-report --title 'daily summary'",
+    "b | command | none | none | 1 | none | none | send",
+    'c | container | none | none | 1 | none | none | ["send"]',
+  ]);
+  expect(await screen.findByTestId("graph")).toHaveAttribute("data-kinds", "command command container");
 });
 
 test("a flow's page has its runs before its tasks, and names them by their keys alone", async () => {

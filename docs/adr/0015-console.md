@@ -46,6 +46,13 @@ why it cannot serve the page is quoted in its own words; "not answering" is said
 text for the session, and says in that place why there is none. The same holds for `GetTaskLog`, which the sheet asks
 for at the page's pace while the attempt runs.
 
+**A command task shows its command.** The app reads the entrypoint of a task of kind `container` (0020) itself: the kind
+and the text are already sent, so no call was added. It takes for a command what a worker takes for one, and nothing
+more. Of such a task the sheet has "Command" where a Python task has "Code", the table of declared tasks shows the
+command line, its words quoted as a POSIX shell needs them, and that table, the sheet's settings and the graph's plates
+call the kind "command". Of a text that starts as an array, which an older SDK wrote, the sheet says that workers refuse
+it. Any other text is shown as it is. A Python task's entrypoint is never read so.
+
 **Changes go to the leader.** The browser talks only to the node its page came from. A standby passes `Trigger` and
 `Cancel` on to the leader, once, with a deadline of 5 s, and a refusal comes back with its code and in its words. If no
 answer came, the page says so: triggering again with the same key returns the run that exists, and cancelling again is

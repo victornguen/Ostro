@@ -6,6 +6,7 @@ import { Link, useParams, useSearch } from "@tanstack/react-router";
 import { useEffect, useId, useRef, useState } from "react";
 import { flowQuery, historyHeard, recentRunsQuery, runQuery, serverWords } from "../api/client";
 import { formatTime, ms, nodeName } from "../api/clock";
+import { declaredAs } from "../api/command";
 import { useFailure } from "../api/failure";
 import { scheduleWords, shortVersion } from "../api/flow";
 import { gapWords, heardWords, kept, lastGiven, silentWords, stripWords, upToWords, useLast } from "../api/history";
@@ -300,7 +301,7 @@ function Picture({ page, flow, run, answeredAt, frozen }: PictureProps) {
   const specs = new Map((other ? ofRun.specs : page.tasks).map((spec) => [spec.id, spec]));
   const declared = (id: string) => {
     const spec = specs.get(id);
-    return spec && { kind: spec.kind, logic: logicOf(spec) };
+    return spec && { kind: declaredAs(spec).kind, logic: logicOf(spec) };
   };
   const tasks: GraphTask[] = (ofRun?.tasks ?? page.tasks).map((task) => ({
     id: task.id,

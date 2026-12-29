@@ -9,6 +9,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { queryClient } from "../api/client";
 import { HELD } from "../api/log";
+import { PROJECT } from "../api/project";
 import { changeSettings } from "../api/settings";
 import {
   type FlowPageSchema,
@@ -408,6 +409,132 @@ test("a task whose name is a number is found by the address", async () => {
   await sheet("42");
   expect(router.state.location.pathname).toBe("/runs/7");
   expect(router.state.location.search).toEqual({ task: "42" });
+});
+
+describe("a command task", () => {
+  const words = ["run-report", "--title", "daily summary"];
+  const LINE = "run-report --title 'daily summary'";
+  const files = "Its inputs arrive as files and it answers with a manifest.";
+  const listed = `A worker runs it only if its operator lists the program in ${PROJECT.toUpperCase()}_COMMANDS.`;
+  const own = "It names an image of its own, which this build's workers cannot run: they refuse it.";
+  const reorders = "This command has characters that change the order in which text is drawn, so it may not read as it";
+  const controls = "This command has control characters, which do not show here and which a terminal may act on.";
+  const older =
+    "This task was compiled by an older SDK, which did not say where its command runs. Workers refuse it until its " +
+    "flow is compiled and published again.";
+  const parts = () => [...screen.getByRole("dialog").querySelectorAll("section > h3")].map((each) => each.textContent);
+  const taken = [input("n", { case: "param", value: "n" })];
+  const returned = output(type("int"));
+  const declaredAs = (entrypoint: string, inputs = taken, outputs = returned) => {
+    const task = { id: "send", kind: "container", entrypoint, attempts: 1, inputs, outputs };
+    node.answers.getFlow = { ...flowPage, tasks: [...specs, task] };
+    return show("/flows/chain?task=send").then(() => sheet("send"));
+  };
+  const head = () => part("Command").querySelector(".code-head");
+  const aside = () => part("Command").querySelector(".code-aside")?.textContent;
+
+  test("has its command where a Python task has its source, once, and copies it as a shell reads it", async () => {
+    const user = userEvent.setup();
+    await declaredAs(JSON.stringify({ command: words }));
+    expect(parts()).toStrictEqual(["Takes", "Returns", "Command", "Declared settings"]);
+    const command = part("Command");
+    expect(head()).toHaveTextContent(/^Runs in the pool's image$/);
+    expect(command).not.toHaveTextContent(controls);
+    expect(command.querySelector("pre")?.textContent).toBe(LINE);
+    expect(command).not.toHaveTextContent(own);
+    expect(command).not.toHaveTextContent(reorders);
+    expect(command).not.toHaveTextContent("{");
+    await user.click(within(command).getByRole("button", { name: "Copy the command of send" }));
+    expect(await navigator.clipboard.readText()).toBe(LINE);
+    // The part holds the command: the settings do not say it again, neither as it is nor as it was sent.
+    expect(settings()[0]).toBe("Kind: command");
+    expect(part("Declared settings")).not.toHaveTextContent("run-report");
+    expect(node.calls.filter((call) => call.startsWith("getSource"))).toStrictEqual([]);
+  });
+
+  test.each([
+    ["inputs and an output", taken, returned, `${files} ${listed}`],
+    ["inputs alone", taken, [], `Its inputs arrive as files. ${listed}`],
+    ["an output alone", [], returned, `It answers with a manifest. ${listed}`],
+    ["neither", [], [], listed],
+  ])("with %s says of files and manifest what is so", async (_, inputs, outputs, said) => {
+    await declaredAs(JSON.stringify({ command: words }), inputs, outputs);
+    expect(aside()).toBe(said);
+  });
+
+  test("with an image of its own names it, and promises no worker that would run it", async () => {
+    await declaredAs(JSON.stringify({ image: "registry.example/report:3", command: words }));
+    expect(head()).toHaveTextContent(/^Image registry\.example\/report:3$/);
+    // All of it is on the screen.
+    expect(head()?.querySelector(".sr-only:not([role])")).toBeNull();
+    expect(part("Command")).toHaveTextContent(own);
+    expect(aside()).toBe(files);
+  });
+
+  test("with an image of its own and neither inputs nor an output has no sentence under the warning", async () => {
+    await declaredAs(JSON.stringify({ image: "report:3", command: words }), [], []);
+    expect(aside()).toBeUndefined();
+  });
+
+  test("with an image whose name is empty says that it has none", async () => {
+    await declaredAs(JSON.stringify({ image: "", command: words }));
+    expect(head()).toHaveTextContent(/^Image with no name$/);
+    expect(part("Command")).toHaveTextContent(own);
+  });
+
+  test.each([
+    ["U+0015", "\u0015"],
+    ["an escape", "\u001b"],
+    ["a tab", "\t"],
+  ])("with %s in a word says that it has control characters", async (_, control) => {
+    await declaredAs(JSON.stringify({ command: ["run-report", `a${control}b`] }));
+    expect(part("Command")).toHaveTextContent(controls);
+    expect(part("Command")).not.toHaveTextContent(reorders);
+  });
+
+  test("with a line feed in a word, which shows, gives no such warning", async () => {
+    await declaredAs(JSON.stringify({ command: ["run-report", "a\nb"] }));
+    expect(part("Command")).not.toHaveTextContent(controls);
+  });
+
+  test("with control characters and characters that reorder says both", async () => {
+    await declaredAs(JSON.stringify({ command: ["run-report", "\u0015\u202E"] }));
+    expect(part("Command")).toHaveTextContent(reorders);
+    expect(part("Command")).toHaveTextContent(controls);
+  });
+
+  test("with characters that change the order in which it is drawn says so", async () => {
+    await declaredAs(JSON.stringify({ command: ["run-report", "\u202Etxt.sh"] }));
+    expect(part("Command")).toHaveTextContent(`${reorders} runs.`);
+  });
+
+  test("compiled by an older SDK says so in the place of the block, and keeps its settings as they were", async () => {
+    await declaredAs(JSON.stringify(words));
+    const command = part("Command");
+    expect(command).toHaveTextContent(older);
+    expect(command.querySelector("pre")).toBeNull();
+    expect(within(command).queryByRole("button")).toBeNull();
+    expect(command).not.toHaveTextContent(listed);
+    expect(settings().slice(0, 2)).toStrictEqual([`Entrypoint: ${JSON.stringify(words)}`, "Kind: container"]);
+  });
+
+  test("whose entrypoint is not known here has no such part, and shows it as it is", async () => {
+    await declaredAs('{"run": "report"}');
+    expect(parts()).toStrictEqual(["Takes", "Returns", "Declared settings"]);
+    expect(settings().slice(0, 2)).toStrictEqual(['Entrypoint: {"run": "report"}', "Kind: container"]);
+  });
+
+  test("is in a run's sheet too, and a Python task has no such part", async () => {
+    const task = { id: "double", kind: "container", entrypoint: JSON.stringify({ command: words }), attempts: 1 };
+    node.answers.getRun = runPage([SUCCEEDED, SUCCEEDED, SUCCEEDED], { specs: [task, specs[1], specs[2]] });
+    await show("/runs/7?task=double");
+    await sheet("double");
+    expect(parts()).toStrictEqual(["Log", "Given", "Returned", "Command", "Declared settings"]);
+    cleanup();
+    await show("/runs/7?task=rows");
+    await sheet("rows");
+    expect(parts()).toStrictEqual(["Log", "Given", "Returned", "Declared settings"]);
+  });
 });
 
 describe("a Python task's source", () => {

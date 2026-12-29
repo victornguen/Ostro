@@ -6,6 +6,7 @@ import { useNavigate, useRouter } from "@tanstack/react-router";
 import { type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { isPatient, serverWords, type TaskAnswer, taskDataQuery } from "../api/client";
 import { formatTime, ms } from "../api/clock";
+import { declaredAs, readCommand } from "../api/command";
 import { exactWords, shortVersion, taskState } from "../api/flow";
 import type { Live } from "../api/live";
 import { tableColumns, typeWords } from "../api/params";
@@ -28,7 +29,7 @@ import {
   type Value,
 } from "../api/task";
 import type { Edge, InputSpec, Param, RunPage, RunRow, Stored, TaskSpec, TaskState } from "../gen/console_pb";
-import { TaskCode } from "./Code";
+import { TaskCode, TaskCommand } from "./Code";
 import { Copy } from "./Copy";
 import { TaskLog } from "./Log";
 import { focusHeading } from "./PageHead";
@@ -276,20 +277,24 @@ function Outputs({ spec, returned }: OutputsProps) {
 }
 
 function Settings({ spec, edges }: { spec: TaskSpec; edges: Edge[] }) {
-  const { id, kind, rule, attempts, timeoutMs, limits, entrypoint } = spec;
+  const { id, rule, attempts, timeoutMs, limits, entrypoint } = spec;
+  const { kind, line } = declaredAs(spec);
   const before = upstreamWords(edges).get(id);
   const none = <span className="muted">none</span>;
   return (
     <dl className="settings">
-      <Setting name="Entrypoint" mono={entrypoint !== ""}>
-        {entrypoint ? (
-          <>
-            {entrypoint} <Copy text={entrypoint} what="the entrypoint" />
-          </>
-        ) : (
-          none
-        )}
-      </Setting>
+      {/* A command has a part of its own above, which holds it. */}
+      {line === undefined && (
+        <Setting name="Entrypoint" mono={entrypoint !== ""}>
+          {entrypoint ? (
+            <>
+              {entrypoint} <Copy text={entrypoint} what="the entrypoint" />
+            </>
+          ) : (
+            none
+          )}
+        </Setting>
+      )}
       <Setting name="Kind">{kind}</Setting>
       <Setting name="Waits for">{before ?? none}</Setting>
       <Setting name="Starts">{startWords(rule, before !== undefined)}</Setting>
@@ -306,26 +311,34 @@ type PartsProps = {
   given?: InputsProps["given"];
   returned?: OutputsProps["returned"];
 };
-const Parts = ({ spec, declared, given, returned }: PartsProps) => (
-  <>
-    <Part title={given ? "Given" : "Takes"}>
-      <Inputs spec={spec} declared={declared} given={given} />
-    </Part>
-    <Part title={returned ? "Returned" : "Returns"}>
-      <Outputs spec={spec} returned={returned} />
-    </Part>
-    {/* Only a Python task has a hash of its source. */}
-    {spec.codeHash && (
-      <Part title="Code">
-        {/* Anew for each task, and for each text of one: nothing of another's failure or focus stays. */}
-        <TaskCode key={`${spec.id} ${spec.codeHash}`} spec={spec} />
+const Parts = ({ spec, declared, given, returned }: PartsProps) => {
+  const command = readCommand(spec);
+  return (
+    <>
+      <Part title={given ? "Given" : "Takes"}>
+        <Inputs spec={spec} declared={declared} given={given} />
       </Part>
-    )}
-    <Part title="Declared settings">
-      <Settings spec={spec} edges={declared.edges} />
-    </Part>
-  </>
-);
+      <Part title={returned ? "Returned" : "Returns"}>
+        <Outputs spec={spec} returned={returned} />
+      </Part>
+      {/* Only a Python task has a hash of its source. */}
+      {spec.codeHash && (
+        <Part title="Code">
+          {/* Anew for each task, and for each text of one: nothing of another's failure or focus stays. */}
+          <TaskCode key={`${spec.id} ${spec.codeHash}`} spec={spec} />
+        </Part>
+      )}
+      {command && (
+        <Part title="Command">
+          <TaskCommand spec={spec} read={command} />
+        </Part>
+      )}
+      <Part title="Declared settings">
+        <Settings spec={spec} edges={declared.edges} />
+      </Part>
+    </>
+  );
+};
 
 const Missing = ({ children }: { children: ReactNode }) => <p className="nothing is-alone">{children}</p>;
 

@@ -229,6 +229,17 @@ const TABLE = {
   kind: "table",
   columns: { product: { kind: "str" }, price: { kind: "decimal" }, day: { kind: "date" } },
 };
+// The fixture's one task that is a command: long enough to wrap, with a word that a shell needs quoted.
+const PUBLISH = JSON.stringify({
+  command: [
+    "publish-report",
+    "--title",
+    "daily summary",
+    "--to",
+    "s3://flows/reports/daily-rollup/published/summary.html",
+  ],
+});
+
 // What tasks return, by their names: a table that is stored, a value that needs a box of its own, or a number.
 const returned = (task: string) =>
   /^(extract|load|collect)/.test(task) ? "table" : /^(match|total)/.test(task) ? "long" : "short";
@@ -258,7 +269,7 @@ export const specsOf = (flow: string, graph: Graph): MessageInitShape<typeof Tas
       id: task,
       kind: task === "publish" ? "container" : "python",
       codeHash: task === "publish" ? "" : madeHash(flow, task),
-      entrypoint: task === "publish" ? "registry/publish" : `${flow}.tasks:${task}`,
+      entrypoint: task === "publish" ? PUBLISH : `${flow}.tasks:${task}`,
       attempts: task === "flaky" ? 3 : 1,
       inputs,
       outputs: /^(notify|publish)/.test(task) ? [] : [output],

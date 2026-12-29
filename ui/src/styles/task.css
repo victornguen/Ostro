@@ -188,7 +188,7 @@
       margin-top: 4px;
     }
   }
-  /* A task's source: what it is at the head, under it the text, scrolled both ways and never wrapped. */
+  /* What a task runs: what it is at the head, under it the text. A source is scrolled both ways and never wrapped. */
   .code {
     margin-top: 8px;
     border: 1px solid var(--rule);
@@ -277,6 +277,16 @@
     font-size: 0.8125rem;
     text-align: center;
     text-wrap: balance;
+  }
+  /* A command, here and in the table of tasks: its own spaces stand, and it wraps. */
+  .command-line {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  pre.command-line {
+    padding: 10px 12px;
+    font: 400 0.78125rem / 1.125rem var(--mono);
+    letter-spacing: -0.01em;
   }
   .code-warning {
     margin-top: 8px;

@@ -642,7 +642,8 @@ moves no column; a date stands beside the badge at the greater width, and with i
 "Active" is a plain word; "Not active" keeps its mark.
 
 "Tasks as declared" has Task, Kind, Waits for, Returns (the type in words), Attempts, Timeout, Limits (name and weight)
-and Entrypoint, and no run or state: those are on the graph. A rule for starting is written only where it is not the
+and Entrypoint, and no run or state: those are on the graph. Of a command task Entrypoint holds its command line,
+wrapped, and Kind reads "command". A rule for starting is written only where it is not the
 usual one ("after all ended: a and b", "if any failed: a"). A task's name in it opens the task's sheet, as it does in
 the tasks of a run.
 
@@ -801,13 +802,13 @@ closes without motion, and the page behind neither scrolls nor marks a row, also
 dialog is open, this or any other, the wheel does not move the page behind it.
 
 Over a flow's page it has parts, each a heading at 0.875rem and what stands under it, with a rule between: "Takes",
-"Returns", of a Python task "Code", and "Declared settings". Where the run that the graph shows is of the same version,
-a link above them opens the task in that run.
+"Returns", of a Python task "Code" or of a command task "Command", and "Declared settings". Where the run that the graph
+shows is of the same version, a link above them opens the task in that run.
 
 Over a run's page the head is followed, on the second layer, by the facts Attempt, Agent, Since and Took and under them
 the task's remark, its earlier failures and its attempts, in the words of its row. The parts are then "Log", of a task
-that has had an attempt, "Given", "Returned", "Code" and "Declared settings". A task of a run that made none is shown as
-declared, and the sheet says so.
+that has had an attempt, "Given", "Returned", "Code" or "Command", and "Declared settings". A task of a run that made
+none is shown as declared, and the sheet says so.
 
 A row of the first two parts has the name (weight 600) with its type in words after it in `ink-3`, and under it where it
 comes from; a task named there is a link to that task's sheet. A result that is the task's only one has no name: its
@@ -855,6 +856,24 @@ shown:" followed by the server's words (the store did not answer or refused the 
 busy), or, where no server answered, "The call for the source got no answer." While it is asked again the button reads
 "Trying again" and keeps the focus. A failure is not kept: the sheet opened again asks again. The top bar and the page's age say nothing of this
 call.
+
+"Command" is the same box, for a task that is a program. Its head has only where it runs, "Runs in the pool's image", or
+"Image" and the name the task gives, in monospace ("Image with no name" where that is empty), and the copy button: the
+program is the first word of what is under the rule. There stands the command line at the size of the code, its words
+quoted as a POSIX shell needs them, wrapped and never scrolled, without numbers, and the box is as high as its text.
+Under it, in `ink-3`, what is so of the task: "Its inputs arrive as files and it answers with a manifest.", of a task
+with inputs alone "Its inputs arrive as files.", with an output alone "It answers with a manifest.", with neither no
+such sentence; and after it "A worker runs it only if its operator lists the program in OSTRO_COMMANDS." Where the task
+names an image of its own that last sentence is left out, and a line on the amber tint stands between the box and the
+words: "It names an image of its own, which this build's workers cannot run: they refuse it." Where the command has
+characters that change the order in which text is drawn, a line of the same kind comes first: "This command has
+characters that change the order in which text is drawn, so it may not read as it runs." Where it has control characters
+other than a line feed, one more follows it: "This command has control characters, which do not show here and which a
+terminal may act on." Of a task that an older SDK compiled there is no box, only, on the amber tint: "This task was
+compiled by an older SDK, which did not say where its command runs. Workers refuse it until its flow is compiled and
+published again." The declared settings of a task with a box have no "Entrypoint", the part above holding the command,
+and its kind reads "command" there, in the table of declared tasks and on its plate in the graph. An entrypoint that is
+neither form has no part, and stands in the settings as it is.
 
 "Log" is one box of the same kind: what one attempt printed. Its head has the attempt and its outcome ("Attempt 1 ·
 failed"; "running" or "cancelling" while it runs, and the number alone where the page cannot tell how it came out), a

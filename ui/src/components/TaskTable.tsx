@@ -1,5 +1,6 @@
 // The tasks of a flow as its current version declares them: the graph in words too, for who cannot use the picture.
 import { ms } from "../api/clock";
+import { declaredAs } from "../api/command";
 import { exactWords } from "../api/flow";
 import { list } from "../api/remark";
 import { limitWords, returnWords } from "../api/task";
@@ -59,7 +60,8 @@ export function TaskTable({ tasks, edges }: { tasks: TaskSpec[]; edges: Edge[] }
         </Head>
         <Body>
           {tasks.map((task) => {
-            const { id, kind, rule, attempts, timeoutMs, limits, entrypoint } = task;
+            const { id, rule, attempts, timeoutMs, limits, entrypoint } = task;
+            const { kind, line } = declaredAs(task);
             const before = upstream.get(id);
             return (
               <Row key={id}>
@@ -79,7 +81,7 @@ export function TaskTable({ tasks, edges }: { tasks: TaskSpec[]; edges: Edge[] }
                   {limitWords(limits) || <None />}
                 </Cell>
                 <Cell className="entrypoint" data-label="Entrypoint">
-                  {entrypoint || <None />}
+                  {line === undefined ? entrypoint || <None /> : <span className="command-line">{line}</span>}
                 </Cell>
               </Row>
             );

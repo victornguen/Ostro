@@ -1,10 +1,12 @@
-// The source of a task's function as it was published with the version: the text, with numbers to its lines, and in
-// words why there is none.
+// What a task runs. Of a Python task the source of its function as it was published with the version: the text, with
+// numbers to its lines, and in words why there is none. Of a command task its command.
 import { Code, ConnectError } from "@connectrpc/connect";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { serverWords, sourceQuery } from "../api/client";
+import { type Command, commandLine } from "../api/command";
 import { shortVersion } from "../api/flow";
+import { PROJECT } from "../api/project";
 import { sentence } from "../api/remark";
 import type { TaskSpec } from "../gen/console_pb";
 import { Copy } from "./Copy";
@@ -30,6 +32,8 @@ function noSource(error: Error): { words: string; again?: boolean } {
 
 // Characters that change the order in which text is drawn: with them code can read as other than what runs.
 const REORDERS = /[\u202A-\u202E\u2066-\u2069]/;
+// Control characters, but for the line feed: the others do not show, are copied, and a terminal may act on them.
+const CONTROLS = /[^\P{Cc}\n]/u;
 
 // The numbers are drawn by the stylesheet from an attribute, so that no selection and no copy has them. However many
 // the lines, they and the text are one node each: a long source adds no element.
@@ -99,6 +103,66 @@ export function TaskCode({ spec: { id, entrypoint, codeHash } }: { spec: TaskSpe
         </p>
       )}
       {!no && <p className="code-aside">The function as published with this version. What it calls is not shown.</p>}
+    </>
+  );
+}
+
+// The command as a shell would take it, in the box that a Python task has its source in. It is known at once and wraps.
+export function TaskCommand({ spec: { id, inputs, outputs }, read }: { spec: TaskSpec; read: Command | "older" }) {
+  if (read === "older") {
+    return (
+      <p className="code-warning">
+        This task was compiled by an older SDK, which did not say where its command runs. Workers refuse it until its
+        flow is compiled and published again.
+      </p>
+    );
+  }
+  const { command, image } = read;
+  const line = commandLine(command);
+  // Only what the task declares is said of files and a manifest, and no worker is spoken of that would run an image.
+  const files =
+    inputs.length > 0
+      ? `Its inputs arrive as files${outputs.length > 0 ? " and it answers with a manifest" : ""}.`
+      : outputs.length > 0 && "It answers with a manifest.";
+  const listed =
+    image === undefined &&
+    `A worker runs it only if its operator lists the program in ${PROJECT.toUpperCase()}_COMMANDS.`;
+  const aside = [files, listed].filter(Boolean).join(" ");
+  return (
+    <>
+      <div className="code">
+        <div className="code-head">
+          <span className="entry">
+            {image === undefined ? (
+              "Runs in the pool's image"
+            ) : image === "" ? (
+              "Image with no name"
+            ) : (
+              <>
+                Image <span className="mono">{image}</span>
+              </>
+            )}
+          </span>
+          <Copy text={line} what={`the command of ${id}`} />
+        </div>
+        <pre className="command-line">{line}</pre>
+      </div>
+      {REORDERS.test(line) && (
+        <p className="code-warning">
+          This command has characters that change the order in which text is drawn, so it may not read as it runs.
+        </p>
+      )}
+      {CONTROLS.test(line) && (
+        <p className="code-warning">
+          This command has control characters, which do not show here and which a terminal may act on.
+        </p>
+      )}
+      {image !== undefined && (
+        <p className="code-warning">
+          It names an image of its own, which this build's workers cannot run: they refuse it.
+        </p>
+      )}
+      {aside && <p className="code-aside">{aside}</p>}
     </>
   );
 }
