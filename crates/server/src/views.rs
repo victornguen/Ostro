@@ -2061,7 +2061,8 @@ pub mod tests {
         leader.decide(Input::PutFlow(flow("f", &tasks, json!({}))), 1);
         leader.decide(up("v"), 1);
         leader.decide(up("w"), 1);
-        let trigger = Input::Trigger { flow: "f".into(), key: "k".into(), params: json!({}), existing: None };
+        let trigger =
+            Input::Trigger { flow: "f".into(), key: "k".into(), params: json!({}), existing: None, partition: None };
         leader.decide(trigger, 2);
         let on = |leader: &Leader, agent: &str| *leader.state().held_by()[agent].first().unwrap();
         let (run, silent) = on(&leader, "w");
@@ -2422,7 +2423,7 @@ pub mod tests {
         let up = Input::AgentUp { agent: "w".into(), pool: "p".into(), capacity: 5, attempts: vec![] };
         leader.decide(up, 1);
         let params = json!({"given": null});
-        let trigger = Input::Trigger { flow: "f".into(), key: "k".into(), params, existing: None };
+        let trigger = Input::Trigger { flow: "f".into(), key: "k".into(), params, existing: None, partition: None };
         let mut out = leader.decide(trigger, 2);
         let failure = Outcome::Failure { retry: false, infra: false, reason: String::new() };
         let success = Outcome::Success { outputs: vec![inline("return", json!("x"))] };

@@ -72,7 +72,14 @@ impl Leader {
         }
     }
 
-    pub(super) fn trigger(&mut self, flow: String, key: String, params: Json, existing: Option<RunId>) {
+    pub(super) fn trigger(
+        &mut self,
+        flow: String,
+        key: String,
+        params: Json,
+        existing: Option<RunId>,
+        partition: Option<String>,
+    ) {
         let Some(entry) = self.state.flows().get(&flow).filter(|entry| entry.active) else {
             self.out.reply = Reply::Refused(Refusal::Flow);
             return;
@@ -89,7 +96,7 @@ impl Leader {
         let missing = entry.current().map(|current| missing(current.ir(), &params)).unwrap_or_default();
         self.out.reply = if !missing.is_empty() {
             Reply::Refused(Refusal::MissingParams(missing))
-        } else if let Some(run) = self.create_run(&flow, key, None, params, Trigger::Manual) {
+        } else if let Some(run) = self.create_run(&flow, key, partition, params, Trigger::Manual) {
             Reply::Run(run)
         } else {
             Reply::Refused(Refusal::IdsExhausted)

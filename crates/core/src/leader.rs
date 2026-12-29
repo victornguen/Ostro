@@ -72,11 +72,16 @@ pub enum Input {
         paused: bool,
     },
     /// `existing` is the run the store found for a key that [`Leader::knows_key`] did not know.
+    ///
+    /// `partition` is recorded and given to the tasks as it is, an empty text too: the core does not read it. The
+    /// caller makes it with [`scheduled_key`] from a due time ([`crate::schedule::Schedule::due`]), which also keeps
+    /// it short. The services of a cluster pass none.
     Trigger {
         flow: String,
         key: String,
         params: Json,
         existing: Option<RunId>,
+        partition: Option<String>,
     },
     Cancel {
         run: RunId,
@@ -375,7 +380,9 @@ impl Leader {
             Input::PutFlow(flow) => self.put_flow(flow),
             Input::Deactivate { flow } => self.deactivate(flow),
             Input::SetPaused { flow, paused } => self.set_paused(flow, paused),
-            Input::Trigger { flow, key, params, existing } => self.trigger(flow, key, params, existing),
+            Input::Trigger { flow, key, params, existing, partition } => {
+                self.trigger(flow, key, params, existing, partition);
+            }
             Input::Cancel { run } => self.cancel(run),
             Input::EnableFeature { name } => match Feature::named(&name) {
                 None => self.out.reply = Reply::Refused(Refusal::Feature),

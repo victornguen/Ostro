@@ -249,7 +249,8 @@ pub mod tests {
     }
 
     async fn trigger(hub: &Hub, key: &str) -> RunId {
-        let input = Input::Trigger { flow: "f".into(), key: key.into(), params: json!({}), existing: None };
+        let input =
+            Input::Trigger { flow: "f".into(), key: key.into(), params: json!({}), existing: None, partition: None };
         match decide(hub, input).await {
             Answer::Run { run, .. } => run,
             other => panic!("{other:?}"),

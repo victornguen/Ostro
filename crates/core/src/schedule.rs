@@ -2,6 +2,7 @@
 //! `airflow/timetables/_cron.py` in Apache Airflow 3.4.1 (Apache-2.0) and checked against answers recorded from
 //! it: `tests/fixtures/cron.json`.
 
+use std::iter::successors;
 use std::ops::RangeInclusive;
 
 use jiff::civil::{Date, DateTime};
@@ -9,11 +10,13 @@ use jiff::tz::{AmbiguousOffset, TimeZone};
 use jiff::{Timestamp, ToSpan};
 use serde::{Deserialize, Serialize};
 
+use crate::leader::scheduled_key;
 use crate::model::Ms;
 
 /// The years 1 to 9998, which both the database and the calendar can handle.
 pub const TIMES: RangeInclusive<Ms> = -62_135_596_800_000..=253_370_764_799_999;
-const LONGEST_INTERVAL: Ms = 10 * 366 * 24 * 3_600_000;
+const DAY: Ms = 24 * 3_600_000;
+const LONGEST_INTERVAL: Ms = 10 * 366 * DAY;
 /// No region shifts its clocks by more than this.
 const MAX_SHIFT_HOURS: i64 = 2;
 /// February 29 may be eight years away (1896 to 1904, 2096 to 2104). A cron without a tick in this time has none.
@@ -90,6 +93,61 @@ impl Schedule {
             }
             Self::Every { ms, anchor, .. } => Some(anchor + (at - anchor).div_euclid(*ms) * ms),
             Self::Dates { runs } => runs.iter().map(|run| run.at).rfind(|&date| date <= at),
+        }
+    }
+
+    /// The due time that `text` names: an RFC 3339 time that is due, or a date (`2026-12-17`) with exactly one due
+    /// time in the schedule's zone, which is the cron's own and UTC for the other kinds. [`scheduled_key`] of it is
+    /// the partition of a scheduled run at that time. The error reads on after the flow's name and a colon.
+    ///
+    /// Due is what a schedule running through that day fires at, so this walks from one due time to the next, as the
+    /// leader does. Asking about the instant alone is not the same where the clocks change: `after`, asked a
+    /// millisecond before a tick that was moved out of the gap, misses it, and `at_or_before` knows moved ticks that
+    /// the walk never reaches.
+    pub fn due(&self, text: &str) -> Result<Ms, String> {
+        let (tz, zone) = match self {
+            Self::Cron { expression, tz, .. } => (parse(expression, tz)?.1, tz.as_str()),
+            Self::Every { .. } | Self::Dates { .. } => (TimeZone::UTC, "UTC"),
+        };
+        let time = text.parse::<Timestamp>().ok();
+        let day = match time {
+            Some(time) => tz.to_datetime(time).date(),
+            // Printed back, because a time without an offset also parses as a date: the one it begins with.
+            None => text.parse::<Date>().ok().filter(|day| day.to_string() == text).ok_or_else(|| {
+                let either = "a date such as 2026-12-17 nor a time with its offset such as 2026-12-17T06:00:00Z";
+                format!("`{text}` is neither {either}")
+            })?,
+        };
+        // From noon to noon around the day: a walk that starts among the hours that a change of the clocks repeats may
+        // miss a due time, and clocks change at night.
+        let beyond = if day.year() < 0 { *TIMES.start() } else { *TIMES.end() };
+        let noon = tz.to_timestamp(day.at(12, 0, 0, 0)).map_or(beyond, Timestamp::as_millisecond);
+        // `after` gives nothing for a time that comes before the calendar, and the walk would end there.
+        let from = (noon - DAY).max(TIMES.start() - 1);
+        let mut walk = successors(self.after(from), |&at| self.after(at));
+        let next = |next: Option<Ms>| {
+            next.map_or(", nor later".into(), |at| format!("; the next is due at {}", scheduled_key(at)))
+        };
+        let instant = |at: Ms| Timestamp::from_millisecond(at).ok();
+        if let Some(time) = time {
+            // Compared in full: `time` may be finer than milliseconds.
+            let found = walk.find(|&at| instant(at) >= Some(time));
+            return match found {
+                Some(at) if instant(at) == Some(time) => Ok(at),
+                later => Err(format!("no run is due at {text}{}", next(later))),
+            };
+        }
+        let date = |at: Ms| instant(at).map(|at| tz.to_datetime(at).date());
+        let on_day: Vec<Ms> =
+            walk.clone().take_while(|&at| at < noon + DAY).filter(|&at| date(at) == Some(day)).collect();
+        match on_day.as_slice() {
+            &[at] => Ok(at),
+            [] => Err(format!("no run is due on {day} in {zone}{}", next(walk.find(|&at| date(at) > Some(day))))),
+            [first, ..] => Err(format!(
+                "{} runs are due on {day} in {zone}: name one, such as {}",
+                on_day.len(),
+                scheduled_key(*first)
+            )),
         }
     }
 }

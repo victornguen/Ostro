@@ -159,7 +159,8 @@ pub fn apply(bench: &mut Bench, shapes: &[Shape], op: &Op) {
         Op::Pause(id, paused) => Input::SetPaused { flow: format!("f{id}"), paused: *paused },
         Op::Trigger(id, key, x) => {
             let params = json!({"x": x, "sum": 0.1 + 0.2});
-            Input::Trigger { flow: format!("f{id}"), key: format!("k{key}"), params, existing: None }
+            let partition = (key % 2 == 1).then(|| format!("p{key}"));
+            Input::Trigger { flow: format!("f{id}"), key: format!("k{key}"), params, existing: None, partition }
         }
         Op::Cancel(index) => {
             let runs: Vec<_> = bench.leader.state().runs().keys().copied().collect();

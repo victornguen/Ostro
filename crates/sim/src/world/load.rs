@@ -90,7 +90,7 @@ impl World {
         let id = self.flows[flow].id().to_owned();
         // A key the leader no longer remembers is looked up in the store.
         let existing = if self.knows_key(node, &id, key) { None } else { self.db.run_of(&id, key) };
-        let input = Input::Trigger { flow: id, key: key.to_owned(), params: params.clone(), existing };
+        let input = Input::Trigger { flow: id, key: key.to_owned(), params: params.clone(), existing, partition: None };
         self.feed(node, input);
     }
 

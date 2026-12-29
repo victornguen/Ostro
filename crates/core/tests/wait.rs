@@ -165,7 +165,13 @@ fn a_pool_that_is_not_walked_keeps_no_limit_from_another() {
     let up = Input::AgentUp { agent: "o".into(), pool: "o".into(), capacity: 1, attempts: vec![] };
     bench.send(up);
     for id in ["holder", "heavy", "light"] {
-        bench.send(Input::Trigger { flow: id.into(), key: "k".into(), params: json!({}), existing: None });
+        bench.send(Input::Trigger {
+            flow: id.into(),
+            key: "k".into(),
+            params: json!({}),
+            existing: None,
+            partition: None,
+        });
     }
     let state = bench.leader.state();
     let [heavy, light] = left_ready(state).into_iter().collect::<Vec<_>>()[..] else { panic!("two tasks wait") };
@@ -188,7 +194,13 @@ fn what_a_pass_hands_out_holds_back_the_tasks_behind_it() {
     // Nothing fits until the limit gets its size, so one pass over both pools hands everything out.
     bench.limit("x", 0);
     let f = bench.trigger("k");
-    bench.send(Input::Trigger { flow: "g".into(), key: "k".into(), params: json!({}), existing: None });
+    bench.send(Input::Trigger {
+        flow: "g".into(),
+        key: "k".into(),
+        params: json!({}),
+        existing: None,
+        partition: None,
+    });
     let g = f + 1;
     let state = before_pass(&mut bench, |bench| bench.limit("x", 4));
     assert_eq!(left_ready(&state).len(), 6);
@@ -237,7 +249,13 @@ fn what_a_walked_pool_hands_out_is_not_counted_for_one_that_is_not_walked() {
     }
     bench.limit("x", 1);
     let f = bench.trigger("k");
-    bench.send(Input::Trigger { flow: "g".into(), key: "k".into(), params: json!({}), existing: None });
+    bench.send(Input::Trigger {
+        flow: "g".into(),
+        key: "k".into(),
+        params: json!({}),
+        existing: None,
+        partition: None,
+    });
     let (state, g) = (bench.leader.state(), f + 1);
     assert_eq!(left_ready(state), [(f, 0), (g, 0)].into());
     for room in [None, Some(false)] {

@@ -11,7 +11,7 @@ use ostro_core::fact::{Cause, CodecError, Fact, Feature, RunEnd, SkipReason, Tri
 use ostro_core::ir::{Flow, Ir, IrError};
 use ostro_core::leader::{
     ACCEPT_MS, Effect, INLINE_MAX, Input, LEASE_MARGIN_MS, Outcome, PARAMS_ROOM, Phase, Refusal, Reply, SCHEMA_MAX,
-    is_scheduled_key,
+    is_scheduled_key, scheduled_key,
 };
 use ostro_core::schedule::{Planned, Schedule};
 use ostro_core::state::{State, TaskState};
@@ -36,7 +36,13 @@ fn one(extra: serde_json::Value) -> Flow {
 #[test]
 fn a_flow_runs_to_success_and_passes_outputs_on() {
     let mut bench = Bench::with(chain());
-    let input = Input::Trigger { flow: "f".into(), key: "k".into(), params: json!({"day": "d"}), existing: None };
+    let input = Input::Trigger {
+        flow: "f".into(),
+        key: "k".into(),
+        params: json!({"day": "d"}),
+        existing: None,
+        partition: None,
+    };
     let Reply::Run(run) = bench.send(input).reply else { panic!() };
     assert_eq!(bench.facts(), ["run_created", "run_started", "task_ready", "task_assigned"]);
     bench.run("a", ok());
@@ -49,6 +55,140 @@ fn a_flow_runs_to_success_and_passes_outputs_on() {
     assert!(bench.leader.state().runs().is_empty(), "a finished run leaves the state");
 }
 
+#[test]
+fn a_trigger_without_a_partition_records_the_bytes_it_always_did() {
+    let mut bench = Bench::with(one(json!({})));
+    let Reply::Run(run) = bench.send(trigger_with("k", json!({"day": "d"}))).reply else { panic!() };
+    assert_eq!(work_of(&bench, run).unwrap().partition, None, "nor is its task told of one");
+    let stored: Vec<_> = bench.out.facts.iter().map(|fact| encode(fact).unwrap()).collect();
+    let stored: Vec<_> = stored.iter().map(|(kind, bytes)| (*kind, std::str::from_utf8(bytes).unwrap())).collect();
+    let expected = [
+        (
+            "run_created",
+            r#"{"kind":"run_created","at":1767225600000,"run":4294967297,"flow":"f","version":"1","key":"k","partition":null,"generation":1,"params":{"day":"d"},"trigger":"manual"}"#,
+        ),
+        ("run_started", r#"{"kind":"run_started","at":1767225600000,"run":4294967297}"#),
+        ("task_ready", r#"{"kind":"task_ready","at":1767225600000,"run":4294967297,"task":0}"#),
+        (
+            "task_assigned",
+            r#"{"kind":"task_assigned","at":1767225600000,"token":{"run":4294967297,"task":0,"attempt":1,"nonce":10451216379200822465},"agent":"w"}"#,
+        ),
+    ];
+    assert_eq!(stored, expected);
+}
+
+/// A run started by hand, with a partition.
+fn for_partition(key: &str, partition: &str, existing: Option<i64>) -> Input {
+    let partition = Some(partition.into());
+    Input::Trigger { flow: "f".into(), key: key.into(), params: json!({}), existing, partition }
+}
+
+/// What the latest assignment of run `run` in the latest output tells the agent.
+fn work_of(bench: &Bench, run: i64) -> Option<ostro_core::leader::Work> {
+    bench.out.effects.iter().rev().find_map(|effect| match effect {
+        Effect::Assign { token, work, .. } if token.run == run => Some((**work).clone()),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_manual_run_keeps_the_partition_it_was_given() {
+    let hourly = Schedule::Every { ms: HOUR, anchor: T0, interval: false };
+    let retried = json!({"retry": {"max_attempts": 2, "delay_ms": 1000, "backoff": 1.0, "max_delay_ms": 1000}});
+    let mut bench = Bench::with(flow(vec![task("a", retried)], json!({"schedule": hourly})));
+    let (due, at) = ("2026-01-01T03:00:00Z", T0 + 3 * HOUR);
+    assert_eq!(hourly.due(due).map(scheduled_key), Ok(due.to_owned()), "what a caller resolves and passes on");
+    // The key stays the caller's, and the schedule's keys stay the schedule's.
+    assert_eq!(bench.send(for_partition(due, due, None)).reply, Reply::Refused(Refusal::ReservedKey));
+    assert!(bench.out.facts.is_empty());
+
+    let Reply::Run(manual) = bench.send(for_partition("by-hand", due, None)).reply else { panic!() };
+    let Fact::RunCreated { key, partition, trigger, .. } = &bench.out.facts[0] else { panic!("{:?}", bench.facts()) };
+    assert_eq!((key.as_str(), partition.as_deref(), *trigger), ("by-hand", Some(due), Trigger::Manual));
+    let first = work_of(&bench, manual).unwrap();
+    assert_eq!(first.partition.as_deref(), Some(due));
+
+    // Another leader, which read the run from a snapshot, gives it to the next attempt.
+    bench.run("a", failed());
+    bench.snapshot();
+    bench.take_over_from_snapshot();
+    bench.wait_until(bench.now + SECOND);
+    bench.agent("w", 10);
+    let second = work_of(&bench, manual).unwrap();
+    assert_eq!((second.partition.as_deref(), second.attempt), (Some(due), 2));
+
+    // The schedule's own run of that due time is another run: same partition, another key to deduplicate by.
+    bench.wait_until(at);
+    let scheduled = bench.leader.state().flows()["f"].keys[due];
+    assert_ne!(scheduled, manual);
+    let theirs = work_of(&bench, scheduled).unwrap();
+    assert_eq!(theirs.partition, first.partition);
+    assert_eq!((&*first.idempotency_key, &*second.idempotency_key), ("f/by-hand/1/a", "f/by-hand/1/a"));
+    assert_eq!(theirs.idempotency_key, "f/2026-01-01T03:00:00Z/1/a");
+}
+
+#[test]
+fn a_repeated_trigger_finds_its_run_whatever_partition_it_names() {
+    let mut bench = Bench::with(one(json!({})));
+    let Reply::Run(run) = bench.send(for_partition("k", "p1", None)).reply else { panic!() };
+    for again in [for_partition("k", "p2", None), trigger_with("k", json!({}))] {
+        assert_eq!(bench.send(again).reply, Reply::Run(run));
+        assert!(bench.out.facts.is_empty());
+    }
+    assert_eq!(bench.leader.state().runs()[&run].partition.as_deref(), Some("p1"), "the first call's stands");
+    assert_eq!(bench.send(for_partition("old", "p2", Some(77))).reply, Reply::Run(77), "the store knew the key");
+    assert!(bench.out.facts.is_empty());
+}
+
+#[test]
+fn the_core_passes_a_partitions_text_on_unread() {
+    let mut bench = Bench::with(one(json!({})));
+    // An empty text is not the absence of one: a task can tell them apart.
+    for (key, text) in [("empty", ""), ("other", "not a time")] {
+        let Reply::Run(run) = bench.send(for_partition(key, text, None)).reply else { panic!("{key}") };
+        assert_eq!(work_of(&bench, run).unwrap().partition.as_deref(), Some(text));
+    }
+}
+
+/// `due` against the leader itself: the runs a schedule creates on time, over the days the clocks change.
+#[test]
+fn what_a_date_or_a_time_names_is_what_the_schedule_creates() {
+    // New York, 2026: 02:00 to 03:00 does not exist on March 8, and 01:00 to 02:00 comes twice on November 1.
+    for (expression, day, runs, first) in [
+        ("30 2 * * *", "2026-03-08", 1, "2026-03-08T07:30:00Z"), // moved to 03:30
+        ("30 1 * * *", "2026-11-01", 1, "2026-11-01T06:30:00Z"), // the second 01:30
+        ("*/15 2 * * *", "2026-03-08", 1, "2026-03-08T07:00:00Z"), // all four moved, and only the first is reached
+        ("0 * * * *", "2026-03-08", 23, "2026-03-08T05:00:00Z"),
+        ("0 * * * *", "2026-11-01", 25, "2026-11-01T04:00:00Z"),
+    ] {
+        let schedule = Schedule::Cron { expression: expression.into(), tz: "America/New_York".into(), interval: false };
+        let date: jiff::civil::Date = day.parse().unwrap();
+        let mut bench = Bench::new();
+        bench.now = date.yesterday().unwrap().at(12, 0, 0, 0).in_tz("UTC").unwrap().timestamp().as_millisecond();
+        bench.send(Input::PutFlow(flow(vec![task("a", json!({}))], json!({"schedule": schedule}))));
+        bench.wait_until(bench.now + 3 * 24 * HOUR);
+        let zone = jiff::tz::TimeZone::get("America/New_York").unwrap();
+        let mut created: Vec<String> = Vec::new();
+        for run in bench.leader.state().runs().values() {
+            let at: jiff::Timestamp = run.partition.as_deref().unwrap().parse().unwrap();
+            assert_eq!(schedule.due(&run.key), Ok(at.as_millisecond()), "{expression}: a run's own time is due");
+            if zone.to_datetime(at).date() == date {
+                created.push(run.key.clone());
+            }
+        }
+        assert_eq!((created.len(), created[0].as_str()), (runs, first), "{expression} on {day}");
+        match schedule.due(day) {
+            Ok(at) => assert_eq!(vec![scheduled_key(at)], created, "{expression} on {day}"),
+            Err(why) => {
+                let several =
+                    format!("{runs} runs are due on {day} in America/New_York: name one, such as {}", created[0]);
+                assert_eq!(why, several);
+                assert!(runs > 1, "{why}");
+            }
+        }
+    }
+}
+
 /// A flow whose `day` must be given, and whose `n` and `label` have defaults: `label`'s is null.
 fn declared(extra: serde_json::Value) -> Flow {
     let params = json!({"day": {"type": {"kind": "date"}}, "n": {"type": {"kind": "int"}, "default": 1000},
@@ -57,7 +197,7 @@ fn declared(extra: serde_json::Value) -> Flow {
 }
 
 fn trigger_with(key: &str, params: serde_json::Value) -> Input {
-    Input::Trigger { flow: "f".into(), key: key.into(), params, existing: None }
+    Input::Trigger { flow: "f".into(), key: key.into(), params, existing: None, partition: None }
 }
 
 #[test]
@@ -93,7 +233,8 @@ fn a_trigger_without_a_parameter_that_has_no_default_is_refused() {
     // remembers the key or the store found it.
     let Reply::Run(run) = bench.send(trigger_with("k", json!({"day": "d"}))).reply else { panic!() };
     assert_eq!(bench.send(trigger_with("k", json!({}))).reply, Reply::Run(run));
-    let old = Input::Trigger { flow: "f".into(), key: "old".into(), params: json!({}), existing: Some(77) };
+    let old =
+        Input::Trigger { flow: "f".into(), key: "old".into(), params: json!({}), existing: Some(77), partition: None };
     assert_eq!(bench.send(old).reply, Reply::Run(77));
     // Null is a value: a parameter may be declared to take it, and only the runner knows the types.
     assert!(matches!(bench.send(trigger_with("null", json!({"day": null}))).reply, Reply::Run(_)));
@@ -151,7 +292,8 @@ fn a_parameter_schema_the_core_cannot_read_declares_nothing() {
 fn floats_in_params_and_outputs_survive_the_journal_and_snapshots() {
     let mut bench = Bench::with(chain());
     let params = json!({"day": 0.1 + 0.2, "tiny": 2.291712365432881e-9, "x": 985.6906946328695});
-    let input = Input::Trigger { flow: "f".into(), key: "k".into(), params: params.clone(), existing: None };
+    let input =
+        Input::Trigger { flow: "f".into(), key: "k".into(), params: params.clone(), existing: None, partition: None };
     bench.send(input);
     let value = Value::Inline(json!([0.1 + 0.2, 2.291712365432881e-9]));
     let output = ostro_core::fact::Data { name: "return".into(), value: value.clone() };
@@ -281,7 +423,8 @@ fn inv8_a_key_creates_one_run() {
     assert!(bench.out.facts.is_empty());
 
     assert!(!bench.leader.knows_key("f", "old"));
-    let input = Input::Trigger { flow: "f".into(), key: "old".into(), params: json!({}), existing: Some(77) };
+    let input =
+        Input::Trigger { flow: "f".into(), key: "old".into(), params: json!({}), existing: Some(77), partition: None };
     assert_eq!(bench.send(input).reply, Reply::Run(77), "the store knew the key of a finished run");
     assert!(bench.out.facts.is_empty());
 
@@ -869,7 +1012,8 @@ fn a_client_cannot_use_the_text_of_a_scheduled_key() {
     let hourly = json!({"schedule": Schedule::Every { ms: HOUR, anchor: T0, interval: false }});
     let mut bench = Bench::with(flow(vec![task("a", json!({}))], hourly));
     let due = "2026-01-01T03:00:00Z";
-    let manual = Input::Trigger { flow: "f".into(), key: due.into(), params: json!({}), existing: None };
+    let manual =
+        Input::Trigger { flow: "f".into(), key: due.into(), params: json!({}), existing: None, partition: None };
     // Refused up to the moment the schedule fires, whatever the state holds.
     assert_eq!(bench.send(manual.clone()).reply, Reply::Refused(Refusal::ReservedKey));
     assert!(bench.out.facts.is_empty());
@@ -902,7 +1046,7 @@ fn only_the_text_the_schedule_prints_is_a_scheduled_key() {
         4_102_444_800_000,
     ];
     for at in instants {
-        let key = ostro_core::leader::scheduled_key(at);
+        let key = scheduled_key(at);
         assert!(is_scheduled_key(&key), "{key}");
     }
     for key in [
@@ -1219,7 +1363,8 @@ fn outputs_that_cannot_be_told_apart_or_stored_are_refused() {
 #[test]
 fn unknown_flows_and_runs_are_refused() {
     let mut bench = Bench::new();
-    let input = Input::Trigger { flow: "f".into(), key: "k".into(), params: json!({}), existing: None };
+    let input =
+        Input::Trigger { flow: "f".into(), key: "k".into(), params: json!({}), existing: None, partition: None };
     assert_eq!(bench.send(input).reply, Reply::Refused(Refusal::Flow));
     assert_eq!(bench.send(Input::Cancel { run: 1 }).reply, Reply::Refused(Refusal::UnknownRun));
 }

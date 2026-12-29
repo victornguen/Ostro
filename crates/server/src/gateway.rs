@@ -184,7 +184,7 @@ impl Control for Gateway {
             warn!("cannot read the run keys: {error}");
             Status::unavailable("the journal's database did not answer, and nothing was changed")
         })?;
-        match self.decide(Input::Trigger { flow, key, params, existing }).await? {
+        match self.decide(Input::Trigger { flow, key, params, existing, partition: None }).await? {
             Answer::Run { run, existed } => Ok(Response::new(proto::TriggerReply { run, existed })),
             other => Err(unexpected(other)),
         }

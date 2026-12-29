@@ -77,7 +77,7 @@ fn trigger(bench: &mut Bench, key: &str, params: serde_json::Value) {
 }
 
 fn trigger_in(bench: &mut Bench, flow: &str, key: &str, params: serde_json::Value) {
-    bench.send(Input::Trigger { flow: flow.into(), key: key.into(), params, existing: None });
+    bench.send(Input::Trigger { flow: flow.into(), key: key.into(), params, existing: None, partition: None });
 }
 
 /// Accepts the current attempt of a task of the run with this key in flow `f`, which starts it.

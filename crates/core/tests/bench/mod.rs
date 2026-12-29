@@ -270,7 +270,8 @@ impl Bench {
     }
 
     pub fn trigger(&mut self, key: &str) -> RunId {
-        let input = Input::Trigger { flow: "f".into(), key: key.into(), params: json!({}), existing: None };
+        let input =
+            Input::Trigger { flow: "f".into(), key: key.into(), params: json!({}), existing: None, partition: None };
         match self.send(input).reply {
             ostro_core::leader::Reply::Run(run) => run,
             ref other => panic!("no run: {other:?}"),
