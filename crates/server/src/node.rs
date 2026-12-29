@@ -20,7 +20,9 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(64);
 const STEADY: Duration = Duration::from_secs(60);
 
 pub struct Node {
-    pub url: String,
+    /// Where the leader connects for its own writes. `None`: `plain` is a journal in this process's memory, and the
+    /// leader writes on that.
+    pub url: Option<String>,
     pub shard: i16,
     /// Unique per process: the next leader ends this node's sessions by this name.
     pub holder: String,
@@ -83,12 +85,15 @@ pub async fn run(node: Node, hub: &Hub, mut reads: mpsc::Receiver<Read>, mut sto
 
 async fn take_over(node: &Node, asked_at: Instant) -> Option<Term> {
     // A fresh connection for every term: one whose batch timed out may still have a `COMMIT` waiting.
-    let own = match Store::connect_as(&node.url, node.shard, &node.holder).await {
-        Ok(own) => own,
-        Err(error) => {
-            warn!("cannot connect to take the lease: {error}");
-            return None;
-        }
+    let own = match &node.url {
+        Some(url) => match Store::connect_as(url, node.shard, &node.holder).await {
+            Ok(own) => own,
+            Err(error) => {
+                warn!("cannot connect to take the lease: {error}");
+                return None;
+            }
+        },
+        None => node.plain.clone(),
     };
     // The takeover commits on its own, and a commit can wait without end for a synchronous standby.
     match timeout(LEASE, own.take_over(&node.holder, &node.address, LEASE)).await {
@@ -267,7 +272,7 @@ pub mod tests {
             let (reads, inbox) = mpsc::channel(10);
             let hub = Arc::new(Hub::new(reads));
             let name = format!("node{number}");
-            let (url, snapshots) = (scratch.url.clone(), Duration::from_secs(300));
+            let (url, snapshots) = (Some(scratch.url.clone()), Duration::from_secs(300));
             let node = Node { url, shard: 0, holder: name.clone(), address: name, plain, snapshots };
             hubs.push(hub.clone());
             let stopping = stopping.clone();
@@ -549,7 +554,7 @@ pub mod tests {
         let (reads, inbox) = mpsc::channel(10);
         let (hub, (stop, stopping)) = (Arc::new(Hub::new(reads)), watch::channel(false));
         let node = Node {
-            url: format!("{}_missing", scratch.url),
+            url: Some(format!("{}_missing", scratch.url)),
             shard: 0,
             holder: "node".into(),
             address: "http://node.test".into(),

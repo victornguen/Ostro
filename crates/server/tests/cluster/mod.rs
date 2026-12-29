@@ -25,7 +25,7 @@ use tokio::time::{Instant, sleep};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::body::Body;
 use tonic::service::interceptor::InterceptedService;
-use tonic::transport::Channel;
+use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Request, Status, Streaming};
 use tonic_web::{GrpcWebCall, GrpcWebClientLayer, GrpcWebClientService};
 use tower::Layer as _;
@@ -383,7 +383,8 @@ impl Drop for Pair {
 }
 
 pub fn client(address: &str) -> ControlClient<Channel> {
-    let channel = Channel::from_shared(address.to_owned()).unwrap().connect_lazy();
+    // Of an `http://` address or, for a local node, a `unix:` one.
+    let channel = Endpoint::from_shared(address.to_owned()).unwrap().connect_lazy();
     ControlClient::new(channel).max_decoding_message_size(ostro_proto::MAX_MESSAGE_BYTES)
 }
 

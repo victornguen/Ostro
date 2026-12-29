@@ -228,6 +228,30 @@ async fn clients_get_reasons_the_leader_and_the_run_of_a_known_key() {
     assert!(!trigger_with(&addresses, "p", "k", r#"{"day": "2026-12-24"}"#).await.existed);
 }
 
+/// Only a run made by the flow's schedule, or by a local run's own node, has a partition: no client can name one, and
+/// none is made up, also when the flow has a schedule.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_triggered_by_a_client_records_no_partition() {
+    let Some(cluster) = Cluster::start("no_partition", &[]).await else { return };
+    let addresses = cluster.addresses();
+    let mut scheduled: serde_json::Value = serde_json::from_str(&flow("f", &ONE, None)).unwrap();
+    // Once, in the year 2100.
+    let at = 4_102_444_800_000_i64;
+    let due = serde_json::json!({"at": at, "logical": at, "interval_start": at, "interval_end": at});
+    scheduled["schedule"] = serde_json::json!({"kind": "dates", "runs": [due]});
+    put_flow(&addresses, scheduled.to_string()).await;
+    let mut agent = FakeAgent::attach(&addresses, "fake", 1).await;
+    let run = trigger(&addresses, "f", "r").await.run;
+    let assign = agent.next(Duration::from_secs(10)).await.unwrap();
+    let Some(to_agent::Message::Assign(assign)) = assign.message else { panic!("{assign:?}") };
+    assert_eq!(assign.work.unwrap().partition, None);
+    let created = cluster.journal().await.into_iter().find_map(|(_, fact)| match fact {
+        Fact::RunCreated { run, partition, .. } => Some((run, partition)),
+        _ => None,
+    });
+    assert_eq!(created, Some((run, None)));
+}
+
 /// A batch the journal refuses is tried again until the lease runs out. The log names its facts and keys, never
 /// their values.
 #[tokio::test(flavor = "multi_thread")]

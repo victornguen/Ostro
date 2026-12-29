@@ -5,6 +5,7 @@ mod console;
 mod gateway;
 mod hub;
 mod leader;
+mod local;
 mod logs;
 mod node;
 mod past;
@@ -40,7 +41,7 @@ const READS: usize = 1000;
 /// value, and of a line it cannot read in a `.pgpass` file, with the line: either may be a password.
 const LOGGED: &str = "info,sqlx=warn,sqlx_postgres::options=error";
 
-const USAGE: &str = "usage:
+const USAGE: &str = r#"usage:
   ostro-server serve                    needs OSTRO_DATABASE_URL; OSTRO_LISTEN (127.0.0.1:7400), OSTRO_SHARD (0),
                                         OSTRO_ADDRESS (http:// and the listen address), OSTRO_SNAPSHOT_SECS (300)
                                         other addresses need OSTRO_NO_AUTH=yes: nobody is asked who they are
@@ -57,6 +58,13 @@ const USAGE: &str = "usage:
                                         and OSTRO_S3_ENDPOINT, _BUCKET, _REGION, _KEY, _SECRET (all or none): where
                                         the console reads the tasks' source and logs
   ostro-server check-flow IR_JSON_FILE ...   needs no server
+  ostro-server local DIR FLOW REQUEST       runs FLOW once from DIR, which `compile` wrote, for a program that starts
+                                        an agent: needs no database, reads no setting of a server and keeps nothing.
+                                        REQUEST is {"params": {...}, "partition": null or "a date or time of its
+                                        schedule"}. It prints {"listening": ADDRESS}, a socket beside DIR, where
+                                        nobody but this user may write, then each fact of the journal. The line
+                                        `cancel` on standard input cancels the run; the end of input stops the node.
+                                        Exits with 0 if the run had ended, whatever its end, and all was printed
   ostro-server put-flow IR_JSON_FILE        with OSTRO_S3_* set, first stores the tasks' source, which `compile`
                                         wrote in source/ beside the file
   ostro-server deactivate FLOW
@@ -70,7 +78,7 @@ const USAGE: &str = "usage:
   ostro-server agent-gone AGENT
   ostro-server enable-feature NAME          once every node runs a binary that knows it; cannot be undone
   ostro-server leader
-The others talk to the nodes in OSTRO_SERVERS (http://127.0.0.1:7400), separated by commas.";
+The others talk to the nodes in OSTRO_SERVERS (http://127.0.0.1:7400), separated by commas."#;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -82,6 +90,11 @@ async fn main() -> anyhow::Result<()> {
         ["check-flow", files @ ..] => {
             files.iter().try_for_each(|file| check_flow(file).with_context(|| file.to_string()))
         }
+        // One line, whatever it was caused by: a developer reads it.
+        ["local", directory, flow, request] => {
+            local::run(Path::new(directory), flow, request).await.map_err(|error| anyhow::anyhow!("{error:#}"))
+        }
+        ["local", ..] => bail!(USAGE),
         [command, rest @ ..] => control(command, rest).await,
         [] => bail!(USAGE),
     }
@@ -123,7 +136,7 @@ async fn serve() -> anyhow::Result<()> {
     }
     let address = setting("OSTRO_ADDRESS", &format!("http://{listen}"));
     let node = node::Node {
-        url,
+        url: Some(url),
         shard,
         holder,
         address: address.clone(),

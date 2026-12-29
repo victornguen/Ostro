@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ostro_core::leader::Input;
+use ostro_core::model::RunId;
 use ostro_proto::v2::control_server::Control;
 use ostro_proto::v2::{self as proto, from_agent};
 use ostro_store::Store;
@@ -49,7 +50,7 @@ impl Gateway {
     }
 
     /// Returns once the leader has committed what follows from the input.
-    async fn decide(&self, input: Input) -> Result<Answer, Status> {
+    pub async fn decide(&self, input: Input) -> Result<Answer, Status> {
         let inbox = self.inbox().await?;
         let (reply, answer) = oneshot::channel();
         inbox.send(Command { input, reply: Some(reply) }).await.map_err(|_| stepped_down())?;
@@ -59,6 +60,31 @@ impl Gateway {
     async fn done(&self, input: Input) -> Answered<proto::Done> {
         self.decide(input).await?;
         Ok(Response::new(proto::Done {}))
+    }
+
+    /// Creates a run, or finds the one that has the key: its id, and whether it was there. No client of a cluster can
+    /// name a partition; a caller that does makes it with `scheduled_key` from a due time of the flow's schedule.
+    pub async fn create(
+        &self,
+        flow: String,
+        key: String,
+        params_json: &str,
+        partition: Option<String>,
+    ) -> Result<(RunId, bool), Status> {
+        wire::check_name("flow", &flow)?;
+        wire::check_name("key", &key)?;
+        let params = wire::params(params_json)?;
+        self.inbox().await?; // a standby need not read anything
+        // Keys of runs that finished long ago are only in the store, which the leader does not read. A key that is
+        // not there yet is in the leader's state, and the leader prefers that.
+        let existing = self.store.find_key(&flow, &key).await.map_err(|error| {
+            warn!("cannot read the run keys: {error}");
+            Status::unavailable("the journal's database did not answer, and nothing was changed")
+        })?;
+        match self.decide(Input::Trigger { flow, key, params, existing, partition }).await? {
+            Answer::Run { run, existed } => Ok((run, existed)),
+            other => Err(unexpected(other)),
+        }
     }
 
     pub async fn read(&self, read: impl FnOnce(Reply) -> Read) -> Result<Answer, Status> {
@@ -174,20 +200,8 @@ impl Control for Gateway {
 
     async fn trigger(&self, request: Request<proto::TriggerRequest>) -> Answered<proto::TriggerReply> {
         let proto::TriggerRequest { flow, key, params_json } = request.into_inner();
-        wire::check_name("flow", &flow)?;
-        wire::check_name("key", &key)?;
-        let params = wire::params(&params_json)?;
-        self.inbox().await?; // a standby need not read anything
-        // Keys of runs that finished long ago are only in the store, which the leader does not read. A key that is
-        // not there yet is in the leader's state, and the leader prefers that.
-        let existing = self.store.find_key(&flow, &key).await.map_err(|error| {
-            warn!("cannot read the run keys: {error}");
-            Status::unavailable("the journal's database did not answer, and nothing was changed")
-        })?;
-        match self.decide(Input::Trigger { flow, key, params, existing, partition: None }).await? {
-            Answer::Run { run, existed } => Ok(Response::new(proto::TriggerReply { run, existed })),
-            other => Err(unexpected(other)),
-        }
+        let (run, existed) = self.create(flow, key, &params_json, None).await?;
+        Ok(Response::new(proto::TriggerReply { run, existed }))
     }
 
     async fn cancel(&self, request: Request<proto::CancelRequest>) -> Answered<proto::Done> {
