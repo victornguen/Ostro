@@ -33,7 +33,9 @@ struct Compiled(PathBuf);
 impl Compiled {
     fn new(name: &str, flows: &[Json], limits: Json) -> Self {
         // Short: a socket's path has at most 104 bytes on some systems.
-        let made = Self(std::env::temp_dir().join(format!("ostro_l_{name}_{}", std::process::id())));
+        // Without links, as the node names it.
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let made = Self(temp.join(format!("ostro_l_{name}_{}", std::process::id())));
         std::fs::create_dir_all(made.ir()).unwrap();
         open_to(&made.0, 0o700);
         for flow in flows {
@@ -47,10 +49,28 @@ impl Compiled {
         self.0.join("ir")
     }
 
-    /// What is beside the compiler's output: the node's socket, while there is one.
+    /// A copy of the compiler's output in `NAME/ir/`, with NAME closed to others.
+    fn copy_in(&self, name: &str) -> PathBuf {
+        let ir = self.0.join(name).join("ir");
+        std::fs::create_dir_all(&ir).unwrap();
+        open_to(ir.parent().unwrap(), 0o700);
+        for file in std::fs::read_dir(self.ir()).unwrap().map(|entry| entry.unwrap().path()) {
+            std::fs::copy(&file, ir.join(file.file_name().unwrap())).unwrap();
+        }
+        ir
+    }
+
+    /// `text` in the file that the command reads it from. Its name is not that of a flow.
+    fn request(&self, text: &str) -> PathBuf {
+        let file = self.ir().join("request");
+        std::fs::write(&file, text).unwrap();
+        file
+    }
+
+    /// The files beside the compiler's output: the node's socket, while there is one.
     fn beside(&self) -> Vec<PathBuf> {
         let entries = std::fs::read_dir(&self.0).unwrap().map(|entry| entry.unwrap().path());
-        entries.filter(|path| *path != self.ir()).collect()
+        entries.filter(|path| !path.is_dir()).collect()
     }
 }
 
@@ -81,9 +101,9 @@ impl Drop for Compiled {
 }
 
 /// The command, with settings of a cluster around it that would stop it if it read them.
-fn command(ir: &Path, flow: &str, request: &str) -> Command {
+fn command(ir: &Path, flow: &str, request: &Path) -> Command {
     let mut command = Command::new(SERVER);
-    command.arg("local").arg(ir).args([flow, request]);
+    command.arg("local").arg(ir).arg(flow).arg(request);
     for name in ["DATABASE_URL", "HISTORY_URL", "LISTEN", "CONSOLE_LISTEN", "SHARD", "SNAPSHOT_SECS", "S3_ENDPOINT"] {
         command.env(format!("OSTRO_{name}"), "not to be read");
     }
@@ -109,7 +129,11 @@ impl Drop for Local {
 impl Local {
     /// Returns once the node said where it listens.
     async fn start(compiled: &Compiled, flow: &str, request: &str) -> Self {
-        let mut child = command(&compiled.ir(), flow, request).spawn().unwrap();
+        Self::start_from(&compiled.ir(), flow, &compiled.request(request)).await
+    }
+
+    async fn start_from(ir: &Path, flow: &str, request: &Path) -> Self {
+        let mut child = command(ir, flow, request).spawn().unwrap();
         let (stdin, stdout) = (child.stdin.take(), child.stdout.take().unwrap());
         let (heard, lines) = mpsc::unbounded_channel();
         std::thread::spawn(move || {
@@ -420,7 +444,7 @@ async fn the_node_exits_when_stdin_closes() {
 fn facts_that_cannot_be_printed_are_an_error() {
     let compiled = Compiled::new("closed", &[ir("f", &CHAIN, json!({}))], json!({}));
     for stdin_ends in [false, true] {
-        let mut child = command(&compiled.ir(), "f", PLAIN).spawn().unwrap();
+        let mut child = command(&compiled.ir(), "f", &compiled.request(PLAIN)).spawn().unwrap();
         BufReader::new(child.stdout.take().unwrap()).read_line(&mut String::new()).unwrap(); // and closes it
         let mut stdin = child.stdin.take();
         // The node may have met the closed pipe and gone before this is written.
@@ -443,7 +467,7 @@ fn facts_that_cannot_be_printed_are_an_error() {
 #[test]
 fn a_supervisor_that_reads_nothing_can_still_end_the_node() {
     let compiled = Compiled::new("unread", &[wide()], json!({}));
-    let mut child = command(&compiled.ir(), "f", PLAIN).spawn().unwrap();
+    let mut child = command(&compiled.ir(), "f", &compiled.request(PLAIN)).spawn().unwrap();
     let mut stdout = child.stdout.take().unwrap();
     stdout.read_exact(&mut [0; 1]).unwrap(); // it listens, and prints
     std::thread::sleep(Duration::from_millis(500));
@@ -468,11 +492,12 @@ async fn the_socket_is_its_users_alone_and_goes_with_the_node() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_directory_that_others_can_write_gets_no_socket() {
     let compiled = Compiled::new("open", &[ir("f", &CHAIN, json!({}))], json!({}));
+    open_to(&compiled.ir(), 0o755); // whatever the test's umask is, since others can reach it here
     for mode in [0o777, 0o1777, 0o770, 0o702] {
         open_to(&compiled.0, mode);
         // Before anything else: nothing that is wrong with the rest is looked at.
         let said = refused(&compiled, &compiled.ir(), "nope", "nonsense");
-        assert!(said.contains(&format!("{}, where other users can write", compiled.0.display())), "{said}");
+        assert!(said.contains(&format!("other users can write in {}, ", compiled.0.display())), "{said}");
         assert!(said.contains("mktemp -d") && said.contains("chmod go-w"), "{said}");
     }
     let user = std::fs::metadata(&compiled.0).unwrap().uid();
@@ -480,12 +505,67 @@ async fn a_directory_that_others_can_write_gets_no_socket() {
         eprintln!("SKIPPED: the test's user is the system's own, so /usr is no directory of another user");
     } else {
         let said = refused(&compiled, Path::new("/usr/bin"), "nope", "nonsense");
-        assert!(said.contains("/usr, which belongs to another user") && said.contains("mktemp -d"), "{said}");
+        assert!(said.starts_with("/usr belongs to another user, ") && said.contains("mktemp -d"), "{said}");
     }
     // Others may look: the socket itself is closed to them.
     for mode in [0o700, 0o755] {
         open_to(&compiled.0, mode);
         Local::start(&compiled, "f", PLAIN).await.close().await;
+    }
+}
+
+/// Whoever can write in a directory above could put another in the place of the one below.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directory_above_that_others_can_write_is_refused_unless_it_is_sticky() {
+    let compiled = Compiled::new("above", &[ir("f", &CHAIN, json!({}))], json!({}));
+    let private = compiled.copy_in("in");
+    for mode in [0o777, 0o770, 0o702] {
+        open_to(&compiled.0, mode);
+        let said = refused(&compiled, &private, "nope", "nonsense");
+        let words = format!("other users can write in {}, ", compiled.0.display());
+        assert!(said.starts_with(&words) && said.contains("mktemp -d"), "{said}");
+        assert_eq!(std::fs::read_dir(private.parent().unwrap()).unwrap().count(), 1, "something was made");
+    }
+    // As `/tmp` is: there nobody can rename or remove what is another's.
+    open_to(&compiled.0, 0o1777);
+    Local::start_from(&private, "f", &compiled.request(PLAIN)).await.close().await;
+}
+
+/// Whoever can write in it could put another flow in the place of the compiled one, or limits where there are none.
+/// The compiler makes it as the user's umask says, and 0002 is a usual one.
+#[tokio::test(flavor = "multi_thread")]
+async fn compiled_output_that_others_can_write_is_refused_where_they_can_reach_it() {
+    let compiled = Compiled::new("ir", &[ir("f", &CHAIN, json!({}))], json!({}));
+    for (parent, mode) in [(0o755, 0o775), (0o755, 0o777), (0o755, 0o1777), (0o710, 0o775), (0o701, 0o777)] {
+        open_to(&compiled.0, parent);
+        open_to(&compiled.ir(), mode);
+        let said = refused(&compiled, &compiled.ir(), "nope", "nonsense");
+        assert!(said.starts_with(&format!("other users can write in {}, ", compiled.ir().display())), "{said}");
+        assert!(
+            said.contains("only you can enter, such as `mktemp -d` makes") && said.contains("chmod go-w"),
+            "{said}"
+        );
+    }
+    for (parent, mode) in [(0o700, 0o775), (0o744, 0o777)] {
+        open_to(&compiled.0, parent);
+        open_to(&compiled.ir(), mode);
+        Local::start(&compiled, "f", PLAIN).await.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_on_the_way_is_resolved_and_the_address_has_none() {
+    let compiled = Compiled::new("link", &[ir("f", &CHAIN, json!({}))], json!({}));
+    let real = compiled.copy_in("in");
+    let (above, itself) = (compiled.0.join("la"), compiled.0.join("li"));
+    std::os::unix::fs::symlink(real.parent().unwrap(), &above).unwrap();
+    std::os::unix::fs::symlink(&real, &itself).unwrap();
+    for given in [above.join("ir"), itself] {
+        let local = Local::start_from(&given, "f", &compiled.request(PLAIN)).await;
+        assert_eq!(local.socket().parent(), real.parent(), "{}", local.address);
+        assert!(local.socket().exists());
+        epoch(&local.address).await.unwrap(); // and it is reached there
+        local.close().await;
     }
 }
 
@@ -499,7 +579,7 @@ fn nothing_that_is_at_the_sockets_path_is_followed_or_replaced() {
         let script = format!(r#"at="$1/ostro-$$.sock"; shift; {plant}; exec "$@""#);
         let mut shell = Command::new("sh");
         shell.arg("-c").arg(script).arg(&elsewhere).arg(&compiled.0);
-        shell.args([SERVER, "local"]).arg(compiled.ir()).args(["f", PLAIN]);
+        shell.args([SERVER, "local"]).arg(compiled.ir()).arg("f").arg(compiled.request(PLAIN));
         let output = shell.stdin(Stdio::null()).output().unwrap();
         let said = String::from_utf8(output.stderr).unwrap();
         assert_eq!(output.status.code(), Some(1), "{said}");
@@ -517,6 +597,10 @@ fn nothing_that_is_at_the_sockets_path_is_followed_or_replaced() {
 
 /// What the command says when it refuses: nothing on standard output, one line on standard error, no socket.
 fn refused(compiled: &Compiled, ir: &Path, flow: &str, request: &str) -> String {
+    refused_from(compiled, ir, flow, &compiled.request(request))
+}
+
+fn refused_from(compiled: &Compiled, ir: &Path, flow: &str, request: &Path) -> String {
     let output = command(ir, flow, request).output().unwrap();
     let said = String::from_utf8(output.stderr).unwrap();
     assert_eq!(output.status.code(), Some(1), "{said}");
@@ -556,16 +640,34 @@ fn a_run_that_cannot_be_is_refused_before_it_listens_in_words_that_help() {
         is(unknown, PLAIN, &format!("there is no flow `{unknown}` in {shown}: it has broken, daily, plain"));
     }
     has("broken", PLAIN, "`broken`: invalid IR: ");
-    has("plain", r#"{"params": [1], "partition": null}"#, "params must be a JSON object");
-    let form =
-        r#"it must be {"params": {...}, "partition": null or a text such as "2026-12-17"}, in a shell in quotes"#;
-    is("plain", "{params: {}}", &format!("the request is not JSON (key must be a string at line 1 column 2): {form}"));
-    has("plain", "", "the request is not JSON (EOF");
-    let unfit = "the request does not fit (missing field `params` at line 1 column 19): ";
-    is("plain", r#"{"partition": null}"#, &format!("{unfit}{form}"));
+    // Every word on the request names its file.
+    let file = compiled.request("");
+    let request = format!("the request in {}", file.display());
+    is("plain", r#"{"params": [1], "partition": null}"#, &format!("{request}: params must be a JSON object"));
+    let form = r#"it must be {"params": {...}, "partition": null or a text such as "2026-12-17"}"#;
+    let syntax = "is not JSON (key must be a string at line 1 column 2)";
+    is("plain", "{params: {}}", &format!("{request} {syntax}: {form}"));
+    has("plain", "", &format!("{request} is not JSON (EOF"));
+    let unfit = "does not fit (missing field `params` at line 1 column 19)";
+    is("plain", r#"{"partition": null}"#, &format!("{request} {unfit}: {form}"));
+    std::fs::write(&file, [0xff]).unwrap();
+    let said = refused_from(&compiled, &ir, "plain", &file);
+    assert!(said.starts_with(&format!("{request}: ")) && said.contains("UTF-8"), "{said}");
+    for (file, words) in [(compiled.0.join("none"), "No such file"), (ir.clone(), "Is a directory")] {
+        let said = refused_from(&compiled, &ir, "plain", &file);
+        assert!(said.starts_with(&format!("the request in {}: {words}", file.display())), "{said}");
+    }
     has("plain", r#"{"params": {}, "partitions": null}"#, "unknown field `partitions`");
+    // Without the value: what is in the wrong place may be a secret all the same.
+    for text in [r#""s3cret""#, " 53237", r#"["s3cret"]"#, r#"[{"n": 1}, null]"#] {
+        is("plain", text, &format!("{request} is not a JSON object: {form}"));
+    }
+    for partition in ["53237", "53.5", "true", r#"["s3cret"]"#, r#"{"s3cret": 1}"#] {
+        let unfit = "does not fit (the partition is neither null nor a text)";
+        is("plain", &format!(r#"{{"params": {{}}, "partition": {partition}}}"#), &format!("{request} {unfit}: {form}"));
+    }
     let large = json!({"params": {"text": "x".repeat(70_000)}, "partition": null}).to_string();
-    has("plain", &large, "params are larger than");
+    has("plain", &large, &format!("{request}: params are larger than 65536 bytes"));
 
     let missing = refused(&compiled, &compiled.0.join("missing"), "plain", PLAIN);
     assert!(missing.contains("/missing: "), "{missing}");
@@ -610,15 +712,17 @@ fn a_socket_path_the_system_does_not_take_is_refused() {
     open_to(deep.parent().unwrap(), 0o700);
     std::fs::write(deep.join("f.json"), ir("f", &CHAIN, json!({})).to_string()).unwrap();
     std::fs::write(deep.join("limits.json"), "{}").unwrap();
-    let output = command(&deep, "f", PLAIN).output().unwrap();
-    let said = String::from_utf8(output.stderr).unwrap();
-    assert!(!output.status.success() && output.stdout.is_empty(), "{said}");
-    assert!(said.lines().count() == 1 && said.contains("use a directory with a shorter path"), "{said}");
+    // Before the request is read, and so before anything is bound.
+    let said = refused(&compiled, &deep, "f", "nonsense");
+    let path = deep.parent().unwrap().display();
+    assert!(said.starts_with(&format!("the socket's path {path}/ostro-")), "{said}");
+    assert!(said.contains(" is too long: ") && said.contains("inside one with a shorter path"), "{said}");
 }
 
 #[test]
 fn the_command_without_its_arguments_says_how_it_is_used() {
     let output = Command::new(SERVER).args(["local", "ir"]).output().unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8(output.stderr).unwrap().contains("ostro-server local DIR FLOW REQUEST"));
+    let said = String::from_utf8(output.stderr).unwrap();
+    assert!(said.contains("ostro-server local DIR FLOW REQUEST_FILE") && said.contains("mode 0600"));
 }

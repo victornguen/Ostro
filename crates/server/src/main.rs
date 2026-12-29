@@ -58,13 +58,17 @@ const USAGE: &str = r#"usage:
                                         and OSTRO_S3_ENDPOINT, _BUCKET, _REGION, _KEY, _SECRET (all or none): where
                                         the console reads the tasks' source and logs
   ostro-server check-flow IR_JSON_FILE ...   needs no server
-  ostro-server local DIR FLOW REQUEST       runs FLOW once from DIR, which `compile` wrote, for a program that starts
+  ostro-server local DIR FLOW REQUEST_FILE  runs FLOW once from DIR, which `compile` wrote, for a program that starts
                                         an agent: needs no database, reads no setting of a server and keeps nothing.
-                                        REQUEST is {"params": {...}, "partition": null or "a date or time of its
-                                        schedule"}. It prints {"listening": ADDRESS}, a socket beside DIR, where
-                                        nobody but this user may write, then each fact of the journal. The line
-                                        `cancel` on standard input cancels the run; the end of input stops the node.
-                                        Exits with 0 if the run had ended, whatever its end, and all was printed
+                                        The file, because others can read a command line, is one that only you can
+                                        read, by its mode 0600 or where it is, and holds
+                                        {"params": {...}, "partition": null or "a date or time of its schedule"}.
+                                        It prints {"listening": ADDRESS}, a socket beside DIR, then each fact of the
+                                        journal. Nobody but this user may write in the directory that DIR is in, in
+                                        one above unless that is sticky, as /tmp is, or in DIR if they can reach it:
+                                        `mktemp -d` makes a good one. The line `cancel` on standard input cancels the
+                                        run; the end of input stops the node. Exits with 0 if the run had ended,
+                                        whatever its end, and all was printed
   ostro-server put-flow IR_JSON_FILE        with OSTRO_S3_* set, first stores the tasks' source, which `compile`
                                         wrote in source/ beside the file
   ostro-server deactivate FLOW
@@ -91,9 +95,9 @@ async fn main() -> anyhow::Result<()> {
             files.iter().try_for_each(|file| check_flow(file).with_context(|| file.to_string()))
         }
         // One line, whatever it was caused by: a developer reads it.
-        ["local", directory, flow, request] => {
-            local::run(Path::new(directory), flow, request).await.map_err(|error| anyhow::anyhow!("{error:#}"))
-        }
+        ["local", directory, flow, request] => local::run(Path::new(directory), flow, Path::new(request))
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:#}")),
         ["local", ..] => bail!(USAGE),
         [command, rest @ ..] => control(command, rest).await,
         [] => bail!(USAGE),

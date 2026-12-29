@@ -59,7 +59,9 @@ const LEADS: Duration = Duration::from_secs(10);
 #[serde(deny_unknown_fields)]
 struct Request {
     params: Json,
-    partition: Option<String>,
+    /// Of any type, because the parser's words on a wrong one would repeat the value.
+    #[serde(default)]
+    partition: Json,
 }
 
 /// What is asked for, checked as far as it can be before anything runs.
@@ -94,15 +96,24 @@ fn compiled(directory: &Path) -> anyhow::Result<Vec<String>> {
     Ok(flows)
 }
 
-fn asked(directory: &Path, id: &str, request: &str) -> anyhow::Result<Asked> {
-    // Not what was received: parameters may hold secrets.
-    let request: Request = serde_json::from_str(request).map_err(|error| {
-        let what = if error.is_data() { "does not fit" } else { "is not JSON" };
-        let form = r#"{"params": {...}, "partition": null or a text such as "2026-12-17"}"#;
-        anyhow!("the request {what} ({error}): it must be {form}, in a shell in quotes")
-    })?;
+fn asked(directory: &Path, id: &str, request: &Path) -> anyhow::Result<Asked> {
+    let shown = format!("the request in {}", request.display());
+    let text = std::fs::read_to_string(request).with_context(|| shown.clone())?;
+    let form = r#"it must be {"params": {...}, "partition": null or a text such as "2026-12-17"}"#;
+    // Never a value from the file, not even one in the wrong place: it may be a secret.
+    let request: Request = match serde_json::from_str(&text) {
+        Err(error) if !error.is_data() => bail!("{shown} is not JSON ({error}): {form}"),
+        _ if !text.trim_start().starts_with('{') => bail!("{shown} is not a JSON object: {form}"),
+        Err(error) => bail!("{shown} does not fit ({error}): {form}"),
+        Ok(request) => request,
+    };
+    let partition = match request.partition {
+        Json::Null => None,
+        Json::String(partition) => Some(partition),
+        _ => bail!("{shown} does not fit (the partition is neither null nor a text): {form}"),
+    };
     let params_json = request.params.to_string();
-    let params = wire::params(&params_json).map_err(refusal)?;
+    let params = wire::params(&params_json).map_err(refusal).context(shown)?;
 
     // Looked up among the names there are, so that no name reaches another file.
     let known = compiled(directory)?;
@@ -123,7 +134,7 @@ fn asked(directory: &Path, id: &str, request: &str) -> anyhow::Result<Asked> {
         absent.join(", ")
     );
 
-    let partition = match (&request.partition, &flow.ir().schedule) {
+    let partition = match (&partition, &flow.ir().schedule) {
         (None, _) => None,
         (Some(_), None) => {
             bail!("`{id}` has no schedule, so none of its runs has a partition on a worker: leave the partition out")
@@ -172,25 +183,52 @@ impl Drop for Bound {
     }
 }
 
-/// Where the socket goes: beside `directory`. Whoever can write there could put a socket of their own in its place, and
-/// the agent would run this user's tasks as they say, so there must be nobody else who can.
-fn place(directory: &Path) -> anyhow::Result<PathBuf> {
-    let directory = std::path::absolute(directory)?;
-    let beside = directory.parent().context("the compiler's output is the root directory")?;
-    let shown = beside.display();
-    let found = std::fs::metadata(beside).with_context(|| shown.to_string())?;
+/// Refuses `directory`, whose path has no links, if others could change what is in it, or put another socket in the
+/// place of the node's in `beside`, its parent. Whoever does that gives the agent its orders, and the agent runs this
+/// user's tasks as they say. What the modes do not show, such as an access control list, is not looked for.
+fn guarded(directory: &Path, beside: &Path) -> anyhow::Result<()> {
     // The standard library does not say who the user is, but the system says it of the other end of a socket.
     let user = UnixStream::pair()?.0.peer_cred()?.uid();
-    let private = "compile into a directory inside one that only you can write, such as `mktemp -d` makes";
-    ensure!(found.uid() == user, "the socket would go in {shown}, which belongs to another user: {private}");
-    ensure!(
-        found.mode() & 0o022 == 0,
-        "the socket would go in {shown}, where other users can write: {private}, or forbid it with `chmod go-w`"
-    );
+    let private = "compile into a directory inside one that only you can enter, such as `mktemp -d` makes";
+    // Not `metadata`: the owner of a directory on the way can have put a link to a good one in its place by now.
+    let read = |at: &Path| std::fs::symlink_metadata(at).with_context(|| at.display().to_string());
+    // The compiler makes `directory` as the umask says, often writable by the group: no harm where nobody can reach it.
+    let hidden = read(beside)?.mode() & 0o011 == 0;
+    for at in directory.ancestors() {
+        let (found, shown) = (read(at)?, at.display());
+        ensure!(found.is_dir(), "{shown} is not a directory, or no longer: {private}");
+        // Above the socket's directory it is enough that nobody else can put another in the place of the one below: root
+        // may, and in a sticky directory only the owner of an entry or of the directory. In the socket's directory and in
+        // the compiler's output others could also add a file, sticky or not.
+        let above = at != directory && at != beside;
+        let trusted = found.uid() == user || at != beside && found.uid() == 0;
+        ensure!(trusted, "{shown} belongs to another user, who could decide what runs here: {private}");
+        let excused = above && found.mode() & 0o1000 != 0 || at == directory && hidden;
+        let closed = found.mode() & 0o022 == 0 || excused;
+        let forbid = "or forbid it with `chmod go-w`";
+        ensure!(closed, "other users can write in {shown}, and so decide what runs here: {private}, {forbid}");
+    }
+    Ok(())
+}
+
+/// `directory` without links, and where the socket goes: beside it.
+fn place(directory: &Path) -> anyhow::Result<(PathBuf, PathBuf)> {
+    // First, and from here on under this name only: a link could be turned elsewhere after the checks.
+    let directory = directory.canonicalize().with_context(|| directory.display().to_string())?;
+    let beside = directory.parent().context("the compiler's output is the root directory")?;
+    guarded(&directory, beside)?;
     let path = beside.join(format!("ostro-{}.sock", std::process::id()));
+    // The only thing that this refuses in a path without a zero byte is its length, which differs between systems.
+    if std::os::unix::net::SocketAddr::from_pathname(&path).is_err() {
+        let (shown, bytes) = (path.display(), path.as_os_str().len());
+        bail!(
+            "the socket's path {shown} is too long: it has {bytes} bytes, and a socket's may have about 100; compile \
+             into a directory inside one with a shorter path"
+        );
+    }
     // `bind` alone does not do: on macOS it follows a link that leads nowhere and makes the socket there.
     match std::fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(path),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok((directory, path)),
         Err(error) => Err(error).with_context(|| path.display().to_string()),
         Ok(_) => bail!("{} is there already, perhaps from a run that was killed: remove it", path.display()),
     }
@@ -204,11 +242,7 @@ fn bind(path: PathBuf) -> anyhow::Result<(UnixSocket, Bound, String)> {
     let text = path.to_str().filter(|path| !path.contains(','));
     let address = format!("unix:{}", text.with_context(|| format!("no address can name {shown}"))?);
     let socket = UnixSocket::new_stream()?;
-    socket.bind(&path).map_err(|error| {
-        let shorter =
-            if error.kind() == ErrorKind::InvalidInput { "; use a directory with a shorter path" } else { "" };
-        anyhow!("cannot listen on {shown}: {error}{shorter}")
-    })?;
+    socket.bind(&path).with_context(|| format!("cannot listen on {shown}"))?;
     let bound = Bound(path);
     std::fs::set_permissions(&bound.0, std::fs::Permissions::from_mode(0o600)).context(shown)?;
     Ok((socket, bound, address))
@@ -307,11 +341,12 @@ async fn cancel(gateway: &Gateway, run: RunId) -> bool {
     }
 }
 
-/// Runs `flow`, as `request` says, from the compiler's output in `directory`, until standard input ends. An error if the
-/// run has not ended by then.
-pub async fn run(directory: &Path, flow: &str, request: &str) -> anyhow::Result<()> {
-    let path = place(directory)?;
-    let asked = asked(directory, flow, request)?;
+/// Runs `flow` from the compiler's output in `directory`, until standard input ends. An error if the run has not ended by
+/// then. `request` is the path of a file: every user of the machine can read a process's arguments, and parameters may
+/// hold secrets.
+pub async fn run(directory: &Path, flow: &str, request: &Path) -> anyhow::Result<()> {
+    let (directory, path) = place(directory)?;
+    let asked = asked(&directory, flow, request)?;
     // From here on a signal waits until it is asked for, so none of these leaves the socket's file behind.
     let signals = [SignalKind::terminate(), SignalKind::interrupt(), SignalKind::hangup(), SignalKind::quit()];
     let mut signals = signals.into_iter().map(signal).collect::<io::Result<Vec<_>>>()?;
@@ -405,4 +440,34 @@ pub async fn run(directory: &Path, flow: &str, request: &str) -> anyhow::Result<
     rest.context("nobody read the last facts")??;
     ensure!(journal.ended, "stopped before the run ended");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// As the path is when somebody has put a link in it after it was resolved. What the link leads to is good.
+    #[tokio::test]
+    async fn a_link_on_the_resolved_path_is_refused_whatever_it_leads_to() {
+        let temp = std::env::temp_dir().canonicalize().unwrap().join(format!("ostro_u_link_{}", std::process::id()));
+        let good = temp.join("good/in/ir");
+        std::fs::create_dir_all(&good).unwrap();
+        for directory in [temp.clone(), temp.join("good"), temp.join("good/in"), good.clone()] {
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::os::unix::fs::symlink("good", temp.join("above")).unwrap();
+        std::os::unix::fs::symlink("good/in", temp.join("beside")).unwrap();
+        std::os::unix::fs::symlink("good/in/ir", temp.join("itself")).unwrap();
+        let check =
+            |directory: &Path| guarded(directory, directory.parent().unwrap()).map_err(|error| error.to_string());
+        let said = [("above", "above/in/ir"), ("beside", "beside/ir"), ("itself", "itself")]
+            .map(|(link, directory)| (temp.join(link), check(&temp.join(directory))));
+        let fine = check(&good);
+        std::fs::remove_dir_all(&temp).unwrap();
+        assert_eq!(fine, Ok(()));
+        for (link, said) in said {
+            let said = said.unwrap_err();
+            assert!(said.starts_with(&format!("{} is not a directory", link.display())), "{said}");
+        }
+    }
 }
