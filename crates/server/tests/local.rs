@@ -542,7 +542,7 @@ async fn compiled_output_that_others_can_write_is_refused_where_they_can_reach_i
         let said = refused(&compiled, &compiled.ir(), "nope", "nonsense");
         assert!(said.starts_with(&format!("other users can write in {}, ", compiled.ir().display())), "{said}");
         assert!(
-            said.contains("only you can enter, such as `mktemp -d` makes") && said.contains("chmod go-w"),
+            said.contains("only you can enter, such as `mktemp -d` makes") && said.contains("chmod -R go-w"),
             "{said}"
         );
     }

@@ -205,7 +205,12 @@ fn guarded(directory: &Path, beside: &Path) -> anyhow::Result<()> {
         ensure!(trusted, "{shown} belongs to another user, who could decide what runs here: {private}");
         let excused = above && found.mode() & 0o1000 != 0 || at == directory && hidden;
         let closed = found.mode() & 0o022 == 0 || excused;
-        let forbid = "or forbid it with `chmod go-w`";
+        // In the compiler's output the files count too: under a umask that leaves the directory open they are as open.
+        let forbid = if at == directory {
+            "or forbid it there and for the files in it with `chmod -R go-w`"
+        } else {
+            "or forbid it with `chmod go-w`"
+        };
         ensure!(closed, "other users can write in {shown}, and so decide what runs here: {private}, {forbid}");
     }
     Ok(())
