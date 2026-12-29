@@ -33,6 +33,12 @@ const MARKS = {
       <path d="M2.95 11.05l8.1-8.1" />
     </>
   ),
+  pause: (
+    <>
+      {ring}
+      <path d="M5.4 4.9v4.2M8.6 4.9v4.2" />
+    </>
+  ),
 };
 
 export type Mark = keyof typeof MARKS;
@@ -56,7 +62,7 @@ const RUNS: Partial<Record<Tone, typeof MARKS.run>> = {
 export function StateMark({
   mark,
   word,
-  tone = mark === "end" ? "off" : mark,
+  tone = mark === "end" ? "off" : mark === "pause" ? "wait" : mark,
   bare,
 }: {
   mark: Mark;

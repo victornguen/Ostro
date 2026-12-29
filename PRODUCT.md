@@ -49,7 +49,8 @@ Confirmed for the first version:
 
 - Live state only: flows, unfinished runs with their tasks, pools and their use, agents, the leader. A run that
   ended is known for a short time after; older history is not kept in a form the console can read yet.
-- Trigger a run with parameters, and cancel a run. Nothing else changes state from the console.
+- Trigger a run with parameters, cancel a run, and pause or resume a flow's schedule. Nothing else changes state from
+  the console.
 - No sign-in and no roles yet. The console is reachable on the local machine only until they exist.
 - A task's sheet shows what each attempt printed, while it runs and after, from object storage. No search in a log, no
   download of the whole of one, and no redaction of secrets: what a task prints is shown.

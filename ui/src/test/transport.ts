@@ -12,7 +12,8 @@ export const node = {
   delay: 0,
   // Calls of one kind that fail with this code.
   fails: {} as Partial<Record<Method, Code>>,
-  // What a call that fails says, as a server's own words. Absent: nobody that could speak was reached.
+  // What a call that fails says, as a server's own words, which may be none. Absent: nobody that could speak was
+  // reached.
   says: undefined as string | undefined,
   epoch: 2n as bigint | undefined,
   // What a read of this kind answers beside the head. Absent: the head alone.
@@ -40,7 +41,7 @@ async function hear(method: Method, call: string) {
   node.calls.push(call);
   if (node.delay) await new Promise((resolve) => setTimeout(resolve, node.delay));
   const code = node.down ? Code.Unavailable : node.fails[method];
-  if (code) throw new ConnectError(node.says ?? "refused", code, node.says ? SAYS : undefined);
+  if (code) throw new ConnectError(node.says ?? "refused", code, node.says === undefined ? undefined : SAYS);
 }
 
 // The console's own options are passed on, so that its interceptors and its time limit apply here too.
@@ -113,6 +114,10 @@ export function createGrpcWebTransport(options: { interceptors?: Interceptor[]; 
         },
         async cancel({ run }) {
           await hear("cancel", `cancel ${run}`);
+          return {};
+        },
+        async setPaused({ flow, paused }) {
+          await hear("setPaused", `setPaused ${flow} ${paused}`);
           return {};
         },
       });

@@ -114,6 +114,26 @@ test.each<[string, MessageInitShape<typeof OverviewSchema>, string]>([
     "Next by schedule: b at 03:25:00.",
   ],
   ["a schedule with nothing due", { flows: [{ id: "a", schedule: cron }] }, "No flow is due by schedule."],
+  [
+    "one paused schedule",
+    { flows: [{ id: "a", schedule: cron, paused: true }] },
+    "No flow is due by schedule: a is paused.",
+  ],
+  [
+    "several paused schedules, of the flows listed",
+    { flows: ["a", "b", "c"].map((id) => ({ id, schedule: cron, paused: true })), flowsLeftOut: 1 },
+    "Of the flows listed, none is due by schedule: a and 2 more are paused.",
+  ],
+  [
+    "a paused flow without a schedule is not named",
+    {
+      flows: [
+        { id: "a", paused: true },
+        { id: "b", schedule: cron },
+      ],
+    },
+    "No flow is due by schedule.",
+  ],
   ["flows left out", { flows: [{ id: "a" }], flowsLeftOut: 3 }, "Of the flows listed, none is due by schedule."],
   [
     "a due time, flows left out",

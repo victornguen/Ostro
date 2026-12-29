@@ -3,8 +3,9 @@
 import { type CSSProperties, memo, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { formatTime, ms, nodeName, serverNow } from "../api/clock";
 import { endedSince } from "../api/ended";
+import { isPaused } from "../api/flow";
 import { list, type RemarkText, remarkText } from "../api/remark";
-import { dueText, runState, spanText } from "../api/run";
+import { andMore, dueText, runState, spanText } from "../api/run";
 import { useSettings } from "../api/settings";
 import {
   type FlowRow,
@@ -36,6 +37,7 @@ import { type Linked, useLinkedRow } from "./linked";
 import { pack } from "./pack";
 import { RunLink } from "./RunLink";
 import { rowLink } from "./rowLink";
+import { StateMark } from "./StateMark";
 import { Button } from "./ui/button";
 import { cn } from "./ui/cn";
 import { Segmented } from "./ui/segmented";
@@ -293,9 +295,11 @@ type LanesProps = {
   overSide: Side;
 };
 
+// A paused schedule has no time: it is named where nothing falls due, left of the line of now.
 function DueLane({ flows, axis, width }: { flows: FlowRow[]; axis: Range; width: number }) {
   const due = dueMarks(axis, flows, width);
   const dueNames = due.map(({ time, flows }) => `${list(flows)} ${formatTime(time)}`);
+  const paused = flows.filter(isPaused).map(({ id }) => id);
   return (
     <div className="lane-row">
       <div className="label">
@@ -304,8 +308,16 @@ function DueLane({ flows, axis, width }: { flows: FlowRow[]; axis: Range; width:
       <div
         className="lane"
         role="img"
-        aria-label={`Due by schedule: ${dueNames.join("; ") || "nothing in the time shown"}`}
+        aria-label={`Due by schedule: ${dueNames.join("; ") || "nothing in the time shown"}${
+          paused.length > 0 ? `. Paused: ${list(paused)}.` : ""
+        }`}
       >
+        {paused.length > 0 && (
+          <span className="due-paused" title={`Paused: ${list(paused)}`}>
+            <StateMark mark="pause" word="Paused" />
+            <span className="names">{andMore(paused)}</span>
+          </span>
+        )}
         {due.map(({ time, left, label }, index) => (
           <span key={time} className="due" style={{ left: percent(left) }} title={dueNames[index]}>
             {label && (

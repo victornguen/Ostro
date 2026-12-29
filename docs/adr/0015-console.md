@@ -56,6 +56,13 @@ passes it on as it passes `Cancel`, and it is safe to repeat: asking for the sta
 flow's row and its page say `paused`, and give no next due time meanwhile. A leader that does not know the call yet, in
 the middle of an upgrade, answers UNIMPLEMENTED.
 
+**What the app does with a press.** It asks nothing first. A refusal stands by the button in the server's words; the
+older leader's has none, so the app says that the leader runs an older build. Neither counts against the node: it
+answered. The node may read the change a moment after the leader has made it, so the app does not show a state before an
+answer has it: it asks for the page, and if that still has the old state, once more after a second, and the button says
+"Pausing" or "Resuming" until then. After that it shows what the node says. "Paused" is taken from the flow's
+`paused` and its schedule, never from a missing due time.
+
 **"Run again" is a `Trigger`.** A run's page, live or from history, opens the flow's trigger dialog with each field
 holding the run's value, so a new run with the same parameters takes two clicks. It is a new, manual run on the flow's
 current version: the fields are that version's, and a parameter it declares no more is not sent. It has no partition,

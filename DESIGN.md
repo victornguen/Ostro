@@ -255,7 +255,7 @@ are at the head of this file. A test holds their contrasts.
 Each tone has a base for shapes and fills, an `-ink` for words and a `-soft` tint that both stand on.
 
 - `run`: work under way, and the held part of a capacity.
-- `wait`: waiting, retrying, an agent that is not connected, a full limit, old data.
+- `wait`: waiting, retrying, an agent that is not connected, a full limit, old data, a paused schedule.
 - `fail`: failed, a limit that does not exist, a refusal.
 - `done`: succeeded, connected.
 - `off`: cancelled, cancelling, not taken, upstream failed, not active.
@@ -520,6 +520,24 @@ lane begins with the task and its state. Under "Latest ended" on the list of flo
 each of up to five runs, the latest at the right, each with its run's key and state; the latest one's badge and time
 stand beside them. In the strip of last runs each mark is 12px and stands under its run's bar, and the link's name says
 the state.
+
+### A paused schedule
+
+A flow with a schedule has "Pause schedule" or "Resume schedule", a default button, left of "Trigger run"; neither asks
+first. While the schedule is paused, a mark "Paused" (a ring with two bars, `wait` tone) stands where the plain "Active"
+would, in the head of the flow's page and in its row of the list of flows; a flow that is not active has both marks.
+Where the next due time stands it reads "paused". On the Overview the lane "Due by schedule", which has nothing left of
+the line of now, holds the mark and the flows' names there. An empty board says so where no other flow listed is due, and
+names the first paused flow and how many more. Under the buttons
+the page says "The schedule creates no runs while paused. Publishing the flow again does not resume it. Times missed
+during the pause get no run.", which takes the place of most of the empty line under the heading: where it is one line,
+nothing below moves; on a narrow page it takes three, and what is below moves down by two of them. A refusal stands there
+too, in the server's words. A press is under way, and the
+button says "Pausing" or "Resuming", until an answer has the new state; a node that is still behind after a second
+question is shown as it answers. "Pausing" or "Resuming", and then "Schedule paused" or "Schedule resumed" once the page
+shows it, are read out from a status that is not shown; a change that nobody pressed for is not, and a refusal goes once
+the page shows the change made. At 720px and narrower the two buttons of such a flow have a row of their own, so that
+neither the mark nor the longer label moves them.
 
 ### Board and tables
 

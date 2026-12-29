@@ -130,6 +130,32 @@
     --washed: 8%;
     background: color-mix(in srgb, var(--run) var(--washed), transparent);
   }
+  /* The paused schedules, at the start of the line of what falls due and short of the line of now. The names go under
+     the mark where the two have no room side by side, and the lane is then higher. */
+  .due-paused {
+    position: relative;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    align-content: center;
+    gap: 0 7px;
+    width: calc(var(--now, 1) * 100%);
+    min-height: 100%;
+    padding: 2px 4px 2px 8px;
+    color: var(--ink-2);
+    font-size: 0.75rem;
+    white-space: nowrap;
+    /* Above the grid's lines, which are positioned: none runs through a name. */
+    .names {
+      position: relative;
+      min-width: 0;
+      padding: 0 4px;
+      margin-left: -4px;
+      background: var(--sheet);
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+  }
   /* Runs that ended, under those that have not: a stronger line between, and their names quieter. */
   .lane-row:has(+ .lane-row.is-first-over) {
     border-bottom-color: var(--rule-2);

@@ -20,6 +20,7 @@ import {
   queryClient,
   recentRunsQuery,
   runQuery,
+  setPaused,
   sourceQuery,
   taskDataQuery,
   trigger,
@@ -205,6 +206,18 @@ test("an accepted trigger is an answer, though it has no head", async () => {
   await trigger({ flow: "chain", key: "k" });
   expect(heard().failed).toBe(false);
   expect(heard().head).toBe(before);
+});
+
+test.each([
+  ["in its own words", Code.Unavailable, "no leader is known now, and nothing was changed"],
+  ["with no words, as an older leader does", Code.Unimplemented, ""],
+])("a server that cannot pause and says so %s has answered", async (_name, code, words) => {
+  await queryClient.fetchQuery(overviewQuery());
+  node.fails = { setPaused: code };
+  node.says = words;
+  await expect(setPaused("tick", true)).rejects.toThrow();
+  expect(node.calls.at(-1)).toBe("setPaused tick true");
+  expect(heard().failed).toBe(false);
 });
 
 test("a call that gets no answer in time is a failure", async () => {

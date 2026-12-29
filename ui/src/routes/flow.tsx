@@ -22,6 +22,7 @@ import { LazyGraph } from "../components/LazyGraph";
 import { useLinked } from "../components/linked";
 import { NextDue } from "../components/NextDue";
 import { PageHead } from "../components/PageHead";
+import { PauseButton, PauseNote, usePausing } from "../components/PauseSchedule";
 import { RunStrip } from "../components/RunStrip";
 import { Heard, Said } from "../components/Said";
 import { DeclaredSheet } from "../components/TaskSheet";
@@ -50,6 +51,7 @@ function OneFlow({ id, onHeard }: { id: string; onHeard: (words: string) => void
   const { data } = answer;
   const unknown = useFailure(answer, id) === Code.NotFound;
   useSettings(); // How times are written.
+  const pausing = usePausing(id);
   const [triggering, setTriggering] = useState(false);
   const opener = useRef<HTMLButtonElement>(null);
   function onClose() {
@@ -84,9 +86,10 @@ function OneFlow({ id, onHeard }: { id: string; onHeard: (words: string) => void
   return (
     <>
       {crumbs}
-      <PageHead title={id} live={live}>
+      <PageHead title={id} live={live} under={<PauseNote flow={flow} pausing={pausing} />}>
         <Active flow={flow} />
-        <div className="actions">
+        <div className={flow.schedule?.kind.case ? "actions has-schedule" : "actions"}>
+          <PauseButton flow={flow} pausing={pausing} stale={live.stale} />
           {/* As on a run's page: nothing is started from data that is old. */}
           <Button
             ref={opener}

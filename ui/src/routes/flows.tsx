@@ -4,7 +4,7 @@ import { Link } from "@tanstack/react-router";
 import { overviewQuery } from "../api/client";
 import { nodeName } from "../api/clock";
 import { endedByFlow } from "../api/ended";
-import { scheduleWords, shortVersion } from "../api/flow";
+import { isPaused, scheduleWords, shortVersion } from "../api/flow";
 import { useLive } from "../api/live";
 import { runState } from "../api/run";
 import { useSettings } from "../api/settings";
@@ -19,9 +19,19 @@ import type { FlowRow, Overview, RunRow } from "../gen/console_pb";
 
 const None = ({ children }: { children: string }) => <span className="muted">{children}</span>;
 
-// That a flow is active is a setting and no success, so it is a plain word. That it is not, is marked.
-export const Active = ({ flow }: { flow: FlowRow }) =>
-  flow.active ? "Active" : <StateMark mark="end" word="Not active" />;
+const Paused = () => <StateMark mark="pause" word="Paused" />;
+
+// That a flow is active is a setting and no success, so it is a plain word. That it is not, or that its schedule is
+// paused, is marked: the mark of a pause stands where the plain word would.
+export function Active({ flow }: { flow: FlowRow }) {
+  if (flow.active) return isPaused(flow) ? <Paused /> : "Active";
+  return (
+    <>
+      <StateMark mark="end" word="Not active" />
+      {isPaused(flow) && <Paused />}
+    </>
+  );
+}
 
 const MARKS = 5;
 
@@ -94,11 +104,15 @@ function FlowTable({ overview: { flows, flowsLeftOut, ended }, node }: { overvie
                   <Latest flow={flow.id} ended={latest.get(flow.id)} />
                 </Cell>
                 <Cell>
-                  <Active flow={flow} />
+                  <span className="flow-state">
+                    <Active flow={flow} />
+                  </span>
                 </Cell>
                 <Cell data-label="Schedule">{scheduleWords(flow.schedule) || <None>none</None>}</Cell>
                 <Cell data-label="Next due">
-                  <NextDue flow={flow} />
+                  <span className="next-due">
+                    <NextDue flow={flow} />
+                  </span>
                 </Cell>
                 <Cell data-label="Pool">{flow.pool || <None>none</None>}</Cell>
                 <Cell data-label="Version" title={flow.version || undefined}>

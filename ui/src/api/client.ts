@@ -29,8 +29,14 @@ export function serverWords(error: unknown): string | undefined {
   return metadata.has("grpc-status") ? rawMessage || undefined : undefined;
 }
 
+// A server's answer that it has no such call, in no words: that of a build from before the call.
+export function isOlder(error: unknown) {
+  const { code, metadata, rawMessage } = ConnectError.from(error);
+  return code === Code.Unimplemented && metadata.has("grpc-status") && !rawMessage;
+}
+
 // Those that change something. Whether they succeed says nothing of the pages.
-const CHANGES: readonly unknown[] = [Console.method.trigger, Console.method.cancel];
+const CHANGES: readonly unknown[] = [Console.method.trigger, Console.method.cancel, Console.method.setPaused];
 
 // History's own calls. They say nothing of the node: history that does not answer is no node that does not, and its
 // answer does not make up for a page that the node could not read. The pages' live calls tell. A task's values are
@@ -65,8 +71,10 @@ const observe: Interceptor = (next) => async (request) => {
     noteAnswer((response.message as { head?: Head }).head);
     return response;
   } catch (error) {
-    // Neither does a change that a server could not make and said why: the dialog has its words.
-    const spoken = CHANGES.includes(request.method) && serverWords(error) !== undefined;
+    // Neither does a change that a server could not make and said why: the dialog, or what stands by the button, has
+    // its words. An older leader says of a pause only that it has no such call.
+    const older = request.method === Console.method.setPaused && isOlder(error);
+    const spoken = CHANGES.includes(request.method) && (serverWords(error) !== undefined || older);
     if (isRefusal(error) || spoken) noteAnswer();
     // A call the console gave up itself says nothing of the server. The signal tells it from a deadline that passed.
     else if (request.signal.reason?.name !== "AbortError") noteFailure(serverWords(error));
@@ -386,3 +394,5 @@ export const gapsQuery = () =>
 export const trigger = (request: MessageInitShape<typeof TriggerRequestSchema>) => client.trigger(request);
 
 export const cancel = (run: string) => client.cancel({ run });
+
+export const setPaused = (flow: string, paused: boolean) => client.setPaused({ flow, paused });

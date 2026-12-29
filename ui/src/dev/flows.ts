@@ -320,6 +320,7 @@ export function flowPage(
   return {
     head,
     flow,
+    paused: flow.paused,
     tasks: specsOf(id, graph),
     edges: edgesOf(graph),
     params: PARAMS[id] ?? [],

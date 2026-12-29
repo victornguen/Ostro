@@ -2,6 +2,7 @@
 import type { Mark, Tone } from "../components/StateMark";
 import { FailedBy, type Overview, Rank, type RunRow, RunState, type Span, SpanKind } from "../gen/console_pb";
 import { formatDuration, formatLasted, formatTime, ms } from "./clock";
+import { isPaused } from "./flow";
 import { list, remarkText, sentence } from "./remark";
 
 type Group = "running" | "waiting" | "cancelling" | "silent";
@@ -121,6 +122,9 @@ export function ordered(runs: RunRow[], order: Order): RunRow[] {
   return [...runs].sort((a, b) => (order === "newest" ? ms(b.createdMs) - ms(a.createdMs) : a.rank - b.rank));
 }
 
+// Several names in the room of one: the first, and how many more.
+export const andMore = ([first = "", ...rest]: string[]) => (rest.length ? `${first} and ${rest.length} more` : first);
+
 export function emptyBoard({ flows, flowsLeftOut }: Overview): string {
   let next: { id: string; due: number } | undefined;
   for (const { id, nextDueMs } of flows) {
@@ -130,8 +134,12 @@ export function emptyBoard({ flows, flowsLeftOut }: Overview): string {
   if (next) {
     return `Next by schedule${flowsLeftOut > 0 ? ", of the flows listed" : ""}: ${next.id} at ${formatTime(next.due)}.`;
   }
-  if (flowsLeftOut > 0) return "Of the flows listed, none is due by schedule.";
-  return flows.some(({ schedule }) => schedule?.kind.case) ? "No flow is due by schedule." : "No flow has a schedule.";
+  const paused = flows.filter(isPaused).map(({ id }) => id);
+  const why = paused.length > 0 ? `: ${andMore(paused)} ${paused.length === 1 ? "is" : "are"} paused.` : ".";
+  if (flowsLeftOut > 0) return `Of the flows listed, none is due by schedule${why}`;
+  return flows.some(({ schedule }) => schedule?.kind.case)
+    ? `No flow is due by schedule${why}`
+    : "No flow has a schedule.";
 }
 
 const SPAN_WORDS: Record<SpanKind, string> = {

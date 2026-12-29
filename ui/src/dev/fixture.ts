@@ -571,6 +571,9 @@ function head() {
   };
 }
 
+// The next times as they were made up, for a schedule that is resumed.
+const due = new Map(overview.flows.map(({ id, nextDueMs }) => [id, nextDueMs]));
+
 export function createGrpcWebTransport({ interceptors = [] }: { interceptors?: Interceptor[] }) {
   return createRouterTransport(
     ({ service }) => {
@@ -594,6 +597,12 @@ export function createGrpcWebTransport({ interceptors = [] }: { interceptors?: I
             : { fromHistory: true },
         trigger: (request) => trigger(request, runs),
         cancel: canceller(runs, ended),
+        setPaused: ({ flow, paused }) => {
+          // As a server does: a paused schedule has no next time.
+          const nextDueMs = paused ? undefined : due.get(flow);
+          Object.assign(overview.flows.find((each) => each.id === flow) ?? {}, { paused, nextDueMs });
+          return {};
+        },
       });
     },
     { transport: { interceptors: [...interceptors, says] } },

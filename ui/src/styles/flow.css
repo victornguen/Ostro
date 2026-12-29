@@ -7,6 +7,45 @@
     margin-left: auto;
     align-self: center;
   }
+  /* What stands under the actions: what a pause means, and why a press of its button did nothing. */
+  .schedule-note {
+    text-align: right;
+    font-size: 0.8125rem;
+    .refusal {
+      padding-top: 8px;
+      color: var(--fail-ink);
+      font-weight: 600;
+      overflow-wrap: anywhere;
+    }
+    .raw {
+      margin-top: 2px;
+      color: var(--ink-2);
+      font-weight: 400;
+    }
+  }
+  .paused-words {
+    padding-top: 6px;
+    line-height: 18px;
+    color: var(--ink-2);
+    text-wrap: balance;
+  }
+  /* The sentence takes most of the room of the empty line under it, so that it moves the page by nothing where it is one
+     line. */
+  .page-top:has(.paused-words) .said:empty {
+    min-height: 12px;
+    padding: 0;
+  }
+  /* Narrow, the two buttons have a row of their own in either state of the schedule: a longer label or the mark in the
+     head moves them nowhere. */
+  @media (max-width: 720px) {
+    .page-head .actions.has-schedule {
+      flex-basis: 100%;
+      margin-left: 0;
+    }
+    .schedule-note {
+      text-align: left;
+    }
+  }
   .facts {
     display: flex;
     flex-wrap: wrap;
@@ -48,6 +87,15 @@
   .board .count {
     text-align: right;
   }
+  /* A flow that is not active and is paused has two marks. */
+  .flow-state {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    /* A mark's height, held by a plain word too, so that a row is as high in either state. */
+    min-height: 22px;
+  }
   /* How a flow's latest runs ended: a mark each, the latest at the right, then the word and time of the latest. */
   .latest {
     display: inline-flex;
@@ -71,6 +119,15 @@
   @media (min-width: 721px) {
     .board.flows .latest-ended > * {
       width: 262px;
+    }
+    /* The room of its widest mark, so that a pause moves no column. */
+    .board.flows .flow-state {
+      min-width: 100px;
+    }
+    /* And that of a time of today, which the word takes the place of. */
+    .board.flows .next-due {
+      display: inline-block;
+      min-width: 8ch;
     }
     /* A page of few rows: they are taller, and the name is what they are found by. */
     .board.flows td {

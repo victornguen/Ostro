@@ -1,6 +1,6 @@
 // What a flow's schedule and a task's state say in words.
 import type { Mark, Tone } from "../components/StateMark";
-import { type Schedule, type TaskRow, TaskState } from "../gen/console_pb";
+import { type FlowRow, type Schedule, type TaskRow, TaskState } from "../gen/console_pb";
 import { ms } from "./clock";
 
 const UNITS = [
@@ -71,3 +71,7 @@ export function taskState({ state, remark }: Pick<TaskRow, "state" | "remark">) 
     : (STATES[state] ?? STATES[TaskState.UNSPECIFIED]);
   return { word, look, ...LOOKS[look] };
 }
+
+// Whether a flow's schedule is paused. It takes the schedule to say so: the servers say `paused` of a flow without one
+// too, and leave out the time of the next run for other reasons than a pause.
+export const isPaused = ({ paused, schedule }: FlowRow) => paused && schedule?.kind.case !== undefined;
