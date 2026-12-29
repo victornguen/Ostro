@@ -6,7 +6,7 @@ use std::time::Duration;
 use ostro_core::model::{Ms, RunId};
 use sqlx::postgres::{PgListener, PgPoolOptions};
 
-use crate::{PLAIN_NAME, Store, StoreError, journal_options, millis};
+use crate::{Journal, PLAIN_NAME, Store, StoreError, journal_options, millis};
 
 /// A batch with more rows than this would take long enough to write to cost the lease.
 pub const MOST_ROWS: usize = 5_000;
@@ -23,7 +23,8 @@ pub struct Held {
     /// The journal continues after this seq.
     pub last_seq: i64,
     /// The database's clock at the takeover: all leaders read the same clock. It can still be set back, or differ
-    /// after a database failover, so the caller keeps the times it journals from going back.
+    /// after a database failover, so the caller keeps the times it journals from going back. Of a journal in memory
+    /// it is this machine's clock.
     pub now: Ms,
 }
 
@@ -70,16 +71,22 @@ pub struct LeaderInfo {
 
 /// Notifications of commits to one shard's journal.
 pub struct Tail {
-    listener: PgListener,
+    /// `None`: of a journal in memory.
+    listener: Option<PgListener>,
     shard: i16,
 }
 
 impl Tail {
     /// The newest `last_seq` after a commit. Notifications sent while the connection was down are lost without a word,
-    /// so callers also poll.
+    /// so callers also poll. Of a journal in memory it never returns.
     pub async fn recv(&mut self) -> Result<i64, StoreError> {
+        // Only followers wait for this, and they poll too; the one node of a journal in memory soon leads, and then
+        // needs no telling. An error would be reported and tried again for ever, and an answer without a commit would
+        // have the caller spin.
+        // ponytail: wake it from `append` when several nodes in one process must follow each other within a poll.
+        let Some(listener) = &mut self.listener else { return std::future::pending().await };
         loop {
-            let notification = self.listener.recv().await?;
+            let notification = listener.recv().await?;
             if let Some((shard, seq)) = notification.payload().split_once(':')
                 && shard.parse() == Ok(self.shard)
                 && let Ok(seq) = seq.parse()
@@ -95,13 +102,7 @@ impl Store {
     /// leader finds and ends them; holder names must differ between processes. The timeouts keep a takeover from
     /// waiting on a leader that froze or vanished in the middle of a batch.
     pub async fn connect_as(url: &str, shard: i16, holder: &str) -> Result<Self, StoreError> {
-        // Postgres cuts application names at 63 bytes and replaces what is not printable ASCII: such a name would
-        // never be found again.
-        // Nor may it be the name of plain sessions, which a takeover would then end.
-        let printable = holder.bytes().all(|byte| byte.is_ascii_graphic());
-        if holder.is_empty() || holder.len() > 63 || !printable || holder == PLAIN_NAME {
-            return Err(StoreError::Holder(holder.to_owned()));
-        }
+        check_holder(holder)?;
         let options = journal_options(url)?;
         // sqlx cannot set keepalives on its side; the server's settings let Postgres drop a leader that vanished.
         let options = options.application_name(holder).options([
@@ -116,17 +117,23 @@ impl Store {
             ("tcp_keepalives_count", "3"),
         ]);
         let pool = PgPoolOptions::new().max_connections(1).acquire_timeout(Duration::from_secs(5));
-        Ok(Self { pool: pool.connect_with(options).await?, shard })
+        Ok(Self { journal: Journal::Postgres(pool.connect_with(options).await?), shard })
     }
 
     /// Takes the lease if it has expired, or nobody ever held it, by the database's clock. Only on a store from
     /// [`Store::connect_as`] with the same `holder`. Ends the sessions of the holder it replaces first, so a frozen
     /// old leader cannot hold the lock on the lease row. Every takeover adds 1 to the epoch.
+    ///
+    /// A journal in memory has no sessions to end or to tell holders apart by: any clone may ask for any holder.
     pub async fn take_over(&self, holder: &str, address: &str, lasts: Duration) -> Result<Option<Held>, StoreError> {
+        let pool = match &self.journal {
+            Journal::Postgres(pool) => pool,
+            Journal::Memory(memory) => return memory.take_over(holder, address, lasts),
+        };
         // The next takeover ends the sessions named like the holder: a holder that its sessions are not named after
         // would make it end the wrong ones, or none.
         let sql = "select current_setting('application_name') = $1";
-        if !sqlx::query_scalar::<_, bool>(sql).bind(holder).fetch_one(&self.pool).await? {
+        if !sqlx::query_scalar::<_, bool>(sql).bind(holder).fetch_one(pool).await? {
             return Err(StoreError::Holder(holder.to_owned()));
         }
         // Reads without a lock: a standby that asks while the lease is held must neither wait for a batch nor end
@@ -138,7 +145,7 @@ impl Store {
                                         and a.datname = current_database() and a.pid <> pg_backend_pid())
                    from core_lease l, lateral (select l.expires_at < clock_timestamp() as expired) e
                    where l.shard = $1";
-        let row: Option<(bool, i64)> = sqlx::query_as(sql).bind(self.shard).fetch_optional(&self.pool).await?;
+        let row: Option<(bool, i64)> = sqlx::query_as(sql).bind(self.shard).fetch_optional(pool).await?;
         if let Some((false, _)) = row {
             return Ok(None);
         }
@@ -151,7 +158,7 @@ impl Store {
                    where l.expires_at < clock_timestamp()
                    returning epoch, last_seq, to_ms(clock_timestamp())";
         let query = sqlx::query_as(sql).bind(self.shard).bind(holder).bind(address).bind(millis(lasts));
-        let row: Option<(i64, i64, i64)> = query.fetch_optional(&self.pool).await?;
+        let row: Option<(i64, i64, i64)> = query.fetch_optional(pool).await?;
         Ok(row.map(|(epoch, last_seq, now)| Held { epoch, last_seq, now }))
     }
 
@@ -173,6 +180,10 @@ impl Store {
         if rows > MOST_ROWS || bytes > MOST_BYTES {
             return Err(StoreError::TooBig { rows, bytes });
         }
+        let pool = match &self.journal {
+            Journal::Postgres(pool) => pool,
+            Journal::Memory(memory) => return memory.append(epoch, prev_seq, facts, keys, lasts),
+        };
         // Seqs and the new `last_seq` come from the same array, in SQL: no caller can commit a gap or a repeat.
         let sql = "with lease as (
                        update core_lease
@@ -207,9 +218,11 @@ impl Store {
             .bind(keys.iter().map(|key| key.generation).collect::<Vec<_>>())
             .bind(CHANNEL);
         // Until `COMMIT` is sent, a failure leaves nothing behind: the transaction cannot commit without it.
-        let mut batch = self.pool.begin().await?;
+        let mut batch = pool.begin().await?;
         let last_seq: Option<i64> = query.fetch_optional(&mut *batch).await.map_err(|error| match error {
-            sqlx::Error::Database(ref db) if db.constraint() == Some("run_key_pkey") => StoreError::KeyClash(error),
+            sqlx::Error::Database(ref db) if db.constraint() == Some("run_key_pkey") => {
+                StoreError::KeyClash(error.to_string())
+            }
             error => StoreError::Database(error),
         })?;
         let Some(last_seq) = last_seq else {
@@ -223,15 +236,23 @@ impl Store {
 
     /// Planned hand-off: the holder lets its lease end now, so a standby can take over at once.
     pub async fn release(&self, epoch: i64) -> Result<(), StoreError> {
+        let pool = match &self.journal {
+            Journal::Postgres(pool) => pool,
+            Journal::Memory(memory) => return memory.release(epoch),
+        };
         let sql = "update core_lease set expires_at = clock_timestamp() where shard = $1 and epoch = $2";
-        let done = sqlx::query(sql).bind(self.shard).bind(epoch).execute(&self.pool).await?;
+        let done = sqlx::query(sql).bind(self.shard).bind(epoch).execute(pool).await?;
         if done.rows_affected() == 1 { Ok(()) } else { Err(StoreError::Fenced(epoch)) }
     }
 
     /// Where the journal ends, whoever leads; 0 while nobody ever has.
     pub async fn last_seq(&self) -> Result<i64, StoreError> {
+        let pool = match &self.journal {
+            Journal::Postgres(pool) => pool,
+            Journal::Memory(memory) => return Ok(memory.last_seq()),
+        };
         let sql = "select last_seq from core_lease where shard = $1";
-        let seq: Option<i64> = sqlx::query_scalar(sql).bind(self.shard).fetch_optional(&self.pool).await?;
+        let seq: Option<i64> = sqlx::query_scalar(sql).bind(self.shard).fetch_optional(pool).await?;
         Ok(seq.unwrap_or(0))
     }
 
@@ -243,6 +264,10 @@ impl Store {
     /// Facts after `seq`, in ascending seq: at most `limit`, and none that takes their payloads over [`MOST_BYTES`]
     /// but the first, without which a reader would never get past it. So only an empty page is the journal's end.
     pub async fn read_page(&self, seq: i64, limit: i64) -> Result<Page, StoreError> {
+        let pool = match &self.journal {
+            Journal::Postgres(pool) => pool,
+            Journal::Memory(memory) => return Ok(memory.read_page(seq, limit)),
+        };
         // One statement, so that the fact before the page is of the same journal as the page. A payload's length is
         // known without reading it, and the ones that are left out are not read.
         let sql = "select seq, to_ms(at), kind, payload,
@@ -255,7 +280,7 @@ impl Store {
                    where bytes <= $4 or bytes = octet_length(payload) order by seq";
         let query = sqlx::query_as(sql).bind(self.shard).bind(seq).bind(limit).bind(MOST_BYTES as i64);
         type Row = (i64, Ms, String, Vec<u8>, Option<Ms>);
-        let rows: Vec<Row> = query.fetch_all(&self.pool).await?;
+        let rows: Vec<Row> = query.fetch_all(pool).await?;
         let before = rows.first().and_then(|row| row.4);
         let facts = rows.into_iter().map(|(seq, at, kind, payload, _)| Entry { seq, at, kind, payload }).collect();
         Ok(Page { before, facts })
@@ -265,58 +290,91 @@ impl Store {
     /// so never call it on a store from [`Store::connect_as`]: that store has only one, and its batches would wait
     /// for it in vain.
     pub async fn listen(&self) -> Result<Tail, StoreError> {
-        let mut listener = PgListener::connect_with(&self.pool).await?;
+        let pool = match &self.journal {
+            Journal::Postgres(pool) => pool,
+            Journal::Memory(_) => return Ok(Tail { listener: None, shard: self.shard }),
+        };
+        let mut listener = PgListener::connect_with(pool).await?;
         listener.listen(CHANNEL).await?;
-        Ok(Tail { listener, shard: self.shard })
+        Ok(Tail { listener: Some(listener), shard: self.shard })
     }
 
     pub async fn find_key(&self, flow: &str, key: &str) -> Result<Option<RunId>, StoreError> {
+        let pool = match &self.journal {
+            Journal::Postgres(pool) => pool,
+            Journal::Memory(memory) => return Ok(memory.find_key(flow, key)),
+        };
         let sql = "select run_id from run_key where shard = $1 and flow_id = $2 and run_key = $3";
-        Ok(sqlx::query_scalar(sql).bind(self.shard).bind(flow).bind(key).fetch_optional(&self.pool).await?)
+        Ok(sqlx::query_scalar(sql).bind(self.shard).bind(flow).bind(key).fetch_optional(pool).await?)
     }
 
     /// The current leader; `None` when the lease has expired or was never taken.
     pub async fn leader(&self) -> Result<Option<LeaderInfo>, StoreError> {
+        let pool = match &self.journal {
+            Journal::Postgres(pool) => pool,
+            Journal::Memory(memory) => return Ok(memory.leader()),
+        };
         let sql = "select epoch, holder, address, last_seq from core_lease
                    where shard = $1 and expires_at >= clock_timestamp()";
-        let row: Option<(i64, String, String, i64)> =
-            sqlx::query_as(sql).bind(self.shard).fetch_optional(&self.pool).await?;
+        let row: Option<(i64, String, String, i64)> = sqlx::query_as(sql).bind(self.shard).fetch_optional(pool).await?;
         Ok(row.map(|(epoch, holder, address, last_seq)| LeaderInfo { epoch, holder, address, last_seq }))
     }
 
     /// Keeps the latest three: one bad snapshot still leaves older ones to recover from. Partitions are dropped only
     /// up to the oldest of them, so each stays usable.
     pub async fn put_snapshot(&self, seq: i64, body: &[u8]) -> Result<(), StoreError> {
+        let pool = match &self.journal {
+            Journal::Postgres(pool) => pool,
+            Journal::Memory(memory) => return memory.put_snapshot(seq, body),
+        };
         // A snapshot of a seq the journal has not reached would let partitions go that no snapshot covers. The same
         // seq again keeps the first body: both are the same folded state.
         let sql = "insert into snapshot as s (shard, seq, body)
                    select $1, $2, $3 where $2 <= (select last_seq from core_lease where shard = $1)
                    on conflict (shard, seq) do update set body = s.body";
-        let done = sqlx::query(sql).bind(self.shard).bind(seq).bind(body).execute(&self.pool).await?;
+        let done = sqlx::query(sql).bind(self.shard).bind(seq).bind(body).execute(pool).await?;
         if done.rows_affected() == 0 {
             return Err(StoreError::SnapshotAhead(seq));
         }
         let sql = "delete from snapshot where shard = $1
                    and seq < (select seq from snapshot where shard = $1 order by seq desc offset 2 limit 1)";
-        sqlx::query(sql).bind(self.shard).execute(&self.pool).await?;
+        sqlx::query(sql).bind(self.shard).execute(pool).await?;
         Ok(())
     }
 
     pub async fn latest_snapshot(&self) -> Result<Option<(i64, Vec<u8>)>, StoreError> {
+        let pool = match &self.journal {
+            Journal::Postgres(pool) => pool,
+            Journal::Memory(memory) => return Ok(memory.latest_snapshot()),
+        };
         let sql = "select seq, body from snapshot where shard = $1 order by seq desc limit 1";
-        Ok(sqlx::query_as(sql).bind(self.shard).fetch_optional(&self.pool).await?)
+        Ok(sqlx::query_as(sql).bind(self.shard).fetch_optional(pool).await?)
     }
 
     /// Creates partitions for the coming days. Without one for a fact's day, its batch cannot be committed.
     pub async fn keep_fact_partitions(&self) -> Result<(), StoreError> {
-        sqlx::query("select keep_fact_partitions($1)").bind(FACT_DAYS_AHEAD).execute(&self.pool).await?;
+        // In memory the facts are not split by day.
+        let Journal::Postgres(pool) = &self.journal else { return Ok(()) };
+        sqlx::query("select keep_fact_partitions($1)").bind(FACT_DAYS_AHEAD).execute(pool).await?;
         Ok(())
     }
 
     /// Drops old partitions whose facts the oldest kept snapshot of every shard covers. Locks the journal for a
     /// moment.
     pub async fn drop_old_fact_partitions(&self) -> Result<(), StoreError> {
-        sqlx::query("select drop_old_fact_partitions($1)").bind(FACT_DAYS_KEPT).execute(&self.pool).await?;
+        // In memory nothing is dropped: no local run gets as old as the facts that this lets go of.
+        let Journal::Postgres(pool) = &self.journal else { return Ok(()) };
+        sqlx::query("select drop_old_fact_partitions($1)").bind(FACT_DAYS_KEPT).execute(pool).await?;
         Ok(())
     }
+}
+
+/// Postgres cuts application names at 63 bytes and replaces what is not printable ASCII: such a name would never be
+/// found again. Nor may it be the name of plain sessions, which a takeover would then end.
+pub(crate) fn check_holder(holder: &str) -> Result<(), StoreError> {
+    let printable = holder.bytes().all(|byte| byte.is_ascii_graphic());
+    if holder.is_empty() || holder.len() > 63 || !printable || holder == PLAIN_NAME {
+        return Err(StoreError::Holder(holder.to_owned()));
+    }
+    Ok(())
 }

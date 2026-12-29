@@ -1,4 +1,4 @@
-//! The journal in Postgres. This crate holds all SQL.
+//! The journal, in Postgres or, for a run on one machine, in memory. This crate holds all SQL.
 
 use std::time::Duration;
 
@@ -6,6 +6,7 @@ use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 
 mod history;
 mod journal;
+mod memory;
 pub use history::{
     Blame, EndedRun, FailedTask, Gap, History, MOST_ATTEMPTS, MOST_OUTPUT_BYTES, Outcome, PastAttempt, PastOutputs,
     PastRun, PastTask, Pinned, Projector, Reach, Wanted,
@@ -30,7 +31,7 @@ pub enum StoreError {
     TooBig { rows: usize, bytes: usize },
     /// A run key is taken already. Nothing was written: the leader that tried is wrong and steps down.
     #[error("run key taken: {0}")]
-    KeyClash(sqlx::Error),
+    KeyClash(String),
     /// The connection failed at or after `COMMIT`: the batch may or may not be in the journal.
     #[error("the outcome of a commit is unknown: {0}")]
     Unknown(sqlx::Error),
@@ -46,8 +47,14 @@ pub enum StoreError {
 
 #[derive(Debug, Clone)]
 pub struct Store {
-    pool: PgPool,
+    journal: Journal,
     shard: i16,
+}
+
+#[derive(Debug, Clone)]
+enum Journal {
+    Postgres(PgPool),
+    Memory(memory::Memory),
 }
 
 impl Store {
@@ -57,15 +64,23 @@ impl Store {
         let options =
             options.application_name(PLAIN_NAME).options([("statement_timeout", "30s"), ("lock_timeout", "10s")]);
         let pool = PgPoolOptions::new().max_connections(connections).acquire_timeout(Duration::from_secs(10));
-        Ok(Self { pool: pool.connect_with(options).await?, shard })
+        Ok(Self { journal: Journal::Postgres(pool.connect_with(options).await?), shard })
+    }
+
+    /// A journal of its own in this process's memory, gone with the last clone: they all share it. It answers as one in
+    /// Postgres does, but for what is said at each call.
+    pub fn memory() -> Self {
+        Self { journal: Journal::Memory(memory::Memory::default()), shard: 0 }
     }
 
     /// Brings the schema up to date. Call it while holding the lease: a migration may lock tables that the active
     /// core writes.
     pub async fn migrate(&self) -> Result<(), StoreError> {
+        // In memory there is no schema.
+        let Journal::Postgres(pool) = &self.journal else { return Ok(()) };
         // An index build may take longer than any statement of the core. The later setting wins.
         // Not under a leader's name either, so that a takeover cannot end a migration halfway.
-        let options = (*self.pool.connect_options()).clone().application_name(PLAIN_NAME);
+        let options = (*pool.connect_options()).clone().application_name(PLAIN_NAME);
         let options = options.options([("statement_timeout", "0")]);
         let pool = PgPoolOptions::new().max_connections(1).connect_with(options).await?;
         let migrated = sqlx::migrate!().run(&pool).await;
@@ -75,8 +90,9 @@ impl Store {
 
     /// Creates the schema in a database that has none. An existing one is left to [`Store::migrate`].
     pub async fn create(&self) -> Result<(), StoreError> {
+        let Journal::Postgres(pool) = &self.journal else { return Ok(()) }; // as in `migrate`
         let sql = "select to_regclass('core_lease') is null";
-        if sqlx::query_scalar(sql).fetch_one(&self.pool).await? {
+        if sqlx::query_scalar(sql).fetch_one(pool).await? {
             self.migrate().await?; // nodes that start together wait for each other there
         }
         Ok(())
