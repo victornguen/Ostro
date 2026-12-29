@@ -11,6 +11,7 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -95,8 +96,10 @@ pub struct Settings {
     /// a result not written by then is lost, and the next agent reports its attempt failed.
     pub disk_wait: Duration,
     /// Where outputs by reference and logs go. Without it, an attempt that has such an output, or an input by
-    /// reference, is refused, and what tasks print stays in one file of this machine.
+    /// reference, is refused, and what tasks print stays in one file of this machine, unless `keep_logs`.
     pub storage: Option<Arc<Storage>>,
+    /// Without storage, each attempt still has a file of its own for what it prints, and the file stays.
+    pub keep_logs: bool,
     /// How long what a task printed may wait to be sent to storage.
     pub log_flush: Duration,
     /// The programs a command task may run, each matched as written. Empty: no command task runs.
@@ -234,6 +237,8 @@ pub struct Agent {
     writing: Option<std::thread::JoinHandle<()>>,
     /// With storage.
     logs: Option<Logs>,
+    /// With `keep_logs`: where each attempt's file is made and left.
+    kept: Option<PathBuf>,
     /// Time the monotonic clock left out, such as a suspend. Only grows; added to every instant the agent takes.
     lost: Cell<Duration>,
     /// The wall clock, replaceable in tests.
@@ -324,6 +329,11 @@ impl Agent {
                 None
             }
         };
+        // Absolute: the runner host need not stay in the directory it was started in.
+        let kept = settings.keep_logs.then(|| std::path::absolute(&directory)).transpose()?;
+        if let Some(kept) = &kept {
+            info!("what each attempt prints is kept in a file of its own in {}", kept.display());
+        }
         let told = settings.capacity;
         Ok(Self {
             settings,
@@ -331,6 +341,7 @@ impl Agent {
             written: disk.written,
             writing: Some(disk.thread),
             logs,
+            kept,
             lost: Cell::new(Duration::ZERO),
             wall: Box::new(SystemTime::now),
             checked: Cell::new((SystemTime::now(), now)),
@@ -705,6 +716,12 @@ impl Agent {
         // One that is refused has no process, so nothing to print.
         let logs = self.logs.as_ref().filter(|_| matches!(stage, Stage::Preparing { .. }));
         let log = logs.and_then(|logs| logs.begin(token.task, values.place.clone()));
+        // Named as one that is shipped, with no cursor beside it: nothing is ever to be sent of it.
+        let log = log.or_else(|| {
+            let kept = self.kept.as_ref()?;
+            let cursor = Cursor { task: token.task, place: values.place.clone(), ..Cursor::default() };
+            kept.join(cursor.name()).to_str().map(str::to_owned)
+        });
         self.attempts.insert(key, Attempt { token, id, entrypoint, log, lease, timeout, start, values, stage });
         self.fork_waiting();
     }
@@ -1687,6 +1704,7 @@ mod tests {
             grace: Duration::from_millis(100),
             disk_wait: Duration::from_secs(10),
             storage: None,
+            keep_logs: false,
             log_flush: Duration::from_secs(2),
             commands: vec![],
         }

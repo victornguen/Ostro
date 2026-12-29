@@ -9,13 +9,14 @@ mod storage;
 
 use std::ffi::OsStr;
 use std::fs::OpenOptions;
+use std::io::IsTerminal as _;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
 use ostro_proto::v2 as proto;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep};
 use tracing::{info, warn};
 
@@ -60,6 +61,19 @@ Settings, from the environment:
   OSTRO_KILL_AFTER_MS   10000                   a stopped task is killed this long after the soft signal, at most 10000
   OSTRO_DISK_WAIT_MS    10000                   on SIGTERM, how long the agent waits for its disk writes once its
                                                 tasks are gone; past it the disk is taken to hang
+  OSTRO_KEEP_LOGS       not set                 `yes`: without object storage too, what each attempt prints goes to a
+                                                file of its own, which stays: logs/{run}_{task}_{attempt}_{nonce} in
+                                                OSTRO_AGENT_DIR, the four numbers of its token. Nothing bounds the size
+                                                or redacts what is in it, and it stays until someone removes it.
+                                                Refused with OSTRO_S3_*, under which a log is removed once it is stored
+  OSTRO_STOP_WITH_STDIN not set                 `yes`: the end of standard input, or a failure to read it, stops the
+                                                agent as SIGTERM does, once it has started. Give it a pipe that is held
+                                                open: a terminal is refused, and an input already at its end
+                                                (`< /dev/null`, a closed descriptor 0, a container run without `-i`)
+                                                stops the agent at once, with status 0. Without this setting standard
+                                                input is not read
+                        These two are `yes` or not set. They are for a program that starts an agent of its own for
+                        one run on a developer's machine.
   OSTRO_S3_ENDPOINT, OSTRO_S3_BUCKET, OSTRO_S3_REGION, OSTRO_S3_KEY, OSTRO_S3_SECRET
                         all or none             object storage for values by reference: http://HOST[:PORT] (path
                                                 style, no TLS), a bucket with versioning enabled, its region and
@@ -67,9 +81,9 @@ Settings, from the environment:
                                                 answer 404). What each task prints is kept there too. Without
                                                 them, a task with a value by reference is refused as the platform's
                                                 failure, and what tasks print stays in the file `processes` of
-                                                OSTRO_AGENT_DIR. The settings are not given to tasks, but
-                                                a task runs as the agent's user and on Linux can read them from the
-                                                agent's environment.
+                                                OSTRO_AGENT_DIR (but see OSTRO_KEEP_LOGS). The settings are
+                                                not given to tasks, but a task runs as the agent's user and on Linux
+                                                can read them from the agent's environment.
 Requirements: the agent must be able to read every process in the process table, process 1 included. On Linux,
 /proc is mounted without hidepid (or with hidepid=0 or off); a capability to read past hidepid is not supported.
 A kill program must take `kill -s NAME -- PID -PGID`. On Linux the soft limit of open files must cover the
@@ -123,7 +137,17 @@ async fn main() -> anyhow::Result<()> {
         log_flush: millis("OSTRO_LOG_FLUSH_MS", LOG_FLUSH_MS)?,
         commands: commands(std::env::var_os("OSTRO_COMMANDS").as_deref())?,
         storage: Storage::from(|name| std::env::var(name).ok()).map_err(anyhow::Error::msg)?.map(std::sync::Arc::new),
+        keep_logs: yes("OSTRO_KEEP_LOGS", std::env::var_os("OSTRO_KEEP_LOGS").as_deref())?,
     };
+    let stop_with_stdin = yes("OSTRO_STOP_WITH_STDIN", std::env::var_os("OSTRO_STOP_WITH_STDIN").as_deref())?;
+    // Refused rather than ignored: whoever asks for files that stay must not find them removed once they are stored.
+    if settings.keep_logs && settings.storage.is_some() {
+        bail!("OSTRO_KEEP_LOGS is for an agent without object storage: leave it or OSTRO_S3_* unset");
+    }
+    // Read from the background, a terminal gets the whole process suspended (SIGTTIN), and SIGTERM no longer ends it.
+    if stop_with_stdin && std::io::stdin().is_terminal() {
+        bail!("OSTRO_STOP_WITH_STDIN: standard input is a terminal; give the agent a pipe that is held open instead");
+    }
     // The server would refuse every `Up` of such an agent.
     if settings.capacity > MOST_CAPACITY {
         bail!("OSTRO_CAPACITY must not exceed {MOST_CAPACITY}");
@@ -156,6 +180,9 @@ async fn main() -> anyhow::Result<()> {
     }
     std::fs::create_dir_all(&directory)?;
     let (spool, earlier) = Spool::open(&directory)?;
+    if stop_with_stdin {
+        info!("the agent stops when its standard input ends");
+    }
 
     // What the agent before this one started is gone before anything of it is reported.
     let known: Vec<procs::Proc> =
@@ -189,7 +216,10 @@ async fn main() -> anyhow::Result<()> {
     while spool.log_held()? {
         orphans_end(waiting_since).await?;
     }
-    spool.put_aside(&earlier.logs)?;
+    // Kept logs have no cursor either, and are looked for by their names: none of them is moved or removed.
+    if !settings.keep_logs {
+        spool.put_aside(&earlier.logs)?;
+    }
 
     let (listener, socket) = runner::listen(&directory.join("runner"))?;
     let (events, heard) = mpsc::channel(1024);
@@ -200,10 +230,20 @@ async fn main() -> anyhow::Result<()> {
     let grace = settings.grace;
     let host = tokio::spawn(runner::supervise(command, socket, directory, processes, grace, host_pid, stop));
     let mut terminate = signal(SignalKind::terminate())?;
+    // Both are heard from here on. While the agent starts, SIGTERM is not caught yet and kills it outright, and the end
+    // of standard input is not looked at: the agent starts, then stops.
+    let stdin = stop_with_stdin.then(stdin_ended).transpose()?;
     let stop = async move {
+        let stdin = async {
+            match stdin {
+                Some(ended) => drop(ended.await),
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             _ = terminate.recv() => {},
             _ = tokio::signal::ctrl_c() => {},
+            () = stdin => info!("standard input ended: stopping as on SIGTERM"),
         }
     };
     info!(agent = settings.name, "started");
@@ -212,6 +252,18 @@ async fn main() -> anyhow::Result<()> {
     stopping.send_replace(true);
     host.await?;
     Ok(())
+}
+
+/// Resolves once standard input ends or cannot be read. A thread of its own reads it: such a read cannot be cancelled,
+/// and one on the runtime's threads would keep the agent from exiting after a signal.
+fn stdin_ended() -> std::io::Result<oneshot::Receiver<()>> {
+    let (ended, end) = oneshot::channel();
+    std::thread::Builder::new().name("stdin".into()).spawn(move || {
+        // To its end or its first failure; what it holds meanwhile is dropped.
+        drop(std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink()));
+        let _ = ended.send(());
+    })?;
+    Ok(end)
 }
 
 /// Between two looks at whether a process of the agent before is left, for as long as that may take.
@@ -283,6 +335,16 @@ fn commands(value: Option<&OsStr>) -> anyhow::Result<Vec<String>> {
     Ok(commands)
 }
 
+/// A setting that is on when it says `yes` and off when it is unset or empty. Anything else is refused at start: a `1`
+/// or a `true` taken for off would be found out only from what does not happen.
+fn yes(name: &str, value: Option<&OsStr>) -> anyhow::Result<bool> {
+    match value.unwrap_or_default().as_encoded_bytes() {
+        b"" => Ok(false),
+        b"yes" => Ok(true),
+        other => bail!("{name} is `yes` or not set, not `{}`", String::from_utf8_lossy(other)),
+    }
+}
+
 fn text(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.into())
 }
@@ -316,6 +378,19 @@ mod tests {
         }
         let said = super::commands(Some(OsStr::from_bytes(b"job \xff"))).unwrap_err().to_string();
         assert!(said.contains("OSTRO_COMMANDS"), "{said}");
+    }
+
+    #[test]
+    fn a_yes_setting_is_yes_or_not_set() {
+        use std::ffi::OsStr;
+
+        let read = |value: Option<&str>| super::yes("OSTRO_KEEP_LOGS", value.map(OsStr::new));
+        assert!(read(Some("yes")).unwrap());
+        assert!(!read(None).unwrap() && !read(Some("")).unwrap());
+        for other in ["no", "1", "true", "YES", "yes "] {
+            let said = read(Some(other)).unwrap_err().to_string();
+            assert!(said.contains("OSTRO_KEEP_LOGS") && said.contains(&format!("`{other}`")), "{said}");
+        }
     }
 
     /// Only the preparing deadline is pinned: at least a second is left for the commit, the assignment and the

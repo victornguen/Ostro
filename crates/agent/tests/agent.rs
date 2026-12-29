@@ -210,6 +210,11 @@ struct Agent {
 
 impl Agent {
     fn start(directory: &Path, servers: &[&str], env: &[(&str, &str)], command: &[&str]) -> Self {
+        Self::start_fed(directory, servers, env, command, Stdio::null())
+    }
+
+    /// `start`, with what the agent has as its standard input.
+    fn start_fed(directory: &Path, servers: &[&str], env: &[(&str, &str)], command: &[&str], stdin: Stdio) -> Self {
         let log = std::fs::OpenOptions::new().create(true).append(true).open(directory.join("agent.log")).unwrap();
         let mut agent = Command::new(env!("CARGO_BIN_EXE_ostro-agent"));
         agent.args(command).env("OSTRO_AGENT_DIR", directory.join("a")).env("OSTRO_AGENT", "a1");
@@ -232,9 +237,12 @@ impl Agent {
         for variable in ["OSTRO_TEST_S3", "OSTRO_TEST_S3_KEY", "OSTRO_TEST_S3_SECRET"] {
             agent.env_remove(variable);
         }
-        // Which programs an agent runs is each test's to say, not that of whoever runs it.
-        agent.env_remove("OSTRO_COMMANDS");
-        agent.envs(env.iter().copied()).stdin(Stdio::null()).stderr(log);
+        // Which programs an agent runs, and what it keeps and stops on, is each test's to say, not that of whoever runs
+        // it.
+        for variable in ["OSTRO_COMMANDS", "OSTRO_KEEP_LOGS", "OSTRO_STOP_WITH_STDIN"] {
+            agent.env_remove(variable);
+        }
+        agent.envs(env.iter().copied()).stdin(stdin).stderr(log);
         Self { child: Some(agent.spawn().unwrap()), directory: directory.to_owned() }
     }
 
@@ -252,8 +260,19 @@ impl Agent {
 
     /// SIGTERM, and how it ended.
     fn terminate(&mut self) -> std::process::ExitStatus {
+        let id = self.child.as_ref().unwrap().id().to_string();
+        assert!(Command::new("kill").args(["-TERM", &id]).status().unwrap().success());
+        self.ended("SIGTERM")
+    }
+
+    /// The end of its standard input, for one started with a pipe.
+    fn close_stdin(&mut self) {
+        drop(self.child.as_mut().unwrap().stdin.take().expect("not started with a pipe"));
+    }
+
+    /// How it ended, once it has. Its standard input is left as it is.
+    fn ended(&mut self, on: &str) -> std::process::ExitStatus {
         let mut child = self.child.take().unwrap();
-        assert!(Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap().success());
         let deadline = std::time::Instant::now() + WAIT;
         loop {
             if let Some(status) = child.try_wait().unwrap() {
@@ -262,7 +281,7 @@ impl Agent {
             if std::time::Instant::now() >= deadline {
                 drop(child.kill());
                 drop(child.wait());
-                panic!("the agent did not end on SIGTERM");
+                panic!("the agent did not end on {on}");
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -487,9 +506,13 @@ impl Drop for Rig {
 }
 
 async fn rig_with(name: &str, env: &[(&str, &str)], command: &[&str]) -> Rig {
+    rig_fed(name, env, command, Stdio::null()).await
+}
+
+async fn rig_fed(name: &str, env: &[(&str, &str)], command: &[&str], stdin: Stdio) -> Rig {
     let directory = directory(name);
     let mut leader = Leader::start().await;
-    let agent = Agent::start(&directory, &[&leader.address], env, command);
+    let agent = Agent::start_fed(&directory, &[&leader.address], env, command, stdin);
     let mut link = leader.link().await;
     let host = host(&agent).await;
     // Without a runner host it has no room: its first `Up` goes before the host connects, the next once it has.
@@ -2133,8 +2156,13 @@ async fn known_gap_a_task_of_the_agents_user_can_read_the_storage_secret_on_linu
 
 /// The log of the attempt `token(run)` in the directory of the agent.
 fn log_file(directory: &Path, run: i64) -> PathBuf {
-    let token = token(run);
-    directory.join(format!("a/logs/{run}_{}_{}_{}", token.task, token.attempt, token.nonce))
+    file_of(directory, token(run))
+}
+
+/// The attempt's file, by the name that its token alone gives.
+fn file_of(directory: &Path, token: proto::Token) -> PathBuf {
+    let proto::Token { run, task, attempt, nonce } = token;
+    directory.join(format!("a/logs/{run}_{task}_{attempt}_{nonce}"))
 }
 
 fn append(log: &Path, bytes: &[u8]) {
@@ -2855,4 +2883,450 @@ async fn without_storage_no_attempt_gets_a_log_of_its_own() {
     assert!(fork["fork"]["id"].take().is_string());
     assert_eq!(fork, json!({"fork": {"id": null, "entrypoint": "module:function"}}));
     assert_eq!(std::fs::read_dir(rig.directory.join("a/logs")).unwrap().count(), 0);
+}
+
+// Kept logs, and the end of standard input.
+
+const KEEP: (&str, &str) = ("OSTRO_KEEP_LOGS", "yes");
+const STOP_WITH_STDIN: (&str, &str) = ("OSTRO_STOP_WITH_STDIN", "yes");
+
+/// The interpreter named by `OSTRO_TEST_PYTHON`. `None`, after saying so, without it; in CI, where a skipped test would
+/// show as a pass, it fails.
+fn test_python() -> Option<String> {
+    let python = std::env::var("OSTRO_TEST_PYTHON").ok();
+    if python.is_none() {
+        eprintln!("SKIPPED: OSTRO_TEST_PYTHON is not set");
+        assert!(std::env::var_os("CI").is_none(), "SKIPPED: no Python (and CI is set, so the suite fails)");
+    }
+    python
+}
+
+/// An agent whose runner host is the real one, with two of the SDK's modules of test flows, and its leader once it has
+/// room. The agent ends before the directory may be removed: its drop sends SIGTERM, which ends the host too.
+async fn real(name: &str, python: &str, env: &[(&str, &str)]) -> (PathBuf, Leader, Agent, Link) {
+    real_fed(name, python, env, Stdio::null()).await
+}
+
+async fn real_fed(name: &str, python: &str, env: &[(&str, &str)], stdin: Stdio) -> (PathBuf, Leader, Agent, Link) {
+    let directory = directory(name);
+    let mut leader = Leader::start().await;
+    let mut env = env.to_vec();
+    env.push(("PYTHONPATH", concat!(env!("CARGO_MANIFEST_DIR"), "/../../python")));
+    let command = [python, "-m", "ostro.runner", "tests.flows.runner_tasks", "tests.flows.end_to_end"];
+    let agent = Agent::start_fed(&directory, &[&leader.address], &env, &command, stdin);
+    let mut link = leader.link().await;
+    if link.up.capacity == 0 {
+        assert_ne!(link.room().await, 0);
+    }
+    (directory, leader, agent, link)
+}
+
+/// The task `module:function` of those flows, which takes and returns nothing.
+fn of_flows(task: &str) -> proto::Work {
+    proto::Work { entrypoint: format!("tests.flows.{task}"), inputs: vec![], outputs: vec![], ..work(60_000) }
+}
+
+/// A command task that runs `script` in a shell, and answers nothing.
+fn command_of(script: &str) -> proto::Work {
+    proto::Work {
+        kind: proto::Kind::Container.into(),
+        entrypoint: json!({"command": ["sh", "-c", script]}).to_string(),
+        inputs: vec![],
+        outputs: vec![],
+        ..work(60_000)
+    }
+}
+
+/// The attempt `token`, assigned and started: its result.
+async fn ran(link: &mut Link, token: proto::Token, work: proto::Work) -> proto::Result {
+    link.say(EPOCH, to_agent::Message::Assign(proto::Assign { token: Some(token), work: Some(work) })).await;
+    assert_eq!(link.accepted().await, token);
+    link.say(EPOCH, to_agent::Message::Start(token)).await;
+    // Not an earlier attempt's, sent again as it is not settled.
+    link.expect("its result", |message| match message {
+        from_agent::Message::Result(result) if result.token == Some(token) => Some(result),
+        _ => None,
+    })
+    .await
+}
+
+fn read(path: PathBuf) -> String {
+    std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+#[tokio::test]
+async fn without_storage_kept_logs_give_each_attempt_its_file_with_its_traceback() {
+    let Some(python) = test_python() else { return };
+    // The failing task waits for this path to be there before it goes on.
+    let env = [KEEP, ("OSTRO_E2E_GO", env!("CARGO_MANIFEST_DIR"))];
+    let (directory, _leader, mut agent, mut link) = real("kept", &python, &env).await;
+
+    // Its own prints, a subprocess's, what goes past Python, and `logging` from INFO up.
+    let talked = token(1);
+    let result = ran(&mut link, talked, of_flows("runner_tasks:talk")).await;
+    assert!(matches!(result.outcome, Some(Outcome::Success(_))), "{result:?}");
+    // Read as soon as the server is told: nothing more comes.
+    let talk = read(file_of(&directory, talked));
+    let lines: Vec<_> = talk.lines().collect();
+    let printed = ["printed by the task", "a subprocess said", "and complained", "written to descriptor 1"];
+    assert_eq!(lines.len(), 5, "{talk}");
+    assert_eq!(lines[..4], printed, "{talk}");
+    assert!(lines[4].ends_with(" INFO tests.talk: told by logging"), "{talk}");
+    let mode = std::fs::metadata(file_of(&directory, talked)).unwrap().permissions();
+    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777, 0o600, "not its user's alone");
+
+    // A task that prints, logs and fails, twice: each attempt has its own file, with its traceback.
+    let first = token(2);
+    let mut failed = Vec::new();
+    for token in [first, proto::Token { attempt: 2, nonce: 77, ..first }] {
+        let work = proto::Work { attempt: token.attempt, ..of_flows("end_to_end:talk") };
+        assert_eq!(failure(&ran(&mut link, token, work).await), Some((true, false)));
+        let said = read(file_of(&directory, token));
+        let printed = format!("before the pause, attempt {}\nafter the pause\n", token.attempt);
+        assert!(said.starts_with(&printed), "{said}");
+        assert!(said.contains(" INFO e2e: told by logging\nTraceback (most recent call last):\n"), "{said}");
+        assert!(said.ends_with("RuntimeError: it fails on purpose, having said enough\n"), "{said}");
+        failed.push((token, said));
+    }
+    for (token, said) in &failed {
+        assert_eq!(&read(file_of(&directory, *token)), said);
+    }
+
+    // None of it is where the runner host's output goes.
+    let shared = read(directory.join("a/processes"));
+    for text in ["printed by the task", "a subprocess said", "before the pause", "told by logging", "Traceback"] {
+        assert!(!shared.contains(text), "{shared}");
+    }
+
+    logged(&directory, "what each attempt prints is kept in a file of its own").await;
+    assert!(agent.terminate().success());
+    assert_eq!(read(file_of(&directory, talked)), talk, "did not stay");
+    drop(std::fs::remove_dir_all(directory));
+}
+
+/// The command ends and leaves a process that ignores the soft signal and writes on until it is killed: the result is
+/// told only once that has happened, so whoever hears of it reads the whole file.
+#[tokio::test]
+async fn a_command_tasks_output_is_in_its_kept_file_which_is_whole_once_the_result_is_told() {
+    let Some(python) = test_python() else { return };
+    let env = [KEEP, ("OSTRO_COMMANDS", "sh")];
+    let (directory, _leader, agent, mut link) = real("keptcommand", &python, &env).await;
+    let script =
+        "echo to stdout; echo to stderr >&2; (trap '' TERM; while :; do echo on; sleep 0.02; done) & sleep 0.2";
+    let result = ran(&mut link, token(1), command_of(script)).await;
+    let told = read(log_file(&directory, 1));
+    assert!(matches!(result.outcome, Some(Outcome::Success(_))), "{result:?}");
+    assert!(told.starts_with("to stdout\nto stderr\non\n"), "{told}");
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(read(log_file(&directory, 1)), told, "written to after its result");
+    assert!(!read(directory.join("a/processes")).contains("to stdout"));
+    drop(agent);
+    drop(std::fs::remove_dir_all(directory));
+}
+
+#[tokio::test]
+async fn without_kept_logs_what_a_task_prints_goes_where_the_runner_hosts_output_goes() {
+    let Some(python) = test_python() else { return };
+    let (directory, _leader, agent, mut link) = real("unkept", &python, &[]).await;
+    let result = ran(&mut link, token(1), of_flows("runner_tasks:talk")).await;
+    assert!(matches!(result.outcome, Some(Outcome::Success(_))), "{result:?}");
+    let shared = read(directory.join("a/processes"));
+    for text in ["printed by the task", "a subprocess said", "and complained", "written to descriptor 1"] {
+        assert!(shared.contains(text), "{shared}");
+    }
+    assert_eq!(std::fs::read_dir(directory.join("a/logs")).unwrap().count(), 0);
+    drop(agent);
+    drop(std::fs::remove_dir_all(directory));
+}
+
+/// The file's name comes from the attempt's token alone, so a reader of the journal finds it. The next agent on the
+/// directory leaves it there, one that is empty too.
+#[tokio::test]
+async fn kept_logs_are_named_by_the_token_and_the_next_agent_leaves_them_where_they_are() {
+    let mut rig = rig("keptnext", &[KEEP]).await;
+    let again = proto::Token { attempt: 2, nonce: 77, ..token(1) };
+    for token in [token(1), again] {
+        let assigned = proto::Assign { token: Some(token), work: Some(work(60_000)) };
+        rig.link.say(EPOCH, to_agent::Message::Assign(assigned)).await;
+        let fork = rig.host.hear().await;
+        assert_eq!(fork["fork"]["log"].as_str(), file_of(&rig.directory, token).to_str(), "{fork}");
+    }
+    // As their processes would have.
+    append(&file_of(&rig.directory, token(1)), b"of the first\n");
+    append(&file_of(&rig.directory, again), b"");
+    rig.next_agent(&[KEEP]).await;
+    assert_eq!(read(file_of(&rig.directory, token(1))), "of the first\n");
+    assert_eq!(read(file_of(&rig.directory, again)), "");
+    assert!(!rig.directory.join("a/broken").exists(), "a kept log was put aside");
+}
+
+/// Neither setting given: no attempt has a file, the end of standard input stops nothing, and nothing of it is read.
+#[tokio::test]
+async fn without_the_setting_nothing_changes() {
+    let (mut unread, mut fed) = std::io::pipe().unwrap();
+    std::io::Write::write_all(&mut fed, b"nobody reads this\n").unwrap();
+    let mut rig = rig_fed("offsettings", &[], &[], unread.try_clone().unwrap().into()).await;
+    drop(fed);
+    sleep(Duration::from_secs(1)).await;
+    rig.link.say(EPOCH, assign(1, work(60_000))).await;
+    let mut fork = rig.host.hear().await;
+    assert!(fork["fork"]["id"].take().is_string());
+    assert_eq!(fork, json!({"fork": {"id": null, "entrypoint": "module:function"}}));
+    assert_eq!(std::fs::read_dir(rig.directory.join("a/logs")).unwrap().count(), 0);
+    let said = read(rig.directory.join("agent.log"));
+    assert!(!said.contains("standard input") && !said.contains("is kept"), "{said}");
+    rig.agent.crash();
+    let mut left = String::new();
+    std::io::Read::read_to_string(&mut unread, &mut left).unwrap();
+    assert_eq!(left, "nobody reads this\n");
+}
+
+/// Every file under `directory`, by its path within it.
+fn listing(directory: &Path) -> Vec<PathBuf> {
+    let found = files(directory).into_iter();
+    let mut paths: Vec<_> = found.map(|(path, _)| path.strip_prefix(directory).unwrap().to_owned()).collect();
+    paths.sort();
+    paths
+}
+
+/// An agent that watches its standard input, with a running task that ignores the soft signal and has a process in a
+/// session of its own, and a prepared one; stopped by `stop`. What is left in its directory, and what the next agent
+/// says of its attempts.
+async fn stopped_by(
+    name: &str,
+    stop: impl FnOnce(&mut Agent) -> std::process::ExitStatus,
+) -> (Vec<PathBuf>, Vec<(i64, proto::Phase)>) {
+    let grace = Duration::from_secs(1);
+    let env = [STOP_WITH_STDIN, ("OSTRO_KILL_AFTER_MS", "1000")];
+    let mut rig = rig_fed(name, &env, &[], Stdio::piped()).await;
+    let stubborn = format!("trap '' TERM; {FAMILY}");
+    let (mut task, mut pids, _) = rig.prepare(1, work(60_000), &stubborn, 4).await;
+    rig.start(1, &mut task).await;
+    let (_prepared_task, prepared, _) = rig.prepare(2, work(60_000), "sleep 332", 1).await;
+    pids.extend(prepared);
+    assert_eq!(living(&pids), pids);
+    let asked = Instant::now();
+    let status = stop(&mut rig.agent);
+    let took = asked.elapsed();
+    assert!(status.success(), "{status}");
+    assert_eq!(living(&pids), Vec::<u32>::new(), "outlived the agent");
+    assert!(took >= grace && took < grace + KILL_ALLOWANCE, "{took:?}");
+    let left = listing(&rig.directory.join("a"));
+    rig.restart();
+    rig.link = rig.leader.link().await;
+    (left, phases(&rig.link.up))
+}
+
+#[tokio::test]
+async fn the_end_of_stdin_ends_every_task_and_the_agent() {
+    let by_stdin = stopped_by("stdinend", |agent| {
+        agent.close_stdin();
+        agent.ended("the end of its standard input")
+    })
+    .await;
+    // As SIGTERM does, which also stops it while its standard input is open.
+    let by_sigterm = stopped_by("stdinterm", Agent::terminate).await;
+    assert_eq!(by_stdin, by_sigterm);
+    assert_eq!(by_stdin.1, [(1, proto::Phase::Finished)], "the running task is not reported failed");
+}
+
+#[tokio::test]
+async fn the_end_of_stdin_stops_an_agent_that_reaches_no_server_and_its_runner_host() {
+    let directory = directory("stdinhost");
+    let started = directory.join("runner-pid");
+    let command = format!("echo $$ > {}; sleep 333 & wait", started.display());
+    let env = [STOP_WITH_STDIN];
+    let command = ["sh", "-c", &command];
+    let mut agent = Agent::start_fed(&directory, &["http://127.0.0.1:1"], &env, &command, Stdio::piped());
+    let deadline = Instant::now() + WAIT;
+    let runner = loop {
+        let runner = std::fs::read_to_string(&started).unwrap_or_default();
+        if let Ok(runner) = runner.trim().parse::<u32>()
+            && tree(runner).len() >= 2
+        {
+            break tree(runner);
+        }
+        assert!(Instant::now() < deadline, "the runner host did not start");
+        sleep(Duration::from_millis(20)).await;
+    };
+    let _pids = Pids(runner.clone());
+    agent.close_stdin();
+    let status = agent.ended("the end of its standard input");
+    assert!(status.success(), "{status}");
+    assert_eq!(living(&runner), Vec::<u32>::new(), "outlived the agent");
+    drop(std::fs::remove_dir_all(directory));
+}
+
+/// Reading a directory fails: a failure to read is taken for the end.
+#[tokio::test]
+async fn a_read_error_on_stdin_stops_the_agent_as_its_end_does() {
+    let directory = directory("stdinerror");
+    let unreadable = std::fs::File::open(&directory).unwrap();
+    let server = ["http://127.0.0.1:1"];
+    let mut agent = Agent::start_fed(&directory, &server, &[STOP_WITH_STDIN], &[], unreadable.into());
+    let status = agent.ended("a standard input it cannot read");
+    assert!(status.success(), "{status}");
+    drop(std::fs::remove_dir_all(directory));
+}
+
+/// Refused like any other setting that is not what its rule says, and kept logs together with storage, under which each
+/// log is removed once it is stored.
+#[tokio::test]
+async fn a_setting_that_is_neither_yes_nor_unset_and_kept_logs_with_storage_are_refused_at_start() {
+    let values = ["http://127.0.0.1:9", "bucket", "us-east-1", "key", "secret"];
+    let mut kept_and_stored: Vec<_> = ostro_blob::VARIABLES.into_iter().zip(values).collect();
+    kept_and_stored.push(KEEP);
+    let refused = [
+        ("OSTRO_KEEP_LOGS", vec![("OSTRO_KEEP_LOGS", "true")]),
+        ("OSTRO_STOP_WITH_STDIN", vec![("OSTRO_STOP_WITH_STDIN", "no")]),
+        // By the refusal's own words: a store that does not answer the probe is an error too.
+        ("OSTRO_KEEP_LOGS is for an agent without object storage", kept_and_stored),
+    ];
+    for (number, (named, env)) in refused.into_iter().enumerate() {
+        let directory = directory(&format!("notyes{number}"));
+        let mut agent = Agent::start(&directory, &["http://127.0.0.1:1"], &env, &[]);
+        let mut child = agent.child.take().unwrap();
+        let deadline = Instant::now() + WAIT;
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() > deadline {
+                drop(child.kill());
+                panic!("started with {env:?}");
+            }
+            sleep(Duration::from_millis(20)).await;
+        };
+        assert!(!status.success(), "{env:?}");
+        let said = read(directory.join("agent.log"));
+        assert!(said.contains(named), "{said}");
+        drop(std::fs::remove_dir_all(directory));
+    }
+}
+
+/// Runs the agent, its arguments after the first, as a shell's `&` leaves it: in a process group of its own, in a
+/// session whose terminal is its standard input. Its log goes to the first argument. Once it has started it is sent
+/// SIGTERM; its exit status is this program's, 99 if it had to be killed.
+const ON_A_TERMINAL: &str = r#"
+import os, pathlib, pty, subprocess, sys, time
+
+pid, _terminal = pty.fork()
+if pid == 0:
+    log = pathlib.Path(sys.argv[1])
+    agent = subprocess.Popen(sys.argv[2:], process_group=0, stderr=log.open("ab"))
+    deadline = time.monotonic() + 10
+    while agent.poll() is None and "started" not in log.read_text() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    agent.terminate()
+    try:
+        os._exit(agent.wait(10))
+    except subprocess.TimeoutExpired:
+        agent.kill()
+        agent.wait()
+        os._exit(99)
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+"#;
+
+/// An agent that reads its terminal from the background is suspended whole, and SIGTERM no longer ends it: with the
+/// setting a terminal is refused at start. Without it the same start runs and ends as ever.
+#[test]
+fn a_terminal_as_standard_input_is_refused_where_its_end_is_to_stop_the_agent() {
+    let Some(python) = test_python() else { return };
+    for (name, setting, code) in [("tty", "yes", 1), ("ttyoff", "", 0)] {
+        let directory = directory(name);
+        let log = directory.join("agent.log");
+        let mut command = Command::new(&python);
+        command.args(["-c", ON_A_TERMINAL]).arg(&log).arg(env!("CARGO_BIN_EXE_ostro-agent"));
+        command.env("OSTRO_AGENT_DIR", directory.join("a")).env("OSTRO_AGENT", "a1");
+        command.env("OSTRO_SERVERS", "http://127.0.0.1:1").env("OSTRO_STOP_WITH_STDIN", setting);
+        let status = command.env_remove("OSTRO_KEEP_LOGS").stdin(Stdio::null()).status().unwrap();
+        let said = read(log);
+        assert_eq!(status.code(), Some(code), "{said}");
+        let refused = said.contains("OSTRO_STOP_WITH_STDIN: standard input is a terminal; give the agent a pipe");
+        assert_eq!(refused, !setting.is_empty(), "{said}");
+        drop(std::fs::remove_dir_all(directory));
+    }
+}
+
+/// While the agent starts, here waiting for a process of the agent before, the two stops differ: SIGTERM kills it
+/// outright, and an end of input waits until it has started and then stops it.
+#[tokio::test]
+async fn while_the_agent_starts_sigterm_kills_it_and_an_end_of_input_waits_until_it_has_started() {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let directory = directory("stdinearly");
+    std::fs::create_dir_all(directory.join("a/logs")).unwrap();
+    let mut pids = Pids::default();
+    let holder = holder(&log_file(&directory, 1), "371", &mut pids).await;
+    let server = ["http://127.0.0.1:1"];
+    let start = || Agent::start_fed(&directory, &server, &[STOP_WITH_STDIN], &[], Stdio::piped());
+
+    let mut agent = start();
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(agent.terminate().signal(), Some(15));
+
+    let mut agent = start();
+    agent.close_stdin();
+    sleep(Duration::from_secs(1)).await;
+    assert!(agent.child.as_mut().unwrap().try_wait().unwrap().is_none(), "did not wait for the process");
+    assert!(Command::new("kill").args(["-9", &holder.to_string()]).status().unwrap().success());
+    let status = agent.ended("the end of its standard input");
+    assert!(status.success(), "{status}");
+    drop(std::fs::remove_dir_all(directory));
+}
+
+/// Whichever comes first, the other arrives while the tasks are being ended and changes nothing.
+#[tokio::test]
+async fn an_end_of_input_and_sigterm_together_are_one_stop() {
+    for (name, input_first) in [("bothinput", true), ("bothterm", false)] {
+        let env = [STOP_WITH_STDIN, ("OSTRO_KILL_AFTER_MS", "1000")];
+        let mut rig = rig_fed(name, &env, &[], Stdio::piped()).await;
+        let (mut task, pids, _) = rig.prepare(1, work(60_000), "trap '' TERM; sleep 334 & wait", 2).await;
+        rig.start(1, &mut task).await;
+        let id = rig.agent.child.as_ref().unwrap().id().to_string();
+        let sigterm = || assert!(Command::new("kill").args(["-TERM", &id]).status().unwrap().success());
+        if input_first {
+            rig.agent.close_stdin();
+        } else {
+            sigterm();
+        }
+        logged(&rig.directory, "stopping: ending every task").await;
+        if input_first {
+            sigterm();
+        } else {
+            rig.agent.close_stdin();
+        }
+        let status = rig.agent.ended("an end of input and SIGTERM");
+        assert!(status.success(), "{status}");
+        assert_eq!(living(&pids), Vec::<u32>::new(), "outlived the agent");
+    }
+}
+
+#[tokio::test]
+async fn the_end_of_stdin_ends_a_running_task_of_the_real_runner_host_and_the_host() {
+    let Some(python) = test_python() else { return };
+    let env = [STOP_WITH_STDIN, ("OSTRO_COMMANDS", "sh")];
+    let (directory, _leader, mut agent, mut link) = real_fed("stdinreal", &python, &env, Stdio::piped()).await;
+    let up = directory.join("up");
+    let script = format!("trap '' TERM; sleep 335 & touch '{}'; wait", up.display());
+    let assigned = proto::Assign { token: Some(token(1)), work: Some(command_of(&script)) };
+    link.say(EPOCH, to_agent::Message::Assign(assigned)).await;
+    assert_eq!(link.accepted().await, token(1));
+    link.say(EPOCH, to_agent::Message::Start(token(1))).await;
+    let deadline = Instant::now() + WAIT;
+    while !up.exists() {
+        assert!(Instant::now() < deadline, "the command did not start");
+        sleep(Duration::from_millis(20)).await;
+    }
+    // The agent, its runner host, the task process, the shell and its child.
+    let all = tree(agent.child.as_ref().unwrap().id());
+    assert!(all.len() >= 5, "{all:?}");
+    let _pids = Pids(all[1..].to_vec());
+    agent.close_stdin();
+    let status = agent.ended("the end of its standard input");
+    assert!(status.success(), "{status}");
+    assert_eq!(living(&all), Vec::<u32>::new(), "outlived the agent");
+    // The runner host ends its tasks too once the agent is gone: this is that the agent itself set about it.
+    logged(&directory, "stopping: ending every task").await;
+    drop(std::fs::remove_dir_all(directory));
 }

@@ -126,8 +126,9 @@ would no longer be counted.
   scope of a storage URL holds only against a task that does not do that; closed only by another user, not built.
 - For the same reason a task can read the tokens of every running attempt (the names of the files in `running/`)
   and write a result for any of them into `results/`, which the next start of the agent reports as that result.
-- Without storage settings, task output goes to one file in the agent's directory, with no size bound and no shipping.
-  With them each attempt has a log of its own in the store (0019).
+- Without storage settings, task output goes to one file in the agent's directory, with no size bound and no shipping,
+  unless `OSTRO_KEEP_LOGS` gives each attempt its own there. With them each attempt has a log of its own in the store
+  (0019).
 - A failure says whose it is and why (0012), but the core counts that only once the `failure-cause` feature is enabled:
   before, the failure of an attempt that was lost to a restart is charged to the task's own retries, and its reason is
   dropped. The agent logs a reason the task gave only at debug level: it may quote the task's data.

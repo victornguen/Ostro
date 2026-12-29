@@ -9,7 +9,7 @@ at a failed task needs what that attempt printed, also while it runs, from any s
 ## Decision
 
 This holds for an agent with the `OSTRO_S3_*` settings. Without them no attempt gets a file, and output goes to the
-shared one as before.
+shared one as before, unless the agent keeps logs ("Kept on the worker" below).
 
 **A file for each attempt, held by a lock.** `fork` names a file `logs/{run}_{task}_{attempt}_{nonce}` in the agent's
 directory. The task's process, before any user code, opens it, locks it (`flock`) without waiting and makes it its
@@ -139,6 +139,41 @@ because the lock is how the next agent knows of it. The agent looks every 10 s (
 removes the file (`a_log_that_a_process_still_holds_ends_and_its_file_stays_until_it_is_let_go`). Waiting for the
 process instead would leave the logs of tasks that start daemons without an end, and a reader waiting.
 
+## Kept on the worker
+
+An agent without the `OSTRO_S3_*` settings and with `OSTRO_KEEP_LOGS=yes` gives each attempt its file all the same and
+never removes it. This and `OSTRO_STOP_WITH_STDIN` are for a program that starts an agent of its own for one run on a
+developer's machine, reads these files and stops the agent by closing its standard input.
+
+- The name and the lock are those above: `logs/{run}_{task}_{attempt}_{nonce}` in the agent's directory, the four
+  numbers of the token in the journal's `TaskAssigned` (the task is its position in its flow). There is no cursor beside
+  it. An attempt that is refused outright has none, and the task's process creates the file, so it is not there yet at
+  the assignment.
+- It is whole once the agent has told how the attempt ended, since it ends the attempt's processes first
+  (`a_command_tasks_output_is_in_its_kept_file_which_is_whole_once_the_result_is_told`). Where the core ends an
+  attempt without the agent's word (a lease that ran out), only once the agent has exited. A process that the agent
+  does not find (0010) can write after either.
+- Nothing bounds a file: the 16 MiB are of what is stored.
+- A later agent with the setting leaves the files where they are. One without it treats them as any log without a
+  cursor: the empty ones are removed, the others moved to `broken/`. A directory is meant to be used once.
+- With storage the setting is refused at start: a stored log is removed, and whoever asked for files that stay would not
+  find them.
+- Nothing is redacted: a secret that a task prints is in its file as printed. The file is its user's alone (mode 0600),
+  and it stays until someone removes it; the agent with the setting never does.
+- On Linux a file can shrink while its attempt runs ("Limits known" below).
+
+`OSTRO_STOP_WITH_STDIN=yes` makes the end of standard input, or a failure to read it, stop the agent as SIGTERM does.
+It is for a pipe that the other program holds open.
+
+- An input that is at its end already (`< /dev/null`) stops the agent as soon as it has started, with status 0.
+- A terminal is refused at start: an agent that reads it from the background is suspended whole, and SIGTERM no longer
+  ends it (`a_terminal_as_standard_input_is_refused_where_its_end_is_to_stop_the_agent`).
+- While the agent starts, before its log line `started`, the two stops differ. SIGTERM is not caught yet and kills it
+  outright. An end of input is not looked at: the wait for the agent before it runs its course, its failure included,
+  and then the agent starts and stops
+  (`while_the_agent_starts_sigterm_kills_it_and_an_end_of_input_waits_until_it_has_started`). In a directory that no
+  agent used before there is nothing to wait for.
+
 ## Limits known
 
 - **Nothing is redacted, and whoever reaches the console reads it.** Logs and tracebacks are stored and shown as they
@@ -176,16 +211,18 @@ process instead would leave the logs of tasks that start daemons without an end,
   is not noticed. The agent writes the new place to the cursor only with the next chunk, before which it may have to
   ask the store. If it dies before that, the next one goes on from the old place, or from the file's end if that is
   shorter, and what the file holds before it is lost too. With a store that answers this is a matter of seconds; with
-  one that is away it can last as long as the outage.
+  one that is away it can last as long as the outage. A kept file ("Kept on the worker") is emptied the same way: what
+  was printed before is gone, and whoever follows the file finds it shorter than what it has read. No flag on the
+  task's own descriptor prevents this: the program opens the file anew.
 - **A late request can change one chunk.** A request that stores chunk `n` gets no answer in 5 s. The task then empties
   its file. The agent asks for `n`, finds nothing and stores what the file holds now under that number. If the store
   completes the first request after that, `n` has the bytes from before the emptying. A reader then sees those, which
   were printed, in place of the first chunk from after it, which only an older version of the object still holds. The
   chunks after it are right, and `bytes` in `end` counts the hidden one. Without an emptied file every try sends the
   same bytes, and a late one changes nothing. From the code: this was not seen.
-- **A log without a cursor belongs nowhere.** The next agent removes it if it is empty and moves it to `broken/`
-  otherwise. It takes an agent killed between the assignment and the first write of the cursor, before the function of
-  the task starts, or a machine that went down.
+- **A log without a cursor belongs nowhere.** The next agent, unless it keeps logs, removes it if it is empty and moves
+  it to `broken/` otherwise. It takes an agent killed between the assignment and the first write of the cursor, before
+  the function of the task starts, or a machine that went down.
 - **Nothing empties `broken/` or bounds its size.** The directory is in the agent's own, and what other files the agent
   could not read are there too. Each arrival is a line in the agent's log ("moved to"), a rare one, but such a log can
   be as long as its task made it, and an agent whose disk is full takes no work. An operator reads what is there or

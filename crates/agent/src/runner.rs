@@ -4,10 +4,11 @@
 //! Runner host: it says `{"host": {}}` first. Agent → `{"fork": {"id", "entrypoint", "log"}}`; host → `{"forked":
 //! {"id", "pid"}}` once the process exists, `{"exited": {"pid", "status"}}` when one of its processes ended.
 //!
-//! `log` is the absolute path of a file for this attempt alone, left out without storage. The process makes the file
-//! if it is not there, locks it (`flock`) while it still holds the lock on the host's output, and from then on has it as
-//! its stdout and stderr and nowhere else. So whatever keeps either stream holds the lock, and a later agent, which
-//! waits for both locks, knows that it is there. A process that cannot use the file writes where the host does.
+//! `log` is the absolute path of a file for this attempt alone, left out without storage unless the agent keeps logs
+//! (`OSTRO_KEEP_LOGS`). The process makes the file if it is not there, locks it (`flock`) while it still holds the lock
+//! on the host's output, and from then on has it as its stdout and stderr and nowhere else. So whatever keeps either
+//! stream holds the lock, and a later agent, which waits for both locks, knows that it is there. A process that cannot
+//! use the file writes where the host does.
 //!
 //! Task process: it says `{"hello": {"id"}}` first, then `{"ready": {}}` once its entrypoint is resolved, or
 //! `{"broken": {"reason"}}`. Its user code runs only on `{"start": {"inputs", "params", "partition", "attempt",
