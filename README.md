@@ -19,7 +19,7 @@ of the run path imports Airflow.
 | `crates/blob` | the client of S3-compatible object storage that agents and servers use |
 | `crates/sim` | the deterministic simulator |
 | `ui` | the browser console: a React app that each server serves |
-| `python/ostro` | the SDK, the compiler (`python -m ostro compile`) and the runner |
+| `python/ostro` | the SDK, the compiler (`python -m ostro compile`), a run on one machine (`python -m ostro run`) and the runner |
 
 `python/analyzer`, `python/compiler`, `python/oracle`, the decision records 0002 to 0006 and `docs/evidence/step-*.md`
 belong to the earlier design, which ran Airflow's Task SDK in the workers, and are kept for now. (`python/oracle`
@@ -36,6 +36,108 @@ in the agent's `OSTRO_COMMANDS`, names or absolute paths separated by spaces, ea
 or empty, it runs no command task. A listed program gets any arguments a flow gives it, so never list a shell or an
 interpreter that takes code or a script's path as an argument (`sh`, `bash`, `python`, `env`, `xargs`...): listing one
 allows everything. Write a wrapper script for each job and list that, as `examples/add-one.sh` is.
+
+## Run a flow on your machine
+
+`python -m ostro run MODULE:FLOW` runs one flow once, without Postgres or object storage. It starts the core and the
+worker that a cluster runs, the core on a journal in memory, and ends both with the run (`docs/adr/0022-local-run.md`).
+It needs the two programs, `ostro-server` and `ostro-agent`, on `PATH` or in the directory that `OSTRO_BIN` names, and
+Python 3.12. In this repository:
+
+```sh
+cargo build -p ostro-server -p ostro-agent
+(cd python && uv sync --locked) && . python/.venv/bin/activate
+export OSTRO_BIN=$PWD/target/debug PYTHONPATH=$PWD/python:$PWD/examples
+```
+
+Two runs of flows in `examples/demo.py`, as they were printed, but for the paths, cut to `...` in the traceback and to
+`python` in the command:
+
+```
+$ python -m ostro run demo:chain --param n=3 --param seconds=1
+note: every feature of the core is on here; a cluster may have fewer
+run of chain (local-1798589756810-74300): n=3, seconds=1; no partition
+double#1 started
+double#1 | [chain/local-1798589756810-74300/1/double attempt 1] double(3)
+double#1 succeeded after 0.11 s: 6
+flaky#1 started
+flaky#1 | [chain/local-1798589756810-74300/1/flaky attempt 1] flaky(6)
+flaky#1 | Traceback (most recent call last):
+flaky#1 |   File ".../python/ostro/runner.py", line 403, in _run
+flaky#1 |     value = fn(*bound.args, **bound.kwargs)
+flaky#1 |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+flaky#1 |   File ".../examples/demo.py", line 33, in flaky
+flaky#1 |     raise RuntimeError("the first attempt fails on purpose")
+flaky#1 | RuntimeError: the first attempt fails on purpose
+flaky#1 failed after 0.12 s: RuntimeError: the first attempt fails on purpose; attempt 2 in 1.00 s
+flaky#2 started
+flaky#2 | [chain/local-1798589756810-74300/1/flaky attempt 2] flaky(6)
+flaky#2 succeeded after 0.14 s: 7
+slow#1 started
+slow#1 | [chain/local-1798589756810-74300/1/slow attempt 1] slow(7) sleeps 1 s
+slow#1 | 2026-12-30 03:16:00,019 INFO demo: slept 1 s
+slow#1 succeeded after 1.15 s: 7
+total#1 started
+total#1 | [chain/local-1798589756810-74300/1/total attempt 1] total(6, 7) = 13
+total#1 succeeded after 0.12 s: 13
+run succeeded after 3.49 s: 4 succeeded
+```
+
+This one failed, with exit status 1, because the worker was given no list of programs:
+
+```
+$ python -m ostro run demo:mixed --param n=2
+note: every feature of the core is on here; a cluster may have fewer
+run of mixed (local-1798589760680-74717): n=2; no partition
+double#1 started
+double#1 | [mixed/local-1798589760680-74717/1/double attempt 1] double(2)
+double#1 succeeded after 0.11 s: 4
+square#1 started
+square#1 failed after 0.02 s: this worker does not run the program `ostro-example-task`: its operator lists the programs a task may run in OSTRO_COMMANDS
+summary skipped: a task before it did not succeed
+add_one skipped: a task before it did not succeed
+run failed after 0.31 s: 1 succeeded, 1 failed, 2 skipped
+```
+
+A line begins with the task and its attempt. After `|` is what the attempt printed, with its traceback if it raised.
+Each line is shown once it is complete: a progress bar that never ends its line appears when the attempt ends, or in
+pieces of 64 KiB, as does any longer line. Control characters but tab are written out, as `\x1b` for an escape, so that
+no output can pass for a line of the command's own. The time is that of the attempt alone, and a value after it is what
+the task returned. A task that waits for a limit while others run is not mentioned until it starts.
+
+| Option | |
+| --- | --- |
+| `MODULE:FLOW` | the module as Python imports it from here, and the flow in it; without `:FLOW`, the flow with the module's own name |
+| `--param NAME=VALUE` | a parameter, as often as needed. Text, dates, times and decimals are written as they are, anything else as JSON |
+| `--params FILE` | a JSON object with parameters; `--param` wins over it. For secrets: other users of the machine can see a command's options, and of these parameters only the names are printed. `--json` prints the values too |
+| `--partition TIME` | runs it for a time its schedule is due, `2026-12-17T06:00:00Z`, or for a date on which it is due once |
+| `--json` | the facts of the run on standard output, one JSON object a line, as the core committed them, with the values of all parameters; the lines above go to standard error |
+
+The exit status is 0 only for a run that succeeded: 1, it failed; 2, there was no run, or it could not be followed to
+its end; 130, it was cancelled. Ctrl-C, like Ctrl-\, cancels the run, waits for its tasks to end, which takes 10 s for
+one that ignores the signal, and leaves nothing behind. A second Ctrl-C ends the wait for the run, not the wait for its
+tasks. If the command itself is killed (SIGKILL), the tasks still end, but its directory stays, `ostro-*` in the
+temporary directory, with what the tasks printed and the parameters in it: remove it.
+
+What to know before trusting it:
+
+- **Side effects are real.** Tasks run as you, with your files, environment and credentials. Only the settings of Ostro
+  are taken away: of your `OSTRO_*` variables `OSTRO_COMMANDS` alone is handed on. The others that a task sees are the
+  settings of this run's own worker. An idempotency key here is never one of a real run.
+- **Every feature of the core is on**, and a cluster has those its operators enabled. One without `failure-cause`
+  retries a failure of its workers at the cost of the task's own attempts.
+- **Not modelled:** the workers' own machine (its Python, packages, system and list of programs), the modules their
+  runner was started with, limits as an operator set them, other runs beside this one, lost workers and changes of
+  leader.
+- **Not there yet:** a flow that passes a value by reference (`Ref[...]`) is refused, since there is no local storage
+  for it. Neither is a debugger: a task has no terminal, so `breakpoint()` fails it.
+- **Retries wait as long as on a cluster**, a minute unless the task says otherwise.
+- `--partition` makes a run by hand. The scheduled run of the same partition is another run.
+
+The run's directory has to be safe from other users. If it is refused, or its path is too long for a socket, set
+`TMPDIR` to another place, such as a `/tmp` with the sticky bit. A volume of mode 0777 without that bit, as some CI
+executors and containers have, does not do. Whoever drives `ostro-server local` without this command keeps the directory
+of compiled flows as private: who can write in it decides what runs.
 
 ## The console
 

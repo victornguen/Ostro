@@ -1,0 +1,554 @@
+//! `python -m ostro run`, as a developer types it: the SDK's supervisor with the real server and agent and the real
+//! runner. Needs `OSTRO_TEST_PYTHON`; the test that compares a local run with one on a cluster also needs
+//! `TEST_DATABASE_URL`. The flows are in `python/tests/flows/local_run.py`.
+//!
+//! These tests are in the server's crate because the comparison needs its test cluster. They start the agent as a
+//! program, so the crate does not depend on the agent's (`no_python.rs`). Neither program is an old one: cargo builds
+//! this package's server before its tests, and `agent_binary` has cargo build the agent before each run. That assumes
+//! cargo's own target directory, or one named by `CARGO_TARGET_DIR`, and the profile `dev` or `release`:
+//! `agent_binary` hands on neither `--target-dir` nor another `--profile`, and would then leave an old agent, if there
+//! is one, beside the server.
+#![allow(clippy::unwrap_used, clippy::panic, clippy::disallowed_types)]
+
+mod cluster;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead as _, BufReader, Read};
+use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::CommandExt as _;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use ostro_core::fact::{self, FEATURES, Fact, RunEnd, Token, Trigger};
+use ostro_core::ir::Flow;
+use serde_json::{Value as Json, json};
+
+use crate::cluster::{
+    Cluster, RealAgent, agent_binary, compile, descendants, enable_feature, ends, put_flow, python_project, set_limit,
+    skip, test_python, trigger_with,
+};
+
+const MODULE: &str = "tests.flows.local_run";
+/// Far more than a run here takes, a task that has to be killed included.
+const LONG: Duration = Duration::from_secs(90);
+/// The agent's wait between the soft signal and the kill, by default.
+const GRACE: Duration = Duration::from_secs(10);
+
+/// The command while it runs, in a process group of its own, as a shell gives one to a command typed at a terminal.
+/// Whatever becomes of the test, no process and no directory of it stays.
+struct Local {
+    child: Child,
+    /// What the command prints, line by line, and what was read of it.
+    lines: Receiver<String>,
+    printed: Vec<String>,
+    errors: Option<JoinHandle<String>>,
+    /// The temporary directory of this run alone.
+    temp: PathBuf,
+    /// Pid and last command line of all that was seen running below the command.
+    seen: BTreeMap<u32, String>,
+}
+
+impl Local {
+    fn start(python: &str, name: &str, arguments: &[&str]) -> Self {
+        // Not in the usual place, whose path is long on macOS: a socket goes in it.
+        let temp = PathBuf::from(format!("/tmp/ostro_r_{name}_{}", std::process::id()));
+        std::fs::create_dir_all(&temp).unwrap();
+        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = Command::new(python);
+        command.args(["-m", "ostro", "run"]).args(arguments).current_dir(python_project()).process_group(0);
+        // With it the core adds a trace of its own calls to an error.
+        command.env("RUST_BACKTRACE", "1");
+        command.env("OSTRO_BIN", agent_binary().parent().unwrap()).env("TMPDIR", &temp).env_remove("OSTRO_COMMANDS");
+        // Any of these would stop a program that is given it, or send it to a cluster.
+        for name in ["S3_ENDPOINT", "SERVERS", "AGENT_DIR", "CAPACITY", "POOL", "DATABASE_URL", "KILL_AFTER_MS"] {
+            command.env(format!("OSTRO_{name}"), "not to be read");
+        }
+        let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let (stdout, mut stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+        let (heard, lines) = channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                drop(heard.send(line.unwrap()));
+            }
+        });
+        let errors = std::thread::spawn(move || {
+            let mut text = String::new();
+            stderr.read_to_string(&mut text).unwrap();
+            text
+        });
+        Self { child, lines, printed: vec![], errors: Some(errors), temp, seen: BTreeMap::new() }
+    }
+
+    /// Reads on until a line with `text` in it.
+    fn until(&mut self, text: &str) {
+        let deadline = Instant::now() + LONG;
+        loop {
+            match self.lines.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(line) => self.printed.push(line),
+                Err(why) => panic!("no `{text}` ({why}) in {:#?}", self.printed),
+            }
+            if self.printed.last().is_some_and(|line| line.contains(text)) {
+                return;
+            }
+        }
+    }
+
+    /// Adds what runs below the command now. A process that was just forked has its parent's command line until it
+    /// starts its own program, so the last one counts.
+    fn gather(&mut self) {
+        let below = descendants(self.child.id());
+        self.seen.extend(below.iter().filter_map(|&pid| Some((pid, command_of(pid)?))));
+    }
+
+    fn count(&self, what: &str) -> usize {
+        self.seen.values().filter(|command| command.contains(what)).count()
+    }
+
+    /// Every process below the command now. It fails if the core, the worker, the runner host and a task are not all
+    /// there, for then a test would find that nothing is left of what it never saw.
+    fn look(&mut self) {
+        self.seen.clear();
+        self.gather();
+        assert_eq!(self.count("ostro-server local"), 1, "{:#?}", self.seen);
+        // Its own command line, and those of the host and of the task's process.
+        assert_eq!((self.count("ostro-agent"), self.count("ostro.runner")), (1, 3), "{:#?}", self.seen);
+    }
+
+    /// What of that still runs.
+    fn left(&self) -> Vec<u32> {
+        let same = |(pid, command): &(&u32, &String)| command_of(**pid).as_ref() == Some(*command);
+        self.seen.iter().filter(same).map(|(pid, _)| *pid).collect()
+    }
+
+    /// Ctrl-C at a terminal: SIGINT to every process of the foreground group.
+    fn interrupt(&self) {
+        let group = format!("-{}", self.child.id());
+        assert!(Command::new("kill").args(["-s", "INT", "--", &group]).status().unwrap().success());
+    }
+
+    /// Waits for the command's end: its exit status, all it printed, and what it wrote to standard error. By then it
+    /// has left no process that was seen, and no directory.
+    fn end(mut self) -> (i32, String, String) {
+        let deadline = Instant::now() + LONG;
+        let status = loop {
+            match self.lines.recv_timeout(Duration::from_millis(10)) {
+                Ok(line) => self.printed.push(line),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => std::thread::sleep(Duration::from_millis(10)),
+            }
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            self.gather();
+            assert!(Instant::now() < deadline, "it does not end: {:#?}", self.printed);
+        };
+        self.printed.extend(self.lines.iter());
+        let (printed, errors) = (self.printed.join("\n"), self.errors.take().unwrap().join().unwrap());
+        assert_eq!(self.left(), [0; 0], "still running after:\n{printed}\n{errors}");
+        assert_eq!(self.directories(), Vec::<PathBuf>::new(), "still there after:\n{printed}\n{errors}");
+        let code = status.code();
+        // Or nothing was found left of what was never seen. A refusal may come before there is a worker.
+        let expected = ["ostro-server local", "ostro-agent", "ostro.runner"];
+        let seen = code == Some(2) || expected.iter().all(|what| self.count(what) > 0);
+        assert!(seen && !self.seen.is_empty(), "not all of {expected:?} in {:#?}", self.seen);
+        (code.unwrap_or_else(|| panic!("{status}:\n{printed}\n{errors}")), printed, errors)
+    }
+
+    fn directories(&self) -> Vec<PathBuf> {
+        std::fs::read_dir(&self.temp).unwrap().map(|entry| entry.unwrap().path()).collect()
+    }
+}
+
+impl Drop for Local {
+    fn drop(&mut self) {
+        // Below it now, and what was below it before, while that is the same process.
+        let mut left = self.left();
+        left.extend(descendants(self.child.id()));
+        drop(self.child.kill());
+        drop(self.child.wait());
+        for pid in left {
+            drop(Command::new("kill").args(["-s", "KILL", &pid.to_string()]).stderr(Stdio::null()).status());
+        }
+        drop(std::fs::remove_dir_all(&self.temp));
+    }
+}
+
+/// The command line of a process that has not ended. With the pid it names the process well enough: another one that
+/// gets the pid later has another command.
+fn command_of(pid: u32) -> Option<String> {
+    let output = Command::new("ps").args(["-o", "stat=", "-o", "command=", "-p", &pid.to_string()]).output().unwrap();
+    let line = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    // A zombie has ended: only its parent has not reaped it yet.
+    let (state, command) = line.split_once(char::is_whitespace)?;
+    (!state.starts_with('Z')).then(|| command.trim().to_owned())
+}
+
+/// Fails unless `parts` are in `text` in this order.
+fn in_order(text: &str, parts: &[&str]) {
+    let mut rest = text;
+    for part in parts {
+        let Some((_, after)) = rest.split_once(part) else { panic!("no `{part}`, or not in its place, in:\n{text}") };
+        rest = after;
+    }
+}
+
+fn flow(name: &str) -> String {
+    format!("{MODULE}:{name}")
+}
+
+#[test]
+fn a_local_run_succeeds_and_prints_outputs_and_logs() {
+    let Some(python) = test_python() else { return };
+    // The name is text by its type, though it reads as a number.
+    let (status, printed, errors) =
+        Local::start(&python, "ok", &[&flow("succeeds"), "--param", "name=007", "--param", "times=3"]).end();
+    assert_eq!((status, errors.as_str()), (0, ""), "{printed}");
+    in_order(
+        &printed,
+        &[
+            "note: every feature of the core is on here",
+            "run of succeeds (local-",
+            r#"name="007", times=3; no partition"#,
+            "greet#1 started\n",
+            "greet#1 | greeting 007\n",
+            "INFO greet: told by logging\n",
+            "greet#1 succeeded after ",
+            r#": "hello 007""#,
+            "count#1 started\n",
+            "count#1 | Traceback (most recent call last):\n",
+            "count#1 failed after ",
+            ": RuntimeError: the first attempt fails on purpose; attempt 2 in 0.20 s\n",
+            "count#2 started\n",
+            "count#2 succeeded after ",
+            r#": {"characters": 27}"#,
+            "run succeeded after ",
+            ": 2 succeeded",
+        ],
+    );
+}
+
+#[test]
+fn a_failed_run_exits_1_with_the_reason_and_traceback() {
+    let Some(python) = test_python() else { return };
+    let (status, printed, errors) = Local::start(&python, "bad", &[&flow("fails")]).end();
+    assert_eq!((status, errors.as_str()), (1, ""), "{printed}");
+    in_order(
+        &printed,
+        &[
+            "breaks#1 | about to break\n",
+            "breaks#1 | Traceback (most recent call last):\n",
+            "breaks#1 |     raise ValueError(\"broken on purpose\")\n",
+            "breaks#1 failed after ",
+            ": ValueError: broken on purpose\n",
+            "never skipped: a task before it did not succeed\n",
+            "run failed after ",
+            ": 1 failed, 1 skipped",
+        ],
+    );
+}
+
+#[test]
+fn an_unlisted_command_is_refused_in_the_workers_words() {
+    let Some(python) = test_python() else { return };
+    let (status, printed, _) = Local::start(&python, "cmd", &[&flow("unlisted")]).end();
+    assert_eq!(status, 1, "{printed}");
+    let words = "this worker does not run the program `ostro-no-such-program`: its operator lists the programs a task \
+                 may run in OSTRO_COMMANDS";
+    in_order(&printed, &["unlisted_command#1 failed", words, "run failed"]);
+}
+
+#[test]
+fn what_the_core_refuses_is_one_line_and_status_2() {
+    let Some(python) = test_python() else { return };
+    for (arguments, words) in [
+        (vec![flow("succeeds")], "`succeeds`: no value for the parameters name, which the flow declares without a"),
+        (vec![flow("fails"), "--partition".into(), "2026-12-17".into()], "`fails` has no schedule, so none of its"),
+    ] {
+        let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+        let (status, printed, errors) = Local::start(&python, "no", &arguments).end();
+        assert_eq!((status, errors.lines().count()), (2, 1), "{printed}\n{errors}");
+        assert!(errors.starts_with(&format!("ostro run: {words}")), "{errors}");
+        assert!(!errors.contains("backtrace"), "{errors}");
+    }
+}
+
+/// The core and the worker share no group with the command, or the interrupt would reach them as well: the core would
+/// go before it hears of the cancelled task, and the run would have no end.
+#[test]
+fn ctrl_c_leaves_no_process_and_no_directory() {
+    let Some(python) = test_python() else { return };
+    let mut local = Local::start(&python, "int", &[&flow("sleeps")]);
+    local.until("sleeper#1 | sleeping");
+    local.look();
+    local.interrupt();
+    let (status, printed, errors) = local.end();
+    assert_eq!((status, errors.as_str()), (130, ""), "{printed}");
+    in_order(
+        &printed,
+        &[
+            "interrupted: cancelling the run",
+            "the run is being cancelled\n",
+            "sleeper#1 cancelled after ",
+            "run cancelled after ",
+            "stopping the worker, which ends what still runs\n",
+            "ending the core",
+        ],
+    );
+}
+
+#[test]
+fn a_second_ctrl_c_leaves_nothing_behind_either() {
+    let Some(python) = test_python() else { return };
+    let mut local = Local::start(&python, "int2", &[&flow("ignores_the_soft_signal")]);
+    local.until("deaf#1 | not listening");
+    local.look();
+    local.interrupt();
+    local.until("interrupted: cancelling the run");
+    local.interrupt();
+    local.until("stopping the worker");
+    local.interrupt();
+    let (status, printed, errors) = local.end();
+    assert_eq!((status, errors.as_str()), (130, ""), "{printed}");
+}
+
+#[test]
+fn a_killed_supervisor_leaves_no_process() {
+    let Some(python) = test_python() else { return };
+    let mut local = Local::start(&python, "kill", &[&flow("ignores_the_soft_signal")]);
+    local.until("deaf#1 | not listening");
+    local.look();
+    local.child.kill().unwrap();
+    local.child.wait().unwrap();
+    let deadline = Instant::now() + GRACE + Duration::from_secs(20);
+    while !local.left().is_empty() {
+        assert!(Instant::now() < deadline, "still running: {:?}", local.left());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Nobody is left to remove it: the README says so.
+    assert_eq!(local.directories().len(), 1);
+}
+
+/// The next worker on a cluster ends what the records of a dead one name. Here there is no next one, so the command
+/// does. The runner's process of an attempt ends by itself, but a program that it started does not notice.
+#[test]
+fn a_worker_that_dies_ends_the_run_and_its_tasks() {
+    let Some(python) = test_python() else { return };
+    let captured = |yes: bool| vec![flow("starts_a_program"), "--param".into(), format!("captured={yes}")];
+    for (name, arguments, printed, program) in [
+        ("dead", vec![flow("ignores_the_soft_signal")], "deaf#1 | not listening", 0),
+        ("dead2", captured(true), "runs_a_program#1 | the program runs", 1),
+        ("dead3", captured(false), "runs_a_program#1 | the program runs", 1),
+    ] {
+        let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+        let mut local = Local::start(&python, name, &arguments);
+        local.until(printed);
+        local.look();
+        assert_eq!(local.count("sleep 600"), program, "{:#?}", local.seen);
+        let is_agent = |command: &str| command.split(' ').next().unwrap().ends_with("/ostro-agent");
+        let (worker, _) = local.seen.iter().find(|(_, command)| is_agent(command)).unwrap();
+        assert!(Command::new("kill").args(["-s", "KILL", &worker.to_string()]).status().unwrap().success());
+        let (status, printed, errors) = local.end();
+        assert_eq!(status, 2, "{printed}\n{errors}");
+        assert!(errors.contains("the worker ended before the run did. Its log ends with\n"), "{errors}");
+        assert!(!printed.contains("has ended"), "{printed}");
+    }
+}
+
+/// What the journal says of the run, as a path of its own and one of each task, for a comparison. Every field that is
+/// left out has its reason here; a fact or a field that is new does not compile until somebody decides.
+fn paths(journal: &[Fact], flow: &Flow) -> BTreeMap<String, Vec<String>> {
+    let mut paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut add = |task: Option<u16>, step: String| {
+        let whose = task.map_or("the run".to_owned(), |task| flow.task(task).unwrap().id.clone());
+        paths.entry(whose).or_default().push(step);
+    };
+    for fact in journal {
+        let kind = fact.kind();
+        // `at`: the two runs are at different times. `run`: the core numbers runs by its epoch.
+        match fact {
+            // `version` is a hash that covers the image, `key` names one run in all of a cluster's.
+            Fact::RunCreated { at: _, run: _, flow, version: _, key: _, partition, generation, params, trigger } => {
+                add(None, format!("{kind} {flow} {partition:?} {generation} {params} {trigger:?}"));
+            }
+            Fact::RunStarted { at: _, run: _ } | Fact::RunCancelling { at: _, run: _ } => add(None, kind.into()),
+            Fact::RunFinished { at: _, run: _, end } => add(None, format!("{kind} {end:?}")),
+            // `nonce` is random. `agent`: a worker has the name that whoever starts it gives it.
+            Fact::TaskAssigned { at: _, token: Token { run: _, task, attempt, nonce: _ }, agent: _ } => {
+                add(Some(*task), format!("{kind} {attempt}"));
+            }
+            Fact::TaskSucceeded { at: _, token: Token { run: _, task, attempt, nonce: _ }, outputs } => {
+                add(Some(*task), format!("{kind} {attempt} {outputs:?}"));
+            }
+            // The wait and not the time it ends at.
+            Fact::TaskFailed { at, run: _, task, cause, retry_at, reason } => {
+                add(Some(*task), format!("{kind} {cause:?} {:?} {reason:?}", retry_at.map(|retry| retry - at)));
+            }
+            Fact::AttemptSuspected { at, run: _, task, retry_at } => {
+                add(Some(*task), format!("{kind} {:?}", retry_at.map(|retry| retry - at)));
+            }
+            Fact::TaskSkipped { at: _, run: _, task, reason } => add(Some(*task), format!("{kind} {reason:?}")),
+            Fact::TaskReady { at: _, run: _, task }
+            | Fact::AssignmentAbandoned { at: _, run: _, task }
+            | Fact::TaskRunning { at: _, run: _, task }
+            | Fact::TaskCancelling { at: _, run: _, task }
+            | Fact::TaskCancelled { at: _, run: _, task } => add(Some(*task), kind.into()),
+            // Not of the run. The flows, the features and the limits are compared on their own.
+            Fact::LimitSet { .. }
+            | Fact::FlowRegistered { .. }
+            | Fact::FlowActivated { .. }
+            | Fact::FlowDeactivated { .. }
+            | Fact::Fired { .. }
+            | Fact::FeatureEnabled { .. }
+            | Fact::SchedulePaused { .. } => {}
+        }
+    }
+    paths
+}
+
+/// The flow as it was published, without its image and the version, a hash that covers the image: a cluster's names
+/// the workers' image, and a local run has none.
+fn published(journal: &[Fact]) -> (Flow, Json) {
+    let mut flows = journal.iter().filter_map(|fact| match fact {
+        Fact::FlowRegistered { flow, .. } if flow.id() == "paths" => Some(flow.clone()),
+        _ => None,
+    });
+    let flow = flows.next().unwrap();
+    let mut ir = serde_json::to_value(flow.ir()).unwrap();
+    for name in ["image", "version"] {
+        assert!(ir.as_object_mut().unwrap().remove(name).is_some());
+    }
+    (flow, ir)
+}
+
+/// When each of the two tasks that share the limit of one had it, from its assignment to its end, in order.
+fn held(journal: &[Fact], flow: &Flow) -> Vec<(i64, i64)> {
+    let holders = ["held_1", "held_2"].map(|id| flow.position(id).unwrap());
+    let mut spans = holders.map(|holder| {
+        let from = journal.iter().find(|fact| matches!(fact, Fact::TaskAssigned { token, .. } if token.task == holder));
+        let to = journal.iter().find(|fact| matches!(fact, Fact::TaskSucceeded { token, .. } if token.task == holder));
+        (from.unwrap().at(), to.unwrap().at())
+    });
+    spans.sort_unstable();
+    spans.to_vec()
+}
+
+/// The features and the limits that the journal sets, but for when.
+fn settings(journal: &[Fact]) -> BTreeSet<String> {
+    let set = journal.iter().filter_map(|fact| match fact {
+        Fact::FeatureEnabled { at: _, feature } => Some(format!("{feature:?}")),
+        Fact::LimitSet { at: _, name, capacity } => Some(format!("{name}: {capacity}")),
+        _ => None,
+    });
+    set.collect()
+}
+
+/// For each failure with another attempt: when that was due, and when it was assigned.
+fn retried(journal: &[Fact]) -> Vec<(i64, i64)> {
+    let failures = journal.iter().enumerate().filter_map(|(place, fact)| match fact {
+        Fact::TaskFailed { task, retry_at: Some(due), .. } => Some((place, *task, *due)),
+        _ => None,
+    });
+    let next = |(place, task, due)| {
+        let assigned = |fact: &&Fact| matches!(fact, Fact::TaskAssigned { token, .. } if token.task == task);
+        (due, journal[place..].iter().find(assigned).unwrap().at())
+    };
+    failures.map(next).collect()
+}
+
+/// The gate of local runs: one flow with a limit, retries, a timeout, both reasons to skip and a program that the
+/// worker refuses, run by `ostro run` and on three servers with Postgres. The two journals must tell the same of every
+/// task: the kinds of facts in their order, attempts, causes, waits, reasons and outputs. The order in which facts of
+/// different tasks mix is left out: tasks that run at once end in any order.
+///
+/// When it fails, the cluster's database and directory stay, as with the server's other suites: the logs in them are
+/// what tells why. Of the local run nothing stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_local_run_takes_the_path_of_a_run_on_a_cluster() {
+    if std::env::var_os("TEST_DATABASE_URL").is_none() {
+        return skip("TEST_DATABASE_URL is not set");
+    }
+    let Some(python) = test_python() else { return };
+
+    let command = Local::start(&python, "gate", &[&flow("paths"), "--param", "n=5", "--json"]);
+    let (status, printed, errors) = tokio::task::spawn_blocking(|| command.end()).await.unwrap();
+    assert_eq!(status, 1, "{errors}");
+    let local: Vec<Fact> = printed
+        .lines()
+        .enumerate()
+        .map(|(before, line)| {
+            let line: Json = serde_json::from_str(line).unwrap();
+            assert_eq!(line["seq"], json!(before + 1));
+            let fact = &line["fact"];
+            fact::decode(fact["kind"].as_str().unwrap(), fact.to_string().as_bytes()).unwrap()
+        })
+        .collect();
+
+    let cluster = Cluster::start("local_run", &[]).await.unwrap();
+    let addresses = cluster.addresses();
+    // A local run has every feature on, and a cluster has those its operators turned on.
+    for feature in FEATURES {
+        enable_feature(&addresses, feature.name()).await;
+    }
+    let (mut flows, limits) = compile(&python, MODULE, "local", &cluster.directory.join("ir"));
+    for (limit, capacity) in limits {
+        set_limit(&addresses, &limit, capacity).await;
+    }
+    put_flow(&addresses, flows.remove("paths").unwrap()).await;
+    let mut agent = RealAgent::start(&cluster, &python, MODULE, "local", 16, GRACE, &[]);
+    let run = trigger_with(&addresses, "paths", "one", r#"{"n": 5}"#).await.run;
+    let deadline = Instant::now() + LONG;
+    let journal = loop {
+        let journal = cluster.journal().await;
+        if ends(&journal).contains_key(&run) {
+            break journal;
+        }
+        agent.check_alive();
+        assert!(Instant::now() < deadline, "the run did not end, see {}", cluster.directory.display());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let clustered: Vec<Fact> = journal.into_iter().map(|(_, fact)| fact).collect();
+
+    let ((flow, ir), (clustered_flow, clustered_ir)) = (published(&local), published(&clustered));
+    assert_eq!(ir, clustered_ir);
+    assert_eq!(settings(&local), settings(&clustered));
+    assert_eq!(settings(&local).len(), FEATURES.len() + 1);
+    let (paths_here, paths_there) = (paths(&local, &flow), paths(&clustered, &clustered_flow));
+    assert_eq!(paths_here, paths_there);
+    // The same is not enough: what the flow is there for did happen.
+    let all: Vec<&String> = paths_here.values().flatten().collect();
+    for (step, times) in [
+        (r#"task_failed User Some(200) Some("RuntimeError: attempt 1 fails on purpose")"#, 1),
+        (r#"task_failed User Some(400) Some("RuntimeError: attempt 2 fails on purpose")"#, 1),
+        (r#"task_failed User None Some("it ran out of time: 1000 ms")"#, 1),
+        ("task_skipped UpstreamFailed", 1),
+        ("task_skipped NotTaken", 1),
+        ("task_succeeded 3 ", 1),
+        ("this worker does not run the program", 1),
+        ("run_finished Failed", 1),
+    ] {
+        assert_eq!(all.iter().filter(|line| line.contains(step)).count(), times, "{step}: {paths_here:#?}");
+    }
+    assert_eq!(paths_here.len(), flow.tasks().len() + 1);
+    for journal in [&local, &clustered] {
+        let held = held(journal, &flow);
+        assert!(held[0].1 <= held[1].0, "two tasks had a limit of one at once: {held:?}");
+        let retried = retried(journal);
+        assert_eq!(retried.len(), 2);
+        assert!(retried.iter().all(|(due, assigned)| assigned >= due), "an attempt before its time: {retried:?}");
+    }
+    assert!(ends_as(&local, RunEnd::Failed), "{paths_here:#?}");
+
+    let left = agent.stop();
+    assert!(left.is_empty(), "left running: {left:?}, see {}", cluster.directory.display());
+    std::fs::remove_dir_all(&cluster.directory).unwrap();
+}
+
+/// One run, started by hand, with this end.
+fn ends_as(journal: &[Fact], wanted: RunEnd) -> bool {
+    let created: Vec<_> = journal.iter().filter(|fact| matches!(fact, Fact::RunCreated { .. })).collect();
+    matches!(created[..], [Fact::RunCreated { trigger: Trigger::Manual, .. }])
+        && matches!(journal.last(), Some(Fact::RunFinished { end, .. }) if *end == wanted)
+}

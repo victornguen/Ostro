@@ -1238,7 +1238,7 @@ pub fn test_python() -> Option<String> {
 }
 
 /// Cargo hands a test only its own package's binaries: the agent is built here and found next to the server.
-fn agent_binary() -> PathBuf {
+pub fn agent_binary() -> PathBuf {
     let mut build = Command::new(env!("CARGO"));
     build.args(["build", "-q", "--locked", "-p", "ostro-agent"]);
     if !cfg!(debug_assertions) {
@@ -1492,7 +1492,7 @@ pub fn runs_the_runner(pid: u32) -> bool {
 }
 
 /// Every process below `root`, by the parent links of the moment.
-fn descendants(root: u32) -> BTreeSet<u32> {
+pub fn descendants(root: u32) -> BTreeSet<u32> {
     let Ok(output) = Command::new("ps").args(["-A", "-o", "pid=,ppid="]).output() else { return BTreeSet::new() };
     let text = String::from_utf8_lossy(&output.stdout);
     let links: Vec<(u32, u32)> = text

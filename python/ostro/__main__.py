@@ -1,4 +1,5 @@
-"""python -m ostro compile MODULE --image DIGEST --pool NAME --out DIR"""
+"""python -m ostro compile MODULE --image DIGEST --pool NAME --out DIR
+python -m ostro run MODULE:FLOW"""
 
 import argparse
 import hashlib
@@ -7,6 +8,7 @@ import json
 import sys
 from pathlib import Path
 
+from . import local
 from .authoring import Flow
 from .compiler import Compiled, CompileError, compile_flow
 
@@ -27,8 +29,17 @@ def main(argv: list[str] | None = None) -> int:
     compile_command.add_argument("--image", required=True, help="digest of the code image")
     compile_command.add_argument("--pool", required=True, help="the agents' pool")
     compile_command.add_argument("--out", required=True, type=Path)
+    run_command = commands.add_parser(
+        "run", help="run one flow once on this machine", description=local.HELP, epilog=local.MORE
+    )
+    local.options(run_command)
     args = parser.parse_args(argv)
+    if args.command == "run":
+        return local.main(args)
+    return compile_module(args)
 
+
+def compile_module(args: argparse.Namespace) -> int:
     flows, problems = find_flows(args.module)
     compiled: list[Compiled] = []
     limits: dict[str, int] = {}
