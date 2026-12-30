@@ -11,6 +11,7 @@ use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::io::IsTerminal as _;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -22,7 +23,7 @@ use tracing::{info, warn};
 
 use crate::agent::{Agent, MOST_CAPACITY, Settings};
 use crate::spool::{PROCESSES, Spool};
-use crate::storage::{AgentStorage as _, Storage};
+use crate::storage::{AgentStorage as _, Directory, Objects, Storage, VARIABLES};
 
 const TABLE_REQUIRED: &str = "the agent must be able to read every process in the process table, process 1 \
 included: on Linux /proc mounted without hidepid (a capability to read past hidepid is not supported)";
@@ -72,7 +73,11 @@ Settings, from the environment:
                                                 (`< /dev/null`, a closed descriptor 0, a container run without `-i`)
                                                 stops the agent at once, with status 0. Without this setting standard
                                                 input is not read
-                        These two are `yes` or not set. They are for a program that starts an agent of its own for
+  OSTRO_LOCAL_STORAGE   not set                 `yes`: without object storage too, tasks may pass values by reference:
+                                                they are files in objects/ of OSTRO_AGENT_DIR. For one worker on one
+                                                machine: another one that gets the task that reads a value does not
+                                                find it. Nothing removes the values. Refused with OSTRO_S3_*
+                        These three are `yes` or not set. They are for a program that starts an agent of its own for
                         one run on a developer's machine.
   OSTRO_S3_ENDPOINT, OSTRO_S3_BUCKET, OSTRO_S3_REGION, OSTRO_S3_KEY, OSTRO_S3_SECRET
                         all or none             object storage for values by reference: http://HOST[:PORT] (path
@@ -80,15 +85,15 @@ Settings, from the environment:
                                                 keys, which must be allowed to list the bucket (a missing key must
                                                 answer 404). What each task prints is kept there too. Without
                                                 them, a task with a value by reference is refused as the platform's
-                                                failure, and what tasks print stays in the file `processes` of
-                                                OSTRO_AGENT_DIR (but see OSTRO_KEEP_LOGS). The settings are
-                                                not given to tasks, but a task runs as the agent's user and on Linux
-                                                can read them from the agent's environment.
+                                                failure (but see OSTRO_LOCAL_STORAGE), and what tasks print stays in
+                                                the file `processes` of OSTRO_AGENT_DIR (but see OSTRO_KEEP_LOGS). The
+                                                settings are not given to tasks, but a task runs as the agent's user
+                                                and on Linux can read them from the agent's environment.
 Requirements: the agent must be able to read every process in the process table, process 1 included. On Linux,
 /proc is mounted without hidepid (or with hidepid=0 or off); a capability to read past hidepid is not supported.
 A kill program must take `kill -s NAME -- PID -PGID`. On Linux the soft limit of open files must cover the
-capacity: 10 per task plus 72, and 42 more with storage. Otherwise it does not start, as it could never end a task or
-confirm that its processes are gone.";
+capacity: 10 per task plus 72, and 42 more with storage in a bucket. Otherwise it does not start, as it could never
+end a task or confirm that its processes are gone.";
 
 /// A kill completes within 30 s of the lease's end: the processes get this long after the soft signal, then are
 /// killed, which takes moments. The core suspects an attempt only 60 s after its lease, and its safety rests on that
@@ -123,7 +128,12 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let directory = PathBuf::from(std::env::var("OSTRO_AGENT_DIR").context(USAGE)?);
-    let settings = Settings {
+    let local_storage = yes("OSTRO_LOCAL_STORAGE", std::env::var_os("OSTRO_LOCAL_STORAGE").as_deref())?;
+    // Before the five are read: one alone says too that a store was meant. An empty one is not set, as there.
+    if local_storage && VARIABLES.iter().any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty())) {
+        bail!("OSTRO_LOCAL_STORAGE is for an agent without object storage: leave it or OSTRO_S3_* unset");
+    }
+    let mut settings = Settings {
         name: std::env::var("OSTRO_AGENT").context(USAGE)?,
         pool: text("OSTRO_POOL", "default"),
         capacity: u32::try_from(number("OSTRO_CAPACITY", 16)?)?,
@@ -136,12 +146,14 @@ async fn main() -> anyhow::Result<()> {
         disk_wait: millis("OSTRO_DISK_WAIT_MS", 10_000)?,
         log_flush: millis("OSTRO_LOG_FLUSH_MS", LOG_FLUSH_MS)?,
         commands: commands(std::env::var_os("OSTRO_COMMANDS").as_deref())?,
-        storage: Storage::from(|name| std::env::var(name).ok()).map_err(anyhow::Error::msg)?.map(std::sync::Arc::new),
+        storage: Storage::from(|name| std::env::var(name).ok())
+            .map_err(anyhow::Error::msg)?
+            .map(|bucket| Arc::new(Objects::Bucket(bucket))),
         keep_logs: yes("OSTRO_KEEP_LOGS", std::env::var_os("OSTRO_KEEP_LOGS").as_deref())?,
     };
     let stop_with_stdin = yes("OSTRO_STOP_WITH_STDIN", std::env::var_os("OSTRO_STOP_WITH_STDIN").as_deref())?;
     // Refused rather than ignored: whoever asks for files that stay must not find them removed once they are stored.
-    if settings.keep_logs && settings.storage.is_some() {
+    if settings.keep_logs && settings.bucket().is_some() {
         bail!("OSTRO_KEEP_LOGS is for an agent without object storage: leave it or OSTRO_S3_* unset");
     }
     // Read from the background, a terminal gets the whole process suspended (SIGTTIN), and SIGTERM no longer ends it.
@@ -169,17 +181,24 @@ async fn main() -> anyhow::Result<()> {
     // Its kills could never be sent or confirmed: it would take work it cannot finish.
     procs::readable().await.context(TABLE_REQUIRED)?;
     procs::can_signal().await.context(KILL_REQUIRED)?;
+    // Outside the check that only Linux compiles, so that every platform's compiler sees what it is given.
+    let bucket = settings.bucket();
     // Short of descriptors, it cannot read the table or take a task's connection. Not checked on macOS (development
     // only): it has no /proc/self/limits, and reading the limit there needs a system call that std does not offer
     // and the rule against `unsafe` keeps out.
     #[cfg(target_os = "linux")]
-    enough_open_files(&std::fs::read_to_string("/proc/self/limits")?, settings.capacity, settings.storage.is_some())?;
-    if let Some(storage) = &settings.storage {
+    enough_open_files(&std::fs::read_to_string("/proc/self/limits")?, settings.capacity, bucket.is_some())?;
+    if let Some(storage) = bucket {
         let probe = format!("artifacts/probe-{}", agent::secret()?);
         storage.check(&probe, std::time::SystemTime::now()).await.map_err(anyhow::Error::msg)?;
     }
     std::fs::create_dir_all(&directory)?;
     let (spool, earlier) = Spool::open(&directory)?;
+    // Under the spool's lock: no two agents share the values either.
+    if local_storage {
+        let objects = Directory::open(&directory).map_err(anyhow::Error::msg)?;
+        settings.storage = Some(Arc::new(Objects::Directory(objects)));
+    }
     if stop_with_stdin {
         info!("the agent stops when its standard input ends");
     }
@@ -290,7 +309,7 @@ const FILES_PER_ATTEMPT: u64 = 10;
 /// it reconnects), the spool's writer (16 files synced at once and a directory: 17), the store's probe and
 /// `/dev/urandom` (2): 33, about doubled.
 const FILES_FIXED: u64 = 64;
-/// With storage only: the connections to it that the agent keeps between two requests, and the logs' part, which is
+/// With a bucket only: the connections to it that the agent keeps between two requests, and the logs' part, which is
 /// their own connections, used or kept, one file read, written or looked at, since that takes turns on their thread,
 /// and a runtime of their own (4). Doubled.
 const FILES_STORAGE: u64 = 2 * (ostro_blob::MOST_IDLE as u64 + logs::PLACES as u64 + 1 + 4);

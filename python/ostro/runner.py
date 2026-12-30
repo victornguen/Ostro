@@ -742,8 +742,8 @@ class _Rows:
         name: str,
         row: object,
         size: int,
-        connection: http.client.HTTPConnection,
-        response: http.client.HTTPResponse,
+        connection: http.client.HTTPConnection | typing.BinaryIO,
+        response: typing.BinaryIO,
     ) -> None:
         self.verdict: Message | None = None
         self._connection = connection
@@ -764,9 +764,7 @@ class _Rows:
         self._connection.close()
 
     @staticmethod
-    def _read(
-        name: str, row: object, size: int, response: http.client.HTTPResponse
-    ) -> Iterator[object]:
+    def _read(name: str, row: object, size: int, response: typing.BinaryIO) -> Iterator[object]:
         read = 0
         for number in itertools.count():
             try:
@@ -1220,12 +1218,16 @@ class _Agent:
 
 def _call(
     method: str, url: str, what: str, body: tuple[_Body, int] | None = None
-) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
+) -> tuple[http.client.HTTPConnection | typing.BinaryIO, typing.BinaryIO]:
     """The store's 2xx answer to one request through a URL the agent gave, and its connection,
     which the caller closes. No answer or a 5xx is tried again with the same URL; any other
     status is not, since the same request would get it again. Only `Host` and, for a body,
     `Content-Length` are sent: the store refuses an unsigned `x-amz-` header. A failure names
-    `what`, never the URL."""
+    `what`, never the URL. An agent that keeps values as files gives the URL of one: that file is
+    both the answer and what the caller closes."""
+    if url.startswith("file:"):
+        file = _call_file(url, what, body)
+        return file, file
     why = ""
     for pause in (*PAUSES, None):
         connection = None
@@ -1252,6 +1254,47 @@ def _call(
         if pause is not None:
             time.sleep(pause)
     raise _RetryError(f"storage failed {what}: {why}")
+
+
+def _call_file(url: str, what: str, body: tuple[_Body, int] | None) -> typing.BinaryIO:
+    """As `_call`, of a file: written if there is a body, else opened. Tried once: an error of a
+    disk does not pass in the time of a few tries."""
+    file: typing.BinaryIO | None = io.BytesIO()
+    try:
+        # The bytes of the path as they are, whatever the locale's encoding is.
+        path = Path(os.fsdecode(urllib.parse.unquote_to_bytes(urllib.parse.urlsplit(url).path)))
+        if body is None:
+            file = _open_regular(path)
+        else:
+            _write_whole(path, body[0])
+    except (OSError, ValueError) as error:  # by its type only: its message quotes the path
+        raise _RetryError(f"storage failed {what}: no answer ({type(error).__name__})") from None
+    if file is None:
+        raise _RetryError(f"storage failed {what}: status 404")
+    return file
+
+
+def _open_regular(path: Path) -> typing.BinaryIO | None:
+    """The file at `path`, None if there is none. Looked at first: a pipe's open would wait."""
+    try:
+        return path.open("rb") if stat.S_ISREG(path.lstat().st_mode) else None
+    except FileNotFoundError:
+        return None
+
+
+def _write_whole(path: Path, body: _Body) -> None:
+    """Under another name until it is whole, so that what is at `path` is never a part."""
+    part = path.with_name(f"{path.name}.part")
+    # Whatever is there already, a link say, is not this upload's: neither written to nor removed.
+    file = part.open("xb")
+    try:
+        with file:
+            body.seek(0)
+            shutil.copyfileobj(body, file)
+        part.replace(path)
+    finally:
+        with contextlib.suppress(OSError):  # gone once it is whole; else why it is not is told
+            part.unlink()
 
 
 def _request(

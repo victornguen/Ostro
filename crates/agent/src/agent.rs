@@ -31,7 +31,7 @@ use crate::logs::Logs;
 use crate::procs::{self, Proc};
 use crate::runner::{Conn, Event, FromRunner, Output, PENDING_LINES, ToRunner, Writer, line};
 use crate::spool::{self, Cursor, Key, Record, Spool, Write, Written, key};
-use crate::storage::{AgentStorage as _, Place, Storage, Unstored};
+use crate::storage::{Objects, Place, Storage, Unstored};
 
 /// The server refuses an `Up` with more capacity or attempts than these.
 pub const MOST_CAPACITY: u32 = 1_000;
@@ -95,15 +95,27 @@ pub struct Settings {
     /// How long a stopping agent waits for the writes it has asked of the disk. Only a hung disk takes this long:
     /// a result not written by then is lost, and the next agent reports its attempt failed.
     pub disk_wait: Duration,
-    /// Where outputs by reference and logs go. Without it, an attempt that has such an output, or an input by
-    /// reference, is refused, and what tasks print stays in one file of this machine, unless `keep_logs`.
-    pub storage: Option<Arc<Storage>>,
-    /// Without storage, each attempt still has a file of its own for what it prints, and the file stays.
+    /// Where outputs by reference go. Without it, an attempt that has such an output, or an input by reference, is
+    /// refused. Logs go to a bucket only: without one, what tasks print stays in one file of this machine, unless
+    /// `keep_logs`.
+    pub storage: Option<Arc<Objects>>,
+    /// Without a bucket, each attempt still has a file of its own for what it prints, and the file stays.
     pub keep_logs: bool,
     /// How long what a task printed may wait to be sent to storage.
     pub log_flush: Duration,
     /// The programs a command task may run, each matched as written. Empty: no command task runs.
     pub commands: Vec<String>,
+}
+
+impl Settings {
+    /// The object storage, if that is what `storage` is: the only one that logs are sent to, that has to be probed and
+    /// that takes connections.
+    pub fn bucket(&self) -> Option<&Storage> {
+        match self.storage.as_deref() {
+            Some(Objects::Bucket(storage)) => Some(storage),
+            Some(Objects::Directory(_)) | None => None,
+        }
+    }
 }
 
 /// A command task's entrypoint, as the compiler writes it. An unknown or repeated key is refused, so that what is
@@ -321,7 +333,7 @@ impl Agent {
         let finishes = u64::try_from(attempts.len()).unwrap_or(u64::MAX);
         let directory = spool.logs().to_owned();
         let disk = spool::writer(spool)?;
-        let logs = match &settings.storage {
+        let logs = match settings.bucket() {
             Some(storage) => Some(Logs::start(&directory, storage, settings.log_flush, logs)?),
             None if logs.is_empty() => None,
             None => {
@@ -1491,7 +1503,7 @@ fn named(fields: serde_json::Map<String, Value>, field: &str, kind: &str) -> Res
 }
 
 /// A write URL for an output declared by reference, or a read URL for exactly the version of an input by reference.
-fn url(storage: &Storage, values: &Values, request: FromRunner, at: SystemTime) -> Result<ToRunner, String> {
+fn url(storage: &Objects, values: &Values, request: FromRunner, at: SystemTime) -> Result<ToRunner, String> {
     match request {
         FromRunner::WriteUrl(fields) => {
             let output = named(fields, "output", "write_url")?;
@@ -1501,7 +1513,7 @@ fn url(storage: &Storage, values: &Values, request: FromRunner, at: SystemTime) 
                 Some(_) => {
                     let key = values.place.key(&output)?;
                     debug!(key, "handed out a write URL");
-                    Ok(ToRunner::WriteUrl { url: storage.presign("PUT", &key, None, at), output })
+                    Ok(ToRunner::WriteUrl { url: storage.write_url(&key, at), output })
                 }
             }
         }
@@ -1510,13 +1522,11 @@ fn url(storage: &Storage, values: &Values, request: FromRunner, at: SystemTime) 
             let Some((_, stored)) = values.refs.iter().find(|(name, _)| *name == input) else {
                 return Err(format!("input `{input}` is not passed by reference"));
             };
-            let key =
-                storage.key_in(&stored.uri).ok_or_else(|| format!("input `{input}` is not in this agent's bucket"))?;
-            if stored.version_id.is_empty() {
-                return Err(format!("input `{input}` names no version"));
-            }
+            let key = storage.key_in(&stored.uri).map_err(|why| format!("input `{input}` {why}"))?;
+            let url = storage.read_url(key, &stored.version_id, at);
+            let url = url.ok_or_else(|| format!("input `{input}` names no version"))?;
             debug!(key, "handed out a read URL");
-            Ok(ToRunner::ReadUrl { url: storage.presign("GET", key, Some(&stored.version_id), at), input })
+            Ok(ToRunner::ReadUrl { url, input })
         }
         other => Err(format!("`{}` is not a request for a URL", other.kind())),
     }
@@ -1551,14 +1561,14 @@ fn check(values: &Values, outputs: Vec<Output>) -> Result<Vec<Answer>, String> {
 }
 
 /// `build`, past `bound` the platform's failure.
-async fn build_within(bound: Duration, storage: &Storage, answers: Vec<Answer>, at: SystemTime) -> Outcome {
+async fn build_within(bound: Duration, storage: &Objects, answers: Vec<Answer>, at: SystemTime) -> Outcome {
     let late = || failure(true, true, format!("storage did not say what the outputs hold within {bound:?}"));
     timeout(bound, build(storage, answers, at)).await.unwrap_or_else(|_| late())
 }
 
 /// The success to report, with a reference built from what storage says of each output in it. Nothing of the task's
 /// answer but the schema goes into a reference, and nothing of it is sent to storage.
-async fn build(storage: &Storage, answers: Vec<Answer>, at: SystemTime) -> Outcome {
+async fn build(storage: &Objects, answers: Vec<Answer>, at: SystemTime) -> Outcome {
     let mut outputs = Vec::with_capacity(answers.len());
     for answer in answers {
         let (name, key, schema_json) = match answer {
@@ -1982,15 +1992,15 @@ mod tests {
     }
 
     /// Storage the tests only sign for: nothing listens there.
-    fn signing_only() -> Option<Arc<Storage>> {
+    fn signing_only() -> Option<Arc<Objects>> {
         Some(Arc::new(storage_at("http://127.0.0.1:9")))
     }
 
-    fn storage_at(endpoint: &str) -> Storage {
+    fn storage_at(endpoint: &str) -> Objects {
         let values = [endpoint, "ostro-bucket", "us-east-1", "agent-test-key", "agent-test-secret"];
         let get =
             |name: &str| crate::storage::VARIABLES.iter().position(|known| *known == name).map(|n| values[n].into());
-        Storage::from(get).unwrap().unwrap()
+        Objects::Bucket(Storage::from(get).unwrap().unwrap())
     }
 
     /// A running attempt of run `run` that declares `outputs` and has `inputs`, and the lines its task hears.
@@ -2051,27 +2061,72 @@ mod tests {
     /// inputs by reference, and only while its code runs. Every other request is refused on the connection.
     #[tokio::test]
     async fn a_url_is_given_only_for_what_the_attempt_declared() {
-        let (mut agent, directory) = agent("urls");
-        agent.settings.storage = signing_only();
+        let (agent, directory) = agent("urls");
+        only_what_it_declared(
+            agent,
+            signing_only(),
+            ["s3://ostro-bucket/", "s3://another-bucket/"],
+            "v7",
+            "bucket",
+            |[write, read]| {
+                assert!(write.starts_with("http://127.0.0.1:9/ostro-bucket/artifacts/n/f/1/t/1-1/table?"), "{write}");
+                assert!(!write.contains("agent-test-secret") && !write.contains("versionId"), "{write}");
+                assert!(read.starts_with("http://127.0.0.1:9/ostro-bucket/artifacts/n/f/7/u/1/return?"), "{read}");
+                assert!(read.contains("&versionId=v7&X-Amz-Signature="), "not for exactly its version: {read}");
+            },
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// The same of files: a reference of a bucket is as far from here as one of another bucket is from there.
+    #[tokio::test]
+    async fn a_file_url_is_given_only_for_what_the_attempt_declared() {
+        let (agent, directory) = agent("fileurls");
+        let local = Some(Arc::new(Objects::Directory(crate::storage::Directory::open(&directory).unwrap())));
+        only_what_it_declared(
+            agent,
+            local,
+            ["local://", "s3://ostro-bucket/"],
+            "17",
+            "local storage",
+            |[write, read]| {
+                let hash = |key: &str| ostro_blob::sha256(key.as_bytes());
+                assert!(write.starts_with("file:///"), "{write}");
+                assert!(write.ends_with(&format!("/objects/{}", hash("artifacts/n/f/1/t/1-1/table"))), "{write}");
+                assert!(read.ends_with(&format!("/objects/{}.17", hash("artifacts/n/f/7/u/1/return"))), "{read}");
+            },
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// `here` begins the URIs that are of `storage`, which refusals call `called`, and `another` some that are not.
+    /// `right` looks at the write and the read URL that were given.
+    fn only_what_it_declared(
+        mut agent: Agent,
+        storage: Option<Arc<Objects>>,
+        [here, another]: [&str; 2],
+        version: &str,
+        called: &str,
+        right: impl Fn([&str; 2]),
+    ) {
+        agent.settings.storage = storage;
         let inline = proto::Data { name: "n".into(), value: Some(proto::data::Value::InlineJson("1".into())) };
+        let of = |root: &str| format!("{root}artifacts/n/f/7/u/1/return");
         let inputs = vec![
-            by_ref("rows", "s3://ostro-bucket/artifacts/n/f/7/u/1/return", "v7"),
+            by_ref("rows", &of(here), version),
             inline,
-            by_ref("elsewhere", "s3://another-bucket/artifacts/n/f/7/u/1/return", "v7"),
-            by_ref("unpinned", "s3://ostro-bucket/artifacts/n/f/7/u/1/return", ""),
+            by_ref("elsewhere", &of(another), version),
+            by_ref("unpinned", &of(here), ""),
         ];
         let declared = [("table", false), ("return", true)];
         let (key, mut lines) = declaring(&mut agent, 1, &declared, inputs, true);
         let (other, mut other_lines) = declaring(&mut agent, 2, &[("theirs", false)], vec![], true);
 
-        let given = ask(&mut agent, key, &mut lines, write_url("table"));
-        let url = given["write_url"]["url"].as_str().unwrap();
-        assert!(url.starts_with("http://127.0.0.1:9/ostro-bucket/artifacts/n/f/1/t/1-1/table?"), "{url}");
-        assert!(!url.contains("agent-test-secret") && !url.contains("versionId"), "{url}");
-        let given = ask(&mut agent, key, &mut lines, read_url("rows"));
-        let url = given["read_url"]["url"].as_str().unwrap();
-        assert!(url.starts_with("http://127.0.0.1:9/ostro-bucket/artifacts/n/f/7/u/1/return?"), "{url}");
-        assert!(url.contains("&versionId=v7&X-Amz-Signature="), "not for exactly its version: {url}");
+        let write = ask(&mut agent, key, &mut lines, write_url("table"));
+        let read = ask(&mut agent, key, &mut lines, read_url("rows"));
+        let given = [&write["write_url"], &read["read_url"]].map(|given| given["url"].as_str().unwrap());
+        right(given);
+        let not_here = format!("input `elsewhere` is not in this agent's {called}");
         assert_eq!(ask(&mut agent, other, &mut other_lines, write_url("theirs"))["write_url"]["output"], "theirs");
 
         for (request, reason) in [
@@ -2080,7 +2135,7 @@ mod tests {
             (write_url("rows"), "output `rows` is not declared"),
             (read_url("n"), "input `n` is not passed by reference"),
             (read_url("table"), "input `table` is not passed by reference"),
-            (read_url("elsewhere"), "input `elsewhere` is not in this agent's bucket"),
+            (read_url("elsewhere"), not_here.as_str()),
             (read_url("unpinned"), "input `unpinned` names no version"),
         ] {
             assert_eq!(ask(&mut agent, key, &mut lines, request), json!({"refused": {"reason": reason}}));
@@ -2096,7 +2151,6 @@ mod tests {
         agent.settings.storage = None;
         let refused = ask(&mut agent, key, &mut lines, write_url("table"));
         assert_eq!(refused, json!({"refused": {"reason": "this agent has no object storage"}}));
-        std::fs::remove_dir_all(directory).unwrap();
     }
 
     /// While the agent asks storage about an answer, the task's code is done: neither its timeout nor the end of its

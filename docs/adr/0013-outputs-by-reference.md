@@ -148,13 +148,48 @@ a store fault becomes common.
 The task's own `PUT` or `GET` through a URL is the task's: a store outage or a skewed clock there fails the task, with
 a retry, and spends its own retries (see the runner's side).
 
-**An agent without storage** refuses, while preparing it and before any process is forked, an attempt that declares
-an output by reference or carries an input by reference: on `Start` it fails as the platform's
-(`infra: true`, with retry, "this agent has no object storage"). It follows from the assignment alone, so no task can
-steer it. The core does not route by storage, and an idle agent that refuses is the least loaded again at once, so the
-retry usually comes back to it: every agent of a pool that runs flows with values by reference must have storage
-(routing by what an agent can do is for later). With no process, the failure is reported at once. A URL request on
-such an agent is refused on the connection.
+**An agent without storage**, neither a bucket nor the files below, refuses, while preparing it and before any process
+is forked, an attempt that declares an output by reference or carries an input by reference: on `Start` it fails as the
+platform's (`infra: true`, with retry, "this agent has no object storage"). It follows from the assignment alone, so no
+task can steer it. The core does not route by storage, and an idle agent that refuses is the least loaded again at
+once, so the retry usually comes back to it: every agent of a pool that runs flows with values by reference must have
+storage (routing by what an agent can do is for later). With no process, the failure is reported at once. A URL request
+on such an agent is refused on the connection.
+
+**Values as files, for a run on one machine.** An agent with `OSTRO_LOCAL_STORAGE=yes` and none of the `OSTRO_S3_*`
+settings takes such attempts and keeps the objects in `objects/` of its own directory, which only its user may enter.
+It is for a program that starts an agent of its own for one run (0019, "Kept on the worker"). The setting next to any
+of `OSTRO_S3_*` is refused at start. Declarations, keys, the lines above, the checks of an answer and whose failure a
+problem is stay as they are, for they are the same code. The difference is in two places: the agent hands out a `file:`
+URL and asks the file system instead of the store, and the runner opens a file instead of a connection.
+
+- An object is written at `{hash}`, the SHA-256 of its key, since a key may be longer than a file's name. The runner
+  writes `{hash}.part` and renames it once it is whole.
+- When the task has answered, the agent renames the file to `{hash}.{version}`, the version being the time it was last
+  written, in nanoseconds. A read URL names that file. What the write URL still writes afterwards is another file, as it
+  is another version in a bucket. A link or a directory in the file's place counts as nothing written.
+- The reference has `uri` = `local://` and the key, `version_id` = the version and `checksum` = `etag:{version}-{size}`.
+  A reference of a bucket is refused there, and one of these by an agent with a bucket.
+- An error of the disk is the platform's when the agent asks (told by its kind) and the task's own, with a retry, when
+  the runner reads or writes (told by its type). Neither says a path. The runner does not try again.
+
+What it does not give, and a bucket does:
+
+- **A URL is a path.** Nothing limits it to one object, one method or 15 minutes, and a task that looks for the files of
+  others finds them.
+- **An accepted object can be changed**, by a process that writes to its file by the path. A reader notices only another
+  size. No URL that the agent hands out for writing leads to it. A writer that is still at it after the task has
+  answered can change it in two more ways: through a descriptor that it held open over the agent's rename, and by an
+  upload that lands between the agent's look at the file and the rename, which is accepted under the size and version of
+  the one before.
+- **`checksum` is no digest of the bytes.** It is an opaque tag; no reader checks a checksum, a bucket's either. A
+  command that reads the `uri` by itself, or takes the checksum for an MD5, works with a bucket and not here.
+- **No network**: no outage, slow store, expired URL or skewed clock, and none of the failures and retries they cause,
+  nor a store's limit on one `PUT`; but a disk that hangs while the agent asks holds up the end of the agent, which
+  whoever started it then has to kill.
+- **One worker.** Another worker that gets the task that reads a value finds no file, and the task fails with "status
+  404".
+- **Nothing removes the values**, those of failed attempts included. Whoever started the agent removes its directory.
 
 **The spool** keeps a result's references across a restart of the agent, as it keeps every field of a result.
 
@@ -271,6 +306,13 @@ checksum (only their count is checked), and a codec other than JSON.
   started without the storage settings; on Linux, the known gap above. CI runs the store (`rustfs/rustfs:1.0.1`) as
   a service of the `rust` job, and waits until it refuses an anonymous request. The tests set buckets up with
   `curl --aws-sigv4` and an explicit `x-amz-content-sha256` header, seen to work with curl 8.7.1 and 7.88.1.
+- Values as files, without a store: the file, its version, size and tag, an accepted object that a second write leaves
+  as it was, nothing, a link or a directory in its place, a directory that cannot be used, paths with characters that
+  mean something in a URL, and the refusals above for both kinds of storage. With the real runner
+  (`OSTRO_TEST_PYTHON`), `with_local_storage_a_table_passes_between_tasks_and_logs_are_kept` and
+  `a_local_object_that_is_gone_or_written_over_fails_its_reader_as_the_tasks_own_with_retry`. In the runner's own tests,
+  one table of cases is run through the stand-in store and through files, and the answers must be equal, reasons
+  included.
 - Runner (`python/tests/test_runner.py`, the real runner host with the test as the agent and a stand-in store from the
   standard library): a table and a non-table value written and read back, the upload's headers, a narrower reader, a
   reader needing a column the writer lacks failing before its code runs and before anything is asked, unknown codecs

@@ -142,8 +142,8 @@ process instead would leave the logs of tasks that start daemons without an end,
 ## Kept on the worker
 
 An agent without the `OSTRO_S3_*` settings and with `OSTRO_KEEP_LOGS=yes` gives each attempt its file all the same and
-never removes it. This and `OSTRO_STOP_WITH_STDIN` are for a program that starts an agent of its own for one run on a
-developer's machine, reads these files and stops the agent by closing its standard input.
+never removes it. This, `OSTRO_STOP_WITH_STDIN` and `OSTRO_LOCAL_STORAGE` are for a program that starts an agent of its
+own for one run on a developer's machine, reads these files and stops the agent by closing its standard input.
 
 - The name and the lock are those above: `logs/{run}_{task}_{attempt}_{nonce}` in the agent's directory, the four
   numbers of the token in the journal's `TaskAssigned` (the task is its position in its flow). There is no cursor beside
@@ -156,8 +156,10 @@ developer's machine, reads these files and stops the agent by closing its standa
 - Nothing bounds a file: the 16 MiB are of what is stored.
 - A later agent with the setting leaves the files where they are. One without it treats them as any log without a
   cursor: the empty ones are removed, the others moved to `broken/`. A directory is meant to be used once.
-- With storage the setting is refused at start: a stored log is removed, and whoever asked for files that stay would not
-  find them.
+- With object storage the setting is refused at start: a stored log is removed, and whoever asked for files that stay
+  would not find them.
+- `OSTRO_LOCAL_STORAGE=yes` keeps values by reference as files of the agent's directory too (0013). It is no storage for
+  logs: with it an attempt has a file of its own only if `OSTRO_KEEP_LOGS` is set, as without it.
 - Nothing is redacted: a secret that a task prints is in its file as printed. The file is its user's alone (mode 0600),
   and it stays until someone removes it; the agent with the setting never does.
 - On Linux a file can shrink while its attempt runs ("Limits known" below).

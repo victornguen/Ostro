@@ -239,7 +239,7 @@ impl Agent {
         }
         // Which programs an agent runs, and what it keeps and stops on, is each test's to say, not that of whoever runs
         // it.
-        for variable in ["OSTRO_COMMANDS", "OSTRO_KEEP_LOGS", "OSTRO_STOP_WITH_STDIN"] {
+        for variable in ["OSTRO_COMMANDS", "OSTRO_KEEP_LOGS", "OSTRO_STOP_WITH_STDIN", "OSTRO_LOCAL_STORAGE"] {
             agent.env_remove(variable);
         }
         agent.envs(env.iter().copied()).stdin(stdin).stderr(log);
@@ -3081,6 +3081,118 @@ async fn without_the_setting_nothing_changes() {
     assert_eq!(left, "nobody reads this\n");
 }
 
+// Values by reference as files of the agent's own directory.
+
+const LOCAL: (&str, &str) = ("OSTRO_LOCAL_STORAGE", "yes");
+
+/// The file of the object `stored` in the directory of an agent.
+fn object_file(directory: &Path, stored: &proto::Ref) -> PathBuf {
+    let key = stored.uri.strip_prefix("local://").unwrap();
+    directory.join("a/objects").join(format!("{}.{}", ostro_blob::sha256(key.as_bytes()), stored.version_id))
+}
+
+/// A task with the declared output `return` by reference, and the inputs `given`.
+fn passing(work: proto::Work, stored: bool, given: Vec<proto::Data>) -> proto::Work {
+    let outputs = vec![proto::Declared { name: "return".into(), inline: !stored }];
+    proto::Work { inputs: given, outputs, ..work }
+}
+
+fn inline(name: &str, value: &Value) -> proto::Data {
+    proto::Data { name: name.into(), value: Some(proto::data::Value::InlineJson(value.to_string())) }
+}
+
+fn referred(name: &str, stored: &proto::Ref) -> proto::Data {
+    proto::Data { name: name.into(), value: Some(proto::data::Value::Ref(stored.clone())) }
+}
+
+/// From one Python task to another and through a command, by the real runner, in a directory whose path has all that
+/// means something in a URL. Nothing else is left beside the accepted objects.
+#[tokio::test]
+async fn with_local_storage_a_table_passes_between_tasks_and_logs_are_kept() {
+    let Some(python) = test_python() else { return };
+    let env = [LOCAL, KEEP, ("OSTRO_COMMANDS", "sh")];
+    let (directory, _leader, mut agent, mut link) = real("lo %41?b#c", &python, &env).await;
+    let marker = json!(directory.join("ran").to_str().unwrap());
+    let writes =
+        passing(of_flows("runner_tasks:gives_rows"), true, vec![inline("n", &json!(3)), inline("marker", &marker)]);
+    let table = stored_of(&ran(&mut link, token(1), writes).await);
+    assert_eq!(table.uri, "local://artifacts/n/f/1/t/1-1001/return");
+    assert_eq!(table.checksum, format!("etag:{}-{}", table.version_id, table.size));
+    let rows = read(object_file(&directory, &table));
+    assert_eq!((table.size, rows.lines().count()), (rows.len() as u64, 3), "{rows}");
+
+    let reads = passing(of_flows("runner_tasks:reads_rows"), false, vec![referred("rows", &table)]);
+    let result = ran(&mut link, token(2), reads).await;
+    let Some(Outcome::Success(success)) = &result.outcome else { panic!("not a success: {result:?}") };
+    let Some(proto::data::Value::InlineJson(seen)) = &success.outputs[0].value else { panic!("not inline") };
+    let seen: Value = serde_json::from_str(seen).unwrap();
+    assert_eq!(seen["rows"][2], json!([2, "row 2 ☃", "2026-01-03"]));
+
+    let script = r#"cp "$OSTRO_IN/rows" "$OSTRO_OUT/copy"; echo copied
+        printf '%s' '{"outputs": {"return": {"file": "copy", "schema": {}}}}' > "$OSTRO_OUT/manifest.json""#;
+    let copies = passing(command_of(script), true, vec![referred("rows", &table)]);
+    let copy = stored_of(&ran(&mut link, token(3), copies).await);
+    assert_eq!(copy.size, table.size);
+    assert_eq!(read(object_file(&directory, &copy)), rows);
+
+    assert!(agent.terminate().success());
+    assert_eq!(read(log_file(&directory, 3)), "copied\n");
+    assert!(log_file(&directory, 1).exists() && log_file(&directory, 2).exists(), "a log was not kept");
+    let mut objects = [object_file(&directory, &table), object_file(&directory, &copy)];
+    objects.sort();
+    let left: Vec<_> = listing(&directory.join("a/objects"));
+    assert_eq!(left.iter().map(|name| directory.join("a/objects").join(name)).collect::<Vec<_>>(), objects);
+    drop(std::fs::remove_dir_all(directory));
+}
+
+/// An accepted object changes only if a process writes to its file by the path. Its reader then fails as the task's
+/// own, with a retry, as it does under a store that lost it, and says nothing of where the file is.
+#[tokio::test]
+async fn a_local_object_that_is_gone_or_written_over_fails_its_reader_as_the_tasks_own_with_retry() {
+    let Some(python) = test_python() else { return };
+    let (directory, _leader, agent, mut link) = real("lostlocal", &python, &[LOCAL]).await;
+    let stored = stored_of(&ran(&mut link, token(1), passing(of_flows("runner_tasks:gives_ref"), true, vec![])).await);
+    let file = object_file(&directory, &stored);
+    assert_eq!(read(file.clone()), "[1,2,3]");
+    let mut run = 1;
+    for (left, expected) in [
+        (Some("[1,2,3,4]"), "storage gave more than 7 bytes of input `values`, whose reference says 7"),
+        (Some("[1]"), "storage gave 3 bytes of input `values`, whose reference says 7"),
+        (None, "storage failed the download of input `values`: status 404"),
+    ] {
+        match left {
+            Some(text) => std::fs::write(&file, text).unwrap(),
+            None => std::fs::remove_file(&file).unwrap(),
+        }
+        run += 1;
+        let reads = passing(of_flows("runner_tasks:sums"), false, vec![referred("values", &stored)]);
+        let result = ran(&mut link, token(run), reads).await;
+        assert_eq!(failure(&result), Some((true, false)), "{result:?}");
+        assert_eq!(reason(&result), expected);
+    }
+    drop(agent);
+    drop(std::fs::remove_dir_all(directory));
+}
+
+/// Files for values are no place for logs: without `OSTRO_KEEP_LOGS` no attempt has one of its own.
+#[tokio::test]
+async fn with_local_storage_alone_an_output_never_written_is_the_tasks_failure_and_no_log_is_asked_for() {
+    let mut rig = rig("localalone", &[LOCAL]).await;
+    let (mut task, _, _) = rig.prepare(1, writes_table(), "sleep 344", 1).await;
+    rig.start(1, &mut task).await;
+    task.say(&json!({"write_url": {"output": TABLE}})).await;
+    let url = task.hear().await;
+    assert!(url["write_url"]["url"].as_str().unwrap().starts_with("file:///"), "{url}");
+    task.say(&json!({"result": {"outputs": [{"name": TABLE, "schema": {}}]}})).await;
+    let result = rig.link.result().await;
+    assert_eq!(failure(&result), Some((false, false)));
+    assert_eq!(reason(&result), format!("output `{TABLE}` was not written"));
+    rig.link.say(EPOCH, assign(2, writes_table())).await;
+    let mut fork = rig.host.hear().await;
+    assert!(fork["fork"]["id"].take().is_string());
+    assert_eq!(fork, json!({"fork": {"id": null, "entrypoint": "module:function"}}));
+}
+
 /// Every file under `directory`, by its path within it.
 fn listing(directory: &Path) -> Vec<PathBuf> {
     let found = files(directory).into_iter();
@@ -3169,18 +3281,24 @@ async fn a_read_error_on_stdin_stops_the_agent_as_its_end_does() {
     drop(std::fs::remove_dir_all(directory));
 }
 
-/// Refused like any other setting that is not what its rule says, and kept logs together with storage, under which each
-/// log is removed once it is stored.
+/// Refused like any other setting that is not what its rule says, and with object storage kept logs, for under it each
+/// log is removed once it is stored, and local storage, which would be a second place for the same values.
 #[tokio::test]
 async fn a_setting_that_is_neither_yes_nor_unset_and_kept_logs_with_storage_are_refused_at_start() {
     let values = ["http://127.0.0.1:9", "bucket", "us-east-1", "key", "secret"];
     let mut kept_and_stored: Vec<_> = ostro_blob::VARIABLES.into_iter().zip(values).collect();
+    let mut both_storages = kept_and_stored.clone();
     kept_and_stored.push(KEEP);
+    both_storages.push(LOCAL);
     let refused = [
         ("OSTRO_KEEP_LOGS", vec![("OSTRO_KEEP_LOGS", "true")]),
         ("OSTRO_STOP_WITH_STDIN", vec![("OSTRO_STOP_WITH_STDIN", "no")]),
+        ("OSTRO_LOCAL_STORAGE", vec![("OSTRO_LOCAL_STORAGE", "true")]),
         // By the refusal's own words: a store that does not answer the probe is an error too.
         ("OSTRO_KEEP_LOGS is for an agent without object storage", kept_and_stored),
+        ("OSTRO_LOCAL_STORAGE is for an agent without object storage: leave it or OSTRO_S3_* unset", both_storages),
+        // Any one of them: it says that a store was meant.
+        ("OSTRO_LOCAL_STORAGE is for an agent without object storage", vec![LOCAL, ("OSTRO_S3_BUCKET", "bucket")]),
     ];
     for (number, (named, env)) in refused.into_iter().enumerate() {
         let directory = directory(&format!("notyes{number}"));

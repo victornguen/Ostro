@@ -22,7 +22,7 @@ import unittest
 import unittest.mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import ostro
 from ostro import Table, compile_flow, flow, runner
@@ -415,6 +415,24 @@ class Store:
         self.released.set()
         self.server.shutdown()
         self.server.server_close()
+
+
+class Files:
+    """What an agent without object storage gives for the stand-in store: the URLs of files."""
+
+    def __init__(self, test: unittest.TestCase) -> None:
+        # What ends a URL's path, or is decoded in one, is in a directory's name now and then.
+        self.directory = Path(tempfile.mkdtemp(prefix="objects %41?b#c é "))
+        test.addCleanup(shutil.rmtree, self.directory, True)
+
+    def path(self, key: str) -> Path:
+        return self.directory / key.replace("/", "-")
+
+    def url(self, key: str) -> str:
+        return "file://" + quote(str(self.path(key)))
+
+    def names(self) -> list[str]:
+        return sorted(path.name for path in self.directory.iterdir())
 
 
 def stored(name: str, schema, body: bytes, **ref) -> dict:
@@ -997,6 +1015,161 @@ class ByReference(unittest.TestCase):
         )
         self.assertIn("result", answer)
         self.assertEqual(self.store.objects["/bucket/out/return"], b"[0,1,7,8]")
+
+
+class LocalFiles(unittest.TestCase):
+    """The same through `file:` URLs, which an agent without object storage gives."""
+
+    def test_a_file_url_gives_the_same_answers_as_a_store(self):
+        agent = Agent(self, MODULE)
+        places = Store(self), Files(self)
+        rows, numbers = b"".join(InProcess.rows(3)), b"[1,2,3]"
+        listed = {"codec": "json", "type": describe(list[int])}
+        table, values = stored("rows", table_schema(Row), rows), stored("values", listed, numbers)
+        written = [value("n", 3), value("marker", str(agent.directory / "ran"))]
+        # The task, its inputs, the object they name, and what the answer says.
+        for name, inputs, held, expected in [
+            ("gives_rows", written, None, "jsonl"),
+            ("gives_ref", [], None, "json"),
+            ("reads_rows", [table], rows, "r2"),
+            ("sums", [values], numbers, "6"),
+            ("reads_rows", [table], None, "status 404"),
+            ("sums", [values], None, "status 404"),
+            ("reads_rows", [table], rows[:-1], f"gave {len(rows) - 1} bytes"),
+            ("reads_rows", [table], rows + b"\n", f"more than {len(rows)} bytes"),
+            ("sums", [values], numbers[:-1], "gave 6 bytes"),
+            ("sums", [values], numbers + b" ", "more than 7 bytes"),
+            ("reads_rows", [stored("rows", table_schema(Row), b"{}\n")], b"{}\n", "row 0"),
+            ("sums", [stored("values", listed, b"[1,")], b"[1,", "is not JSON"),
+        ]:
+            with self.subTest(task=name, says=expected):
+
+                def python(name=name, inputs=inputs) -> Attempt:
+                    process = agent.fork(name)
+                    agent.begin(process, inputs)
+                    return process
+
+                self.same(places, python, held, expected)
+
+    def test_a_file_url_gives_a_command_the_same_as_a_store(self):
+        agent = Agent(self, MODULE)
+        places = Store(self), Files(self)
+        numbers, where = b"[1,2,3]", agent.directory / "where"
+        given = stored("values", {}, numbers)
+        part = outputs_of(**{"return": {"file": "part", "schema": {}}})
+
+        def shrink() -> None:
+            os.truncate(Path(appears(where)) / "out" / "part", 1)
+            where.unlink()
+
+        for script, inputs, held, expected, before in [
+            (f'cp "$OSTRO_IN/values" "$OSTRO_OUT/part"; {part}', [given], numbers, "schema", None),
+            (part, [given], None, "status 404", None),
+            (part, [given], numbers[:-1], "gave 6 bytes", None),
+            (part, [given], numbers * 2, "more than 7 bytes", None),
+            (
+                f'pwd > {where}; echo start > "$OSTRO_OUT/part"; {part}',
+                [],
+                None,
+                "changed while it was read",
+                shrink,
+            ),
+        ]:
+            with self.subTest(expected):
+
+                def command(script=script, inputs=inputs) -> Attempt:
+                    return sh(agent, script, inputs, STORED)
+
+                self.same(places, command, held, expected, before)
+
+    def same(self, places: tuple[Store, Files], start, held, expected: str, before=None) -> None:
+        """Whether the attempt that `start` begins ends the same through both, with the object of
+        its input being `held`. `before` is done before it gets a URL."""
+        store, files = places
+        out = files.path("out/return")
+        for path in files.directory.iterdir():
+            path.unlink()
+        store.objects.clear()
+        if held is not None:
+            store.objects["/bucket/in"] = held
+            files.path("in").write_bytes(held)
+        answers = []
+        for place in places:
+
+            def answer(message: dict, place=place) -> dict:
+                if before is not None:
+                    before()
+                return default_answer(place, {"rows": "in", "values": "in"}, message)
+
+            process = start()
+            answers.append(serve(process, place, answer=answer))
+            process.task.close()
+        by_store, by_file = answers
+        self.assertIn(expected, json.dumps(by_store), "the case is not what it says")
+        self.assertEqual(by_file, by_store)
+        # Nothing of a write that failed, and no part of one that did not.
+        left = {"in"} if held is not None else set()
+        if "result" in by_file[0] and any("write_url" in asked for asked in by_file[1]):
+            self.assertEqual(out.read_bytes(), store.objects["/bucket/out/return"])
+            left.add(out.name)
+        self.assertEqual(set(files.names()), left)
+
+    def put(self, files: Files, body: bytes, size: int) -> None:
+        file = runner._Exactly(io.BytesIO(body), size, "it shrank")
+        connection, _ = runner._call("PUT", files.url("k"), "the upload", (file, size))
+        connection.close()
+
+    def test_no_part_file_is_left(self):
+        files = Files(self)
+        self.put(files, b"first, and more", 5)
+        self.assertEqual(files.path("k").read_bytes(), b"first")
+        # One that cannot be read whole says why itself, and leaves what was there.
+        with self.assertRaisesRegex(runner._RetryError, "^it shrank$"):
+            self.put(files, b"1234", 5)
+        self.assertEqual((files.names(), files.path("k").read_bytes()), (["k"], b"first"))
+        files.path("k").unlink()
+        files.path("k").mkdir()
+        with self.assertRaises(runner._RetryError) as caught:
+            self.put(files, b"first", 5)
+        told = "storage failed the upload: no answer (IsADirectoryError)"
+        self.assertEqual((str(caught.exception), files.names()), (told, ["k"]))
+
+    def test_a_part_file_of_another_is_neither_written_through_nor_removed(self):
+        files = Files(self)
+        files.path("behind").write_bytes(b"kept")
+        files.path("k.part").symlink_to(files.path("behind"))
+        with self.assertRaises(runner._RetryError) as caught:
+            self.put(files, b"first", 5)
+        told = "storage failed the upload: no answer (FileExistsError)"
+        self.assertEqual(str(caught.exception), told)
+        self.assertEqual(files.path("behind").read_bytes(), b"kept")
+        self.assertEqual(files.names(), ["behind", "k.part"])
+
+    def test_a_disk_that_fails_is_told_by_its_errors_type_with_no_path(self):
+        files = Files(self)
+        self.assertEqual(self.refused(files.url("missing")), "status 404")
+        files.path("directory").mkdir()
+        self.assertEqual(self.refused(files.url("directory")), "status 404")
+        os.mkfifo(files.path("pipe"))  # opened, it would wait for a writer
+        self.assertEqual(self.refused(files.url("pipe")), "status 404")
+        self.assertEqual(self.refused(files.url("k") + "%00"), "no answer (ValueError)")
+        files.path("file").write_bytes(b"")
+        files.path("link").symlink_to(files.path("file"))
+        self.assertEqual(self.refused(files.url("link")), "status 404")
+        # The URL holds the name's bytes, and stands for no other name that they read as.
+        files.path("\ufffd").write_bytes(b"")
+        self.assertTrue(self.refused(files.url("") + "/%FF"))
+        self.assertEqual(self.refused(files.url("file") + "/k"), "no answer (NotADirectoryError)")
+        shutil.rmtree(files.directory)
+        with self.assertRaises(runner._RetryError) as caught:
+            self.put(files, b"first", 5)
+        told = "storage failed the upload: no answer (FileNotFoundError)"
+        self.assertEqual(str(caught.exception), told)
+
+    def refused(self, url: str) -> str:
+        with self.assertRaises(runner._RetryError) as caught:
+            runner._call("GET", url, "the download")
+        return str(caught.exception).removeprefix("storage failed the download: ")
 
 
 INLINE = [{"name": "return", "inline": True}]
