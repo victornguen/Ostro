@@ -886,6 +886,9 @@ def _run_command(
         for given in start["inputs"]:
             _input_file(agent, inside, given)
         environment = os.environ | {
+            # The number of this arrangement of files and variables. A change that a program
+            # written for it could not live with gets the next number.
+            "OSTRO_CONTRACT": "1",
             "OSTRO_IN": str(inside),
             "OSTRO_OUT": str(out),
             "OSTRO_ATTEMPT": str(start["attempt"]),

@@ -140,7 +140,8 @@ def container(
 
     It is also given OSTRO_ATTEMPT, which counts from 1; OSTRO_IDEMPOTENCY_KEY, the same for every
     attempt of this task in this run, by which it can tell a retry of work it has done already; and
-    OSTRO_PARTITION, when the run has one.
+    OSTRO_PARTITION, when the run has one. OSTRO_CONTRACT is the number of this whole arrangement,
+    1 today: a program may refuse to run under a number it was not written for.
 
     The command must not exit before everything it started has finished writing: bash does not
     wait for `> >(gzip > "$OSTRO_OUT/part")`, say. It shares its process group with the process

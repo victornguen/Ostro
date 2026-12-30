@@ -34,6 +34,9 @@ passed through them.
   the attempt's log, in the task process's process group (so the agent's signals reach it), with the task process's
   environment and `OSTRO_IN`, `OSTRO_OUT`, `OSTRO_ATTEMPT`, `OSTRO_IDEMPOTENCY_KEY` and, when the run has one,
   `OSTRO_PARTITION`. It is not given the run's parameters: what it needs of them is bound as an input.
+  `OSTRO_CONTRACT` is `1`: the number of this arrangement of directories, files and variables, which programs in
+  any language are written against. Adding a variable or a file keeps the number; a change that a program written
+  for it could not live with takes the next one, and such a program can refuse a number it does not know.
 - **Inputs.** An inline input `x` is `in/x.json`. An input by reference is `in/x`, the stored object's bytes as they
   are, checked for the size its reference says, beside `in/x.ref.json` (`uri`, `version_id`, `checksum`, `size`,
   `schema`).

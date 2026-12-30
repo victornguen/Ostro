@@ -1254,12 +1254,15 @@ class Commands(unittest.TestCase):
             "$(ls -ld . | cut -c1-10)",
             "$(cat)",
             '$(ps -o pgid= -p $$ | tr -d " ")',
+            "$OSTRO_CONTRACT",
         ]
         script = formats('"%s"', "|".join(asked))
         process = sh(agent, script, attempt=3, partition="2026-12-19")
         told = process.task.hear()["result"]["outputs"][0]["value"].split("|")
         process.task.close()
-        attempt, key, partition, inside, out, cwd, mode, stdin, group = told
+        attempt, key, partition, inside, out, cwd, mode, stdin, group, contract = told
+        # Which form of all this it was given: a program in any language can refuse another.
+        self.assertEqual(contract, "1")
         self.assertEqual((attempt, key, partition), ("3", "f/run/t", "2026-12-19"))
         directory = Path(inside).parent
         self.assertEqual((inside, out), (f"{directory}/in", f"{directory}/out"))
