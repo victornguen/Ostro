@@ -6,7 +6,7 @@ mod cluster;
 use std::path::{Path, PathBuf};
 
 use ostro_blob::testing::{self, store};
-use ostro_blob::{log_chunk, log_key, sha256};
+use ostro_blob::{MOST_CODE_BYTES, code_key, log_chunk, log_key, sha256};
 use ostro_core::fact::{Fact, Trigger};
 use ostro_core::model::RunId;
 use ostro_proto::console::{
@@ -841,6 +841,158 @@ async fn put_flow_publishes_the_source_beside_the_description() {
 
     std::fs::remove_dir_all(&cluster.directory).unwrap();
     std::fs::remove_dir_all(&app).unwrap();
+}
+
+/// A description of a flow whose packed code is `code`, as its image says; beside it, the file of that digest with
+/// `written` in it. Then the file's path and its digest.
+fn describe_code(directory: &Path, id: &str, code: &[u8], written: Option<&[u8]>) -> (PathBuf, PathBuf, String) {
+    let digest = sha256(code);
+    let mut ir: Json = serde_json::from_str(&flow(id, &[("a", &[])], None)).unwrap();
+    ir["image"] = json!(format!("code:sha256:{digest}"));
+    let directory = directory.join(id);
+    std::fs::create_dir_all(directory.join("code")).unwrap();
+    let packed = directory.join(format!("code/{digest}.zip"));
+    if let Some(written) = written {
+        std::fs::write(&packed, written).unwrap();
+    }
+    let file = directory.join(format!("{id}.json"));
+    std::fs::write(&file, ir.to_string()).unwrap();
+    (file, packed, digest)
+}
+
+/// The flows the journal has a version of, in the order they were registered in.
+async fn registered(cluster: &Cluster) -> Vec<String> {
+    let facts = cluster.journal().await.into_iter();
+    let flows = facts.filter_map(|(_, fact)| match fact {
+        Fact::FlowRegistered { flow, .. } => Some(flow.ir().id.clone()),
+        _ => None,
+    });
+    flows.collect()
+}
+
+fn publish(cluster: &Cluster, file: &Path, settings: &[(&str, String)]) -> (bool, String) {
+    let output = put_flow_command(cluster, file, settings);
+    (output.status.success(), String::from_utf8(output.stderr).unwrap())
+}
+
+/// The control plane takes the bytes as they are: nothing here is a zip.
+#[tokio::test(flavor = "multi_thread")]
+async fn code_is_stored_before_its_flow_is_registered() {
+    let Some(store) = store() else { return };
+    let Some(cluster) = Cluster::start("code", &[]).await else { return };
+    set_limit(&cluster.addresses(), "waits for a leader", 1).await;
+    let (bucket, storage) = bucket(&store, "code");
+    let directory = cluster.directory.join("ir");
+    let code = b"not a zip";
+    let (file, _, digest) = describe_code(&directory, "f", code, Some(code));
+    let key = code_key(&digest);
+    let stored = || testing::versions(&store, &bucket, "code/");
+
+    // Where no server answers, the code is there and the flow is not.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let mut nobody = storage.clone();
+    nobody.push(("OSTRO_SERVERS", format!("http://{closed}")));
+    let (published, said_then) = publish(&cluster, &file, &nobody);
+    assert!(!published, "{said_then}");
+    assert_eq!((stored(), registered(&cluster).await), (vec![key.clone()], vec![]));
+
+    // Code that is there is not put again, whether its flow is new or not.
+    for _ in 0..2 {
+        let (published, said_then) = publish(&cluster, &file, &storage);
+        assert!(published, "{said_then}");
+        assert_eq!((stored(), registered(&cluster).await), (vec![key.clone()], vec!["f".to_owned()]));
+    }
+
+    // A damaged object is put again: one as long as the code, a part of it, and one that is longer.
+    for (times, damaged) in (1..).zip([&b"not a zap"[..], b"not a", b"not a zip, and more"]) {
+        testing::real(&store, &bucket).put(&key, damaged.to_vec(), std::time::SystemTime::now()).await.unwrap();
+        let (published, said_then) = publish(&cluster, &file, &storage);
+        assert!(published, "{said_then}");
+        assert_eq!((testing::object(&store, &bucket, &key), stored().len()), (code.to_vec(), 1 + 2 * times));
+    }
+
+    // The most that is taken, in a bucket that can be removed with it.
+    let most = vec![b'x'; MOST_CODE_BYTES];
+    let (file, _, digest) = describe_code(&directory, "most", &most, Some(&most));
+    let large = testing::bucket(&store, "code-most", false);
+    let mut elsewhere = storage.clone();
+    elsewhere[1].1.clone_from(&large);
+    let (published, said_then) = publish(&cluster, &file, &elsewhere);
+    assert!(published, "{said_then}");
+    assert!(testing::object(&store, &large, &code_key(&digest)) == most);
+    for path in [format!("{large}/{}", code_key(&digest)), large] {
+        let (status, _) = testing::signed(&store, &["-X", "DELETE", &format!("{}/{path}", store.0)]);
+        assert_eq!(status, 204, "{path} stays");
+    }
+
+    // A flow of another image needs no code.
+    let before = stored().len();
+    let (published, said_then) = publish(&cluster, &describe(&directory, "plain", &[], &[]), &storage);
+    assert!(published && said_then.is_empty(), "{said_then}");
+    assert_eq!(
+        (stored().len(), registered(&cluster).await),
+        (before, ["f", "most", "plain"].map(str::to_owned).into())
+    );
+
+    std::fs::remove_dir_all(&cluster.directory).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flow_whose_code_cannot_be_stored_is_not_registered() {
+    let Some(store) = store() else { return };
+    let Some(cluster) = Cluster::start("uncoded", &[]).await else { return };
+    set_limit(&cluster.addresses(), "waits for a leader", 1).await;
+    let (bucket, storage) = bucket(&store, "uncoded");
+    let directory = cluster.directory.join("ir");
+    let code = b"packed";
+    let refused = |file: &Path, settings: &[(&str, String)], why: &str| {
+        let (published, said_then) = publish(&cluster, file, settings);
+        assert!(!published && said_then.contains("cannot publish the code") && said_then.contains(why), "{said_then}");
+        assert!(!said_then.contains(&store.2), "{said_then}");
+    };
+
+    let (good, _, digest) = describe_code(&directory, "f", code, Some(code));
+    refused(&good, &[], "the storage settings (OSTRO_S3_*) are not set");
+
+    let (missing, path, _) = describe_code(&directory, "missing", code, None);
+    refused(&missing, &storage, &format!("no file {}", path.display()));
+
+    let (changed, path, _) = describe_code(&directory, "changed", code, Some(b"Packed"));
+    refused(&changed, &storage, &format!("{} is not what was compiled", path.display()));
+
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let mut away = storage.clone();
+    away[0].1 = format!("http://{closed}");
+    refused(&good, &away, "the store did not answer");
+    let mut wrong = storage.clone();
+    wrong[4].1 = "not-the-secret".to_owned();
+    refused(&good, &wrong, "it answered 403");
+    // Nothing is there to read, and nothing can be written: here it is the write that fails. It says how much it sent,
+    // as a slow line is what keeps large code from the store.
+    let mut nowhere = storage.clone();
+    nowhere[1].1 = "ostro-no-such-bucket".to_owned();
+    refused(&good, &nowhere, "it answered 404");
+    refused(&good, &nowhere, "cannot store its 6 bytes");
+
+    let large = vec![b'x'; MOST_CODE_BYTES + 1];
+    let (large, path, _) = describe_code(&directory, "large", &large, Some(&large));
+    refused(&large, &storage, &format!("{} is more than 8388608 bytes", path.display()));
+
+    // It could go on for ever, or never begin.
+    let (endless, path, _) = describe_code(&directory, "endless", code, None);
+    std::os::unix::fs::symlink("/dev/zero", &path).unwrap();
+    refused(&endless, &storage, &format!("{} is not a file", path.display()));
+
+    // An image that says code and names no digest: no path is made of it, and a server is not needed to refuse it.
+    let mut ir: Json = serde_json::from_slice(&std::fs::read(&good).unwrap()).unwrap();
+    ir["image"] = json!(format!("code:sha256:../{}", &digest[3..]));
+    let strange = directory.join("strange.json");
+    std::fs::write(&strange, ir.to_string()).unwrap();
+    refused(&strange, &storage, "64 lower-case hex digits");
+
+    assert_eq!(testing::versions(&store, &bucket, ""), Vec::<String>::new());
+    assert_eq!(registered(&cluster).await, Vec::<String>::new());
+    std::fs::remove_dir_all(&cluster.directory).unwrap();
 }
 
 /// Reads of a store that does not answer wait in places of their own: no page waits for them.

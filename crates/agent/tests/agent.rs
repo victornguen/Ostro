@@ -481,6 +481,7 @@ fn work(lease_ms: i64) -> proto::Work {
         lease_ms,
         timeout_ms: None,
         namespace: "n".into(),
+        image: String::new(),
         outputs: vec![proto::Declared { name: "return".into(), inline: true }],
     }
 }

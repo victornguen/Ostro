@@ -123,6 +123,7 @@ impl Leader {
             namespace: flow.ir().namespace.clone(),
             flow: run.flow.clone(),
             version: run.version.clone(),
+            image: flow.ir().image.clone(),
             task: spec.id.clone(),
             kind: spec.kind,
             entrypoint: spec.entrypoint.clone(),

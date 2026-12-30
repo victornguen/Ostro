@@ -17,7 +17,7 @@ use axum::http::{HeaderValue, Method, StatusCode, Uri, response};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response as HttpResponse};
 use axum::routing::get;
-use ostro_blob::{Fault, Storage, log_chunk, log_key, longer_than, sha256};
+use ostro_blob::{Fault, Storage, is_sha256, log_chunk, log_key, longer_than, sha256};
 use ostro_core::fact::RunEnd;
 use ostro_core::model::RunId;
 use ostro_proto::MAX_MESSAGE_BYTES;
@@ -714,7 +714,7 @@ impl Console for Pages {
 
     async fn get_source(&self, request: Request<console::GetSourceRequest>) -> Answered<console::Source> {
         let hash = request.into_inner().code_hash;
-        if !is_code_hash(&hash) {
+        if !is_sha256(&hash) {
             return Err(Status::invalid_argument("code_hash: 64 lower-case hex digits"));
         }
         let none = || Status::failed_precondition("this server has no object storage, so it has no source");
@@ -811,11 +811,6 @@ fn did_not_answer() -> Status {
 /// The key of the object that holds the source whose SHA-256 is `hash`.
 pub fn source_key(hash: &str) -> String {
     format!("source/{hash}")
-}
-
-/// Whether it is a SHA-256 as the compiler writes one, and so can name a task's source.
-pub fn is_code_hash(hash: &str) -> bool {
-    hash.len() == 64 && hash.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Empty asks for any; anything else is held to what a name can be.

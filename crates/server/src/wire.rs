@@ -1,5 +1,6 @@
 //! Between the messages on the wire and the types of the core, and the bounds on what comes in.
 
+use ostro_blob::code_digest;
 use ostro_core::fact::{Data, Ref, Token, Value};
 use ostro_core::ir::{Flow, Ir, Kind};
 use ostro_core::leader::{Effect, Input, MAX_FACTS, Outcome, Phase, Work};
@@ -49,6 +50,10 @@ pub fn flow(ir_json: &str) -> Result<Flow, Status> {
     check_name("flow id", &ir.id)?;
     check_name("version", &ir.version)?;
     check_name("pool", &ir.pool)?;
+    // The digest becomes a part of a key and, on a worker, of a path.
+    if ir.image.starts_with("code:") && code_digest(&ir.image).is_none() {
+        return Err(invalid("an image that begins with `code:` is `code:sha256:` and 64 lower-case hex digits".into()));
+    }
     // A task's id goes into pages, logs and history as a name does. This holds for what is registered from now on: a
     // flow already in the journal is folded from its facts, which do not pass through here again. Airflow counts 250
     // characters where this counts bytes, which differs for an id that is not ASCII.
@@ -218,6 +223,7 @@ fn to_work(work: Work) -> proto::Work {
         lease_ms: work.lease_ms,
         timeout_ms: work.timeout_ms,
         namespace: work.namespace,
+        image: work.image,
         outputs: work
             .outputs
             .into_iter()
@@ -267,6 +273,40 @@ mod tests {
             assert_eq!(refused.code(), tonic::Code::InvalidArgument);
             let named = format!("task 1, id {:?}", id.chars().take(40).collect::<String>());
             assert!(refused.message().contains(&named), "{refused}");
+            assert!(refused.message().len() < 300, "an error goes in a header: {}", refused.message().len());
+        }
+    }
+
+    #[test]
+    fn an_image_that_says_code_must_hold_a_digest() {
+        let registered = |image: &str| {
+            let task = crate::views::tests::task("t", serde_json::json!({}));
+            let made = crate::views::tests::flow("f", &[task], serde_json::json!({"image": image}));
+            flow(&serde_json::to_string(made.ir()).unwrap())
+        };
+        let digest = "0123456789abcdef".repeat(4);
+        let code = format!("code:sha256:{digest}");
+        for image in [&*code, "local", "none", "", "sha256:0", "code", "registry/code:1", &format!("x{code}")] {
+            assert_eq!(registered(image).unwrap().ir().image, image);
+        }
+        let short = &digest[1..];
+        for image in [
+            "code:",
+            "code:sha256:",
+            "code:latest",
+            &format!("code:{digest}"),
+            &format!("code:sha512:{digest}"),
+            &format!("code:sha256:{short}"),
+            &format!("code:sha256:{digest}0"),
+            &format!("code:sha256:{}", digest.to_uppercase()),
+            &format!("code:sha256:g{short}"),
+            &format!("code:sha256:{short}\n"),
+            &format!("code:sha256:../{}", &digest[3..]),
+            &format!("code:{}", "x".repeat(100_000)),
+        ] {
+            let refused = registered(image).unwrap_err();
+            assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+            assert!(refused.message().contains("`code:sha256:` and 64 lower-case hex digits"), "{refused}");
             assert!(refused.message().len() < 300, "an error goes in a header: {}", refused.message().len());
         }
     }
@@ -390,15 +430,16 @@ mod tests {
         assert!(input("a", up(1, MOST_ATTEMPTS + 1)).is_err());
     }
 
-    /// An agent learns where the attempt's outputs go and what it must answer.
+    /// An agent learns where the attempt's outputs go, what it must answer and which code it is of.
     #[test]
-    fn an_assignment_carries_the_namespace_and_the_declared_outputs() {
+    fn an_assignment_carries_the_namespace_the_image_and_the_declared_outputs() {
         let declared =
             |name: &str, inline| ostro_core::ir::OutputIr { name: name.into(), ty: serde_json::json!({}), inline };
         let work = Work {
             namespace: "n".into(),
             flow: "f".into(),
             version: "v".into(),
+            image: "code:sha256:0".into(),
             task: "t".into(),
             kind: Kind::Python,
             entrypoint: "m:f".into(),
@@ -420,7 +461,7 @@ mod tests {
             proto::Declared { name: "return".into(), inline: true },
             proto::Declared { name: "table".into(), inline: false },
         ];
-        assert_eq!((work.namespace.as_str(), work.outputs), ("n", outputs));
+        assert_eq!((&*work.namespace, &*work.image, work.outputs), ("n", "code:sha256:0", outputs));
     }
 
     fn ir_with_cycle() -> String {

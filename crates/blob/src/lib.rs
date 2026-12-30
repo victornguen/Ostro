@@ -47,6 +47,9 @@ pub const LOG_CHUNK: u64 = 256 * 1024;
 /// console's words for a log that was cut and ADR 0019 name the size by hand.
 pub const MOST_LOG_BYTES: u64 = 16 * 1024 * 1024;
 
+/// The most bytes of a flow's packed code: it has to cross in one request, which is bounded by `REQUEST_TIMEOUT`.
+pub const MOST_CODE_BYTES: usize = 8 * 1024 * 1024;
+
 /// Why a request gave nothing usable. Neither holds a key, a secret or a URL.
 #[derive(Debug, PartialEq, thiserror::Error)]
 pub enum Fault {
@@ -177,6 +180,16 @@ pub fn log_chunk(number: u32) -> String {
     format!("{number:06}")
 }
 
+/// The digest in the image of a flow whose code is packed, `code:sha256:{64 lower-case hex}`. Nothing else is one.
+pub fn code_digest(image: &str) -> Option<&str> {
+    image.strip_prefix("code:sha256:").filter(|digest| is_sha256(digest))
+}
+
+/// `code/{digest}`, where the packed code of that SHA-256 is.
+pub fn code_key(digest: &str) -> String {
+    format!("code/{digest}")
+}
+
 /// Percent-encodes every byte but the unreserved ones (and `/` if `slash`), as Signature Version 4 encodes.
 fn encode(text: &str, slash: bool) -> String {
     let mut encoded = String::with_capacity(text.len());
@@ -197,6 +210,11 @@ fn hex(bytes: &[u8]) -> String {
 /// In lower-case hex, as signatures and the names of stored source write it.
 pub fn sha256(data: &[u8]) -> String {
     hex(&Sha256::digest(data))
+}
+
+/// Whether it is a SHA-256 as [`sha256`] writes one, and so safe as a part of a key or a path.
+pub fn is_sha256(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn hmac(key: &[u8], data: &str) -> Vec<u8> {
@@ -849,6 +867,19 @@ mod tests {
         let longest = LONGEST_KEY - "logs/n//4294967297/t/2/".len();
         assert_eq!(key(&"x".repeat(longest), "t", "").unwrap().len(), LONGEST_KEY);
         assert!(key(&"x".repeat(longest), "t", "0").is_err(), "a key the store refuses was made");
+    }
+
+    #[test]
+    fn only_a_whole_digest_names_packed_code() {
+        let digest = sha256(b"code");
+        assert_eq!(code_digest(&format!("code:sha256:{digest}")), Some(&*digest));
+        let upper = digest.to_uppercase();
+        for image in ["", "local", "code:", "code:sha256:", &digest, &format!("sha256:{digest}")] {
+            assert_eq!(code_digest(image), None, "{image:?}");
+        }
+        for hex in [&digest[1..], &format!("{digest}0"), &upper, &format!("../{}", &digest[3..])] {
+            assert_eq!(code_digest(&format!("code:sha256:{hex}")), None, "{hex:?}");
+        }
     }
 
     #[test]

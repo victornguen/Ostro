@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, bail, ensure};
-use ostro_blob::{Storage, sha256};
+use ostro_blob::{MOST_CODE_BYTES, Storage, code_digest, code_key, is_sha256, longer_than, sha256};
 use ostro_core::ir::Kind;
 use ostro_proto::MAX_MESSAGE_BYTES;
 use ostro_proto::v2::control_client::ControlClient;
@@ -70,7 +70,9 @@ const USAGE: &str = r#"usage:
                                         run; the end of input stops the node. Exits with 0 if the run had ended,
                                         whatever its end, and all was printed
   ostro-server put-flow IR_JSON_FILE        with OSTRO_S3_* set, first stores the tasks' source, which `compile`
-                                        wrote in source/ beside the file
+                                        wrote in source/ beside the file. A flow whose image is its packed code
+                                        needs OSTRO_S3_*: the code, in code/ beside the file, is stored first, and
+                                        the flow is not registered if that fails
   ostro-server deactivate FLOW
   ostro-server pause FLOW                   its schedule creates no runs until `resume`, also when the flow is
                                         published again
@@ -234,41 +236,81 @@ fn storage() -> anyhow::Result<Option<Storage>> {
     Storage::from(|name| std::env::var(name).ok()).map_err(anyhow::Error::msg)
 }
 
-/// Stores the source of each Python task of the description in `file`, which `compile` wrote beside it, under its
-/// hash. It runs before the flow is registered: a version is not there while what it could show is not.
-async fn publish_source(file: &str) -> anyhow::Result<()> {
+/// The bytes of the file at `path`; of a longer one than `most`, one byte more, which is enough to know it whatever its
+/// size is by now. `None` for what is not a file: it could go on for ever, or never begin, so it is not opened.
+fn read_at_most(path: &Path, most: usize) -> std::io::Result<Option<Vec<u8>>> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(most as u64 + 1).read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+/// Stores the packed code that the image of the description names, which `compile` wrote beside it, under its digest.
+/// A flow of any other image has none. Its tasks could not start without it, so whatever keeps it from the store is an
+/// error, and the flow is not registered.
+async fn publish_code(file: &str, ir_json: &str) -> anyhow::Result<()> {
+    // The image alone, so that this says nothing of any other flow: the server that registers it does.
+    let ir = serde_json::from_str::<serde_json::Value>(ir_json).unwrap_or_default();
+    if !ir["image"].as_str().is_some_and(|image| image.starts_with("code:")) {
+        return Ok(());
+    }
+    let flow = wire::flow(ir_json)?;
+    let digest = code_digest(&flow.ir().image).context("its image names no digest")?;
+    let storage = storage()?.context("the storage settings (OSTRO_S3_*) are not set")?;
+    let path = Path::new(file).with_file_name("code").join(format!("{digest}.zip"));
+    let shown = path.display();
+    let code = match read_at_most(&path, MOST_CODE_BYTES) {
+        Ok(code) => code.with_context(|| format!("{shown} is not a file"))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => bail!("no file {shown}"),
+        Err(error) => return Err(error).with_context(|| shown.to_string()),
+    };
+    ensure!(code.len() <= MOST_CODE_BYTES, "{shown} is more than {MOST_CODE_BYTES} bytes");
+    ensure!(sha256(&code) == digest, "{shown} is not what was compiled, its SHA-256 is not its name: compile again");
+    // Read, not only looked for: publishing again repairs an object that was damaged, also one that is longer now.
+    let key = code_key(digest);
+    let there = match storage.get(&key, code.len(), SystemTime::now()).await {
+        Err(fault) if fault == longer_than(code.len()) => None,
+        answered => answered?,
+    };
+    if there.as_ref() != Some(&code) {
+        let size = code.len();
+        let stored = storage.put(&key, code, SystemTime::now()).await;
+        stored.with_context(|| format!("cannot store its {size} bytes"))?;
+    }
+    Ok(())
+}
+
+/// Stores the source of each Python task of the description that was read from `file`, which `compile` wrote beside it,
+/// under its hash. It runs before the flow is registered: a version is not there while what it could show is not.
+async fn publish_source(file: &str, ir_json: &str) -> anyhow::Result<()> {
     let Some(storage) = storage()? else {
         eprintln!("source is not published: the storage settings (OSTRO_S3_*) are not set");
         return Ok(());
     };
-    let ir_json = std::fs::read_to_string(file).with_context(|| file.to_string())?;
-    let flow = wire::flow(&ir_json).with_context(|| file.to_string())?;
+    let flow = wire::flow(ir_json).with_context(|| file.to_string())?;
     let directory = Path::new(file).with_file_name("source");
     let mut seen = HashSet::new();
     for task in flow.tasks().iter().filter(|task| task.kind == Kind::Python && seen.insert(&task.code_hash)) {
         let (id, hash) = (&task.id, &task.code_hash);
         let not_published = |why: String| eprintln!("task `{id}`: {why}, so its source is not published");
         // Before it becomes part of a path.
-        if !console::is_code_hash(hash) {
+        if !is_sha256(hash) {
             not_published("its code_hash is not a SHA-256".into());
             continue;
         }
         let path = directory.join(format!("{hash}.py"));
         let shown = path.display();
-        // Before it is opened: what is not a file could go on for ever, or never begin.
-        match std::fs::metadata(&path) {
-            Ok(found) => ensure!(found.is_file(), "task `{id}`: {shown} is not a file"),
+        let most = console::MOST_SOURCE_BYTES;
+        let text = match read_at_most(&path, most) {
+            Ok(text) => text.with_context(|| format!("task `{id}`: {shown} is not a file"))?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 not_published(format!("no file {shown}"));
                 continue;
             }
             Err(error) => return Err(error).with_context(|| shown.to_string()),
-        }
-        let file = std::fs::File::open(&path).with_context(|| shown.to_string())?;
-        // One byte over the most that is stored is enough to know it, whatever the size of the file is by now.
-        let most = console::MOST_SOURCE_BYTES;
-        let mut text = Vec::new();
-        file.take(most as u64 + 1).read_to_end(&mut text).with_context(|| shown.to_string())?;
+        };
         if text.len() > most {
             not_published(format!("the text of its function is more than {most} bytes"));
             continue;
@@ -295,9 +337,15 @@ fn is_unimplemented(error: &anyhow::Error) -> bool {
 
 /// Tries every node, because only the leader accepts changes.
 async fn control(command: &str, arguments: &[&str]) -> anyhow::Result<()> {
-    // Once, before any node is asked: after a standby's refusal the command is sent again.
-    if let ("put-flow", [file]) = (command, arguments) {
-        publish_source(file).await?;
+    // Once, before any node is asked: after a standby's refusal the command is sent again. The description is read once
+    // too: were it compiled again meanwhile, a flow would be registered whose code was not stored.
+    let ir_json;
+    let mut arguments = arguments.to_vec();
+    if let ("put-flow", [file]) = (command, &arguments[..]) {
+        ir_json = std::fs::read_to_string(file).with_context(|| file.to_string())?;
+        publish_code(file, &ir_json).await.with_context(|| format!("cannot publish the code of {file}"))?;
+        publish_source(file, &ir_json).await?;
+        arguments = vec![&ir_json];
     }
     let servers = setting("OSTRO_SERVERS", "http://127.0.0.1:7400");
     let (mut last, mut older) = (None, false);
@@ -309,7 +357,7 @@ async fn control(command: &str, arguments: &[&str]) -> anyhow::Result<()> {
                 continue;
             }
         };
-        match ask(client, command, arguments).await {
+        match ask(client, command, &arguments).await {
             Err(error) if error.downcast_ref::<tonic::Status>().is_some_and(ostro_proto::is_standby) => {
                 last = Some(error);
             }
@@ -327,9 +375,9 @@ async fn control(command: &str, arguments: &[&str]) -> anyhow::Result<()> {
 #[expect(clippy::print_stdout, reason = "this is a command line")]
 async fn ask(mut client: ControlClient<Channel>, command: &str, arguments: &[&str]) -> anyhow::Result<()> {
     match (command, arguments) {
-        ("put-flow", [file]) => {
-            let ir_json = std::fs::read_to_string(file).with_context(|| file.to_string())?;
-            client.put_flow(proto::PutFlowRequest { ir_json }).await?;
+        // The description itself, not its file.
+        ("put-flow", [ir_json]) => {
+            client.put_flow(proto::PutFlowRequest { ir_json: (*ir_json).into() }).await?;
         }
         ("deactivate", [flow]) => drop(client.deactivate(proto::DeactivateRequest { flow: (*flow).into() }).await?),
         ("pause" | "resume", [flow]) => {

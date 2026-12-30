@@ -198,6 +198,8 @@ pub struct Work {
     pub namespace: String,
     pub flow: String,
     pub version: String,
+    /// The image of that version, whichever is active by now: what the attempt's code is.
+    pub image: String,
     pub task: String,
     pub kind: Kind,
     pub entrypoint: String,

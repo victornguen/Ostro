@@ -128,6 +128,27 @@ fn a_manual_run_keeps_the_partition_it_was_given() {
 }
 
 #[test]
+fn a_retry_names_the_image_of_its_runs_version() {
+    let retried = json!({"retry": {"max_attempts": 2, "delay_ms": 1000, "backoff": 1.0, "max_delay_ms": 1000}});
+    let version =
+        |id: &str, image: &str| flow(vec![task("a", retried.clone())], json!({"version": id, "image": image}));
+    let named = |bench: &Bench, run| {
+        let work = work_of(bench, run).unwrap();
+        (work.version, work.image, work.attempt)
+    };
+    let mut bench = Bench::with(version("1", "code:sha256:one"));
+    let old = bench.trigger("old");
+    assert_eq!(named(&bench, old), ("1".into(), "code:sha256:one".into(), 1));
+    bench.run("a", failed());
+
+    bench.send(Input::PutFlow(version("2", "local")));
+    bench.wait_until(bench.now + SECOND);
+    assert_eq!(named(&bench, old), ("1".into(), "code:sha256:one".into(), 2));
+    let new = bench.trigger("new");
+    assert_eq!(named(&bench, new), ("2".into(), "local".into(), 1));
+}
+
+#[test]
 fn a_repeated_trigger_finds_its_run_whatever_partition_it_names() {
     let mut bench = Bench::with(one(json!({})));
     let Reply::Run(run) = bench.send(for_partition("k", "p1", None)).reply else { panic!() };

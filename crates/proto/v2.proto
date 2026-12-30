@@ -183,6 +183,9 @@ message Work {
   // What a success must answer: exactly these outputs, each inline or by reference as declared. A leader of a version
   // before this field sends none.
   repeated Declared outputs = 14;
+  // The image of the flow version the run is pinned to, as its IR has it: `code:sha256:` and 64 hex digits name packed
+  // code in storage, anything else the image the workers run. A leader of a version before this field sends none.
+  string image = 15;
 }
 
 message Declared {
