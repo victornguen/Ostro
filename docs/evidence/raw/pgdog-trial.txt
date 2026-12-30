@@ -1,0 +1,203 @@
+# The journal's test suite (crates/store/tests/journal.rs, 15 tests, one at a time) through PgDog, 2026-12-30
+# PgDog vb58de8a (image ghcr.io/pgdogdev/pgdog:main), Postgres 17.12, Docker 29.10.2, both in containers on one laptop
+
+== session-1
+test a_batch_over_the_caps_is_refused_before_it_is_sent ... ok
+test a_database_time_zone_does_not_move_the_partitions ... ok
+test a_page_ends_before_the_fact_that_takes_it_over_the_bound ... ok
+test a_partition_is_not_dropped_under_a_batch_that_writes_into_it ... ok
+test a_standby_does_not_wait_for_a_batch ... ok
+test a_standby_hears_of_a_commit ... ok
+test a_takeover_ends_a_stalled_holder ... ok
+test an_error_during_commit_is_an_unknown_outcome ... ok
+test fact_partitions_are_made_ahead_and_dropped_only_behind_a_snapshot ... ok
+test facts_are_read_in_order_with_their_bytes ... ok
+test inv3_a_batch_is_fenced_by_epoch_and_previous_seq ... ok
+test inv8_a_run_key_is_stored_once ... ok
+test only_the_latest_three_snapshots_stay ... ok
+test partition_upkeep_leaves_other_partitions_alone ... ok
+test the_lease_is_taken_only_after_it_expires ... ok
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.76s
+
+== session-2
+test a_batch_over_the_caps_is_refused_before_it_is_sent ... ok
+test a_database_time_zone_does_not_move_the_partitions ... ok
+test a_page_ends_before_the_fact_that_takes_it_over_the_bound ... ok
+test a_partition_is_not_dropped_under_a_batch_that_writes_into_it ... ok
+test a_standby_does_not_wait_for_a_batch ... ok
+test a_standby_hears_of_a_commit ... ok
+test a_takeover_ends_a_stalled_holder ... ok
+test an_error_during_commit_is_an_unknown_outcome ... ok
+test fact_partitions_are_made_ahead_and_dropped_only_behind_a_snapshot ... ok
+test facts_are_read_in_order_with_their_bytes ... ok
+test inv3_a_batch_is_fenced_by_epoch_and_previous_seq ... ok
+test inv8_a_run_key_is_stored_once ... ok
+test only_the_latest_three_snapshots_stay ... ok
+test partition_upkeep_leaves_other_partitions_alone ... ok
+test the_lease_is_taken_only_after_it_expires ... ok
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.95s
+
+== session-3
+test a_batch_over_the_caps_is_refused_before_it_is_sent ... ok
+test a_database_time_zone_does_not_move_the_partitions ... ok
+test a_page_ends_before_the_fact_that_takes_it_over_the_bound ... ok
+test a_partition_is_not_dropped_under_a_batch_that_writes_into_it ... ok
+test a_standby_does_not_wait_for_a_batch ... ok
+test a_standby_hears_of_a_commit ... ok
+test a_takeover_ends_a_stalled_holder ... ok
+test an_error_during_commit_is_an_unknown_outcome ... ok
+test fact_partitions_are_made_ahead_and_dropped_only_behind_a_snapshot ... ok
+test facts_are_read_in_order_with_their_bytes ... ok
+test inv3_a_batch_is_fenced_by_epoch_and_previous_seq ... ok
+test inv8_a_run_key_is_stored_once ... ok
+test only_the_latest_three_snapshots_stay ... ok
+test partition_upkeep_leaves_other_partitions_alone ... ok
+test the_lease_is_taken_only_after_it_expires ... ok
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.89s
+
+== transaction-1
+test a_batch_over_the_caps_is_refused_before_it_is_sent ... ok
+test a_database_time_zone_does_not_move_the_partitions ... ok
+test a_page_ends_before_the_fact_that_takes_it_over_the_bound ... ok
+test a_partition_is_not_dropped_under_a_batch_that_writes_into_it ... FAILED
+test a_standby_does_not_wait_for_a_batch ... ok
+test a_standby_hears_of_a_commit ... FAILED
+test a_takeover_ends_a_stalled_holder ... ok
+test an_error_during_commit_is_an_unknown_outcome ... ok
+test fact_partitions_are_made_ahead_and_dropped_only_behind_a_snapshot ... ok
+test facts_are_read_in_order_with_their_bytes ... ok
+test inv3_a_batch_is_fenced_by_epoch_and_previous_seq ... ok
+test inv8_a_run_key_is_stored_once ... ok
+test only_the_latest_three_snapshots_stay ... ok
+test partition_upkeep_leaves_other_partitions_alone ... ok
+test the_lease_is_taken_only_after_it_expires ... FAILED
+test result: FAILED. 12 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 15.37s
+---- a_partition_is_not_dropped_under_a_batch_that_writes_into_it stdout ----
+not all of them waited for a lock
+---- a_standby_hears_of_a_commit stdout ----
+called `Result::unwrap()` on an `Err` value: Database(Database(PgDatabaseError { severity: Error, code: "0A000", message: "pub/sub disabled"
+---- the_lease_is_taken_only_after_it_expires stdout ----
+called `Result::unwrap()` on an `Err` value: RowNotFound
+
+== transaction-2
+test a_batch_over_the_caps_is_refused_before_it_is_sent ... ok
+test a_database_time_zone_does_not_move_the_partitions ... ok
+test a_page_ends_before_the_fact_that_takes_it_over_the_bound ... ok
+test a_partition_is_not_dropped_under_a_batch_that_writes_into_it ... FAILED
+test a_standby_does_not_wait_for_a_batch ... ok
+test a_standby_hears_of_a_commit ... FAILED
+test a_takeover_ends_a_stalled_holder ... ok
+test an_error_during_commit_is_an_unknown_outcome ... ok
+test fact_partitions_are_made_ahead_and_dropped_only_behind_a_snapshot ... ok
+test facts_are_read_in_order_with_their_bytes ... ok
+test inv3_a_batch_is_fenced_by_epoch_and_previous_seq ... ok
+test inv8_a_run_key_is_stored_once ... ok
+test only_the_latest_three_snapshots_stay ... ok
+test partition_upkeep_leaves_other_partitions_alone ... ok
+test the_lease_is_taken_only_after_it_expires ... FAILED
+test result: FAILED. 12 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 18.14s
+---- a_partition_is_not_dropped_under_a_batch_that_writes_into_it stdout ----
+not all of them waited for a lock
+---- a_standby_hears_of_a_commit stdout ----
+called `Result::unwrap()` on an `Err` value: Database(Database(PgDatabaseError { severity: Error, code: "0A000", message: "pub/sub disabled"
+---- the_lease_is_taken_only_after_it_expires stdout ----
+called `Result::unwrap()` on an `Err` value: RowNotFound
+
+== transaction-3
+test a_batch_over_the_caps_is_refused_before_it_is_sent ... ok
+test a_database_time_zone_does_not_move_the_partitions ... ok
+test a_page_ends_before_the_fact_that_takes_it_over_the_bound ... ok
+test a_partition_is_not_dropped_under_a_batch_that_writes_into_it ... FAILED
+test a_standby_does_not_wait_for_a_batch ... ok
+test a_standby_hears_of_a_commit ... FAILED
+test a_takeover_ends_a_stalled_holder ... ok
+test an_error_during_commit_is_an_unknown_outcome ... ok
+test fact_partitions_are_made_ahead_and_dropped_only_behind_a_snapshot ... ok
+test facts_are_read_in_order_with_their_bytes ... ok
+test inv3_a_batch_is_fenced_by_epoch_and_previous_seq ... ok
+test inv8_a_run_key_is_stored_once ... ok
+test only_the_latest_three_snapshots_stay ... ok
+test partition_upkeep_leaves_other_partitions_alone ... ok
+test the_lease_is_taken_only_after_it_expires ... FAILED
+test result: FAILED. 12 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 15.48s
+---- a_partition_is_not_dropped_under_a_batch_that_writes_into_it stdout ----
+not all of them waited for a lock
+---- a_standby_hears_of_a_commit stdout ----
+called `Result::unwrap()` on an `Err` value: Database(Database(PgDatabaseError { severity: Error, code: "0A000", message: "pub/sub disabled"
+---- the_lease_is_taken_only_after_it_expires stdout ----
+called `Result::unwrap()` on an `Err` value: RowNotFound
+
+== txpub-1
+test a_batch_over_the_caps_is_refused_before_it_is_sent ... ok
+test a_database_time_zone_does_not_move_the_partitions ... ok
+test a_page_ends_before_the_fact_that_takes_it_over_the_bound ... ok
+test a_partition_is_not_dropped_under_a_batch_that_writes_into_it ... FAILED
+test a_standby_does_not_wait_for_a_batch ... ok
+test a_standby_hears_of_a_commit ... ok
+test a_takeover_ends_a_stalled_holder ... ok
+test an_error_during_commit_is_an_unknown_outcome ... ok
+test fact_partitions_are_made_ahead_and_dropped_only_behind_a_snapshot ... ok
+test facts_are_read_in_order_with_their_bytes ... ok
+test inv3_a_batch_is_fenced_by_epoch_and_previous_seq ... ok
+test inv8_a_run_key_is_stored_once ... ok
+test only_the_latest_three_snapshots_stay ... ok
+test partition_upkeep_leaves_other_partitions_alone ... ok
+test the_lease_is_taken_only_after_it_expires ... FAILED
+test result: FAILED. 13 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.79s
+---- a_partition_is_not_dropped_under_a_batch_that_writes_into_it stdout ----
+not all of them waited for a lock
+---- the_lease_is_taken_only_after_it_expires stdout ----
+called `Result::unwrap()` on an `Err` value: RowNotFound
+
+== txpub-2
+test a_batch_over_the_caps_is_refused_before_it_is_sent ... ok
+test a_database_time_zone_does_not_move_the_partitions ... ok
+test a_page_ends_before_the_fact_that_takes_it_over_the_bound ... ok
+test a_partition_is_not_dropped_under_a_batch_that_writes_into_it ... FAILED
+test a_standby_does_not_wait_for_a_batch ... ok
+test a_standby_hears_of_a_commit ... ok
+test a_takeover_ends_a_stalled_holder ... ok
+test an_error_during_commit_is_an_unknown_outcome ... ok
+test fact_partitions_are_made_ahead_and_dropped_only_behind_a_snapshot ... ok
+test facts_are_read_in_order_with_their_bytes ... ok
+test inv3_a_batch_is_fenced_by_epoch_and_previous_seq ... ok
+test inv8_a_run_key_is_stored_once ... ok
+test only_the_latest_three_snapshots_stay ... ok
+test partition_upkeep_leaves_other_partitions_alone ... ok
+test the_lease_is_taken_only_after_it_expires ... FAILED
+test result: FAILED. 13 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 19.48s
+---- a_partition_is_not_dropped_under_a_batch_that_writes_into_it stdout ----
+not all of them waited for a lock
+---- the_lease_is_taken_only_after_it_expires stdout ----
+called `Result::unwrap()` on an `Err` value: RowNotFound
+
+== txpub-3
+test a_batch_over_the_caps_is_refused_before_it_is_sent ... ok
+test a_database_time_zone_does_not_move_the_partitions ... ok
+test a_page_ends_before_the_fact_that_takes_it_over_the_bound ... ok
+test a_partition_is_not_dropped_under_a_batch_that_writes_into_it ... FAILED
+test a_standby_does_not_wait_for_a_batch ... ok
+test a_standby_hears_of_a_commit ... ok
+test a_takeover_ends_a_stalled_holder ... ok
+test an_error_during_commit_is_an_unknown_outcome ... ok
+test fact_partitions_are_made_ahead_and_dropped_only_behind_a_snapshot ... ok
+test facts_are_read_in_order_with_their_bytes ... ok
+test inv3_a_batch_is_fenced_by_epoch_and_previous_seq ... ok
+test inv8_a_run_key_is_stored_once ... ok
+test only_the_latest_three_snapshots_stay ... ok
+test partition_upkeep_leaves_other_partitions_alone ... ok
+test the_lease_is_taken_only_after_it_expires ... FAILED
+test result: FAILED. 13 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 16.22s
+---- a_partition_is_not_dropped_under_a_batch_that_writes_into_it stdout ----
+not all of them waited for a lock
+---- the_lease_is_taken_only_after_it_expires stdout ----
+called `Result::unwrap()` on an `Err` value: RowNotFound
+
+== one query (select 1), one connection, 8 s, pgbench from the Postgres container, both by the host's address
+port 5432 (direct)  run 1: latency average = 0.275 ms tps = 3634.408823
+port 6432 (PgDog)   run 1: latency average = 0.536 ms tps = 1865.444584
+port 5432 (direct)  run 2: latency average = 0.277 ms tps = 3613.227987
+port 6432 (PgDog)   run 2: latency average = 0.597 ms tps = 1675.952989
+port 5432 (direct)  run 3: latency average = 0.269 ms tps = 3711.852283
+port 6432 (PgDog)   run 3: latency average = 0.540 ms tps = 1850.587829
+load averages while it ran: 7.55 7.38 8.38
