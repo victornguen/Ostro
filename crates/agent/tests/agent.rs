@@ -2234,7 +2234,13 @@ async fn shipping(name: &str, store: &(String, String, String)) -> (Rig, String,
 
 /// Waits until nothing is left of the attempt's log on the agent's disk.
 async fn log_gone(directory: &Path) {
-    let deadline = Instant::now() + WAIT;
+    log_gone_within(directory, WAIT).await;
+}
+
+/// The same, with a wait of the caller's: a backlog of hundreds goes a few at a time, on a disk that the other tests
+/// write to as well.
+async fn log_gone_within(directory: &Path, wait: Duration) {
+    let deadline = Instant::now() + wait;
     while std::fs::read_dir(directory.join("a/logs")).unwrap().count() > 0 {
         assert!(Instant::now() < deadline, "a log is left on disk");
         sleep(Duration::from_millis(20)).await;
@@ -2734,7 +2740,9 @@ async fn a_backlog_takes_few_connections_and_an_upload_beside_it_succeeds() {
     assert!(left > 100, "the backlog was gone before the store went away: {left} left");
     sleep(Duration::from_millis(500)).await;
     front.open.send_replace(true);
-    log_gone(&rig.directory).await;
+    // 2,400 requests, six at a time. Measured beside the rest of the suite: 4 to over 10 s, as fast as the store took
+    // them, with a request sent in every half second. How long it takes is not what this test is about.
+    log_gone_within(&rig.directory, 3 * WAIT).await;
 
     // Of each side before and after the store went away, and what `curl` made.
     let connections = front.connections() - before;
