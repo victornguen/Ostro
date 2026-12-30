@@ -708,6 +708,138 @@ class Ending(Stage):
         self.assertEqual(len(quiet), 1)
         self.assertIn("`breaks` is ready, but the worker has not started it", quiet[0])
 
+    def in_this_thread(self, work):
+        """Without its limit a run of these tests has no end. A signal then ends it, which is not
+        what the tests expect of it, so they fail."""
+        guard = threading.Timer(20, os.kill, (os.getpid(), signal.SIGINT))
+        guard.start()
+        try:
+            work()
+        finally:
+            guard.cancel()
+
+    def in_another_thread(self, work):
+        """A signal ends no run here: the test fails, and the thread goes when the tests do."""
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+        thread.join(20)
+        self.assertFalse(thread.is_alive(), "the run has not ended")
+
+    def test_a_time_limit_cancels_the_run_in_any_thread(self):
+        self.play(facts=STARTED, cancelled=[CANCELLED, finished("cancelled")])
+        runs = []
+        for run in (self.in_this_thread, self.in_another_thread):
+            (self.bin / "events").unlink(missing_ok=True)
+            self.said.clear()
+            run(lambda: runs.append(self.execute(limit=3)))
+            self.assertEqual((runs[-1].end, runs[-1].late), ("cancelled", True))
+            self.assertEqual(self.events(), [IN_ORDER[0], "core: cancel", *IN_ORDER[1:]])
+            self.assertEqual(
+                self.said[-6:],
+                [
+                    "breaks#1 started",
+                    "not over in 3 s: cancelling the run, and waiting for its tasks to end",
+                    "breaks#1 cancelled after 1.00 s",
+                    "run cancelled after 3.50 s: 1 cancelled",
+                    "stopping the worker, which ends what still runs",
+                    "ending the core",
+                ],
+            )
+
+    def test_a_time_limit_before_there_is_a_run_makes_none(self):
+        ended = self.execute(limit=0)
+        self.assertEqual((ended.end, ended.late, ended.facts), ("cancelled", True, []))
+        self.assertEqual(self.events(), [])
+
+    def test_a_limit_that_passes_during_the_compiling_says_so_and_a_signal_does_not(self):
+        (self.bin / "hangs.py").write_text("import time\ntime.sleep(60)\n")
+
+        def execute(**more):
+            return local.execute(
+                "hangs", "hangs", {}, None, self.said.append, path=[str(self.bin)], **more
+            )
+
+        self.assertTrue(execute(limit=1).late)
+        self.assertEqual(
+            self.said, ["not over in 1 s: `hangs` was still being imported and compiled"]
+        )
+        self.said.clear()
+        threading.Timer(0.5, os.kill, (os.getpid(), signal.SIGINT)).start()
+        self.assertEqual((execute().end, self.said), ("cancelled", []))
+
+    def test_a_limit_that_passes_after_the_end_changes_nothing(self):
+        over = time.monotonic() + 5
+
+        def say(line):
+            self.said.append(line)
+            if line.startswith("run succeeded"):
+                time.sleep(max(0, over + 0.1 - time.monotonic()))
+
+        ended = self.execute(say=say, limit=5)
+        self.assertGreater(time.monotonic(), over)
+        self.assertEqual((ended.end, ended.late), ("succeeded", False))
+        self.assertEqual(self.said[-1], "run succeeded after 3.50 s: 1 succeeded")
+        self.assertEqual(self.events(), IN_ORDER)
+
+    def test_the_first_way_to_cancel_a_run_is_the_one_that_is_told(self):
+        """A signal while a run that is out of time ends, and a limit that passes after a signal."""
+        runs = []
+        over = "not over in 3 s: cancelling the run, and waiting for its tasks to end"
+        self.play(facts=STARTED, cancelled=[CANCELLED, finished("cancelled")])
+        say = self.interrupting(signal.SIGINT, at=over)
+        self.in_this_thread(lambda: runs.append(self.execute(say=say, limit=3)))
+        self.assertTrue(runs[0].late)
+        self.assertIn(over, self.said)
+        self.said.clear()
+        self.play(facts=STARTED)
+        with mock.patch.object(local, "WORKER_WAIT", 4.0):
+            ended = self.execute(say=self.interrupting(signal.SIGINT), limit=3)
+        self.assertEqual((ended.end, ended.late), ("cancelled", False))
+        self.assertNotIn(over, self.said)
+
+    def test_a_signal_is_raised_again_after_the_clean_up(self):
+        self.play(facts=STARTED, cancelled=[CANCELLED, finished("cancelled")])
+        with self.assertRaises(KeyboardInterrupt):
+            self.execute(say=self.interrupting(signal.SIGINT), again=True)
+        self.assertEqual(self.events(), [IN_ORDER[0], "core: cancel", *IN_ORDER[1:]])
+        # The worker's death is no reason to forget who asked first.
+        self.play(facts=STARTED, dies=True)
+        with self.assertRaises(KeyboardInterrupt) as caught:
+            self.execute(say=self.interrupting(signal.SIGINT), again=True)
+        self.assertIsInstance(caught.exception.__context__, local.LocalError)
+        self.assertEqual(self.events()[-1], "core: input ended")
+
+    def test_a_signal_raised_again_finds_nothing_left_and_its_own_handler(self):
+        found = []
+
+        def handler(number, _frame):
+            found.append((number, self.events(), list(self.temp.iterdir())))
+
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.signal(signal.SIGTERM, handler))
+        self.play(facts=STARTED, cancelled=[CANCELLED, finished("cancelled")])
+        # The first signal is the one that is raised, once.
+        say = self.interrupting(signal.SIGTERM, signal.SIGINT)
+        self.assertEqual(self.execute(say=say, again=True).end, "cancelled")
+        events = [IN_ORDER[0], "core: cancel", *IN_ORDER[1:]]
+        self.assertEqual(found, [(signal.SIGTERM, events, [])])
+
+    def test_the_children_look_for_modules_where_they_are_told(self):
+        modules = self.bin / "modules"
+        modules.mkdir()
+        (modules / "on_no_path.py").write_text(
+            "from ostro import flow, task\n@task\ndef t() -> None:\n    pass\n"
+            "@flow(namespace='x')\ndef on_no_path() -> None:\n    t()\n"
+        )
+        with mock.patch.dict(os.environ, {"PYTHONPATH": "/the/developers/own"}):
+            with self.assertRaisesRegex(local.LocalError, "there is no module `on_no_path`"):
+                local.execute("on_no_path", "on_no_path", {}, None, self.said.append)
+            path = [str(modules), "/another"]
+            ended = local.execute("on_no_path", "on_no_path", {}, None, self.said.append, path=path)
+        self.assertEqual(ended.end, "succeeded")
+        for name, expected in (("worker", ":".join(path)), ("core", "/the/developers/own")):
+            environment = json.loads((self.bin / f"{name}.env").read_text())
+            self.assertEqual(environment["PYTHONPATH"], expected)
+
 
 if __name__ == "__main__":
     unittest.main()

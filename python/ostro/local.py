@@ -29,7 +29,7 @@ import threading
 import time
 import traceback
 from collections import Counter
-from collections.abc import Callable, Iterator, Mapping, Set
+from collections.abc import Callable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
@@ -75,7 +75,7 @@ class LocalError(Exception):
 
 
 class _InterruptedError(Exception):
-    """A signal came before there was a run to cancel."""
+    """A signal came, or the time was up, before there was a run to cancel."""
 
 
 @dataclass(frozen=True)
@@ -85,6 +85,7 @@ class Ended:
     end: str  # "succeeded", "failed" or "cancelled"
     facts: list[Fact]  # everything the core committed, in order
     tasks: list[str]  # the tasks' ids: a fact names a task by its place in this list
+    late: bool = False  # the time limit asked for its end, not a signal
 
 
 def execute(  # noqa: PLR0913 - what a run is, and who hears of it
@@ -96,6 +97,9 @@ def execute(  # noqa: PLR0913 - what a run is, and who hears of it
     *,
     texts: Mapping[str, str] | None = None,
     raw: Say | None = None,
+    limit: float | None = None,
+    path: Sequence[str] = (),
+    again: bool = False,
 ) -> Ended:
     """Runs `flow` of `module` once with `params`, JSON values, and gives how it ended.
 
@@ -108,12 +112,23 @@ def execute(  # noqa: PLR0913 - what a run is, and who hears of it
     started, but for a process that left its task's group when the worker died. In the main thread
     it takes `SIGNALS` meanwhile, each of which cancels the run: the end is then "cancelled", and no
     `KeyboardInterrupt` is raised, nor an `OSError` of `say` or `raw`, as a terminal that is closed
-    takes the output with it. In another thread it takes no signal."""
-    with _Signals() as signals:
+    takes the output with it. In another thread it takes no signal.
+
+    `limit` cancels the run after so many seconds, compiling included, as a signal does, but in any
+    thread; `Ended.late` then says so. It bounds the run and not the call, which still waits for the
+    tasks to end: up to 10 s for one that ignores being told to, a few minutes if the worker and the
+    core have to be killed too, and for ever if `say` or `raw` never returns. A limit that passes
+    once the run has ended changes nothing.
+    `path` are the directories where the compiler and the worker look for modules first, after the
+    current one: their PYTHONPATH, in place of the developer's.
+    With `again` the first signal is raised again once nothing of the run is left, so that it does
+    what it does without this function, and this function returns only if that lets it."""
+    with _Signals(limit, again) as signals:
         programs = _program(SERVER), _program(AGENT)
         directory = _directory()
         run = _Run(directory, say, raw, signals)
         run.hidden = params.keys() - (texts or {}).keys()
+        run.modules = {"PYTHONPATH": os.pathsep.join(path)} if path else {}
         try:
             ir = run.compile(module, flow)
             values = {**params, **_read(ir, texts or {})}
@@ -130,20 +145,39 @@ def execute(  # noqa: PLR0913 - what a run is, and who hears of it
             run.close()
         if not (signals.count and isinstance(run.broken, OSError)):
             run.check()
-        # Without its end among the facts it was not waited for, which only a signal brings about.
-        return Ended(run.story.end or "cancelled", run.facts, run.story.tasks)
+        # Without its end among the facts it was not waited for, which only a signal or the limit
+        # brings about.
+        return Ended(run.story.end or "cancelled", run.facts, run.story.tasks, signals.late)
 
 
 class _Signals:
     """Counts the signals that ask to stop, instead of letting them end this process or raise in the
-    middle of a clean-up. One that is ignored, as under `nohup`, stays ignored."""
+    middle of a clean-up. One that is ignored, as under `nohup`, stays ignored. A time limit asks
+    once, and with `again` the first signal is raised again at the end."""
 
-    def __init__(self) -> None:
+    def __init__(self, limit: float | None = None, again: bool = False) -> None:
         self.count = 0
+        self.why: str | None = None  # what `asked` found first
+        self.late = False  # that was the limit
+        self._limit, self._again = limit, again
+        self._began = time.monotonic()
+        self._first: int | None = None
         self._before: dict[signal.Signals, Any] = {}
 
-    def _heard(self, _signal: int, _frame: FrameType | None) -> None:
+    def _heard(self, number: int, _frame: FrameType | None) -> None:
         self.count += 1
+        if self._first is None:
+            self._first = number
+
+    def asked(self) -> str | None:
+        """Why the run is to be cancelled, if it is. Only what waits for the run may ask: a limit
+        that passes during the clean-up of a run that has ended must not make it a cancelled one."""
+        if self.why is None:
+            if self.count:
+                self.why = "interrupted"
+            elif self._limit is not None and time.monotonic() - self._began >= self._limit:
+                self.why, self.late = f"not over in {self._limit:g} s", True
+        return self.why
 
     def __enter__(self) -> "_Signals":
         if threading.current_thread() is threading.main_thread():
@@ -157,6 +191,8 @@ class _Signals:
     def __exit__(self, *_: object) -> None:
         for number, before in self._before.items():
             signal.signal(number, before)
+        if self._again and self._first is not None:
+            signal.raise_signal(self._first)
 
 
 def _program(name: str) -> str:
@@ -461,6 +497,7 @@ class _Run:
         self._say, self._raw = say, raw
         self._signals = signals
         self.hidden: Set[str] = frozenset()  # the parameters whose values are not said
+        self.modules: Mapping[str, str] = {}  # the setting by which the children find modules
         self.broken: BaseException | None = None  # what `say` or `raw` raised
         self._core: subprocess.Popen[bytes] | None = None
         self._worker: subprocess.Popen[bytes] | None = None
@@ -502,11 +539,17 @@ class _Run:
         argv = [sys.executable, "-m", "ostro", "compile"]
         argv += ["--image", POOL, "--pool", POOL, "--out", str(out), "--", module]
         with log.open("wb") as output:
-            child = _start(argv, {}, stdin=subprocess.DEVNULL, stdout=output, stderr=output)
+            child = _start(
+                argv, self.modules, stdin=subprocess.DEVNULL, stdout=output, stderr=output
+            )
         try:
             while child.poll() is None:
                 self._not_interrupted()
                 time.sleep(TURN)
+        except _InterruptedError:
+            if self._signals.late:  # else nothing would tell that it is the import that hangs
+                self.say(f"{self._signals.why}: `{module}` was still being imported and compiled")
+            raise
         finally:
             _end(child, 0, COMPILER_WAIT)
         said = _Tail(log).drain()
@@ -557,6 +600,7 @@ class _Run:
             "OSTRO_KEEP_LOGS": "yes",
             "OSTRO_STOP_WITH_STDIN": "yes",
             "OSTRO_LOCAL_STORAGE": "yes",
+            **self.modules,
         }
         argv = [agent, sys.executable, "-m", "ostro.runner", module]
         with (self._directory / "worker.log").open("wb") as log:
@@ -566,7 +610,7 @@ class _Run:
 
     def _not_interrupted(self) -> None:
         self.check()
-        if self._signals.count:
+        if self._signals.asked():
             raise _InterruptedError
 
     def _read(self, output: IO[bytes]) -> None:
@@ -611,9 +655,9 @@ class _Run:
             now = time.monotonic()
             if self.story.end is not None:
                 break
-            if self._signals.count and not cancelled:
+            if not cancelled and (why := self._signals.asked()):
                 cancelled = now
-                self.say("interrupted: cancelling the run, and waiting for its tasks to end")
+                self.say(f"{why}: cancelling the run, and waiting for its tasks to end")
                 self._tell_core(b"cancel\n")
             if cancelled and (self._signals.count > 1 or now - cancelled > WORKER_WAIT):
                 self.say("not waiting for the run's end")
@@ -695,7 +739,7 @@ class _Run:
     def close(self) -> None:
         """Ends the worker, which ends the tasks, then the core, and removes the directory. Each
         step is taken whatever became of the one before."""
-        said = bool(self._signals.count)
+        said = bool(self._signals.count or self._signals.why)
         try:
             if self._worker is not None:
                 if said:
@@ -904,9 +948,7 @@ def main(args: argparse.Namespace) -> int:
         getattr(stream, "reconfigure", lambda **_: None)(errors="backslashreplace")
     if args.json:
         getattr(sys.stdout, "reconfigure", lambda **_: None)(encoding="utf-8")
-    module, colon, flow = args.flow.partition(":")
-    if not colon:
-        flow = module.rpartition(".")[2]
+    module, flow = _named(args.flow)
     try:
         texts = _texts(args.param)
         params = {} if args.params is None else _file(args.params)
@@ -938,6 +980,12 @@ def main(args: argparse.Namespace) -> int:
                 print(end="", file=stream, flush=True)
             except OSError:
                 os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+
+
+def _named(text: str) -> tuple[str, str]:
+    """The module and the flow of `MODULE[:FLOW]`."""
+    module, colon, flow = text.partition(":")
+    return module, flow if colon else module.rpartition(".")[2]
 
 
 def _to_stdout(line: str) -> None:

@@ -1,7 +1,8 @@
 //! `python -m ostro run`, as a developer types it: the SDK's supervisor with the real server and agent and the real
 //! runner. Needs `OSTRO_TEST_PYTHON`; the tests that compare a local run with one on a cluster also need
 //! `TEST_DATABASE_URL`, and the one with values by reference `OSTRO_TEST_S3`, `OSTRO_TEST_S3_KEY` and
-//! `OSTRO_TEST_S3_SECRET`. The flows are in `python/tests/flows/local_run.py`.
+//! `OSTRO_TEST_S3_SECRET`. The flows are in `python/tests/flows/local_run.py`. One test runs the test kit on top of the
+//! command, `ostro.testing`, by the tests in `python/tests/flows/kit_runs.py`.
 //!
 //! These tests are in the server's crate because the comparisons need its test cluster. They start the agent as a
 //! program, so the crate does not depend on the agent's (`no_python.rs`). Neither program is an old one: cargo builds
@@ -39,8 +40,8 @@ const LONG: Duration = Duration::from_secs(90);
 /// The agent's wait between the soft signal and the kill, by default.
 const GRACE: Duration = Duration::from_secs(10);
 
-/// The command while it runs, in a process group of its own, as a shell gives one to a command typed at a terminal.
-/// Whatever becomes of the test, no process and no directory of it stays.
+/// The command, or a suite of tests that uses the test kit, while it runs, in a process group of its own, as a shell
+/// gives one to a command typed at a terminal. Whatever becomes of the test, no process and no directory of it stays.
 struct Local {
     child: Child,
     /// What the command prints, line by line, and what was read of it.
@@ -60,12 +61,17 @@ impl Local {
 
     /// `start`, by a developer whose `OSTRO_COMMANDS` lists `commands`.
     fn start_listing(python: &str, name: &str, arguments: &[&str], commands: Option<&str>) -> Self {
+        Self::start_module(python, name, &[&["ostro", "run"], arguments].concat(), commands)
+    }
+
+    /// `python -m` with `arguments`, the first of which is the module.
+    fn start_module(python: &str, name: &str, arguments: &[&str], commands: Option<&str>) -> Self {
         // Not in the usual place, whose path is long on macOS: a socket goes in it.
         let temp = PathBuf::from(format!("/tmp/ostro_r_{name}_{}", std::process::id()));
         std::fs::create_dir_all(&temp).unwrap();
         std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut command = Command::new(python);
-        command.args(["-m", "ostro", "run"]).args(arguments).current_dir(python_project()).process_group(0);
+        command.arg("-m").args(arguments).current_dir(python_project()).process_group(0);
         // With it the core adds a trace of its own calls to an error.
         command.env("RUST_BACKTRACE", "1");
         command.env("OSTRO_BIN", agent_binary().parent().unwrap()).env("TMPDIR", &temp).env_remove("OSTRO_COMMANDS");
@@ -168,7 +174,7 @@ impl Local {
         // Or nothing was found left of what was never seen. A refusal may come before there is a worker.
         let expected = ["ostro-server local", "ostro-agent", "ostro.runner"];
         let seen = code == Some(2) || expected.iter().all(|what| self.count(what) > 0);
-        assert!(seen && !self.seen.is_empty(), "not all of {expected:?} in {:#?}", self.seen);
+        assert!(seen && !self.seen.is_empty(), "not all of {expected:?} in {:#?}\n{printed}\n{errors}", self.seen);
         (code.unwrap_or_else(|| panic!("{status}:\n{printed}\n{errors}")), printed, errors)
     }
 
@@ -393,6 +399,21 @@ fn a_worker_that_dies_ends_the_run_and_its_tasks() {
         assert!(errors.contains("the worker ended before the run did. Its log ends with\n"), "{errors}");
         assert!(!printed.contains("has ended"), "{printed}");
     }
+}
+
+/// The kit's own tests of real runs. Discovery names their module `kit_runs`, after a directory that it added to its
+/// own path: the compiler and the runner find it only where the kit tells them to look.
+#[test]
+fn the_test_kit_runs_a_flow_for_real() {
+    let Some(python) = test_python() else { return };
+    let file = std::fs::read_to_string(python_project().join("tests/flows/kit_runs.py")).unwrap();
+    let count = file.lines().filter(|line| line.trim_start().starts_with("def test_")).count();
+    assert!(count > 0);
+    let arguments = ["unittest", "discover", "-s", "tests/flows", "-p", "kit_runs.py"];
+    let (status, printed, errors) = Local::start_module(&python, "kit", &arguments, None).end();
+    assert_eq!((status, printed.as_str()), (0, ""), "{errors}");
+    // A skipped one would be told after the `OK`.
+    assert!(errors.contains(&format!("\nRan {count} tests in ")) && errors.ends_with("\nOK\n"), "{errors}");
 }
 
 /// What the journal says of the run, as a path of its own and one of each task, for a comparison. Every field that is
