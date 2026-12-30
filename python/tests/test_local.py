@@ -82,6 +82,14 @@ WORKER = """
     logs = Path(os.environ["OSTRO_AGENT_DIR"]) / "logs"
     logs.mkdir(parents=True)
     (logs / f"1_0_1_{2**64 - 1}").write_text(play.get("log", ""))
+    for name, text in play.get("objects", {}).items():  # None: a directory, a list: a link
+        (logs.parent / "objects").mkdir(exist_ok=True)
+        if text is None:
+            (logs.parent / "objects" / name).mkdir()
+        elif isinstance(text, list):
+            (logs.parent / "objects" / name).symlink_to(*text)
+        else:
+            (logs.parent / "objects" / name).write_text(text)
     (here / "printed").touch()
     if play.get("orphan"):  # it holds the lock that a runner's process does
         left = "import fcntl, sys, time; fcntl.flock(1, fcntl.LOCK_EX); time.sleep(1); "
@@ -839,6 +847,42 @@ class Ending(Stage):
         for name, expected in (("worker", ":".join(path)), ("core", "/the/developers/own")):
             environment = json.loads((self.bin / f"{name}.env").read_text())
             self.assertEqual(environment["PYTHONPATH"], expected)
+
+    def test_what_was_stored_can_be_read_once_the_run_has_ended(self):
+        facts = [*STARTED, SUCCEEDED, finished("succeeded")]
+        self.play(facts=facts, objects={"a.1": "a value"})
+        found = []
+
+        def stored(objects, facts):
+            # Nothing is ended yet, and the last line has been said.
+            found.append((objects, (objects / "a.1").read_text(), list(facts)))
+            self.assertEqual(self.events(), IN_ORDER[:1])
+            self.assertIn("run succeeded after 3.50 s: 1 succeeded", self.said)
+
+        self.assertEqual(self.execute(stored=stored).end, "succeeded")
+        objects = Path((self.bin / "directory").read_text()) / "a" / "objects"
+        self.assertEqual(found, [(objects, "a value", facts)])
+        self.assertFalse(objects.exists())
+        self.assertEqual(self.events(), IN_ORDER)
+
+    def test_nothing_stored_is_read_of_a_run_that_was_lost_or_not_waited_for(self):
+        stored = mock.Mock()
+        self.play(facts=STARTED, dies=True)
+        self.refused(stored=stored)
+        self.assertEqual(self.execute(stored=stored, limit=0).end, "cancelled")
+        self.play(facts=STARTED)
+        say = self.interrupting(signal.SIGINT, signal.SIGINT)
+        self.assertEqual(self.execute(say=say, stored=stored).end, "cancelled")
+        stored.assert_not_called()
+
+    def test_what_the_reader_of_the_stored_raises_comes_out_once_everything_is_gone(self):
+        for error in (OSError("no such disk"), KeyboardInterrupt()):
+            (self.bin / "events").unlink(missing_ok=True)
+            with self.assertRaises(type(error)) as caught:
+                self.execute(stored=mock.Mock(side_effect=error))
+            self.assertIs(caught.exception, error)
+            self.assertEqual(self.events(), IN_ORDER)
+            self.assertEqual(list(self.temp.iterdir()), [])
 
 
 if __name__ == "__main__":

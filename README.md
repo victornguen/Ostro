@@ -19,7 +19,7 @@ of the run path imports Airflow.
 | `crates/blob` | the client of S3-compatible object storage that agents and servers use |
 | `crates/sim` | the deterministic simulator |
 | `ui` | the browser console: a React app that each server serves |
-| `python/ostro` | the SDK, the compiler (`python -m ostro compile`), a run on one machine (`python -m ostro run`) and the runner |
+| `python/ostro` | the SDK, the compiler (`python -m ostro compile`), a run on one machine (`python -m ostro run`), the test kit (`ostro.testing`) and the runner |
 
 `python/analyzer`, `python/compiler`, `python/oracle`, the decision records 0002 to 0006 and `docs/evidence/step-*.md`
 belong to the earlier design, which ran Airflow's Task SDK in the workers, and are kept for now. (`python/oracle`
@@ -142,6 +142,69 @@ The run's directory has to be safe from other users. If it is refused, or its pa
 `TMPDIR` to another place, such as a `/tmp` with the sticky bit. A volume of mode 0777 without that bit, as some CI
 executors and containers have, does not do. Whoever drives `ostro-server local` without this command keeps the directory
 of compiled flows as private: who can write in it decides what runs.
+
+## Test a flow
+
+`ostro.testing.run` is that command as a function: it runs a flow once, with the core and the worker of a cluster, and
+gives back what became of it (`docs/adr/0023-testing-a-flow.md`). It needs what the command needs, `OSTRO_BIN`
+included; without the two programs it raises an error that says how to build them, and skips nothing. With the setup
+above, this file is `test_orders.py`, and `python -m unittest test_orders` beside it runs it. The flow is in
+`examples/demo.py`.
+
+```python
+import unittest
+from datetime import date
+from decimal import Decimal
+from unittest import mock
+
+import demo
+import ostro
+from ostro import testing
+
+
+class Orders(unittest.TestCase):
+    def test_the_total_is_of_all_rows(self):
+        day = date(2026, 12, 17)
+        run = testing.run(demo.orders, params={"day": day, "n": 2}, timeout=30)
+        self.assertEqual(run.end, "succeeded", run.text)
+        rows = [demo.Order(0, day, Decimal("0")), demo.Order(1, day, Decimal("0.25"))]
+        self.assertEqual(run.tasks["extract_orders"].output, rows)
+        self.assertEqual(run.tasks["order_total"].output, Decimal("0.25"))
+        self.assertIn("order_total = 0.25", run.tasks["order_total"].printed[0])
+        steps = ["extract_orders#1 started", "extract_orders#1 succeeded"]
+        steps += ["order_total#1 started", "order_total#1 succeeded"]
+        self.assertEqual(run.path, steps)
+
+    def test_the_second_attempt_adds_one(self):
+        attempt = ostro.Context(attempt=2, idempotency_key="k", partition=None, params={})
+        with mock.patch("ostro.context", return_value=attempt):
+            self.assertEqual(demo.flaky(6), 7)
+```
+
+The first test is a real run. Each task has its `state`, `attempts`, the `reason` and `cause` of its last failure, the
+lines it `printed`, and its `output` as the type it declares, a table as a list of rows. A run that failed is no error:
+look at `run.end`. `run.text` is what the command would have printed.
+
+The second test is one task without a run. Called outside a flow, a task is its plain function: no core, no retry, no
+timeout, no check of types. A table it returns is whatever the function returns, a generator say, and a list will do for
+one it takes. Only `ostro.context()` has to be given, as here; for a module that did `from ostro import context`, patch
+the name in that module. A command task runs only inside a flow.
+
+- **The tasks run in other processes, which import the flow's module anew.** Files, parameters and environment variables
+  reach them, but of the `OSTRO_*` variables only `OSTRO_COMMANDS`, which a flow with command tasks needs. `mock.patch`
+  of a Python name in the test does not. The flow has to be at the top level of a module: a test file may hold its own,
+  but not the script that Python was started with, nor a function.
+- **Side effects are real**, as with the command: what a task writes, it writes. Give it a directory of the test's own.
+- **Tasks side by side start and end in any order.** Compare the whole `path` only if each task waits for the one before,
+  else the steps of one task: `[step for step in run.path if step.startswith("total#")]`.
+- **Retries wait as long as on a cluster**, a minute by default, and the wait counts against `timeout`. Give a task under
+  test a short one, `Retry(max_attempts=2, delay=timedelta(milliseconds=200))`.
+- **`timeout`**, 60 s by default and compiling included, cancels the run and raises a `TimeoutError` with the last 200
+  lines of the text. It bounds the run and not the call, which still waits for the tasks to end: 10 s more for one that
+  ignores the signal, and longer if the worker or the core has to be killed.
+- **What is kept is in memory and bounded:** of the text, and so of what the tasks printed, the last 4,000,000
+  characters; of the values by reference 64 MiB in all. A value that would go beyond that is not read, and its `output`
+  raises a `LookupError` that says so. The run itself is not affected.
 
 ## The console
 

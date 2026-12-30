@@ -14,10 +14,11 @@ import time
 import unittest
 from dataclasses import dataclass
 from datetime import date, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 import ostro
-from ostro import Retry, flow, local, task, testing
+from ostro import Ref, Retry, Schema, Table, flow, local, task, testing
 
 FOR_EVER = 600  # seconds: longer than any test waits
 
@@ -43,6 +44,27 @@ def next_day(sales: Sales) -> date:
 @flow(namespace="test")
 def chain(day: date) -> None:
     next_day(read_sales(day))
+
+
+class Order(Schema):
+    order_id: int
+    day: date
+    amount: Decimal
+
+
+@task
+def read_orders(day: date, n: int) -> Ref[Table[Order]]:
+    return (Order(order_id=i, day=day, amount=Decimal(i) / 4) for i in range(n))
+
+
+@task
+def large_orders(orders: Ref[Table[Order]]) -> Ref[list[int]]:
+    return [order.order_id for order in orders if order.amount >= 1]
+
+
+@flow(namespace="test")
+def by_reference(day: date, n: int) -> None:
+    large_orders(read_orders(day, n))
 
 
 @task(retry=Retry(max_attempts=2, delay=timedelta(milliseconds=200)))
@@ -105,6 +127,15 @@ class KitRuns(unittest.TestCase):
 
     def test_a_chain_hands_on_values_of_their_types(self) -> None:
         self.check_chain(testing.run(chain, params={"day": date(2026, 12, 30)}))
+
+    def test_values_by_reference_are_there_after_the_run(self) -> None:
+        before, day = directories(), date(2026, 12, 30)
+        run = testing.run(by_reference, params={"day": day, "n": 6})
+        self.assertEqual(run.end, "succeeded", run.text)
+        self.assertEqual(directories() - before, set())
+        rows = [Order(order_id=i, day=day, amount=Decimal(i) / 4) for i in range(6)]
+        self.assertEqual(run.tasks["read_orders"].output, rows)
+        self.assertEqual(run.tasks["large_orders"].output, [4, 5])
 
     def test_another_thread_can_run_a_flow(self) -> None:
         runs: list[testing.Run] = []

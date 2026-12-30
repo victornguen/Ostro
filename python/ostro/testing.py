@@ -8,11 +8,15 @@ Other processes import the flow's module and run its tasks, which decides what a
   but not those of the script that Python was started with, nor one made inside a function.
 - `mock.patch` does not reach a task. Files, parameters and environment variables do, but of those
   that begin with `OSTRO_` only `OSTRO_COMMANDS`, the programs that command tasks may run.
+- What tasks pass by reference is gone with the run, so `run` reads it into memory before.
 - Call `run` inside a test: at the top level of the flow's own module it would start itself again.
 """
 
 import functools
+import hashlib
 import importlib
+import io
+import json
 import os
 import re
 import site
@@ -28,13 +32,19 @@ from typing import Any
 from .authoring import Flow, Task, trace
 from .compiler import encode, too_big
 from .local import Ended, Fact, LocalError, _named, execute
-from .runner import _decode
-from .types import unref
+from .runner import _decode, _open_regular
+from .types import Table, unref
 
 __all__ = ["LocalError", "Outcome", "Run", "run"]
 
 KEPT = 4_000_000  # characters of what a run says, the last ones: a task can print without end
 SHOWN = 200  # lines of it in an error, the last ones
+# ponytail: every value by reference is read, up to this many bytes for all of a run, as nobody has
+# said yet which ones the test will look at. For larger tables let `run` take the tasks to read.
+STORED = 64 << 20
+
+# By uri and version: the bytes of a value by reference, or in words why they are not here.
+type _Kept = dict[tuple[str, str], bytes | str]
 
 
 @dataclass(frozen=True)
@@ -58,10 +68,16 @@ class Outcome:
 
     @property
     def output(self) -> Any:  # noqa: ANN401 - the task declares it, and the test knows it
-        """What the task returned, as the type it declares; None if it returns nothing. It raises a
-        `LookupError` if the task did not succeed, a `ValueError` if the value does not fit the
-        type, as that of a command may not, and for a flow given by name whatever importing its
-        module raises in this process."""
+        """What the task returned, as the type it declares; None if it returns nothing, and a list
+        of rows if it returns a table. It is made anew each time it is asked for.
+
+        It raises a `LookupError` if the task did not succeed, a `ValueError` if the value does not
+        fit the type, as that of a command may not, and for a flow given by name whatever importing
+        its module raises in this process. Of a value by reference it also raises a `LookupError`
+        if its file was gone, or of another size than was accepted; if the run was cancelled and its
+        end not waited for; or if there was no room left for it: `run` reads those of one run in the
+        order in which the tasks succeeded, 64 MiB of them in all, and passes over each that would
+        go beyond that."""
         return self._read()
 
 
@@ -102,7 +118,8 @@ def run(
     killed, so the call can take that much longer, and a few minutes at the very worst. The time a
     task waits between its attempts counts: give it a short `delay`.
 
-    What the run says is kept in memory, up to the last 4,000,000 characters: see `Run.text`.
+    What the run says is kept in memory, up to the last 4,000,000 characters: see `Run.text`. So
+    are the values its tasks passed by reference, up to 64 MiB: see `Outcome.output`.
 
     It raises a `LocalError`, with the same 200 lines as a note, if there was no run or it could not
     be followed. A run that failed is no error: look at `Run.end`. In the main thread a signal, as
@@ -115,9 +132,18 @@ def run(
         )
     given = {key: _json(key, value) for key, value in (params or {}).items()}
     said = _Said()
+    kept: _Kept = {}
     try:
         ended = execute(
-            module, name, given, partition, said.add, limit=timeout, path=_path(), again=True
+            module,
+            name,
+            given,
+            partition,
+            said.add,
+            limit=timeout,
+            path=_path(),
+            again=True,
+            stored=functools.partial(_keep, kept),
         )
     except LocalError as error:
         if said.lines:
@@ -128,7 +154,7 @@ def run(
             f"`{name}` was not over in {timeout:g} s and was cancelled. The run said:\n"
             + said.text(SHOWN)
         )
-    return _told(ended, said, functools.cache(lambda: _tasks(flow, module, name)))
+    return _told(ended, said, kept, functools.cache(lambda: _tasks(flow, module, name)))
 
 
 class _Said:
@@ -151,6 +177,44 @@ class _Said:
         shown = list(self.lines)[-most if most else None :]
         dropped = self._dropped + len(self.lines) - len(shown)
         return "\n".join([f"earlier lines left out: {dropped}", *shown] if dropped else shown)
+
+
+def _keep(kept: _Kept, objects: Path, facts: list[Fact]) -> None:
+    """Reads the values by reference into `kept`. One that cannot be read is no error here, as the
+    test may not ask for it."""
+    left = STORED
+    for fact in facts:
+        for output in fact["outputs"] if fact["kind"] == "task_succeeded" else ():
+            if (ref := output["value"].get("ref")) is None:
+                continue
+            if ref["size"] > left:
+                body: bytes | str = (
+                    f"its {ref['size']} bytes would go beyond the {STORED} bytes that the test kit "
+                    "reads of all the values by reference of a run"
+                )
+            else:
+                body = _object(objects, ref)
+                left -= len(body) if isinstance(body, bytes) else 0
+            kept[ref["uri"], ref["version_id"]] = body
+
+
+def _object(objects: Path, ref: Fact) -> bytes | str:
+    """An accepted object, by the name that the worker gives its file
+    (`crates/agent/src/storage.rs`), or why it cannot be had."""
+    key = ref["uri"].removeprefix("local://")
+    path = objects / f"{hashlib.sha256(key.encode()).hexdigest()}.{ref['version_id']}"
+    try:
+        if (file := _open_regular(path)) is None:
+            return "its file is gone"
+        with file:
+            size = os.fstat(file.fileno()).st_size
+            if size != ref["size"]:  # a task can find the files of others, and write to them
+                return f"its file has {size} bytes, and the reference says {ref['size']}"
+            body = file.read(size)
+            # One that is cut meanwhile, at the end of a line, would pass for a shorter table.
+            return body if len(body) == size else "its file is gone"
+    except OSError as error:
+        return f"its file cannot be read ({type(error).__name__})"
 
 
 def _json(name: str, value: object) -> object:
@@ -193,7 +257,9 @@ _STEPS = {
 _PRINTED = re.compile(r"([A-Za-z0-9_.-]+)#(\d+) \| (.*)")
 
 
-def _told(ended: Ended, said: _Said, tasks: Callable[[], dict[str, Task[..., object]]]) -> Run:
+def _told(
+    ended: Ended, said: _Said, kept: _Kept, tasks: Callable[[], dict[str, Task[..., object]]]
+) -> Run:
     attempts = [0] * len(ended.tasks)
     last: dict[int, Fact] = {}  # by task, the latest fact that is a step
     failed: dict[int, Fact] = {}  # by task, the latest that has a reason
@@ -228,7 +294,7 @@ def _told(ended: Ended, said: _Said, tasks: Callable[[], dict[str, Task[..., obj
             cause=cause,
             # The end of an attempt that was given up is read after those that followed it.
             printed=[line for _, line in sorted(printed[name], key=lambda line: line[0])],
-            _read=functools.partial(_output, name, end.get("outputs"), why, tasks),
+            _read=functools.partial(_output, name, end.get("outputs"), why, kept, tasks),
         )
     return Run(ended.end, outcomes, path, said.text(), ended.facts)
 
@@ -245,6 +311,7 @@ def _output(
     name: str,
     outputs: list[Fact] | None,
     why: str,
+    kept: _Kept,
     tasks: Callable[[], dict[str, Task[..., object]]],
 ) -> object:
     """Made when it is asked for, so that one that does not fit its type hides nothing else."""
@@ -252,18 +319,38 @@ def _output(
         raise LookupError(f"`{name}` has no output: {why}")
     if not outputs:
         return None
-    value = outputs[0]["value"]
-    if "ref" in value:
-        raise LookupError(
-            f"`{name}` has its output by reference, and the test kit does not read references yet"
-        )
+    value, body = outputs[0]["value"], None
+    if (ref := value.get("ref")) is not None:
+        # After a second signal, or a cancel after which the run did not end in time.
+        missing = "the run was not waited for"
+        found = kept.get((ref["uri"], ref["version_id"]), missing)
+        if isinstance(found, str):
+            raise LookupError(f"`{name}` has its output by reference, which was not read: {found}")
+        body = found
     if (task := tasks().get(name)) is None:
         raise LookupError(f"the flow has no task `{name}` in this process, so its type is unknown")
     returns = task.signature.return_annotation
     if task.fn is not None:
         returns = typing.get_type_hints(task.fn)["return"]
     annotation, _ = unref(returns)
-    return _decode(annotation, value["inline"], f"the output of `{name}`")
+    where = f"the output of `{name}`"
+    if body is None:
+        return _decode(annotation, value["inline"], where)
+    # As the runner reads what it stored: a table is a line of JSON a row, anything else is one
+    # JSON document.
+    if typing.get_origin(annotation) is not Table:
+        return _parsed(annotation, body, where)
+    (row,) = typing.get_args(annotation)
+    lines = enumerate(io.BytesIO(body))
+    return [_parsed(row, line, f"{where}, row {number}") for number, line in lines]
+
+
+def _parsed(annotation: object, text: bytes, where: str) -> object:
+    try:
+        value = json.loads(text)
+    except (ValueError, RecursionError) as error:
+        raise ValueError(f"{where} is not JSON: {error}") from None
+    return _decode(annotation, value, where)
 
 
 def _tasks(flow: Flow[..., object] | str, module: str, name: str) -> dict[str, Task[..., object]]:

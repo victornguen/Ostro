@@ -100,6 +100,7 @@ def execute(  # noqa: PLR0913 - what a run is, and who hears of it
     limit: float | None = None,
     path: Sequence[str] = (),
     again: bool = False,
+    stored: Callable[[Path, list[Fact]], None] | None = None,
 ) -> Ended:
     """Runs `flow` of `module` once with `params`, JSON values, and gives how it ended.
 
@@ -122,7 +123,11 @@ def execute(  # noqa: PLR0913 - what a run is, and who hears of it
     `path` are the directories where the compiler and the worker look for modules first, after the
     current one: their PYTHONPATH, in place of the developer's.
     With `again` the first signal is raised again once nothing of the run is left, so that it does
-    what it does without this function, and this function returns only if that lets it."""
+    what it does without this function, and this function returns only if that lets it.
+    `stored` is called once, when the run has ended and before anything is stopped or removed, with
+    the directory where the worker keeps the values by reference and the facts. It is not called for
+    a run that was not followed to its end. What it raises comes out once nothing of the run is
+    left."""
     with _Signals(limit, again) as signals:
         programs = _program(SERVER), _program(AGENT)
         directory = _directory()
@@ -136,6 +141,8 @@ def execute(  # noqa: PLR0913 - what a run is, and who hears of it
                 run.say(f"note: {note}")
             run.start(programs, module, ir, values, partition)
             run.follow()
+            if stored is not None and run.story.end is not None:
+                stored(directory / "a" / "objects", run.facts)
         except _InterruptedError:
             pass
         except OSError as error:

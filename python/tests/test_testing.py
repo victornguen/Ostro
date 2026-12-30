@@ -4,6 +4,7 @@ the real programs it is tested by `tests/flows/kit_runs.py`.
 """
 
 import enum
+import hashlib
 import json
 import os
 import re
@@ -78,6 +79,19 @@ def every_type(day: date = date(2026, 12, 17), secret: str = "") -> None:  # noq
     rows()
 
 
+@task
+def days() -> Ref[list[date]]:
+    return [date(2026, 12, 17)]
+
+
+@flow(namespace="test")
+def by_reference() -> None:
+    rows()
+    days()
+    for name in ("gone", "no_file", "link", "cut", "unfit", "no_json"):
+        rows.named(name)()
+
+
 TASKS = ["total", "day_of", "perhaps", "nothing", "counted", "rows"]
 RUN = {"at": 1000, "run": 1}
 
@@ -100,6 +114,16 @@ def succeeded(task, *values, attempt=1):
     token = {"run": 1, "task": task, "attempt": attempt, "nonce": 7}
     outputs = [{"name": "return", "value": value} for value in values]
     return {"kind": "task_succeeded", "at": 1250, "token": token, "outputs": outputs}
+
+
+def reference(key, size):
+    ref = {"uri": f"local://{key}", "version_id": "17", "checksum": f"etag:17-{size}"}
+    return {"ref": {**ref, "size": size, "schema": {}}}
+
+
+def object_name(key):
+    """The worker's name for the file of an accepted object."""
+    return f"{hashlib.sha256(key.encode()).hexdigest()}.17"
 
 
 def skipped(task, reason="upstream_failed"):
@@ -193,20 +217,19 @@ class Reading(TestCase):
         self.assertIs(type(outputs[0]), Total)
 
     def test_an_output_that_is_not_there_is_an_error_that_says_why(self):
-        ref = {"uri": "local://k", "version_id": "1", "checksum": "c", "size": 9, "schema": {}}
         run = self.told(
             assigned(0),
             failed(0),
             skipped(1),
             succeeded(2, {"inline": "text"}),  # nobody else's failure
-            succeeded(5, {"ref": ref}),
+            succeeded(5, reference("k", 9)),
             end="failed",
         )
         for name, words in (
             ("total", "`total` has no output: failed, ValueError: no"),
             ("day_of", "`day_of` has no output: skipped, upstream_failed"),
             ("nothing", "`nothing` has no output: unfinished"),
-            ("rows", "`rows` has its output by reference, and the test kit does not read"),
+            ("rows", "`rows` has its output by reference, which was not read: the run"),
         ):
             with self.assertRaisesRegex(LookupError, re.escape(words)):
                 _ = run.tasks[name].output
@@ -377,6 +400,78 @@ class Asking(test_local.Stage):
             mock.patch.object(site, "getusersitepackages", return_value="/user/packages"),
         ):
             self.assertEqual(testing._path(), ["/one", "/two"])
+
+    def by_reference(self, objects, sizes=None):
+        """A run whose tasks answered references to `objects`, texts by task."""
+        tasks = ["rows", "days", "gone", "no_file", "link", "cut", "unfit", "no_json"]
+        sizes = {name: len(text or "") for name, text in objects.items()} | (sizes or {})
+        done = [
+            succeeded(at, reference(f"artifacts/{name}", sizes[name]))
+            for at, name in enumerate(tasks)
+            if name in sizes
+        ]
+        self.play(
+            facts=[test_local.created(), *done, test_local.finished("succeeded")],
+            objects={object_name(f"artifacts/{name}"): text for name, text in objects.items()},
+        )
+        run = testing.run(by_reference)
+        self.assertEqual((run.end, list(run.tasks)), ("succeeded", tasks))
+        self.assertEqual(list(self.temp.iterdir()), [])
+        return run
+
+    def test_a_reference_is_read_before_the_directory_goes(self):
+        table = '{"n":1}\n{"n":2}\n'
+        objects = {
+            "rows": table,
+            "days": '["2026-12-17","2026-12-18"]',
+            "no_file": None,
+            "link": [object_name("artifacts/rows")],
+            "cut": table,
+            "unfit": '{"n":1}\n{"n":"two"}\n',
+            "no_json": "n\n1\n",
+        }
+        sizes = {"gone": 9, "link": len(table), "cut": len(table) + 1}
+        run = self.by_reference(objects, sizes)
+        for name, error, words in (
+            ("gone", LookupError, "`gone` .*: its file is gone"),
+            ("no_file", LookupError, "`no_file` .*: its file is gone"),
+            ("link", LookupError, "`link` .*: its file is gone"),
+            ("cut", LookupError, "`cut` .*: its file has 16 bytes, and the reference says 17"),
+            ("unfit", ValueError, "the output of `unfit`, row 1, field `n`: expected int"),
+            ("no_json", ValueError, "the output of `no_json`, row 0 is not JSON"),
+        ):
+            with self.assertRaisesRegex(error, words):
+                _ = run.tasks[name].output
+        self.assertEqual(run.tasks["rows"].output, [Row(n=1), Row(n=2)])
+        self.assertEqual(run.tasks["days"].output, [date(2026, 12, 17), date(2026, 12, 18)])
+
+    def test_a_reference_that_cannot_be_read_does_not_fail_the_run(self):
+        with mock.patch.object(testing, "_open_regular", side_effect=PermissionError(13, "no")):
+            run = self.by_reference({"rows": '{"n":1}\n'})
+        with self.assertRaisesRegex(LookupError, r"`rows` .*: .*\(PermissionError\)"):
+            _ = run.tasks["rows"].output
+
+    def test_a_table_that_is_cut_while_it_is_read_is_not_taken_for_a_shorter_one(self):
+        def cut(path):
+            file = path.open("rb")
+            file.seek(8)  # so that it gives a row less than its size says
+            return file
+
+        with mock.patch.object(testing, "_open_regular", cut):
+            run = self.by_reference({"rows": '{"n":1}\n{"n":2}\n'})
+        with self.assertRaisesRegex(LookupError, "`rows` .*: its file is gone"):
+            _ = run.tasks["rows"].output
+
+    def test_values_by_reference_are_kept_up_to_a_limit_for_all_of_them(self):
+        row = '{"n":1}\n'
+        with mock.patch.object(testing, "STORED", 3 * len(row)):
+            run = self.by_reference({"rows": row * 2, "gone": row * 2, "cut": row, "unfit": row})
+        self.assertEqual(run.tasks["rows"].output, [Row(n=1)] * 2)
+        self.assertEqual(run.tasks["cut"].output, [Row(n=1)])  # one that still has room
+        for name, size in (("gone", 16), ("unfit", 8)):
+            words = f"`{name}` .*: its {size} bytes would go beyond the 24 bytes that"
+            with self.assertRaisesRegex(LookupError, words):
+                _ = run.tasks[name].output
 
     def test_ctrl_c_ends_the_run_and_then_the_test(self):
         self.play(facts=test_local.STARTED)
