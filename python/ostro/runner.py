@@ -354,7 +354,11 @@ def _run_shipped(
 
 
 def _import_shipped(module: str, shipped: Path) -> None:
-    if loaded := sorted(modules(shipped) & sys.modules.keys()):
+    held = modules(shipped)
+    if (top := module.partition(".")[0]) not in held:
+        # Imported all the same, it would come from the worker's own path: code of no version.
+        raise LookupError(f"this task's code holds no module `{top}`")
+    if loaded := sorted(held & sys.modules.keys()):
         # The names last: a long reason loses its end.
         raise LookupError(
             "the runner has loaded modules that this task's code brings along, and would run its "

@@ -2133,6 +2133,32 @@ class Shipped(unittest.TestCase):
         for unnamed in (self.fork(agent, None), agent.fork_at("shipped_flow:answer")):
             self.assertEqual(unnamed.first, {"broken": {"reason": not_loaded("shipped_flow")}})
 
+    def test_a_module_that_the_code_lacks_is_not_taken_from_the_workers_own(self):
+        # The worker could import a module of the task's name, and the task's code holds none: what
+        # would run is not the version that was published.
+        own = Path(tempfile.mkdtemp(prefix="ostro-"))
+        self.addCleanup(shutil.rmtree, own)
+        text = """
+            from ostro import task
+
+            print("the worker's own was imported")
+
+            @task
+            def answer() -> str:
+                return "the worker's own"
+        """
+        for name in ("shipped_other.py", "shipped_package/__init__.py", "shipped_package/part.py"):
+            (own / name).parent.mkdir(exist_ok=True)
+            (own / name).write_text(textwrap.dedent(text))
+        agent, code = Agent(self, env={"PYTHONPATH": str(own)}), self.code()
+        for module in ("shipped_other", "shipped_package", "shipped_package.part"):
+            with self.subTest(module):
+                reason, log = self.failed(agent, self.fork(agent, code, f"{module}:answer"))
+                self.assertIn(
+                    f"this task's code holds no module `{module.partition('.')[0]}`", reason
+                )
+                self.assertNotIn("the worker's own was imported", log)
+
     def test_a_module_the_host_has_loaded_is_not_taken_for_the_shipped_one(self):
         old = self.code(1)
         for loaded in ("shipped_flow", "shipped_helper", "shipped_parts"):
