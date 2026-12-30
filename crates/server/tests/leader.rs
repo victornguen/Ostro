@@ -425,8 +425,9 @@ async fn a_refused_batch_is_logged_without_values() {
     assert!(!trigger(&addresses, "f", "fine").await.existed);
 }
 
-/// Takes the last change of the schema back, as if the servers started from now on were of the release that brings it.
-async fn undo_the_last_change(db: &sqlx::PgPool) {
+/// Takes one change of the schema back, as if the servers started from now on were of the release that brings it. The
+/// later ones stay: none of them needs it to be there before somebody archives.
+async fn undo_a_change(db: &sqlx::PgPool) {
     sqlx::raw_sql("drop table fact_archive; delete from schema_change where version = 2").execute(db).await.unwrap();
 }
 
@@ -451,7 +452,7 @@ async fn a_starting_node_changes_the_schema_while_the_leader_leads() {
     let addresses = cluster.addresses();
     put_flow(&addresses, flow("f", &ONE, None)).await;
     let (leader, epoch) = cluster.lease().await.unwrap();
-    undo_the_last_change(&cluster.db).await;
+    undo_a_change(&cluster.db).await;
     slow_down_the_change(&cluster.db, 7).await; // longer than the lease
     let standby = (leader + 1) % 3;
     cluster.servers[standby].kill();
@@ -481,7 +482,7 @@ async fn a_node_whose_schema_lacks_a_change_does_not_lead_and_says_so() {
     put_flow(&cluster.addresses(), flow("f", &ONE, None)).await;
     let (_, epoch) = cluster.lease().await.unwrap();
     cluster.servers.iter_mut().for_each(cluster::Process::kill);
-    undo_the_last_change(&cluster.db).await;
+    undo_a_change(&cluster.db).await;
     // The change cannot be made: something else has the name.
     sqlx::raw_sql("create view fact_archive as select 1 as n").execute(&cluster.db).await.unwrap();
     let before = cluster.log(0).len();
@@ -505,7 +506,7 @@ async fn a_change_that_is_lost_under_running_nodes_is_made_before_one_leads() {
     put_flow(&cluster.addresses(), flow("f", &ONE, None)).await;
     let (leader, epoch) = cluster.lease().await.unwrap();
     sleep(Duration::from_secs(1)).await; // each node has looked
-    undo_the_last_change(&cluster.db).await;
+    undo_a_change(&cluster.db).await;
     cluster.servers[leader].kill();
     let (next, _) = cluster.leader(epoch).await;
     assert_ne!(next, leader);
@@ -540,7 +541,7 @@ async fn lost(silence: Silence, takes: u32) {
     put_flow(&cluster.addresses(), flow("f", &ONE, None)).await;
     let (_, epoch) = cluster.lease().await.unwrap();
     cluster.servers.iter_mut().for_each(cluster::Process::kill);
-    undo_the_last_change(&cluster.db).await;
+    undo_a_change(&cluster.db).await;
     slow_down_the_change(&cluster.db, takes).await;
     let mut turn = cluster.db.acquire().await.unwrap();
     if let Silence::Waiting = silence {

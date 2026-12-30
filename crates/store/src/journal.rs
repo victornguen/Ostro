@@ -16,6 +16,30 @@ const FACT_DAYS_AHEAD: i32 = 7;
 const FACT_DAYS_KEPT: i32 = 30;
 const CHANNEL: &str = "ostro_journal";
 
+/// Facts of shard `$1` after seq `$2` for which `$only` holds, in ascending seq: at most `$3`, and none that takes their
+/// payloads over `$4` bytes but the first. Beside each what `$before` selects. One statement, so that this is of the same
+/// journal as the page. A payload's length is known without reading it, and the ones that are left out are not read.
+macro_rules! page {
+    ($before:literal, $only:literal) => {
+        concat!(
+            "select seq, to_ms(at), kind, payload, (",
+            $before,
+            ") from (
+                 select seq, at, kind, payload,
+                        sum(octet_length(payload)) over (order by seq rows unbounded preceding) as bytes
+                 from fact where shard = $1 and seq > $2 ",
+            $only,
+            " order by seq limit $3
+             ) page
+             where bytes <= $4 or bytes = octet_length(payload) order by page.seq"
+        )
+    };
+}
+pub(crate) use page;
+
+/// Of [`page!`]: seq, time, kind, payload and what is beside them.
+pub(crate) type PageRow = (i64, Ms, String, Vec<u8>, Option<i64>);
+
 /// The lease, as the takeover left it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Held {
@@ -268,19 +292,9 @@ impl Store {
             Journal::Postgres(pool) => pool,
             Journal::Memory(memory) => return Ok(memory.read_page(seq, limit)),
         };
-        // One statement, so that the fact before the page is of the same journal as the page. A payload's length is
-        // known without reading it, and the ones that are left out are not read.
-        let sql = "select seq, to_ms(at), kind, payload,
-                          (select to_ms(b.at) from fact b where b.shard = $1 and b.seq = $2)
-                   from (
-                       select seq, at, kind, payload,
-                              sum(octet_length(payload)) over (order by seq rows unbounded preceding) as bytes
-                       from fact where shard = $1 and seq > $2 order by seq limit $3
-                   ) page
-                   where bytes <= $4 or bytes = octet_length(payload) order by seq";
+        let sql = page!("select to_ms(b.at) from fact b where b.shard = $1 and b.seq = $2", "");
         let query = sqlx::query_as(sql).bind(self.shard).bind(seq).bind(limit).bind(MOST_BYTES as i64);
-        type Row = (i64, Ms, String, Vec<u8>, Option<Ms>);
-        let rows: Vec<Row> = query.fetch_all(pool).await?;
+        let rows: Vec<PageRow> = query.fetch_all(pool).await?;
         let before = rows.first().and_then(|row| row.4);
         let facts = rows.into_iter().map(|(seq, at, kind, payload, _)| Entry { seq, at, kind, payload }).collect();
         Ok(Page { before, facts })
@@ -359,8 +373,8 @@ impl Store {
         Ok(())
     }
 
-    /// Drops old partitions whose facts the oldest kept snapshot of every shard covers. Locks the journal for a
-    /// moment.
+    /// Drops old partitions whose facts the oldest kept snapshot of every shard covers, and which every shard that
+    /// archives has archived. Postgres warns of those that wait for their archive. Locks the journal for a moment.
     pub async fn drop_old_fact_partitions(&self) -> Result<(), StoreError> {
         // In memory nothing is dropped: no local run gets as old as the facts that this lets go of.
         let Journal::Postgres(pool) = &self.journal else { return Ok(()) };

@@ -600,7 +600,10 @@ pub mod tests {
         let held = own.take_over("holder", "http://node.test", LEASE).await.unwrap().unwrap();
         let follower = Follower::load(&plain).await.unwrap();
         let db = PgPool::connect(&scratch.url).await.unwrap();
-        sqlx::raw_sql("drop table fact_archive; delete from schema_change").execute(&db).await.unwrap();
+        sqlx::raw_sql("drop table fact_archive; delete from schema_change where version = 2")
+            .execute(&db)
+            .await
+            .unwrap();
         let (reads, mut inbox) = mpsc::channel(1);
         let (hub, (_stop, mut stopping)) = (Hub::new(reads), watch::channel(false));
         let term = Term { own, held, asked_at };

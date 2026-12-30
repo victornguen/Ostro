@@ -7,9 +7,11 @@ use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions};
 use sqlx::{AssertSqlSafe, ConnectOptions, Connection};
 use tokio::time::{sleep, timeout};
 
+mod archive;
 mod history;
 mod journal;
 mod memory;
+pub use archive::{ArchivedDay, Archiver, Day};
 pub use history::{
     Blame, EndedRun, FailedTask, Gap, History, MOST_ATTEMPTS, MOST_OUTPUT_BYTES, Outcome, PastAttempt, PastOutputs,
     PastRun, PastTask, Pinned, Projector, Reach, Wanted,
@@ -62,6 +64,12 @@ pub enum StoreError {
     /// A snapshot past the end of the journal would let partitions go that nothing covers.
     #[error("snapshot at seq {0} is past the end of the journal")]
     SnapshotAhead(i64),
+    /// In a day of the journal, facts are missing between these two.
+    #[error("the journal's day {day} has a hole: after seq {after} comes seq {next}")]
+    Hole { day: Day, after: i64, next: i64 },
+    /// A record past the end of its day would let a late fact go that is in no archive.
+    #[error("the journal's day {day} has no facts from seq {first_seq} to {last_seq}: it is not recorded")]
+    NotOfDay { day: Day, first_seq: i64, last_seq: i64 },
     /// Nothing was written.
     #[error("history is no longer at seq {0}: another server moved it")]
     Moved(i64),

@@ -476,3 +476,13 @@ async fn each_journal_in_memory_is_its_own_and_is_not_printed() {
     let printed = format!("{one:?}");
     assert!(!printed.contains("secret") && !printed.contains("115, 101"), "{printed}");
 }
+
+/// A local run ends long before its first day would be due.
+#[tokio::test]
+async fn a_journal_in_memory_has_no_archive() {
+    let store = Store::memory();
+    let now = store.take_over("a", "a:1", LEASE).await.unwrap().unwrap().now;
+    store.append(1, 0, &[fact(now - 3 * 24 * 60 * 60 * 1000, b"1")], &[], LEASE).await.unwrap();
+    assert!(store.archiver().await.unwrap().is_none());
+    assert_eq!(store.archived_after(0).await.unwrap(), None);
+}

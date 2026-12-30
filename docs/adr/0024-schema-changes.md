@@ -84,10 +84,14 @@ change starts from the beginning, after Postgres has ended the statement that wa
 connection to the database during a change, it says so in its log within about 10 s of the end of the statement that
 was running, and begins the change again 5 s later by itself: nothing is to be done, but the wait starts anew.
 
-## The first change
+## The first changes
 
 `0002_fact_archive.sql` makes the table `fact_archive`: which days of the journal were archived, by shard, with the seqs
-they hold. Nothing reads or writes it yet.
+they hold. Whoever archives a day writes it, and since 0003 the drop of old partitions reads it.
+
+`0003_drop_only_archived_days.sql` makes `fact_archiving`, the shards that archive, and replaces the body of
+`drop_old_fact_partitions`: once a shard archives, a day with a fact of it that is not recorded as archived is not dropped, by
+builds from before either. The rule for dropping lives there from now on, and no longer in `0001_journal.sql`.
 
 ## Not built
 

@@ -75,7 +75,16 @@ jobs:
       # The simulator and the shadow run need a core without I/O. clippy.toml in crates/core bans the std calls.
       - name: core has no async runtime, database or network dependency
         run: |
-          ! cargo tree -p ostro-core -e normal --prefix none --locked | grep -E '^(tokio|sqlx|tonic|hyper|reqwest|mio|socket2)'
+          tree=$(cargo tree -p ostro-core -e normal --prefix none --locked) # apart: a pipe would hide that it failed
+          ! grep -E '^(tokio|sqlx|tonic|hyper|reqwest|mio|socket2)' <<< "$tree"
+      # The journal is behind the store: nobody else can speak SQL, and the store does not learn where archives go.
+      - name: only the store depends on sqlx
+        run: |
+          test "$(cargo tree --workspace -e normal --locked -i sqlx --depth 1 --prefix none | sed 1d | cut -d' ' -f1)" = ostro-store
+      - name: the store does not depend on the object storage client
+        run: |
+          tree=$(cargo tree -p ostro-store -e normal --locked --prefix none)
+          ! grep '^ostro-blob' <<< "$tree"
       - run: cargo test --workspace --exclude ostro-server --locked
       # The upgrade test needs the older server in the profile of the test, which is the debug one. The test fails, and
       # does not skip, when CI is set and the path is not.

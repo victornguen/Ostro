@@ -509,6 +509,14 @@ async fn inside_the_change(pool: &sqlx::PgPool, body: &str) {
     sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(pool).await.unwrap();
 }
 
+/// What this build has in `changes/`: versions, and the names as an error lists them.
+fn changes() -> (Vec<i64>, String) {
+    let changes = sqlx::migrate!("./changes");
+    let names: Vec<_> = changes.iter().map(|change| format!("{:04} {}", change.version, change.description)).collect();
+    assert!(names[0] == "0002 fact archive" && names.len() >= 2, "{names:?}");
+    (changes.iter().map(|change| change.version).collect(), names.join(", "))
+}
+
 const CHANGES: &str = "select version, installed_on::text from schema_change order by version";
 
 #[tokio::test]
@@ -535,12 +543,13 @@ async fn a_database_migrated_by_the_strict_rule_takes_the_later_changes() {
     let pool = sqlx::PgPool::connect(&url).await.unwrap();
     strict(&pool).await;
     let store = Store::connect(&url, 0, 1).await.unwrap();
-    let lacks = "the schema lacks what this build needs: 0002 fact archive";
+    let (versions, names) = changes();
+    let lacks = format!("the schema lacks what this build needs: {names}");
     assert_eq!(store.check_schema().await.unwrap_err().to_string(), lacks);
     store.migrate().await.unwrap();
     store.check_schema().await.unwrap();
     let first: Vec<(i64, String)> = sqlx::query_as(CHANGES).fetch_all(&pool).await.unwrap();
-    assert_eq!(first.iter().map(|change| change.0).collect::<Vec<_>>(), [2]);
+    assert_eq!(first.iter().map(|change| change.0).collect::<Vec<_>>(), versions);
     sqlx::raw_sql("select shard, day, first_seq, last_seq, archived_at from fact_archive")
         .execute(&pool)
         .await
@@ -590,8 +599,8 @@ async fn a_change_longer_than_the_lease_completes() {
     let took = start.elapsed();
     println!("the change took {took:?}; {seq} batches meanwhile, the slowest in {slowest:?}");
     assert!(took >= Duration::from_secs(6) && seq > 100, "{took:?}, {seq} batches");
-    let changes: Vec<(i64, String)> = sqlx::query_as(CHANGES).fetch_all(&pool).await.unwrap();
-    assert_eq!(changes.len(), 1);
+    let made: Vec<(i64, String)> = sqlx::query_as(CHANGES).fetch_all(&pool).await.unwrap();
+    assert_eq!(made.iter().map(|change| change.0).collect::<Vec<_>>(), changes().0);
     drop_database(&url).await;
 }
 
