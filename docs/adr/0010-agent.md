@@ -41,7 +41,8 @@ held a file of task output, the runner host's or that of an attempt's log (0019)
 
 ### Room
 
-The agent tells its capacity in `Up`, and the core gives a new attempt to the least loaded agent with room. An agent
+The agent tells its capacity in `Up`, and the core gives a new attempt to the least loaded agent with room, of those
+that have the feature the work needs if it needs one (0025). An agent
 that cannot run work tells a capacity of 0 instead, by a new `Up` on the same stream whenever that changes (the core
 takes the capacity of a later `Up` in place of the earlier one): while no runner host is connected, while its spool's
 writer has ended, and from a refused spool write until a write succeeds. Meanwhile it rewrites its epoch every 5 s to

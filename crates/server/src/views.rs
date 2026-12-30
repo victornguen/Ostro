@@ -9,7 +9,7 @@ use ostro_core::ir::{self, Flow, TaskIr};
 use ostro_core::leader::{self, Given, Leader};
 use ostro_core::model::{Ms, RunId};
 use ostro_core::schedule::Schedule;
-use ostro_core::state::{Block, FlowEntry, Run, RunState, State, Task, TaskState};
+use ostro_core::state::{Block, FlowEntry, Room, Run, RunState, State, Task, TaskState};
 use ostro_proto::console::{self, Rank, Remark, SpanKind, datum, input_spec, remark::Why, schedule};
 use ostro_proto::v2 as proto;
 use serde_json::Value as Json;
@@ -66,26 +66,49 @@ pub struct Blocks {
     at: Ms,
     /// Of those that became ready at that very time, the ones it covers.
     at_once: BTreeSet<(RunId, u16)>,
-    /// Connected agents by pool, and those of them with room. `None`: the leader could not be asked.
-    rooms: Option<HashMap<String, (u32, u32)>>,
+    /// `None`: the leader could not be asked.
+    rooms: Option<Rooms>,
+    /// The leader looks at what a task needs. One from before the features gives any task to any agent.
+    by_feature: bool,
+}
+
+/// Connected agents, and those of them with room, by pool and then by feature. Every agent of a pool is under the
+/// empty name, which no feature has.
+type Rooms = HashMap<String, HashMap<String, (u32, u32)>>;
+
+fn room(rooms: &Rooms, pool: &str, needs: Option<&str>) -> (u32, u32) {
+    rooms.get(pool).and_then(|rooms| rooms.get(needs.unwrap_or_default())).copied().unwrap_or_default()
 }
 
 impl Blocks {
     fn new(source: &Source<'_>) -> Self {
         let rooms = source.agents.map(|known| {
-            let mut rooms = HashMap::new();
+            let mut rooms = Rooms::new();
             for agent in known.agents.iter().filter(|agent| agent.connected) {
-                let (connected, with_room) = rooms.entry(agent.pool.clone()).or_insert((0, 0));
-                *connected += 1;
-                *with_room += u32::from(held(source.state, &agent.name) < agent.capacity);
+                let free = held(source.state, &agent.name) < agent.capacity;
+                let pool = rooms.entry(agent.pool.clone()).or_default();
+                for feature in agent.features.iter().map(String::as_str).chain([""]) {
+                    let (connected, with_room) = pool.entry(feature.to_owned()).or_default();
+                    *connected += 1;
+                    *with_room += u32::from(free);
+                }
             }
             rooms
         });
-        let room = |pool: &str| Some(rooms.as_ref()?.get(pool).is_some_and(|&(_, with_room)| with_room > 0));
+        let by_feature = source.agents.is_none_or(|known| known.by_feature);
+        let room = |pool: &str, needs: Option<&str>| {
+            let Some(rooms) = rooms.as_ref() else { return Room::Unknown };
+            let needs = needs.filter(|_| by_feature);
+            match (room(rooms, pool, needs), room(rooms, pool, None)) {
+                ((_, 1..), _) => Room::Free,
+                ((0, _), (1.., _)) => Room::Lacking,
+                _ => Room::Full,
+            }
+        };
         let at = source.state.time();
         let at_once = source.state.ready().values().flat_map(|queue| queue.range((at, RunId::MIN, 0)..));
         let at_once = at_once.map(|&(_, run, task)| (run, task)).collect();
-        Self { tasks: source.state.blocks(room), at, at_once, rooms }
+        Self { tasks: source.state.blocks(room), at, at_once, rooms, by_feature }
     }
 }
 
@@ -99,6 +122,8 @@ pub fn agents(leader: &Leader) -> proto::Agents {
             capacity: agent.capacity,
             connected: agent.connected,
             since_ms: agent.since,
+            protocol: agent.build.protocol,
+            features: agent.build.features.iter().cloned().collect(),
         })
         .collect();
     let connected: BTreeSet<&str> = agents.iter().filter(|a| a.connected).map(|a| a.name.as_str()).collect();
@@ -109,7 +134,7 @@ pub fn agents(leader: &Leader) -> proto::Agents {
         Some(proto::Deadline { run, task: task.into(), at_ms })
     });
     let deadlines = deadlines.collect();
-    proto::Agents { epoch: leader.epoch(), agents, deadlines }
+    proto::Agents { epoch: leader.epoch(), agents, deadlines, by_feature: true }
 }
 
 /// The node adds when it built the page, and whoever sends it what the node knows of itself and of the lease.
@@ -687,15 +712,20 @@ impl<'a> View<'a> {
         let failed_by =
             || self.latest(run, position).map_or(console::FailedBy::Unknown, |attempt| attempt.failed_by).into();
         let why = match task.state {
-            TaskState::Ready => match self.held_back(run, position, task)? {
-                Some(block) => blocked(block.clone()),
-                None => {
-                    let (pool, rooms) = (flow.ir().pool.clone(), &self.source.blocks().rooms);
-                    let room = rooms.as_ref().and_then(|rooms| rooms.get(&pool));
-                    let ((connected, with_room), known) = (room.copied().unwrap_or_default(), rooms.is_some());
-                    Why::PoolWait(console::PoolWait { pool, known, connected, with_room })
+            TaskState::Ready => {
+                let (pool, blocks) = (flow.ir().pool.clone(), self.source.blocks());
+                let rooms = &blocks.rooms;
+                let room = |needs| rooms.as_ref().map(|rooms| room(rooms, &pool, needs)).unwrap_or_default();
+                match self.held_back(run, position, task)? {
+                    Some(block) => blocked(block.clone(), room(None).0, pool),
+                    None => {
+                        let needs = flow.needs().filter(|_| blocks.by_feature);
+                        let ((connected, with_room), known) = (room(needs), rooms.is_some());
+                        let feature = needs.unwrap_or_default().to_owned();
+                        Why::PoolWait(console::PoolWait { pool, known, connected, with_room, feature })
+                    }
                 }
-            },
+            }
             TaskState::Assigned => Why::Sent(console::Sent { agent: agent() }),
             TaskState::Running => {
                 let since_ms = self.silent(task)?;
@@ -834,7 +864,7 @@ impl<'a> View<'a> {
                 continue;
             }
             let limit = match block {
-                Block::RunFull { .. } => continue,
+                Block::RunFull { .. } | Block::FeatureMissing { .. } => continue,
                 Block::LimitMissing { limit }
                 | Block::LimitTooSmall { limit, .. }
                 | Block::LimitFull { limit, .. }
@@ -919,9 +949,11 @@ fn held(state: &State, agent: &str) -> u32 {
     state.held_by().get(agent).map_or(0, |tasks| count(tasks.len()))
 }
 
-fn blocked(block: Block) -> Why {
+/// `connected` are the agents of the task's pool.
+fn blocked(block: Block, connected: u32, pool: String) -> Why {
     match block {
         Block::RunFull { active, most } => Why::RunFull(console::RunFull { active, most }),
+        Block::FeatureMissing { feature } => Why::FeatureMissing(console::FeatureMissing { pool, feature, connected }),
         Block::LimitMissing { limit } => Why::LimitMissing(console::LimitMissing { limit }),
         Block::LimitTooSmall { limit, capacity, weight } => {
             Why::LimitTooSmall(console::LimitTooSmall { limit, capacity, weight })
@@ -988,6 +1020,7 @@ pub mod tests {
             capacity,
             connected,
             since_ms: silent_since.unwrap_or(1),
+            ..Default::default()
         }
     }
 
@@ -1010,7 +1043,7 @@ pub mod tests {
 
         fn knows(&mut self, agents: Vec<proto::AgentInfo>, deadlines: &[(RunId, u32, Ms)]) {
             let deadlines = deadlines.iter().map(|&(run, task, at_ms)| proto::Deadline { run, task, at_ms }).collect();
-            self.agents = Some(proto::Agents { epoch: 1, agents, deadlines });
+            self.agents = Some(proto::Agents { epoch: 1, agents, deadlines, by_feature: true });
         }
 
         pub fn fold(&mut self, fact: Fact) {
@@ -1283,10 +1316,70 @@ pub mod tests {
         node.ready(2, 0);
         let other = proto::AgentInfo { pool: "other".into(), ..agent("elsewhere", 5, None) };
         node.knows(vec![agent("full", 1, None), agent("silent", 5, Some(1)), other], &[]);
-        let wait = |known, connected| console::PoolWait { pool: "p".into(), known, connected, with_room: 0 };
+        let wait = |known, connected| console::PoolWait { pool: "p".into(), known, connected, ..Default::default() };
         assert_eq!(node.why(2, 0), Some(Why::PoolWait(wait(true, 1))));
         node.agents = None;
         assert_eq!(node.why(2, 0), Some(Why::PoolWait(wait(false, 0))));
+    }
+
+    #[test]
+    fn a_task_says_which_feature_no_connected_agent_of_its_pool_has() {
+        let image = format!("code:sha256:{}", "0".repeat(64));
+        let limits = json!({"limits": [{"name": "x", "weight": 1}]});
+        let mut node = Node::new(flow("f", &[task("a", limits)], json!({"image": image})));
+        node.limit("x", 1);
+        for run in 1..=3 {
+            node.start(run);
+        }
+        node.run(1, 0, "new");
+        node.ready(2, 0);
+        node.ready(3, 0);
+        let new = |capacity| proto::AgentInfo { features: vec!["code".into()], ..agent("new", capacity, None) };
+        let odd = proto::AgentInfo { features: vec!["code2".into()], ..agent("odd", 5, None) };
+        let other = proto::AgentInfo { pool: "other".into(), ..new(5) };
+        let lost = proto::AgentInfo { connected: false, ..new(5) };
+
+        // Agents with room are there, and none that can do it: neither one of another pool nor one that is lost.
+        for without in [other, lost] {
+            node.knows(vec![agent("old", 5, None), odd.clone(), without], &[]);
+            let missing = console::FeatureMissing { pool: "p".into(), feature: "code".into(), connected: 2 };
+            assert_eq!(node.why(2, 0), Some(Why::FeatureMissing(missing)), "told before the full limit");
+            let overview = node.overview();
+            // As a task whose pool has no agent at all: the next one to connect may be the one it waits for.
+            assert_eq!(overview.runs.iter().filter(|row| row.rank == Rank::Ready as u32).count(), 2);
+            assert_eq!((overview.limits[0].held, overview.limits[0].waiting), (1, 0), "it does not wait for the limit");
+        }
+
+        // From here on the agents alone hold it back. Those without the feature are not counted for it.
+        node.limit("x", 9);
+        let wait = |known, connected, with_room| {
+            let (pool, feature) = ("p".to_owned(), "code".to_owned());
+            Some(Why::PoolWait(console::PoolWait { pool, known, connected, with_room, feature }))
+        };
+        node.knows(vec![agent("old", 5, None), odd.clone(), new(1)], &[]);
+        assert_eq!(node.why(2, 0), wait(true, 1, 0), "the one that can is full");
+        node.knows(vec![agent("old", 0, None), new(2)], &[]);
+        assert_eq!(node.why(2, 0), wait(true, 1, 1));
+        node.knows(vec![], &[]);
+        assert_eq!(node.why(2, 0), wait(true, 0, 0), "no agent at all");
+        node.agents = None;
+        assert_eq!(node.why(2, 0), wait(false, 0, 0));
+    }
+
+    /// As during an upgrade, when this node is new and the leader is not yet.
+    #[test]
+    fn a_leader_from_before_the_features_gives_any_task_to_any_agent_and_the_page_says_so() {
+        let image = format!("code:sha256:{}", "0".repeat(64));
+        let mut node = Node::new(flow("f", &[task("a", json!({}))], json!({"image": image})));
+        node.start(1);
+        node.ready(1, 0);
+        for (capacity, with_room) in [(5, 1), (0, 0)] {
+            node.knows(vec![agent("old", capacity, None)], &[]);
+            node.agents.as_mut().unwrap().by_feature = false;
+            let wait =
+                console::PoolWait { pool: "p".into(), known: true, connected: 1, with_room, feature: String::new() };
+            assert_eq!(node.why(1, 0), Some(Why::PoolWait(wait)));
+        }
     }
 
     #[test]
@@ -2005,7 +2098,13 @@ pub mod tests {
         };
         let (taken, follower) = (node(), node());
         let mut leader = Leader::take_over(taken.state, 2, 1, 1000);
-        let up = Input::AgentUp { agent: "w".into(), pool: "p".into(), capacity: 5, attempts: vec![] };
+        let up = Input::AgentUp {
+            agent: "w".into(),
+            pool: "p".into(),
+            capacity: 5,
+            build: Default::default(),
+            attempts: vec![],
+        };
         leader.decide(up, 1001);
         let gone = 1000 + 100_000 + ostro_core::leader::LEASE_MARGIN_MS;
         let agents = Some(std::sync::Arc::new(agents(&leader)));
@@ -2057,7 +2156,13 @@ pub mod tests {
     fn a_leader_gives_deadlines_only_of_attempts_whose_agent_is_not_connected() {
         let tasks = ["a", "b"].map(|id| task(id, json!({})));
         let mut leader = Leader::take_over(State::default(), 7, 1, 0);
-        let up = |agent: &str| Input::AgentUp { agent: agent.into(), pool: "p".into(), capacity: 1, attempts: vec![] };
+        let up = |agent: &str| Input::AgentUp {
+            agent: agent.into(),
+            pool: "p".into(),
+            capacity: 1,
+            build: Default::default(),
+            attempts: vec![],
+        };
         leader.decide(Input::PutFlow(flow("f", &tasks, json!({}))), 1);
         leader.decide(up("v"), 1);
         leader.decide(up("w"), 1);
@@ -2420,7 +2525,13 @@ pub mod tests {
         let params = json!({"given": {"type": {}, "default": 1}, "default": {"type": {}, "default": 2}});
         let mut leader = Leader::take_over(State::default(), 7, 1, 0);
         leader.decide(Input::PutFlow(flow("f", &tasks, json!({"params": params}))), 1);
-        let up = Input::AgentUp { agent: "w".into(), pool: "p".into(), capacity: 5, attempts: vec![] };
+        let up = Input::AgentUp {
+            agent: "w".into(),
+            pool: "p".into(),
+            capacity: 5,
+            build: Default::default(),
+            attempts: vec![],
+        };
         leader.decide(up, 1);
         let params = json!({"given": null});
         let trigger = Input::Trigger { flow: "f".into(), key: "k".into(), params, existing: None, partition: None };

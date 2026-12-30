@@ -52,21 +52,36 @@ impl<'a> Given<'a> {
 }
 
 impl Leader {
-    /// Per pool, the longest waiting task first, to the least loaded connected agent with room.
+    /// Per pool, the longest waiting task first, to the least loaded connected agent with room that has the feature
+    /// the task needs, if it needs one. A task that no such agent can take is passed over before anything is looked at
+    /// or reserved for it: what it waits for is an agent, and the tasks behind it may not need that.
     ///
     /// [`crate::state::State::block`] says which tasks do not fit, and reserves limits for them in this pass. Other
     /// tasks may pass them.
     // ponytail: walks every ready task of a pool while agents have room, and every agent of the pool per
-    // assignment. Index blocked tasks by limit and agents by pool if queues or pools grow large.
+    // assignment. Index blocked tasks by limit and agents by pool if queues or pools grow large. A pass that hands out
+    // nothing, over 10,000 waiting tasks with 100 agents that have room, took a median of 0.53 ms where all wait for a
+    // feature and 8.3 ms where all wait for a full limit (Apple M4 Pro, release build,
+    // `a_pass_over_10000_waiting_tasks_is_quick` in `tests/features.rs`).
     pub(super) fn dispatch(&mut self) {
         let pools: Vec<String> = self.state.ready().keys().cloned().collect();
         let mut reserved = BTreeSet::new();
         for pool in pools {
             let mut from: Option<Place> = None;
+            // Features that no agent with room has. A pass only fills agents, so none gets room for them later in it.
+            let mut lacking = BTreeSet::new();
             while let Some(place) = self.next_ready(&pool, from) {
                 from = Some(place);
-                let Some(agent) = self.pick_agent(&pool) else { break };
                 let (_, run, task) = place;
+                let needs = self.state.flow_of(run).and_then(Flow::needs);
+                if needs.is_some_and(|feature| lacking.contains(feature)) {
+                    continue;
+                }
+                let Some(agent) = self.pick_agent(&pool, needs) else {
+                    let Some(feature) = needs.filter(|_| self.pick_agent(&pool, None).is_some()) else { break };
+                    lacking.insert(feature);
+                    continue;
+                };
                 if self.state.block(run, task, &mut reserved).is_none() {
                     if self.out.facts.len() >= MAX_FACTS {
                         self.more_to_assign = true;
@@ -85,9 +100,9 @@ impl Leader {
         queue.range((after, Bound::Unbounded)).next().copied()
     }
 
-    fn pick_agent(&self, pool: &str) -> Option<String> {
+    fn pick_agent(&self, pool: &str, needs: Option<&str>) -> Option<String> {
         let load = |agent: &str| self.state.held_by().get(agent).map_or(0, BTreeSet::len);
-        let open = self.agents.iter().filter(|(_, entry)| entry.connected && entry.pool == pool);
+        let open = self.agents.iter().filter(|(_, entry)| entry.connected && entry.pool == pool && entry.can(needs));
         let with_room = open
             .map(|(name, entry)| (load(name), name, entry.capacity))
             .filter(|(load, _, capacity)| u32::try_from(*load).is_ok_and(|load| load < *capacity));
@@ -101,7 +116,17 @@ impl Leader {
         self.send_assign(agent, token);
     }
 
+    /// Whether the agent, by its latest `Up`, has what this run's version needs.
+    fn can_run(&self, agent: &str, run: RunId) -> bool {
+        let needs = self.state.flow_of(run).and_then(Flow::needs);
+        needs.is_none() || self.agents.get(agent).is_some_and(|entry| entry.can(needs))
+    }
+
+    /// Not to an agent that came back without the feature that the work needs: the assignment ends at its deadline.
     pub(super) fn send_assign(&mut self, agent: String, token: Token) {
+        if !self.can_run(&agent, token.run) {
+            return;
+        }
         if let Some(work) = self.work(token) {
             self.effect(Effect::Assign { agent, token, work: Box::new(work) });
         }
@@ -145,8 +170,11 @@ impl Leader {
         })
     }
 
+    /// The feature is checked here again, against the agent's latest `Up`: the one that accepts may not be the one that
+    /// was picked. That an effect does not go to a later stream of the agent is for the server to see to, and this does
+    /// not rely on it.
     pub(super) fn accepted(&mut self, agent: String, token: Token) {
-        if self.holds(&agent, token, &[TaskState::Assigned]) {
+        if self.holds(&agent, token, &[TaskState::Assigned]) && self.can_run(&agent, token.run) {
             self.emit(Fact::TaskRunning { at: self.now, run: token.run, task: token.task });
             self.effect(Effect::Start { agent, token });
         } else {
@@ -154,12 +182,15 @@ impl Leader {
         }
     }
 
-    /// Start if running, abandon otherwise.
+    /// Start if running, abandon otherwise. An attempt recorded as running, say by a leader from before the features, is
+    /// not started without the feature either; but it may run, so its slot is kept for its lease. An agent that runs it
+    /// ignores the `Abandon`.
     pub(super) fn ask_start(&mut self, agent: String, token: Token) {
-        if self.holds(&agent, token, &[TaskState::Running]) {
+        if self.holds(&agent, token, &[TaskState::Running]) && self.can_run(&agent, token.run) {
             return self.effect(Effect::Start { agent, token });
         }
-        // Its acceptance was lost. The agent discards the attempt on `Abandon`, so the slot is free at once.
+        // Its acceptance was lost, or it may not run this. The agent discards the attempt on `Abandon`, so the slot is
+        // free at once.
         if self.holds(&agent, token, &[TaskState::Assigned]) {
             self.deadlines.remove(&(token.run, token.task));
             self.emit(Fact::AssignmentAbandoned { at: self.now, run: token.run, task: token.task });

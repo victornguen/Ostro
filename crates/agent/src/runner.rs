@@ -1,8 +1,10 @@
 //! The runner protocol: JSON lines over a Unix socket the agent listens on. One connection comes from the runner
 //! host, which forks a process per attempt; one comes from each such task process.
 //!
-//! Runner host: it says `{"host": {}}` first. Agent → `{"fork": {"id", "entrypoint", "log"}}`; host → `{"forked":
-//! {"id", "pid"}}` once the process exists, `{"exited": {"pid", "status"}}` when one of its processes ended.
+//! Runner host: it says `{"host": {"protocol": 1}}` first, with the number of this protocol. One from before the number
+//! says none, which is 1. The agent closes the connection of a host that says another and logs which side is older.
+//! Agent → `{"fork": {"id", "entrypoint", "log"}}`; host → `{"forked": {"id", "pid"}}` once the process exists,
+//! `{"exited": {"pid", "status"}}` when one of its processes ended.
 //!
 //! `log` is the absolute path of a file for this attempt alone, left out without storage unless the agent keeps logs
 //! (`OSTRO_KEEP_LOGS`). The process makes the file if it is not there, locks it (`flock`) while it still holds the lock
@@ -93,7 +95,7 @@ pub enum ToRunner {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum FromRunner {
-    Host {},
+    Host(Host),
     Forked {
         id: String,
         pid: u32,
@@ -123,6 +125,19 @@ pub enum FromRunner {
     ReadUrl(serde_json::Map<String, Value>),
 }
 
+/// Takes fields it does not know, unlike the others: a later host may say more, and is to be refused for its number and
+/// not as a line that does not parse.
+#[derive(Debug, Deserialize)]
+pub struct Host {
+    #[serde(default = "unsaid")]
+    pub protocol: u32,
+}
+
+/// What a host from before the number speaks, whatever [`PROTOCOL`] becomes.
+fn unsaid() -> u32 {
+    1
+}
+
 /// One of the two, which the agent checks against what the attempt declared.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -144,6 +159,9 @@ fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<B
 pub type Conn = u64;
 /// Lines to one connection. Dropping it closes the connection.
 pub type Writer = mpsc::Sender<String>;
+/// The number of the runner protocol this agent speaks. It is raised by a change that an agent or a host written for
+/// the number before could not live with.
+pub const PROTOCOL: u32 = 1;
 /// The most lines that may wait for one connection to read them: more than the attempts a runner host is asked to fork
 /// at once, and far more than a task that reads its answers ever leaves unread. A task that asks without reading
 /// cannot grow the agent's memory past it.
@@ -160,7 +178,7 @@ impl FromRunner {
     /// Logged instead of the message, which may carry a secret.
     pub fn kind(&self) -> &'static str {
         match self {
-            Self::Host {} => "host",
+            Self::Host(_) => "host",
             Self::Forked { .. } => "forked",
             Self::Exited { .. } => "exited",
             Self::Hello { .. } => "hello",

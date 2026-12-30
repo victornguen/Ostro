@@ -53,7 +53,7 @@ impl Gateway {
     pub async fn decide(&self, input: Input) -> Result<Answer, Status> {
         let inbox = self.inbox().await?;
         let (reply, answer) = oneshot::channel();
-        inbox.send(Command { input, reply: Some(reply) }).await.map_err(|_| stepped_down())?;
+        inbox.send(Command { input, reply: Some(reply), session: None }).await.map_err(|_| stepped_down())?;
         answer.await.map_err(|_| stepped_down())?
     }
 
@@ -137,13 +137,13 @@ impl Control for Gateway {
         let Some(from_agent::Message::Up(up)) = first.and_then(|first| first.message) else {
             return Err(Status::invalid_argument("the first message must be Up"));
         };
-        let agent = up.agent.clone();
+        let (agent, protocol, features) = (up.agent.clone(), up.protocol, up.features.join(" "));
         wire::check_name("agent", &agent)?;
         let first = wire::input(&agent, from_agent::Message::Up(up)).map_err(Status::invalid_argument)?;
         let (outbound, messages) = mpsc::channel(UNREAD);
         let Opened { session, inbox, mut stopped } =
             self.hub.open(&agent, outbound).ok_or_else(ostro_proto::standby)?;
-        info!(agent, "connected");
+        info!(agent, protocol, features, "connected");
         let hub = self.hub.clone();
         tokio::spawn(async move {
             // Also when this task panics or is dropped.

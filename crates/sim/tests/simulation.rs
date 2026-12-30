@@ -1,6 +1,6 @@
 //! A small part of the simulation, for every build. The full one: `cargo run --release -p ostro-sim -- 100000`.
 
-use ostro_sim::{Plan, World};
+use ostro_sim::{Plan, Stats, World};
 
 /// The simulator panics with the number of the invariant and this test with the seed.
 #[test]
@@ -22,6 +22,20 @@ fn inv10_running_tasks_survive_an_outage_shorter_than_three_quarters_of_their_le
         started += World::new(seed, Plan::short_outage(seed)).run().started;
     }
     assert!(started > 1000, "too little ran to show anything: {started}");
+}
+
+/// Pools where some agents say that they run packed code and others do not, or say another thing when they come back.
+/// The simulator checks at every assignment what the agent said last, at every assignment that arrives and
+/// every start that the agent can do the work, and at every pass that work no agent can do holds up nothing.
+#[test]
+fn inv2_work_that_needs_a_feature_goes_only_to_agents_that_said_it() {
+    let mut total = Stats::default();
+    for seed in 0..100 {
+        total.add(&World::new(seed, Plan { packed: true, agents: 3, ..Plan::chaos(seed) }).run());
+    }
+    assert!(total.packed > 1000 && total.passed_over > 1000, "too little ran to show anything: {total:?}");
+    assert!(total.started > total.packed, "nothing but packed code ran: {total:?}");
+    assert!(total.outlived > 10, "too few agents were replaced while work was on its way to them: {total:?}");
 }
 
 #[test]

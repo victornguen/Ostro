@@ -29,7 +29,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::logs::Logs;
 use crate::procs::{self, Proc};
-use crate::runner::{Conn, Event, FromRunner, Output, PENDING_LINES, ToRunner, Writer, line};
+use crate::runner::{self, Conn, Event, FromRunner, Output, PENDING_LINES, ToRunner, Writer, line};
 use crate::spool::{self, Cursor, Key, Record, Spool, Write, Written, key};
 use crate::storage::{Objects, Place, Storage, Unstored};
 
@@ -38,6 +38,8 @@ pub const MOST_CAPACITY: u32 = 1_000;
 const MOST_ATTEMPTS: usize = 2 * MOST_CAPACITY as usize;
 // Every fork line of the attempts the agent holds fits what the runner host may leave unread.
 const _: () = assert!(PENDING_LINES > MOST_ATTEMPTS);
+/// The number of the protocol with the control plane that this agent speaks. Those before it said none.
+const PROTOCOL: u32 = 2;
 /// One bound on what storage takes to say what all of an answer's outputs hold, checked one after another: the
 /// attempt and its slots are held no longer than this past the task's answer.
 const BUILD_MAX: Duration = Duration::from_secs(30);
@@ -598,7 +600,14 @@ impl Agent {
             .map(|(_, attempt)| proto::Attempt { token: Some(attempt.token), phase: phase(&attempt.stage).into() })
             .collect();
         let settings = &self.settings;
-        proto::Up { agent: settings.name.clone(), pool: settings.pool.clone(), capacity: self.room(), attempts }
+        proto::Up {
+            agent: settings.name.clone(),
+            pool: settings.pool.clone(),
+            capacity: self.room(),
+            attempts,
+            protocol: PROTOCOL,
+            features: Vec::new(),
+        }
     }
 
     /// The results that are announced and sent: the oldest that fit in an `Up` next to every attempt that is not
@@ -919,9 +928,20 @@ impl Agent {
         let Some((role, pid)) = self.conns.get(&conn) else { return };
         let pid = *pid;
         match (role, message) {
-            (Role::New(_), FromRunner::Host {}) => {
+            (Role::New(_), FromRunner::Host(runner::Host { protocol })) => {
                 if !self.may_host(pid) {
                     warn!(?pid, "refused a runner host that is not the one this agent runs");
+                    self.conns.remove(&conn);
+                    return;
+                }
+                if protocol != runner::PROTOCOL {
+                    let older = if protocol > runner::PROTOCOL { "the agent" } else { "the ostro package" };
+                    error!(
+                        ?pid,
+                        "refused the runner host: it speaks the runner protocol {protocol} and this agent {}: {older} \
+                         is the older one, and no task runs here until both are of the same number",
+                        runner::PROTOCOL
+                    );
                     self.conns.remove(&conn);
                     return;
                 }
@@ -1942,7 +1962,7 @@ mod tests {
         agent.tell_room();
         let before = told(&mut said);
         agent.runner(Event::Opened(1, mpsc::channel(8).0, None));
-        agent.line(1, FromRunner::Host {});
+        agent.line(1, FromRunner::Host(runner::Host { protocol: runner::PROTOCOL }));
         agent.tell_room();
         agent.tell_room();
         let connected = told(&mut said);

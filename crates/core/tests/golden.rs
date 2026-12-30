@@ -89,7 +89,13 @@ fn accept(bench: &mut Bench, key: &str, task: u16) {
 }
 
 fn agent_in_q(bench: &mut Bench, agent: &str, capacity: u32) {
-    bench.send(Input::AgentUp { agent: agent.into(), pool: "q".into(), capacity, attempts: vec![] });
+    bench.send(Input::AgentUp {
+        agent: agent.into(),
+        pool: "q".into(),
+        capacity,
+        build: Default::default(),
+        attempts: vec![],
+    });
 }
 
 /// Records every fact kind, and ends with unfinished runs whose tasks are in most of the states a task can rest in,

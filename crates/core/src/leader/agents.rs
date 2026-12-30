@@ -8,8 +8,8 @@ use crate::fact::{Fact, Token};
 use crate::state::TaskState;
 
 impl Leader {
-    pub(super) fn agent_up(&mut self, agent: String, pool: String, capacity: u32, attempts: &[(Token, Phase)]) {
-        self.agents.insert(agent.clone(), Agent { pool, capacity, connected: true, since: self.now });
+    pub(super) fn agent_up(&mut self, agent: String, up: Agent, attempts: &[(Token, Phase)]) {
+        self.agents.insert(agent.clone(), up);
         let mut reported = BTreeSet::new();
         for &(token, phase) in attempts {
             let current = self.state.task(token.run, token.task).filter(|entry| {

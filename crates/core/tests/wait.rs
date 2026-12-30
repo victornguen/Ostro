@@ -6,12 +6,13 @@ mod bench;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use bench::ops::{Op, apply, ops, prelude, shapes};
+use bench::ops::{Op, apply, build_of, ops, prelude, shapes};
 use bench::*;
 use ostro_core::fact::Fact;
+use ostro_core::ir::Flow;
 use ostro_core::leader::{ACCEPT_MS, AgentInfo, Input, LEASE_MARGIN_MS};
 use ostro_core::model::RunId;
-use ostro_core::state::{Block, State, TaskState};
+use ostro_core::state::{Block, Room, State, TaskState};
 use proptest::prelude::*;
 use serde_json::{Value as Json, json};
 
@@ -54,11 +55,22 @@ fn left_ready(state: &State) -> BTreeSet<(RunId, u16)> {
 }
 
 fn blocked(state: &State) -> BTreeSet<(RunId, u16)> {
-    state.blocks(|_| Some(true)).into_keys().collect()
+    state.blocks(|_, _| Room::Free).into_keys().collect()
+}
+
+/// The room for a task of the pool with these needs, if `state` says what the agents hold.
+fn room(state: &State, bench: &Bench, pool: &str, needs: Option<&str>) -> Room {
+    let open = || bench.leader.agents().filter(|agent| agent.connected && agent.pool == pool);
+    let mut able = open().filter(|agent| needs.is_none_or(|feature| agent.build.features.contains(feature))).peekable();
+    if able.peek().is_none() && open().next().is_some() {
+        return Room::Lacking;
+    }
+    let held = |agent: &AgentInfo<'_>| state.held_by().get(agent.name).map_or(0, BTreeSet::len);
+    if able.any(|agent| held(&agent) < agent.capacity as usize) { Room::Free } else { Room::Full }
 }
 
 /// Why dispatch left each task of the pass that began at `state`, the bench's latest: each judged on the state with
-/// the assignments dispatch had really made when it came to it.
+/// the assignments dispatch had really made when it came to it. Those that only wait for room are not in it.
 fn judged(state: &State, bench: &Bench) -> BTreeMap<(RunId, u16), Block> {
     let assigned = bench.journal.iter().rev().take_while(|fact| matches!(fact, Fact::TaskAssigned { .. }));
     let mut assigned: BTreeMap<_, _> = assigned
@@ -68,14 +80,23 @@ fn judged(state: &State, bench: &Bench) -> BTreeMap<(RunId, u16), Block> {
         })
         .collect();
     let (mut now, mut reserved, mut blocks) = (state.clone(), BTreeSet::new(), BTreeMap::new());
-    for &(_, run, task) in state.ready().values().flatten() {
-        let block = now.block(run, task, &mut reserved);
-        match assigned.remove(&(run, task)) {
-            Some(fact) => {
-                assert_eq!(block, None, "task {task} of run {run} was handed out");
+    let ready = state.ready().iter().flat_map(|(pool, queue)| queue.iter().map(move |place| (pool, place)));
+    for (pool, &(_, run, task)) in ready {
+        let needs = state.flow_of(run).and_then(Flow::needs);
+        let room = room(&now, bench, pool, needs);
+        let block = match room {
+            Room::Free => now.block(run, task, &mut reserved),
+            Room::Lacking => Some(Block::FeatureMissing { feature: needs.unwrap().to_owned() }),
+            // Dispatch never came to it, so it is judged by the state alone, and keeps no limit from those behind it.
+            _ => state.block(run, task, &mut BTreeSet::new()),
+        };
+        match (assigned.remove(&(run, task)), block) {
+            (Some(fact), block) => {
+                assert_eq!((room, block), (Room::Free, None), "task {task} of run {run} was handed out");
                 now.fold(fact).unwrap();
             }
-            None => drop(blocks.insert((run, task), block.expect("dispatch had a reason"))),
+            (None, Some(block)) => drop(blocks.insert((run, task), block)),
+            (None, None) => assert_eq!(room, Room::Full, "task {task} of run {run} was left for no reason"),
         }
     }
     blocks
@@ -142,7 +163,7 @@ fn a_heavy_task_keeps_the_limit_from_a_lighter_one_behind_it_unless_it_can_never
         let mut bench = Bench::with(flow(tasks, json!({})));
         bench.limit("x", 2);
         let run = bench.trigger("k");
-        let blocks = bench.leader.state().blocks(|_| Some(true));
+        let blocks = bench.leader.state().blocks(|_, _| Room::Free);
         let expected = match heavy {
             2 => vec![((run, 1), full("x", 1, 2, 2)), ((run, 2), kept("x"))],
             _ => vec![((run, 1), Block::LimitTooSmall { limit: "x".into(), capacity: 2, weight: 3 })],
@@ -162,7 +183,13 @@ fn a_pool_that_is_not_walked_keeps_no_limit_from_another() {
     bench.send(Input::PutFlow(named("heavy", "p", 2)));
     bench.send(Input::PutFlow(named("light", "q", 1)));
     bench.limit("x", 2);
-    let up = Input::AgentUp { agent: "o".into(), pool: "o".into(), capacity: 1, attempts: vec![] };
+    let up = Input::AgentUp {
+        agent: "o".into(),
+        pool: "o".into(),
+        capacity: 1,
+        build: Default::default(),
+        attempts: vec![],
+    };
     bench.send(up);
     for id in ["holder", "heavy", "light"] {
         bench.send(Input::Trigger {
@@ -176,20 +203,26 @@ fn a_pool_that_is_not_walked_keeps_no_limit_from_another() {
     let state = bench.leader.state();
     let [heavy, light] = left_ready(state).into_iter().collect::<Vec<_>>()[..] else { panic!("two tasks wait") };
     let first = (heavy, full("x", 1, 2, 2));
-    for room in [None, Some(false)] {
-        assert_eq!(state.blocks(|_| room), [first.clone()].into(), "nothing holds the second back but its pool");
+    for room in [Room::Unknown, Room::Full] {
+        assert_eq!(state.blocks(|_, _| room), [first.clone()].into(), "nothing holds the second back but its pool");
         // Nor does one that is not walked keep a limit from one that is, or the other way round.
-        assert_eq!(state.blocks(|pool| if pool == "q" { Some(true) } else { room }), [first.clone()].into());
-        assert_eq!(state.blocks(|pool| if pool == "p" { Some(true) } else { room }), [first.clone()].into());
+        assert_eq!(state.blocks(|pool, _| if pool == "q" { Room::Free } else { room }), [first.clone()].into());
+        assert_eq!(state.blocks(|pool, _| if pool == "p" { Room::Free } else { room }), [first.clone()].into());
     }
-    assert_eq!(state.blocks(|_| Some(true)), [first, (light, kept("x"))].into());
+    assert_eq!(state.blocks(|_, _| Room::Free), [first, (light, kept("x"))].into());
 }
 
 #[test]
 fn what_a_pass_hands_out_holds_back_the_tasks_behind_it() {
     let tasks = |weight: u32| (0..3).map(|i| task(&format!("t{i}"), uses(&[("x", weight)]))).collect::<Vec<_>>();
     let mut bench = Bench::with(flow(tasks(1), json!({"max_active_tasks": 1})));
-    bench.send(Input::AgentUp { agent: "v".into(), pool: "q".into(), capacity: 10, attempts: vec![] });
+    bench.send(Input::AgentUp {
+        agent: "v".into(),
+        pool: "q".into(),
+        capacity: 10,
+        build: Default::default(),
+        attempts: vec![],
+    });
     bench.send(Input::PutFlow(flow(tasks(2), json!({"id": "g", "pool": "q"}))));
     // Nothing fits until the limit gets its size, so one pass over both pools hands everything out.
     bench.limit("x", 0);
@@ -207,7 +240,7 @@ fn what_a_pass_hands_out_holds_back_the_tasks_behind_it() {
     let run_full = Block::RunFull { active: 1, most: 1 };
     let expected =
         [((f, 1), run_full.clone()), ((f, 2), run_full), ((g, 1), full("x", 3, 4, 2)), ((g, 2), full("x", 3, 4, 2))];
-    assert_eq!(state.blocks(|_| Some(true)), expected.into());
+    assert_eq!(state.blocks(|_, _| Room::Free), expected.into());
     assert_eq!(blocked(&state), left_ready(bench.leader.state()));
     // The same once the pass is over: it left nothing that fits.
     assert_eq!(blocked(bench.leader.state()), blocked(&state));
@@ -237,7 +270,7 @@ fn a_task_is_held_back_by_what_was_so_when_the_pass_came_to_it() {
         ((run, 4), Block::LimitMissing { limit: "nobody".into() }),
         ((run, 6), Block::RunFull { active: 2, most: 2 }),
     ];
-    assert_eq!(state.blocks(|_| Some(true)), expected.clone().into());
+    assert_eq!(state.blocks(|_, _| Room::Free), expected.clone().into());
     assert_eq!(judged(&state, &bench), expected.into());
 }
 
@@ -258,45 +291,83 @@ fn what_a_walked_pool_hands_out_is_not_counted_for_one_that_is_not_walked() {
     });
     let (state, g) = (bench.leader.state(), f + 1);
     assert_eq!(left_ready(state), [(f, 0), (g, 0)].into());
-    for room in [None, Some(false)] {
-        assert_eq!(state.blocks(|pool| if pool == "p" { Some(true) } else { room }), [].into(), "the limit is free");
+    for room in [Room::Unknown, Room::Full] {
+        assert_eq!(state.blocks(|pool, _| if pool == "p" { Room::Free } else { room }), [].into(), "the limit is free");
     }
-    assert_eq!(state.blocks(|_| Some(true)), [((g, 0), full("x", 1, 1, 1))].into());
+    assert_eq!(state.blocks(|_, _| Room::Free), [((g, 0), full("x", 1, 1, 1))].into());
 }
 
 #[test]
 fn what_a_pass_would_hold_back_is_what_dispatch_leaves_ready_and_why() {
-    fn roomy(bench: &mut Bench) {
-        for pool in ["p", "q"] {
+    /// Work without needs always has room. Packed code has it where `code` says so, and elsewhere only what the agents
+    /// of the random part give it: some room, none, or no agent with the feature at all.
+    fn roomy(bench: &mut Bench, code: [bool; 2]) {
+        for (pool, code) in ["p", "q"].into_iter().zip(code) {
             let agent = format!("roomy-{pool}");
-            bench.send(Input::AgentUp { agent, pool: pool.into(), capacity: u32::MAX, attempts: vec![] });
+            bench.send(Input::AgentUp {
+                agent,
+                pool: pool.into(),
+                capacity: u32::MAX,
+                build: build_of(code),
+                attempts: vec![],
+            });
         }
     }
-    let (held_back, handed_out) = (Cell::new(0), Cell::new(0));
+    let (held_back, handed_out, lacking, packed_out) = (Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0));
+    let packed = |state: &State| {
+        left_ready(state).into_iter().filter(|(run, _)| state.flow_of(*run).and_then(Flow::needs).is_some()).count()
+    };
+    let missing = |blocks: &BTreeMap<_, Block>| -> BTreeSet<(RunId, u16)> {
+        let missing = blocks.iter().filter(|(_, block)| matches!(block, Block::FeatureMissing { .. }));
+        missing.map(|(&task, _)| task).collect()
+    };
     let config = ProptestConfig::with_cases(400);
-    proptest!(config, |(shapes in shapes(), ops in ops(true))| {
+    proptest!(config, |(shapes in shapes(), ops in ops(true), code in any::<[bool; 2]>())| {
         let mut bench = Bench::new();
         prelude(&mut bench, &shapes);
-        roomy(&mut bench);
+        roomy(&mut bench, code);
         for op in &ops {
             if matches!(op, Op::TakeOver(_)) {
                 apply(&mut bench, &shapes, op);
-                roomy(&mut bench);
+                roomy(&mut bench, code);
                 continue;
             }
             let state = before_pass(&mut bench, |bench| apply(bench, &shapes, op));
             // Otherwise its pass is still to come.
             if bench.leader.next_wakeup().is_none_or(|at| at > bench.now.max(bench.replica.time())) {
-                let left = left_ready(bench.leader.state());
-                let blocks = state.blocks(|_| Some(true));
-                assert_eq!(blocks, judged(&state, &bench), "after {op:?}");
-                assert_eq!(blocks.into_keys().collect::<BTreeSet<_>>(), left, "after {op:?}");
+                let after = bench.leader.state();
+                let left = left_ready(after);
+                let judged = judged(&state, &bench);
+                // If the last room for packed code went during the pass, what was so at its start is not the whole reason.
+                let filled = ["p", "q"].iter().any(|pool| {
+                    let room = |state| room(state, &bench, pool, Some("code"));
+                    room(&state) == Room::Free && room(after) != Room::Free
+                });
+                if !filled {
+                    assert_eq!(state.blocks(|pool, needs| room(&state, &bench, pool, needs)), judged, "after {op:?}");
+                }
+                // What a page says, which knows only how the pass ended: every task that was left has a reason, or
+                // waits for room. Or what kept its limit no longer does, as the pass gave the last place of the run
+                // or of the agents to a task behind that one. Then the next pass takes it, and there is one soon: an
+                // assignment is accepted or runs out.
+                let told = after.blocks(|pool, needs| room(after, &bench, pool, needs));
+                assert_eq!(missing(&told), missing(&judged), "after {op:?}");
+                for task in left.iter().filter(|task| !told.contains_key(task)) {
+                    let flow = after.flow_of(task.0).unwrap();
+                    let full = room(after, &bench, &flow.ir().pool, flow.needs()) == Room::Full;
+                    let kept = matches!(judged.get(task), Some(Block::LimitKept { .. }));
+                    let gave = left.len() < left_ready(&state).len();
+                    assert!(full || kept && gave, "{task:?} has no reason after {op:?}");
+                }
+                lacking.set(lacking.get() + missing(&told).len());
+                packed_out.set(packed_out.get() + packed(&state) - packed(after));
                 held_back.set(held_back.get() + left.len());
                 handed_out.set(handed_out.get() + left_ready(&state).len() - left.len());
             }
         }
     });
-    assert!(held_back.get() > 0 && handed_out.get() > 0, "nothing compared: {held_back:?} held, {handed_out:?} out");
+    let compared = [held_back, handed_out, lacking, packed_out].map(Cell::into_inner);
+    assert!(!compared.contains(&0), "not compared: held back, handed out, lacking an agent, packed out: {compared:?}");
 }
 
 #[test]
@@ -312,7 +383,13 @@ fn the_leader_tells_its_agents_and_since_when_each_is_connected_or_not() {
         bench.send(input);
         agents(&bench)
     };
-    let up = |name: &str, capacity| Input::AgentUp { agent: name.into(), pool: "p".into(), capacity, attempts: vec![] };
+    let up = |name: &str, capacity| Input::AgentUp {
+        agent: name.into(),
+        pool: "p".into(),
+        capacity,
+        build: Default::default(),
+        attempts: vec![],
+    };
     let cut = || Input::AgentCut { agent: "w".into() };
     assert_eq!(at(1, up("w", 4)), [row("w", 4, true, 1)]);
     assert_eq!(at(2, up("v", 2)), [row("v", 2, true, 2), row("w", 4, true, 1)]);

@@ -4,7 +4,8 @@
 
 Works on a copy of the repository. Each mutant must fail within SEEDS simulations, or the matching
 check is worthless. Mutants named "model self-test" break the simulator's own model of the
-store, not the system: they show that the model's fence matters, not that the store's does.
+store or the network, not the system: they show that the model's fence matters, not that the store's
+or the server's does.
 The harmless mutants are the other way round: each must survive, and one that fails means the
 core depends again on a rule that it no longer needs.
 
@@ -13,7 +14,9 @@ That breaks a duty the core relies on for liveness: a stream's end is followed b
 nothing of that stream comes after it. The core then holds an agent with no stream as connected and
 offers it a task every accept deadline, for ever. The simulator sees that only through liveness, in
 about 5 seeds of 100,000, too rarely for a mutant; the server's hub makes the rule structural and is
-tested there.
+tested there. Nor a core that starts work which an agent accepts without the feature that it needs:
+no such work reaches one, as a message goes to the stream it was decided for. The core's tests have
+that one.
 Exits with 1 when a mutant survives or a harmless one fails.
 """
 
@@ -207,18 +210,51 @@ MUTANTS = [
     Mutant(
         "dispatch asks once for a pool's room, so tasks behind its last place reserve limits",
         ATTEMPTS,
-        "            let mut from: Option<Place> = None;\n"
-        "            while let Some(place) = self.next_ready(&pool, from) {\n"
-        "                from = Some(place);\n"
-        "                let Some(agent) = self.pick_agent(&pool) else { break };\n",
-        "            let mut from: Option<Place> = None;\n"
-        "            let room = self.pick_agent(&pool).is_some();\n"
-        "            while let Some(place) = self.next_ready(&pool, from).filter(|_| room) {\n"
-        "                from = Some(place);\n"
-        "                let Some(agent) = self.pick_agent(&pool) else {\n"
-        "                    self.state.block(place.1, place.2, &mut reserved);\n"
-        "                    continue;\n"
-        "                };\n",
+        "needs.filter(|_| self.pick_agent(&pool, None).is_some()) else { break };\n",
+        "needs.filter(|_| self.pick_agent(&pool, None).is_some()) else {\n"
+        "                        if !room { break }\n"
+        "                        self.state.block(run, task, &mut reserved);\n"
+        "                        continue;\n"
+        "                    };\n",
+        (
+            (
+                ATTEMPTS,
+                "            let mut lacking = BTreeSet::new();\n",
+                "            let mut lacking = BTreeSet::new();\n"
+                "            let room = self.pick_agent(&pool, None).is_some();\n",
+            ),
+        ),
+    ),
+    Mutant(
+        "work goes to an agent without the feature it needs",
+        ATTEMPTS,
+        "let Some(agent) = self.pick_agent(&pool, needs) else {",
+        "let Some(agent) = self.pick_agent(&pool, None) else {",
+    ),
+    Mutant(
+        "an assignment is sent again to an agent that came back without the feature",
+        ATTEMPTS,
+        "if !self.can_run(&agent, token.run) {",
+        "if false {",
+    ),
+    Mutant(
+        "model self-test: a message reaches whoever has the agent's name, without the feature too",
+        "crates/sim/src/world/agents.rs",
+        "if this.conn.is_none() || this.session != session {",
+        "if false {",
+    ),
+    Mutant(
+        "a task that waits for a feature holds up its pool",
+        ATTEMPTS,
+        "                    lacking.insert(feature);\n                    continue;\n",
+        "                    lacking.insert(feature);\n                    break;\n",
+    ),
+    Mutant(
+        "a task that waits for a feature reserves limits",
+        ATTEMPTS,
+        "                    lacking.insert(feature);\n",
+        "                    lacking.insert(feature);\n"
+        "                    self.state.block(run, task, &mut reserved);\n",
     ),
     Mutant(
         "a task whose pool has room goes to the least loaded agent of any pool",

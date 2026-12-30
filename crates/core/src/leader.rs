@@ -98,6 +98,7 @@ pub enum Input {
         agent: String,
         pool: String,
         capacity: u32,
+        build: Build,
         attempts: Vec<(Token, Phase)>,
     },
     /// The connection broke. The agent may still be running tasks.
@@ -129,6 +130,15 @@ pub enum Input {
         token: Token,
         outcome: Outcome,
     },
+}
+
+/// What an agent says of its own build. The default is what one from before it said anything comes as.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Build {
+    /// The number of the protocol it speaks. Shown to people; nothing is decided by it.
+    pub protocol: u32,
+    /// What it can do, by name. One that this leader does not know is kept and changes nothing.
+    pub features: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,8 +274,15 @@ pub struct IdsExhausted;
 struct Agent {
     pool: String,
     capacity: u32,
+    build: Build,
     connected: bool,
     since: Ms,
+}
+
+impl Agent {
+    fn can(&self, needs: Option<&str>) -> bool {
+        needs.is_none_or(|feature| self.build.features.contains(feature))
+    }
 }
 
 /// An agent as this leader knows it. Not journaled: a new leader knows an agent once it connects again.
@@ -274,6 +291,7 @@ pub struct AgentInfo<'a> {
     pub name: &'a str,
     pub pool: &'a str,
     pub capacity: u32,
+    pub build: &'a Build,
     pub connected: bool,
     /// When it last connected, or when its connection broke if it is not connected.
     pub since: Ms,
@@ -394,7 +412,10 @@ impl Leader {
                 Some(_) => {}
             },
             Input::Tick => {}
-            Input::AgentUp { agent, pool, capacity, attempts } => self.agent_up(agent, pool, capacity, &attempts),
+            Input::AgentUp { agent, pool, capacity, build, attempts } => {
+                let up = Agent { pool, capacity, build, connected: true, since: self.now };
+                self.agent_up(agent, up, &attempts);
+            }
             Input::AgentCut { agent } => {
                 if let Some(entry) = self.agents.get_mut(&agent).filter(|entry| entry.connected) {
                     entry.connected = false;
@@ -434,6 +455,7 @@ impl Leader {
             name,
             pool: &agent.pool,
             capacity: agent.capacity,
+            build: &agent.build,
             connected: agent.connected,
             since: agent.since,
         })

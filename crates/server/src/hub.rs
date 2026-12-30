@@ -41,6 +41,8 @@ pub type Reply = oneshot::Sender<Result<Answer, Status>>;
 pub struct Command {
     pub input: Input,
     pub reply: Option<Reply>,
+    /// The agent's stream that said it, by its number; `None` if no agent did.
+    pub session: Option<u64>,
 }
 
 /// Questions any node answers from what it has folded, except `Agents`, which only a leader does.
@@ -152,7 +154,7 @@ impl Hub {
         let inner = self.lock();
         let current = Self::current(&inner, agent, session);
         if current {
-            room.send(Command { input, reply: None });
+            room.send(Command { input, reply: None, session: Some(session) });
         }
         current
     }
@@ -163,19 +165,21 @@ impl Hub {
         let current = Self::current(&inner, agent, session);
         if current {
             inner.sessions.remove(agent);
-            room.send(Command { input: Input::AgentCut { agent: agent.to_owned() }, reply: None });
+            let input = Input::AgentCut { agent: agent.to_owned() };
+            room.send(Command { input, reply: None, session: Some(session) });
         }
         current
     }
 
-    /// Never waits: an agent that does not read is cut off, and is reconciled when it reconnects.
-    pub fn send(&self, agent: &str, message: ToAgent) {
+    /// Drops the message if `session` is no longer the agent's stream: it was decided for that one, and the agent that
+    /// has the name now may be another, of another build. Never waits either: an agent that does not read is cut off.
+    /// In both cases the agent's next `Up` brings back what it still needs.
+    pub fn send(&self, agent: &str, session: u64, message: ToAgent) {
         let mut inner = self.lock();
-        if let Some(session) = inner.sessions.get_mut(agent) {
-            let failed = session.writer.as_ref().is_some_and(|(stream, _)| stream.try_send(Ok(message)).is_err());
-            if failed {
-                session.writer = None;
-            }
+        let Some(current) = inner.sessions.get_mut(agent).filter(|current| current.id == session) else { return };
+        let failed = current.writer.as_ref().is_some_and(|(stream, _)| stream.try_send(Ok(message)).is_err());
+        if failed {
+            current.writer = None;
         }
     }
 }
@@ -194,7 +198,7 @@ mod tests {
 
     /// An `Up` told apart by its capacity.
     fn up(capacity: u32) -> Input {
-        Input::AgentUp { agent: "a".into(), pool: "p".into(), capacity, attempts: vec![] }
+        Input::AgentUp { agent: "a".into(), pool: "p".into(), capacity, build: Default::default(), attempts: vec![] }
     }
 
     fn stream() -> Stream {
@@ -220,14 +224,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_message_for_an_older_stream_of_an_agent_is_dropped() {
+        let (hub, _inbox) = hub();
+        let message = |epoch| ToAgent { epoch, message: None };
+        let old = hub.open("a", stream()).unwrap();
+        let (writer, mut heard) = mpsc::channel(10);
+        let new = hub.open("a", writer).unwrap();
+        hub.send("a", old.session, message(1));
+        hub.send("a", new.session, message(2));
+        assert_eq!(heard.try_recv().unwrap().unwrap(), message(2), "the older stream's message came");
+        assert!(heard.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn a_stream_the_hub_stopped_writing_to_still_cuts_its_agent() {
         let (hub, mut inbox) = hub();
         let (writer, _unread) = mpsc::channel(1);
         let mut opened = hub.open("a", writer).unwrap();
         let message = || ToAgent { epoch: 1, message: None };
-        hub.send("a", message());
+        hub.send("a", opened.session, message());
         assert!(opened.stopped.try_recv().is_err(), "stopped while there was room");
-        hub.send("a", message()); // no room left
+        hub.send("a", opened.session, message()); // no room left
         assert!(opened.stopped.await.is_err(), "the stream's task is not told to end");
         assert!(hub.cut("a", opened.session, opened.inbox.reserve().await.unwrap()));
         assert_eq!(received(&mut inbox), [Input::AgentCut { agent: "a".into() }]);

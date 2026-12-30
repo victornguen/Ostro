@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ostro_core::fact::{Cause, Data, Fact, Feature, SkipReason, Token, Value, decode, encode};
 use ostro_core::ir::{Flow, Ir};
-use ostro_core::leader::{Effect, Input, LEASE_MARGIN_MS, Leader, MAX_FACTS, Outcome, Output, Phase};
+use ostro_core::leader::{Build, Effect, Input, LEASE_MARGIN_MS, Leader, MAX_FACTS, Outcome, Output, Phase};
 use ostro_core::model::{Ms, RunId};
 use ostro_core::state::{State, TaskState};
 use serde_json::{Value as Json, json};
@@ -262,7 +262,11 @@ impl Bench {
     }
 
     pub fn agent(&mut self, name: &str, capacity: u32) {
-        self.send(Input::AgentUp { agent: name.into(), pool: "p".into(), capacity, attempts: vec![] });
+        self.agent_with(name, capacity, Build::default());
+    }
+
+    pub fn agent_with(&mut self, name: &str, capacity: u32, build: Build) {
+        self.send(Input::AgentUp { agent: name.into(), pool: "p".into(), capacity, build, attempts: vec![] });
     }
 
     pub fn limit(&mut self, name: &str, capacity: u32) {

@@ -14,6 +14,8 @@ pub const FORMAT: u32 = 2;
 pub const MAX_TASKS: usize = 4_000;
 /// Ten years: the longest duration the IR may give. Sums of times and durations then stay far from overflow.
 pub const LONGEST_MS: i64 = 10 * 366 * 24 * 3_600_000;
+/// The feature of an agent that runs a flow from its packed code, which it fetches by the flow's image.
+pub const CODE: &str = "code";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -330,6 +332,13 @@ impl Flow {
 
     pub fn position(&self, task_id: &str) -> Option<u16> {
         self.0.index.get(task_id).copied()
+    }
+
+    /// The feature an agent must have to be given this version's tasks, if they need one. Another agent would run
+    /// whatever its own host has under the entrypoint's name, and say nothing. An image that says `code:` counts even
+    /// if no digest follows: nothing else can run it.
+    pub fn needs(&self) -> Option<&'static str> {
+        self.ir().image.starts_with("code:").then_some(CODE)
     }
 
     /// Tasks this one waits for, through data or order.

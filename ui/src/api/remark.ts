@@ -62,11 +62,20 @@ export function remarkText(remark: Remark | undefined): RemarkText {
         when: "It never fits.",
       };
     case "poolWait": {
-      const { pool, known, connected, withRoom } = why.value;
-      if (!known) return { text: `Waiting for an agent of pool ${pool}.` };
+      const { pool, known, connected, withRoom, feature } = why.value;
+      const agent = `agent of pool ${pool}${feature && ` with the feature ${feature}`}`;
+      if (!known) return { text: `Waiting for an ${agent}.` };
+      // None at all: with others connected the servers say that the feature is missing.
       if (connected === 0) return { text: `No agent of pool ${pool} is connected.` };
-      if (withRoom === 0) return { text: `No agent of pool ${pool} has room.` };
-      return { text: `An agent of pool ${pool} has room.`, when: "Waiting for the next pass." };
+      if (withRoom === 0) return { text: `No ${agent} has room.` };
+      return { text: `An ${agent} has room.`, when: "Waiting for the next pass." };
+    }
+    case "featureMissing": {
+      const { pool, feature, connected } = why.value;
+      return {
+        text: `Needs the feature ${feature}, which no agent of pool ${pool} has, of ${connected} connected.`,
+        when: "Nothing takes this task until an agent that has it connects.",
+      };
     }
     case "sent":
       return { text: `Sent to ${why.value.agent}, which has not accepted it yet.` };

@@ -70,6 +70,135 @@ async fn inv2_nothing_is_sent_before_its_facts_are_committed() {
     assert_eq!(cluster.count(sql).await, 1);
 }
 
+/// Agent `w` as it says itself, with these features.
+fn replaced(features: &[&str]) -> proto::Up {
+    proto::Up {
+        agent: "w".into(),
+        pool: "p".into(),
+        capacity: 1,
+        features: features.iter().map(|&feature| feature.to_owned()).collect(),
+        ..Default::default()
+    }
+}
+
+/// Flow `f` of one task, of packed code.
+fn packed() -> String {
+    let mut packed: serde_json::Value = serde_json::from_str(&flow("f", &ONE, None)).unwrap();
+    packed["image"] = serde_json::json!(format!("code:sha256:{}", "0".repeat(64)));
+    packed.to_string()
+}
+
+/// Until so many statements on the cluster's database wait for a lock.
+async fn wait_for_lock(cluster: &Cluster, statements: i64) {
+    let sql = "select count(*) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'";
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while cluster.count(sql).await < statements {
+        assert!(Instant::now() < deadline, "too few statements wait for a lock");
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn assigned(message: Option<proto::ToAgent>) -> proto::Token {
+    let Some(to_agent::Message::Assign(assign)) = message.clone().and_then(|message| message.message) else {
+        panic!("not an assignment: {message:?}")
+    };
+    assign.token.unwrap()
+}
+
+/// An assignment that waits for its commit was decided for one stream of an agent. It does not go to a later stream of
+/// that name, which may be one of a build without the feature the work needs.
+#[tokio::test(flavor = "multi_thread")]
+async fn work_that_was_on_its_way_to_an_agent_does_not_reach_the_one_that_took_its_name() {
+    let Some(cluster) = Cluster::start("replaced", &[]).await else { return };
+    let addresses = cluster.addresses();
+    put_flow(&addresses, packed()).await;
+    let with = FakeAgent::attach_as(&addresses, replaced(&["code"])).await;
+    sleep(Duration::from_millis(300)).await; // its Up is decided
+
+    // No fact can be written meanwhile; the leader tries the batch again.
+    let mut lock = cluster.db.begin().await.unwrap();
+    sqlx::query("lock table fact in share mode").execute(&mut *lock).await.unwrap();
+    let trigger = tokio::spawn({
+        let addresses = addresses.clone();
+        async move { trigger(&addresses, "f", "r").await }
+    });
+    wait_for_lock(&cluster, 1).await; // the batch with the assignment
+    drop(with);
+    let mut without = FakeAgent::attach_as(&addresses, replaced(&[])).await;
+    sleep(Duration::from_millis(300)).await; // and so is the new Up
+    lock.commit().await.unwrap();
+    let run = trigger.await.unwrap().run;
+    let heard = without.next(Duration::from_secs(1)).await;
+    assert_eq!(heard, None, "it was decided for the stream before");
+    assert_eq!(cluster.count("select count(*) from fact where kind = 'task_assigned'").await, 1);
+
+    // Nobody accepted it, so an agent that has the feature gets the next attempt.
+    let up = proto::Up { agent: "new".into(), ..replaced(&["code"]) };
+    let mut new = FakeAgent::attach_as(&addresses, up).await;
+    let next = assigned(new.next(Duration::from_secs(20)).await);
+    assert_eq!((next.run, next.attempt), (run, 2));
+    new.say(from_agent::Message::Accepted(next)).await;
+    let start = new.next(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(start.message, Some(to_agent::Message::Start(next)));
+    assert_eq!(cluster.count("select count(*) from fact where kind = 'task_running'").await, 1);
+}
+
+/// The same for a `Start`: with an assignment that was sent twice, the second still on its way, the agent that took the
+/// name would have the attempt and start it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_was_on_its_way_to_an_agent_does_not_reach_the_one_that_took_its_name() {
+    let Some(cluster) = Cluster::start("restarted", &[]).await else { return };
+    let addresses = cluster.addresses();
+    put_flow(&addresses, packed()).await;
+    let mut with = FakeAgent::attach_as(&addresses, replaced(&["code"])).await;
+    sleep(Duration::from_millis(300)).await; // its Up is decided
+
+    // Every batch needs the row, an empty one too.
+    let hold = "select from core_lease for update";
+    let mut first = cluster.db.begin().await.unwrap();
+    sqlx::query(hold).execute(&mut *first).await.unwrap();
+    let trigger = tokio::spawn({
+        let addresses = addresses.clone();
+        async move { trigger(&addresses, "f", "r").await }
+    });
+    wait_for_lock(&cluster, 1).await; // the batch with the assignment
+    // Next in line for the row, so that the batch after that one waits as well.
+    let second = tokio::spawn({
+        let db = cluster.db.clone();
+        async move {
+            let mut second = db.begin().await.unwrap();
+            sqlx::query(hold).execute(&mut *second).await.unwrap();
+            second
+        }
+    });
+    wait_for_lock(&cluster, 2).await;
+    // Its list does not have the attempt yet, so the assignment is sent again, with the next batch.
+    with.say(from_agent::Message::Up(replaced(&["code"]))).await;
+    sleep(Duration::from_millis(100)).await;
+    first.commit().await.unwrap();
+    let token = assigned(with.next(Duration::from_secs(5)).await);
+    let second = second.await.unwrap();
+    with.say(from_agent::Message::Accepted(token)).await;
+    sleep(Duration::from_millis(100)).await; // its start is decided
+    drop(with);
+    let mut without = FakeAgent::attach_as(&addresses, replaced(&[])).await;
+    sleep(Duration::from_millis(100)).await;
+    second.commit().await.unwrap();
+
+    let mut heard = Vec::new();
+    while let Some(message) = without.next(Duration::from_secs(1)).await {
+        heard.extend(message.message);
+    }
+    assert_eq!(heard, [], "they were decided for the stream before");
+    assert_eq!(cluster.count("select count(*) from fact where kind = 'task_running'").await, 1, "no start was decided");
+
+    // The core counts it as running until its lease is over. It tells whoever has the name what it asks for.
+    without.say(from_agent::Message::AskStart(token)).await;
+    let answer = without.next(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(answer.message, Some(to_agent::Message::Abandon(token)));
+    trigger.await.unwrap();
+}
+
 /// Messages the core cannot use are ignored, and a result it cannot use counts as a failure: ending the stream
 /// would make the agent send the same again, for ever.
 #[tokio::test(flavor = "multi_thread")]

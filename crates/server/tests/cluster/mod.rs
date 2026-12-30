@@ -552,14 +552,19 @@ pub struct FakeAgent {
 }
 
 impl FakeAgent {
-    /// Says Up to the leader.
+    /// Says Up to the leader, as an agent of a build from before it said its protocol and its features.
     pub async fn attach(addresses: &[String], agent: &str, capacity: u32) -> Self {
+        let up = proto::Up { agent: agent.into(), pool: "p".into(), capacity, ..Default::default() };
+        Self::attach_as(addresses, up).await
+    }
+
+    pub async fn attach_as(addresses: &[String], up: proto::Up) -> Self {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             for address in addresses {
                 let (to_core, messages) = mpsc::channel(100);
-                let up = proto::Up { agent: agent.into(), pool: "p".into(), capacity, attempts: vec![] };
-                to_core.send(FromAgent { message: Some(from_agent::Message::Up(up)) }).await.unwrap();
+                let up = from_agent::Message::Up(up.clone());
+                to_core.send(FromAgent { message: Some(up) }).await.unwrap();
                 if let Ok(from_core) = client(address).attach(ReceiverStream::new(messages)).await {
                     return Self { to_core, from_core: from_core.into_inner() };
                 }
@@ -779,6 +784,7 @@ impl Agent {
                     pool: "p".into(),
                     capacity: self.capacity,
                     attempts: attempts.collect(),
+                    ..Default::default()
                 };
                 to_core.send(FromAgent { message: Some(from_agent::Message::Up(up)) }).await.unwrap();
                 if let Ok(from_core) = client(address).attach(ReceiverStream::new(messages)).await {

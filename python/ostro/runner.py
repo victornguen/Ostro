@@ -82,6 +82,9 @@ from .types import (
 )
 
 SOCKET = "OSTRO_RUNNER_SOCKET"
+# The number of the protocol with the agent, which refuses a host that says another. It is raised by
+# a change that an agent written for the number before could not live with.
+PROTOCOL = 1
 # The agent's own directory: command tasks have theirs under `work` in it.
 AGENT_DIR = "OSTRO_AGENT_DIR"
 MANIFEST = "manifest.json"  # what a command writes under its out directory
@@ -143,7 +146,7 @@ def host(modules: list[str]) -> None:
     signal.signal(signal.SIGCHLD, lambda _signal, _frame: None)
     agent = socket.socket(socket.AF_UNIX)
     agent.connect(os.environ[SOCKET])
-    _say(agent, {"host": {}})
+    _say(agent, {"host": {"protocol": PROTOCOL}})
     # Directories of reaped task processes, each with its process group and until when to wait for
     # it to empty; and the processes that remove, of which the agent hears nothing.
     left: dict[Path, tuple[int, float]] = {}

@@ -39,6 +39,7 @@ test.each<[string, Row, string, string, string]>([
   ["ready", ready, "Waiting", "wait", "wait"],
   ["sent", running({ case: "sent", value: { agent: "a" } }), "Waiting", "wait", "wait"],
   ["missing limit", running({ case: "limitMissing", value: { limit: "l" } }), "Waiting", "wait", "wait"],
+  ["missing feature", running({ case: "featureMissing", value: { feature: "code" } }), "Waiting", "wait", "wait"],
   ["retry", retry, "Waiting to retry", "wait", "wait"],
   ["cancelling", cancelling, "Cancelling", "run", "off"],
   ["succeeded", { state: RunState.SUCCEEDED }, "Succeeded", "done", "done"],

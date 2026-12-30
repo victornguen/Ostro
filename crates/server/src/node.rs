@@ -231,7 +231,7 @@ pub mod tests {
     async fn decide(hub: &Hub, input: Input) -> Answer {
         let (_, inbox) = hub.leader().unwrap();
         let (reply, answer) = oneshot::channel();
-        inbox.send(Command { input, reply: Some(reply) }).await.ok().unwrap();
+        inbox.send(Command { input, reply: Some(reply), session: None }).await.ok().unwrap();
         answer.await.unwrap().unwrap()
     }
 
@@ -333,7 +333,13 @@ pub mod tests {
         let after = json!({"after": ["a"], "limits": [{"name": "x", "weight": 2}]});
         let tasks = [task("a", json!({"lease_ms": 600_000})), task("b", after)];
         decide(&leader, Input::PutFlow(flow("f", &tasks, json!({"max_active_runs": 4})))).await;
-        let up = |agent: &str| Input::AgentUp { agent: agent.into(), pool: "p".into(), capacity: 2, attempts: vec![] };
+        let up = |agent: &str| Input::AgentUp {
+            agent: agent.into(),
+            pool: "p".into(),
+            capacity: 2,
+            build: Default::default(),
+            attempts: vec![],
+        };
         decide(&leader, up("v")).await;
         decide(&leader, up("w")).await;
         let outputs = || vec![Data { name: "return".into(), value: Value::Inline(json!(1)) }];

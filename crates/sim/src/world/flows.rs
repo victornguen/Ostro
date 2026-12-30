@@ -10,8 +10,23 @@ use super::{LIMITS, MINUTE, SECOND, START};
 use crate::db::Ms;
 use crate::rng::Rng;
 
+/// Whether this version of this flow is packed code, in a plan that has any: every other one, so that a pool gets both
+/// kinds and a flow goes from one to the other while its runs go on. Not drawn, so the draws stay as they were.
+pub fn packed(number: usize, version: usize) -> bool {
+    (number + version).is_multiple_of(2)
+}
+
+fn image(packed: bool) -> String {
+    if packed { "code:sha256:0" } else { "sha256:0" }.to_owned()
+}
+
+/// What only an agent with the feature may be given.
+pub fn is_packed(image: &str) -> bool {
+    image == self::image(true)
+}
+
 /// `lease` is every task's lease, or none to draw one per task.
-pub fn random(rng: &mut Rng, number: usize, pool: &str, lease: Option<Ms>, longest_retry: Ms) -> Flow {
+pub fn random(rng: &mut Rng, number: usize, pool: &str, packed: bool, lease: Option<Ms>, longest_retry: Ms) -> Flow {
     // A flow without tasks starts and finishes in one step: the only way to finish a run before its key is
     // committed.
     let count = if rng.chance(10) { 0 } else { rng.range(1, 7) };
@@ -84,7 +99,7 @@ pub fn random(rng: &mut Rng, number: usize, pool: &str, lease: Option<Ms>, longe
         id: format!("f{number}"),
         namespace: "ns".into(),
         version: "v0".into(),
-        image: "sha256:0".into(),
+        image: image(packed),
         pool: pool.into(),
         // Manual triggers give `x`; a scheduled run has it from here.
         params: json!({"x": {"type": {}, "default": 7}}),
@@ -98,8 +113,9 @@ pub fn random(rng: &mut Rng, number: usize, pool: &str, lease: Option<Ms>, longe
 }
 
 /// The same tasks under a new version, with another schedule and other bounds.
-pub fn next_version(rng: &mut Rng, flow: &Flow, version: usize) -> Flow {
+pub fn next_version(rng: &mut Rng, flow: &Flow, version: usize, packed: bool) -> Flow {
     let mut ir = flow.ir().clone();
+    ir.image = image(packed);
     ir.version = format!("v{version}");
     if rng.chance(50) {
         ir.schedule = rng.chance(60).then(|| Schedule::Every {
@@ -111,7 +127,7 @@ pub fn next_version(rng: &mut Rng, flow: &Flow, version: usize) -> Flow {
     }
     ir.max_active_runs = rng.range(1, 3) as u32;
     ir.max_active_tasks = rng.range(1, 6) as u32;
-    Flow::new(ir).expect("only bounds and the schedule changed")
+    Flow::new(ir).expect("only bounds, the schedule and the image changed")
 }
 
 fn catch_up(rng: &mut Rng) -> CatchUp {

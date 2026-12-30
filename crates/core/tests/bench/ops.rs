@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used)]
 
 use ostro_core::fact::{Data, FEATURES, Feature, Token, Value};
-use ostro_core::leader::{Input, Outcome};
+use ostro_core::leader::{Build, Input, Outcome};
 use ostro_core::schedule::Schedule;
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -31,6 +31,8 @@ pub struct TaskShape {
 pub struct Shape {
     tasks: Vec<TaskShape>,
     pool_q: bool,
+    /// Its image is packed code, which only an agent with the feature `code` may run.
+    packed: bool,
     scheduled: Option<u8>,
 }
 
@@ -43,7 +45,8 @@ pub enum Op {
     Trigger(u8, u8, f64),
     Cancel(Index),
     Tick(i64),
-    Up(u8, u32, u16),
+    /// Which agent, its capacity, which of its attempts it reports, and whether it says the feature `code`.
+    Up(u8, u32, u16, bool),
     Cut(u8),
     Gone(u8),
     Accept(Index),
@@ -68,8 +71,8 @@ fn task_shape() -> impl Strategy<Value = TaskShape> {
 }
 
 pub fn shapes() -> impl Strategy<Value = Vec<Shape>> {
-    let shape = (prop::collection::vec(task_shape(), 1..=6), any::<bool>(), prop::option::of(0..3u8))
-        .prop_map(|(tasks, pool_q, scheduled)| Shape { tasks, pool_q, scheduled });
+    let shape = (prop::collection::vec(task_shape(), 1..=6), any::<bool>(), any::<bool>(), prop::option::of(0..3u8))
+        .prop_map(|(tasks, pool_q, packed, scheduled)| Shape { tasks, pool_q, packed, scheduled });
     prop::collection::vec(shape, 1..=3)
 }
 
@@ -84,7 +87,7 @@ pub fn ops(scarce: bool) -> impl Strategy<Value = Vec<Op>> {
         4 => (0..3u8, 0..4u8, number()).prop_map(|(flow, key, x)| Op::Trigger(flow, key, x)),
         1 => any::<Index>().prop_map(Op::Cancel),
         4 => tick.prop_map(Op::Tick),
-        2 => (0..3u8, 1..4u32, any::<u16>()).prop_map(|(agent, capacity, mask)| Op::Up(agent, capacity, mask)),
+        2 => (0..3u8, 1..4u32, any::<u16>(), any::<bool>()).prop_map(|(agent, n, mask, code)| Op::Up(agent, n, mask, code)),
         1 => (0..3u8).prop_map(Op::Cut),
         1 => (0..3u8).prop_map(Op::Gone),
         5 => any::<Index>().prop_map(Op::Accept),
@@ -123,14 +126,20 @@ fn build(shape: &Shape, id: usize, variant: u8) -> ostro_core::ir::Flow {
     flow(
         tasks.collect(),
         json!({"id": format!("f{id}"), "version": format!("v{variant}"), "pool": if shape.pool_q { "q" } else { "p" },
+            "image": if shape.packed { format!("code:sha256:{}", "0".repeat(64)) } else { "local".to_owned() },
             "schedule": schedule, "catch_up": catch_up, "max_active_runs": u32::from(variant) + 1}),
     )
+}
+
+/// What an agent says of itself: with the feature that packed code needs, or nothing, as an old one.
+pub fn build_of(code: bool) -> Build {
+    if code { Build { protocol: 2, features: ["code".to_owned()].into() } } else { Build::default() }
 }
 
 /// Flows put, limits set and agents up, so that the random part starts with work going on.
 pub fn prelude(bench: &mut Bench, shapes: &[Shape]) {
     let ops = (0..shapes.len()).map(|id| Op::Put(id as u8, 0));
-    let ops = ops.chain([Op::Limit(0, 2), Op::Limit(1, 2)]).chain((0..3).map(|agent| Op::Up(agent, 2, 0)));
+    let ops = ops.chain([Op::Limit(0, 2), Op::Limit(1, 2)]).chain((0..3).map(|agent| Op::Up(agent, 2, 0, agent != 1)));
     for op in ops.collect::<Vec<_>>() {
         apply(bench, shapes, &op);
     }
@@ -171,11 +180,17 @@ pub fn apply(bench: &mut Bench, shapes: &[Shape], op: &Op) {
             bench.now += ms;
             Input::Tick
         }
-        Op::Up(i, capacity, mask) => {
+        Op::Up(i, capacity, mask, code) => {
             let (name, pool) = agent(*i);
             let attempts = bench.phases(name).into_iter().enumerate().filter(|(n, _)| mask >> (n % 16) & 1 == 1);
             let attempts = attempts.map(|(_, attempt)| attempt).collect();
-            Input::AgentUp { agent: name.into(), pool: pool.into(), capacity: *capacity, attempts }
+            Input::AgentUp {
+                agent: name.into(),
+                pool: pool.into(),
+                capacity: *capacity,
+                build: build_of(*code),
+                attempts,
+            }
         }
         Op::Cut(i) => Input::AgentCut { agent: agent(*i).0.into() },
         Op::Gone(i) => Input::AgentGone { agent: agent(*i).0.into() },
@@ -240,6 +255,7 @@ pub fn drain(bench: &mut Bench) {
             agent: format!("drain-{pool}"),
             pool: pool.into(),
             capacity: 100,
+            build: build_of(true),
             attempts: vec![],
         });
     }

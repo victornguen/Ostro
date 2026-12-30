@@ -32,6 +32,8 @@ pub(super) enum Up {
     Hello {
         pool: String,
         capacity: u32,
+        /// Whether it has the feature that packed code needs.
+        code: bool,
         attempts: Vec<(Token, Phase)>,
     },
     Accepted(Token),
@@ -61,6 +63,8 @@ pub(super) struct Agent {
     life: u64,
     pool: String,
     capacity: u32,
+    /// Its build runs packed code.
+    code: bool,
     alive: bool,
     pub frozen_until: Ms,
     cut_until: Ms,
@@ -83,6 +87,8 @@ pub(super) struct Agent {
 
 struct Attempt {
     lease: Ms,
+    /// Only an agent of a build that runs packed code may start it.
+    packed: bool,
     stage: Stage,
 }
 
@@ -109,13 +115,14 @@ enum Stage {
 }
 
 impl Agent {
-    pub fn new(slot: usize, pool: &str, capacity: u32) -> Self {
+    pub fn new(slot: usize, pool: &str, capacity: u32, code: bool) -> Self {
         Self {
             slot,
             generation: 0,
             life: 0,
             pool: pool.to_owned(),
             capacity,
+            code,
             alive: false,
             frozen_until: 0,
             cut_until: 0,
@@ -201,34 +208,49 @@ impl World {
         }
     }
 
-    /// Sends an effect to the agent it names. Simulated names are `a<slot>.<generation>`.
-    pub(super) fn send_effect(&mut self, epoch: i64, effect: Effect) {
-        let name = match &effect {
+    /// Simulated names are `a<slot>.<generation>`.
+    pub(super) fn slot(name: &str) -> usize {
+        let slot = name.get(1..).and_then(|rest| rest.split('.').next()).and_then(|slot| slot.parse().ok());
+        slot.expect("simulated agent names start with their slot")
+    }
+
+    pub(super) fn addressee(effect: &Effect) -> &String {
+        match effect {
             Effect::Assign { agent, .. }
             | Effect::Start { agent, .. }
             | Effect::Abandon { agent, .. }
             | Effect::Renewed { agent, .. }
             | Effect::Kill { agent, .. }
-            | Effect::Settled { agent, .. } => agent.clone(),
-        };
-        let slot = name.get(1..).and_then(|rest| rest.split('.').next()).and_then(|slot| slot.parse().ok());
-        let agent: usize = slot.expect("simulated agent names start with their slot");
+            | Effect::Settled { agent, .. } => agent,
+        }
+    }
+
+    /// Sends an effect to the agent it names, on the connection it was decided for.
+    pub(super) fn send_effect(&mut self, epoch: i64, session: u64, effect: Effect) {
+        let name = Self::addressee(&effect).clone();
+        let agent = Self::slot(&name);
         let [mut first, mut second] = self.copies();
         if matches!(effect, Effect::Renewed { .. }) && self.agents[agent].slow_acks_until > self.now {
             first = first.map(|_| self.rng.range(60, 120) * SECOND);
             second = second.map(|_| self.rng.range(60, 120) * SECOND);
         }
         if let Some(delay) = second {
-            self.after(delay, Act::ToAgent { agent, name: name.clone(), epoch, effect: effect.clone() });
+            self.after(delay, Act::ToAgent { agent, name: name.clone(), session, epoch, effect: effect.clone() });
         }
         if let Some(delay) = first {
-            self.after(delay, Act::ToAgent { agent, name, epoch, effect });
+            self.after(delay, Act::ToAgent { agent, name, session, epoch, effect });
         }
     }
 
-    pub(super) fn agent_hears(&mut self, agent: usize, name: &str, epoch: i64, effect: Effect) {
+    pub(super) fn agent_hears(&mut self, agent: usize, name: &str, session: u64, epoch: i64, effect: Effect) {
         let this = &mut self.agents[agent];
         if !this.alive || this.name() != name || this.cut_until > self.now || epoch < this.max_epoch {
+            return;
+        }
+        // It was for another connection, maybe of another build: nothing of that comes out of this one.
+        if this.conn.is_none() || this.session != session {
+            let packed = matches!(&effect, Effect::Assign { work, .. } if flows::is_packed(&work.image));
+            self.stats.outlived += usize::from(packed && !this.code && this.conn.is_some());
             return;
         }
         this.max_epoch = epoch;
@@ -246,7 +268,9 @@ impl World {
                     }
                     return;
                 }
-                this.attempts.insert(token, Attempt { lease: work.lease_ms, stage: Stage::Preparing });
+                let packed = flows::is_packed(&work.image);
+                assert!(this.code || !packed, "packed code reached an agent that cannot run it: {token:?}");
+                this.attempts.insert(token, Attempt { lease: work.lease_ms, packed, stage: Stage::Preparing });
                 let prepare = self.rng.range(1, 500);
                 self.agent_act(agent, prepare, token, Timer::Prepared);
             }
@@ -292,7 +316,9 @@ impl World {
 
     fn start(&mut self, agent: usize, token: Token, accepted_at: Ms) {
         assert!(self.model.committed_running(token), "invariant 5: {token:?} started before its start was committed");
+        let code = self.agents[agent].code;
         let Some(attempt) = self.agents[agent].attempts.get_mut(&token) else { return };
+        assert!(code || !attempt.packed, "packed code started on an agent that cannot run it: {token:?}");
         // The first term counts from `Accepted`: the core cannot have started it any earlier.
         attempt.stage = Stage::Running { term: accepted_at, asked: accepted_at };
         let lease = attempt.lease;
@@ -409,7 +435,7 @@ impl World {
             Stage::Finished(_) => Phase::Finished,
         };
         let attempts = this.attempts.iter().map(|(token, a)| (*token, phase(&a.stage))).collect();
-        let hello = Up::Hello { pool: this.pool.clone(), capacity: this.capacity, attempts };
+        let hello = Up::Hello { pool: this.pool.clone(), capacity: this.capacity, code: this.code, attempts };
         self.say(agent, hello);
         // Results go again, and leases are renewed at once: they may have run down while it had no leader.
         let (mut results, mut running) = (Vec::new(), Vec::new());
@@ -452,20 +478,47 @@ impl World {
         self.after(0, Act::AgentTick { agent, life });
     }
 
-    /// Its processes die with it. The disk survives, unless the machine is replaced.
+    /// Its processes die with it, and it comes back later.
     pub(super) fn crash_agent(&mut self, agent: usize) {
-        let this = &mut self.agents[agent];
-        if !this.alive {
+        if !self.agents[agent].alive {
             return;
         }
+        let new_machine = self.rng.chance(50);
+        self.stop_agent(agent, new_machine);
+        let mut back = self.rng.range(1, 300) * SECOND;
+        // It may come back with another build, under the same name or as a new machine, and half the time at once, as
+        // where agents are replaced one by one: what the core sent to the build before is then still open.
+        if self.plan.packed && agent >= self.plan.pools {
+            self.agents[agent].code = self.rng.chance(50);
+            if self.rng.chance(50) {
+                back = self.rng.range(1, 5) * SECOND;
+            }
+        }
+        self.after(back, Act::AgentBack(agent));
+    }
+
+    /// Just as it is assigned packed code, its place and name go to a build that does not run it. What waits for a
+    /// commit or is on its way must not reach that one.
+    pub(super) fn downgrade_agent(&mut self, agent: usize) {
+        if !self.agents[agent].alive || agent < self.plan.pools {
+            return;
+        }
+        self.stop_agent(agent, false);
+        self.agents[agent].code = false;
+        let back = self.rng.range(1, 30);
+        self.after(back, Act::AgentBack(agent));
+    }
+
+    /// The disk survives, unless the machine is a new one.
+    fn stop_agent(&mut self, agent: usize, new_machine: bool) {
+        let this = &mut self.agents[agent];
         let (name, conn, session) = (this.name(), this.conn, this.session);
         this.alive = false;
         this.life += 1;
         this.conn = None;
         this.frozen_until = 0;
         this.unanswered.clear();
-        if self.rng.chance(50) {
-            let this = &mut self.agents[agent];
+        if new_machine {
             this.generation += 1;
             self.model.replaced.extend(this.attempts.keys().copied());
             this.attempts.clear();
@@ -488,8 +541,6 @@ impl World {
             self.agents[agent].attempts.retain(|_, a| matches!(a.stage, Stage::Finished(_)));
         }
         self.broke(name, conn, session);
-        let back = self.rng.range(1, 300) * SECOND;
-        self.after(back, Act::AgentBack(agent));
     }
 
     /// The whole machine stops, its processes too, and later goes on where it was.

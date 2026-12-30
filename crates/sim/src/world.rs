@@ -74,6 +74,9 @@ pub struct Plan {
     pub limit_at: Option<Ms>,
     /// When the operator enables pausing schedules, after the start; never if none.
     pub pause_at: Option<Ms>,
+    /// Some versions of the flows are packed code, which only agents with the feature for it may be given. One agent of
+    /// each pool always has it, so that all work can end; the others lack it, or may after a crash.
+    pub packed: bool,
 }
 
 impl Plan {
@@ -112,6 +115,7 @@ impl Plan {
             times_at: rng.chance(75).then(|| rng.range(0, 90) * MINUTE),
             limit_at: rng.chance(20).then(|| rng.range(1, 30) * MINUTE),
             pause_at: rng.chance(75).then(|| rng.range(0, 90) * MINUTE),
+            packed: rng.chance(40),
         }
     }
 
@@ -154,6 +158,7 @@ impl Plan {
             times_at: None,
             limit_at: None,
             pause_at: None,
+            packed: false,
             ..Self::chaos(seed)
         }
     }
@@ -191,6 +196,14 @@ pub struct Stats {
     pub pauses: usize,
     /// Runs created by a schedule that had been resumed before.
     pub after_resume: usize,
+    /// Assignments of packed code that went out.
+    pub packed: usize,
+    /// Times a dispatch pass left a task of packed code ready because no agent with room had the feature, while one
+    /// without it had room.
+    pub passed_over: usize,
+    /// Assignments of packed code that were still on their way when an agent that cannot run it had taken the name of
+    /// the one they were for, and was connected.
+    pub outlived: usize,
     /// A hash of the journal, so two runs of one seed can be compared; over many seeds, their XOR.
     pub journal: u64,
 }
@@ -216,6 +229,9 @@ impl Stats {
         self.infra_reported += other.infra_reported;
         self.pauses += other.pauses;
         self.after_resume += other.after_resume;
+        self.packed += other.packed;
+        self.passed_over += other.passed_over;
+        self.outlived += other.outlived;
         self.journal ^= other.journal;
     }
 }
@@ -265,6 +281,7 @@ enum Act {
     ToAgent {
         agent: usize,
         name: String,
+        session: u64,
         epoch: i64,
         effect: Effect,
     },
@@ -279,6 +296,8 @@ enum Act {
         life: u64,
     },
     AgentBack(usize),
+    /// Another build takes the place and the name of this agent.
+    Downgrade(usize),
     AgentWakes {
         agent: usize,
         life: u64,
@@ -359,10 +378,12 @@ impl World {
         let flows = (0..plan.flows)
             .map(|n| {
                 let pool = *rng.pick(pools);
-                flows::random(&mut rng, n, pool, plan.lease, plan.longest_retry)
+                let packed = plan.packed && flows::packed(n, 0);
+                flows::random(&mut rng, n, pool, packed, plan.lease, plan.longest_retry)
             })
             .collect();
-        let agents = (0..plan.agents).map(|n| Agent::new(n, pools[n % pools.len()], rng.range(1, 4) as u32)).collect();
+        let agent = |n| Agent::new(n, pools[n % pools.len()], rng.range(1, 4) as u32, n < pools.len());
+        let agents = (0..plan.agents).map(agent).collect();
         let nodes = (0..NODES).map(|_| Node::new(rng.range(-SKEW, SKEW), rng.range(200, 1000))).collect();
         let limits = LIMITS.iter().map(|name| ((*name).to_owned(), rng.range(1, 4) as u32)).collect();
         let mut world = Self {
@@ -499,10 +520,13 @@ impl World {
             Act::NodeUp(node) => self.node_up(node),
             Act::ToCore { node, lead, agent, session, up } => self.core_hears(node, lead, agent, session, up),
             Act::Broke { node, lead, agent, session } => self.connection_broke(node, lead, agent, session),
-            Act::ToAgent { agent, name, epoch, effect } => self.agent_hears(agent, &name, epoch, effect),
+            Act::ToAgent { agent, name, session, epoch, effect } => {
+                self.agent_hears(agent, &name, session, epoch, effect)
+            }
             Act::AgentTimer { agent, life, token, timer } => self.agent_timer(agent, life, token, timer),
             Act::AgentTick { agent, life } => self.agent_tick(agent, life),
             Act::AgentBack(agent) => self.agent_back(agent),
+            Act::Downgrade(agent) => self.downgrade_agent(agent),
             Act::AgentWakes { agent, life } => self.agent_wakes(agent, life),
             Act::Gone(name) => match self.leader() {
                 Some(node) => self.feed(node, Input::AgentGone { agent: name }),

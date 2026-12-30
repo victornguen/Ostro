@@ -67,6 +67,15 @@ message Up {
   string pool = 2;
   uint32 capacity = 3;
   repeated Attempt attempts = 4;
+  // The number of the protocol the agent speaks: 2. An agent from before this field sends none, which reads as 0. The
+  // control plane shows it and decides nothing by it.
+  uint32 protocol = 5;
+  // What the agent can do beyond what every agent can: short lower-case names. Work that needs one goes only to agents
+  // that say it, and waits while there is none. A name the control plane does not know is kept and changes nothing. At
+  // most 100, each as long as any name.
+  //
+  // `code`: it runs a flow from the packed code that `Work.image` names.
+  repeated string features = 6;
 }
 
 // `seq` numbers the agent's renewals; Renewed gives it back, so the agent counts the lease from when it sent
@@ -184,7 +193,8 @@ message Work {
   // before this field sends none.
   repeated Declared outputs = 14;
   // The image of the flow version the run is pinned to, as its IR has it: `code:sha256:` and 64 hex digits name packed
-  // code in storage, anything else the image the workers run. A leader of a version before this field sends none.
+  // code in storage, anything else the image the workers run. Packed code goes only to agents with the feature `code`.
+  // A leader of a version before this field sends none, and one from before the features gives such work to any agent.
   string image = 15;
 }
 
@@ -239,6 +249,9 @@ message Agents {
   repeated AgentInfo agents = 2;
   // Only of attempts whose agent is not connected.
   repeated Deadline deadlines = 3;
+  // Work that needs a feature goes only to agents that have it. A leader from before the features does not say this, and
+  // gives any work to any agent.
+  bool by_feature = 4;
 }
 
 message AgentInfo {
@@ -248,6 +261,9 @@ message AgentInfo {
   bool connected = 4;
   // When it last connected, or when its connection broke if it is not connected.
   int64 since_ms = 5;
+  // As in its latest `Up`, the features in the order of their names.
+  uint32 protocol = 6;
+  repeated string features = 7;
 }
 
 // When the attempt that holds the task's slots is presumed gone.

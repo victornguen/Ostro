@@ -2,15 +2,15 @@
 //! milliseconds, and releases a batch's effects only once that batch and every earlier one are confirmed. A
 //! standby only folds the journal, and takes the lease over once it expires.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use ostro_core::fact::Fact;
-use ostro_core::leader::{Effect, Input, Leader};
+use ostro_core::leader::{Build, Effect, Input, Leader};
 use ostro_core::state::State;
 
 use super::agents::Up;
 use super::checks::{check_schedules, check_waiting};
-use super::{Act, SECOND, World};
+use super::{Act, SECOND, World, flows};
 use crate::db::{LEASE, Ms};
 
 /// The leader commits what it decided this often.
@@ -53,6 +53,8 @@ struct Lead {
     in_flight: VecDeque<(Ms, Vec<Out>)>,
     /// The latest connection of each agent and whether it is still open. Older ones are closed.
     sessions: BTreeMap<String, (u64, bool)>,
+    /// Agents whose latest connection said that they run packed code: this account, not the core's own.
+    code: BTreeSet<String>,
     /// When it sent the last batch that was confirmed, by its own clock.
     renewed: Ms,
     last_sent: Ms,
@@ -67,6 +69,8 @@ pub(super) struct Out {
     base: usize,
     /// The journal's length once the facts of its output and of all earlier ones are in.
     need: usize,
+    /// The connection of its agent that it was decided for.
+    session: u64,
     effect: Effect,
 }
 
@@ -153,19 +157,39 @@ impl World {
         if lead.leader.ids_left().is_err() {
             return self.step_down(node);
         }
-        check_waiting(&lead.leader, &ready, &out.facts, now);
+        self.stats.passed_over += check_waiting(&lead.leader, &ready, &out.facts, now);
         check_schedules(&lead.leader);
         lead.facts.extend(out.facts);
         let need = lead.sent + lead.facts.len();
         let (epoch, base) = (lead.epoch, lead.base);
+        let mut downgraded = Vec::new();
         for effect in out.effects {
-            lead.effects.push(Out { epoch, base, need, effect });
+            if let Effect::Assign { agent, token, work } = &effect
+                && flows::is_packed(&work.image)
+            {
+                assert!(
+                    lead.code.contains(agent),
+                    "packed code went to an agent that cannot run it: {token:?}, {agent}"
+                );
+                self.stats.packed += 1;
+                if !self.calm && self.rng.chance(4) {
+                    downgraded.push(Self::slot(agent));
+                }
+            }
+            // For the connection the core knows, and none if that one is closed: the next one starts with a `Hello`.
+            let known = lead.sessions.get(Self::addressee(&effect));
+            if let Some(&(session, true)) = known {
+                lead.effects.push(Out { epoch, base, need, session, effect });
+            }
         }
         let arm = !lead.flushing && (!lead.facts.is_empty() || !lead.effects.is_empty());
         lead.flushing |= arm;
         let id = lead.id;
         if arm {
             self.after(BATCH, Act::Flush { node, lead: id });
+        }
+        for agent in downgraded {
+            self.after(0, Act::Downgrade(agent));
         }
         self.arm_tick(node);
     }
@@ -264,10 +288,10 @@ impl World {
     }
 
     pub(super) fn release(&mut self, effects: Vec<Out>) {
-        for Out { epoch, base, need, effect } in effects {
+        for Out { epoch, base, need, session, effect } in effects {
             let committed = need <= self.db.len() && (need == base || self.db.writer(need - 1) == epoch);
             assert!(committed, "invariant 2: {effect:?} of epoch {epoch} went out before its facts were committed");
-            self.send_effect(epoch, effect);
+            self.send_effect(epoch, session, effect);
         }
     }
 
@@ -382,6 +406,7 @@ impl World {
             flushing: false,
             in_flight: VecDeque::new(),
             sessions: BTreeMap::new(),
+            code: BTreeSet::new(),
             renewed: clock,
             last_sent: clock,
             tick_at: None,
@@ -398,9 +423,19 @@ impl World {
         let (current, open) = lead.sessions.get(&agent).copied().unwrap_or((0, false));
         let input = match up {
             // A connection opens with this message, once: a copy or a late one opens nothing.
-            Up::Hello { pool, capacity, attempts } if session > current => {
+            Up::Hello { pool, capacity, code, attempts } if session > current => {
                 lead.sessions.insert(agent.clone(), (session, true));
-                Input::AgentUp { agent, pool, capacity, attempts }
+                // Without `code` it is an agent from before the features, which says nothing, or a newer one.
+                let silent = !code && Self::slot(&agent) % 2 == 1;
+                let build = Build { protocol: 2, features: ["unknown".to_owned()].into() };
+                let mut build = if silent { Build::default() } else { build };
+                if code {
+                    build.features.insert("code".to_owned());
+                    lead.code.insert(agent.clone());
+                } else {
+                    lead.code.remove(&agent);
+                }
+                Input::AgentUp { agent, pool, capacity, build, attempts }
             }
             _ if session != current || !open => return,
             Up::Hello { .. } => return,

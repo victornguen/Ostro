@@ -325,6 +325,7 @@ message Remark {
     Failed failed = 13;
     UpstreamFailed upstream_failed = 14;
     NotTaken not_taken = 15;
+    FeatureMissing feature_missing = 16;
   }
 }
 
@@ -370,9 +371,21 @@ message PoolWait {
   string pool = 1;
   // False: the leader could not be asked; the two counts say nothing then.
   bool known = 2;
-  // Agents of the pool that are connected, and those of them with room for one more task.
+  // Agents of the pool that are connected, and those of them with room for one more task. Only those that have the
+  // feature, if there is one.
   uint32 connected = 3;
   uint32 with_room = 4;
+  // What an agent must have to be given the task. Empty: any agent of the pool may take it.
+  string feature = 5;
+}
+
+// A ready task needs a feature that none of the connected agents of its pool has. Nothing takes it until one that has
+// it connects. With no agent connected at all it is a PoolWait.
+message FeatureMissing {
+  string pool = 1;
+  string feature = 2;
+  // Agents of the pool that are connected.
+  uint32 connected = 3;
 }
 
 // Sent to an agent that has not accepted it yet.

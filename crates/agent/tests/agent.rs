@@ -370,7 +370,7 @@ impl Line {
 
 async fn host(agent: &Agent) -> Line {
     let mut host = Line::connect(&agent.socket()).await;
-    host.say(&json!({"host": {}})).await;
+    host.say(&json!({"host": {"protocol": 1}})).await;
     host
 }
 
@@ -1491,6 +1491,42 @@ async fn a_guessed_id_is_refused_and_no_id_is_logged() {
     assert_eq!(rig.link.accepted().await, token(1), "the guess took the attempt's place");
     let log = std::fs::read_to_string(rig.directory.join("agent.log")).unwrap();
     assert!(!log.contains(&id), "the id was logged");
+}
+
+/// Before it has a runner host, and with no feature: none that work can need is built yet.
+#[tokio::test]
+async fn an_agent_says_the_number_of_its_protocol_and_its_features_when_it_connects() {
+    let mut rig = rig("hello", &[]).await;
+    assert_eq!((rig.link.up.protocol, &rig.link.up.features), (2, &vec![]));
+    rig.reconnect().await;
+    assert_eq!((rig.link.up.protocol, &rig.link.up.features), (2, &vec![]), "not said to the next leader");
+}
+
+/// One refused does not take the place of one that fits. A host from before the number says none, which is 1.
+#[tokio::test]
+async fn a_host_is_taken_if_it_speaks_the_agents_runner_protocol_and_refused_in_words_if_not() {
+    for (name, fits) in [("hostsaid", json!({"protocol": 1})), ("hostunsaid", json!({}))] {
+        let directory = directory(name);
+        let mut leader = Leader::start().await;
+        let agent = Agent::start(&directory, &[&leader.address], &[], &[]);
+        let mut link = leader.link().await;
+        for (said, words) in [
+            (json!({"protocol": 9}), "protocol 9 and this agent 1: the agent is the older one"),
+            // For its number, though it says more than this agent knows: not as a line that does not parse.
+            (json!({"protocol": 10, "x": [1]}), "protocol 10 and this agent 1: the agent is the older one"),
+            (json!({"protocol": 0}), "protocol 0 and this agent 1: the ostro package is the older one"),
+        ] {
+            let mut refused = Line::connect(&agent.socket()).await;
+            refused.say(&json!({"host": said})).await;
+            assert!(refused.closed(WAIT).await, "{said} was taken, or left waiting");
+            logged(&directory, words).await;
+        }
+        let mut host = Line::connect(&agent.socket()).await;
+        host.say(&json!({"host": fits})).await;
+        assert_ne!(link.room().await, 0, "{fits} was not taken");
+        drop(agent);
+        drop(std::fs::remove_dir_all(directory));
+    }
 }
 
 #[tokio::test]

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Limit, State};
-use crate::ir::LimitUse;
+use crate::ir::{Flow, LimitUse};
 use crate::model::RunId;
 
 /// What keeps a ready task from being handed out while an agent of its pool has room.
@@ -14,6 +14,10 @@ pub enum Block {
     RunFull {
         active: u32,
         most: u32,
+    },
+    /// No connected agent of the task's pool has this feature, which the task needs.
+    FeatureMissing {
+        feature: String,
     },
     /// Nobody created the limit.
     LimitMissing {
@@ -35,6 +39,19 @@ pub enum Block {
     LimitKept {
         limit: String,
     },
+}
+
+/// What is known of the agents that may take a task: those of its pool that have what it needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Room {
+    /// The leader could not be asked.
+    Unknown,
+    /// None is connected with room.
+    Full,
+    /// Agents of the pool are connected, and none of them has what the task needs.
+    Lacking,
+    /// One is connected with room.
+    Free,
 }
 
 /// What a walk of [`State::blocks`] handed out so far, which the state does not count.
@@ -95,28 +112,29 @@ impl State {
         first
     }
 
-    /// What a dispatch pass over this state would hold back. `room` says whether a pool has a connected agent with
-    /// room, `None` when that is not known.
+    /// What a dispatch pass over this state would hold back. `room` tells of the agents that a pool has for the tasks
+    /// that need this feature, or need none.
     ///
-    /// A pool with room is walked as dispatch walks it, as if its agents had room for all of it, with one set of
-    /// reservations for the pass. What the pass hands out on its way takes its slots from the tasks behind it. A pool
-    /// without room, or of which nothing is known, is not walked by dispatch: its tasks reserve nothing, and only
-    /// what the state alone says holds them back, never [`Block::LimitKept`].
-    pub fn blocks(&self, room: impl Fn(&str) -> Option<bool>) -> BTreeMap<(RunId, u16), Block> {
+    /// Tasks with room are judged as dispatch judges them, as if the agents had room for all of them, with one set of
+    /// reservations for the pass. What the pass hands out on its way takes its slots from the tasks behind it. Dispatch
+    /// passes over the others: they reserve nothing, and only what the state alone says holds them back, never
+    /// [`Block::LimitKept`]. A feature that no agent has comes before that: no limit that gets free helps such a task.
+    pub fn blocks(&self, room: impl Fn(&str, Option<&'static str>) -> Room) -> BTreeMap<(RunId, u16), Block> {
         let mut given = Given::default();
         let mut reserved = BTreeSet::new();
         let mut blocks = BTreeMap::new();
         for (pool, queue) in &self.ready {
-            let walked = room(pool) == Some(true);
             for &(_, run, task) in queue {
-                let block = if walked {
-                    self.judge(run, task, &mut reserved, &given)
-                } else {
-                    self.block(run, task, &mut BTreeSet::new())
+                let needs = self.flow_of(run).and_then(Flow::needs);
+                let room = room(pool, needs);
+                let block = match (room, needs) {
+                    (Room::Lacking, Some(feature)) => Some(Block::FeatureMissing { feature: feature.to_owned() }),
+                    (Room::Free, _) => self.judge(run, task, &mut reserved, &given),
+                    _ => self.block(run, task, &mut BTreeSet::new()),
                 };
                 match block {
                     Some(block) => drop(blocks.insert((run, task), block)),
-                    None if walked => self.give(run, task, &mut given),
+                    None if room == Room::Free => self.give(run, task, &mut given),
                     None => {}
                 }
             }

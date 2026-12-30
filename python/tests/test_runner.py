@@ -491,7 +491,7 @@ def no_url_in_output(test: unittest.TestCase, agent: Agent, store: Store) -> Non
 class Host(unittest.TestCase):
     def test_the_host_says_who_it_is_first(self):
         agent = Agent(self, MODULE)
-        self.assertEqual(agent.first, {"host": {}})
+        self.assertEqual(agent.first, {"host": {"protocol": 1}})
 
     def test_the_host_exits_when_its_connection_closes(self):
         agent = Agent(self, MODULE)
@@ -542,7 +542,7 @@ class Host(unittest.TestCase):
 
     def test_a_module_that_cannot_be_imported_breaks_only_its_tasks(self):
         agent = Agent(self, "tests.flows.missing", MODULE)
-        self.assertEqual(agent.first, {"host": {}})
+        self.assertEqual(agent.first, {"host": {"protocol": 1}})
         self.assertEqual(agent.run("positional", [value("a", 4)]), returned(42))
         # They say why, though the module was named: nothing more is to be named.
         self.assertEqual(

@@ -7,7 +7,7 @@
 mod fold;
 mod wait;
 
-pub use wait::Block;
+pub use wait::{Block, Room};
 
 use std::collections::{BTreeMap, BTreeSet};
 

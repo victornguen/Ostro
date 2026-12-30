@@ -3,7 +3,7 @@
 use ostro_blob::code_digest;
 use ostro_core::fact::{Data, Ref, Token, Value};
 use ostro_core::ir::{Flow, Ir, Kind};
-use ostro_core::leader::{Effect, Input, MAX_FACTS, Outcome, Phase, Work};
+use ostro_core::leader::{Build, Effect, Input, MAX_FACTS, Outcome, Phase, Work};
 use ostro_proto::prost::Message as _;
 use ostro_proto::v2::{self as proto, from_agent, to_agent};
 use serde_json::Value as Json;
@@ -27,6 +27,8 @@ const MOST_CAPACITY: u32 = 1_000;
 /// The attempts an `Up` lists: up to its capacity running, and as many finished whose results are not settled yet.
 /// The core answers each with at most an effect, so this bounds the effects one `Up` makes.
 const MOST_ATTEMPTS: usize = 2 * MOST_CAPACITY as usize;
+/// The features an agent may name: kept as long as the agent is known, those that nobody here knows too.
+const MOST_FEATURES: usize = 100;
 // What one agent's `Up` can bring to one decision stays within what a decision may record.
 const _: () = assert!(MOST_CAPACITY as usize + MOST_ATTEMPTS <= MAX_FACTS, "an agent must fit one decision");
 
@@ -109,6 +111,13 @@ pub fn input(agent: &str, message: from_agent::Message) -> Result<Input, String>
             if up.capacity > MOST_CAPACITY || up.attempts.len() > MOST_ATTEMPTS {
                 return Err(format!("at most {MOST_CAPACITY} capacity and {MOST_ATTEMPTS} attempts"));
             }
+            if up.features.len() > MOST_FEATURES {
+                return Err(format!("at most {MOST_FEATURES} features"));
+            }
+            for feature in &up.features {
+                check_name("feature", feature).map_err(|status| status.message().to_owned())?;
+            }
+            let build = Build { protocol: up.protocol, features: up.features.into_iter().collect() };
             let attempts = up.attempts.into_iter().map(|attempt| {
                 // A phase this version does not know: the attempt may run, so it is not just abandoned.
                 let phase = match proto::Phase::try_from(attempt.phase) {
@@ -119,7 +128,7 @@ pub fn input(agent: &str, message: from_agent::Message) -> Result<Input, String>
                 Ok((token(attempt.token)?, phase))
             });
             let attempts = attempts.collect::<Result<_, String>>()?;
-            Input::AgentUp { agent, pool: up.pool, capacity: up.capacity, attempts }
+            Input::AgentUp { agent, pool: up.pool, capacity: up.capacity, build, attempts }
         }
         from_agent::Message::Accepted(t) => Input::Accepted { agent, token: token(Some(t))? },
         from_agent::Message::AskStart(t) => Input::AskStart { agent, token: token(Some(t))? },
@@ -421,13 +430,38 @@ mod tests {
                 phase: proto::Phase::Running.into(),
             };
             let attempts = (0..attempts as u64).map(attempt).collect();
-            from_agent::Message::Up(proto::Up { agent: "a".into(), pool: "p".into(), capacity, attempts })
+            from_agent::Message::Up(proto::Up {
+                agent: "a".into(),
+                pool: "p".into(),
+                capacity,
+                attempts,
+                ..Default::default()
+            })
         };
         // Full, with results still to settle: it must be let back in after a reconnect.
         assert!(input("a", up(MOST_CAPACITY, MOST_CAPACITY as usize + 1)).is_ok());
         assert!(input("a", up(MOST_CAPACITY, MOST_ATTEMPTS)).is_ok());
         assert!(input("a", up(MOST_CAPACITY + 1, 0)).is_err());
         assert!(input("a", up(1, MOST_ATTEMPTS + 1)).is_err());
+    }
+
+    #[test]
+    fn what_an_agent_says_of_its_build_reaches_the_core_and_is_bounded() {
+        let build = |protocol, features: Vec<String>| {
+            let up = proto::Up { agent: "a".into(), pool: "p".into(), protocol, features, ..Default::default() };
+            match input("a", from_agent::Message::Up(up)) {
+                Ok(Input::AgentUp { build, .. }) => Ok(build),
+                Ok(other) => panic!("{other:?}"),
+                Err(reason) => Err(reason),
+            }
+        };
+        assert_eq!(build(0, vec![]), Ok(Build::default()), "one from before it said anything");
+        let said = build(2, vec!["teleport".into(), "code".into(), "code".into()]).unwrap();
+        assert_eq!((said.protocol, said.features), (2, ["code".to_owned(), "teleport".to_owned()].into()));
+        let names = |count: usize| (0..count).map(|n| format!("feature-{n}")).collect::<Vec<_>>();
+        assert!(build(2, names(MOST_FEATURES)).is_ok());
+        assert!(build(2, names(MOST_FEATURES + 1)).is_err());
+        assert!(build(2, vec!["f".repeat(LONGEST_NAME + 1)]).is_err() && build(2, vec![String::new()]).is_err());
     }
 
     /// An agent learns where the attempt's outputs go, what it must answer and which code it is of.

@@ -38,6 +38,7 @@ export function runState({ state, remark }: RunRow): StateView {
     case "limitKept":
     case "limitTooSmall":
     case "poolWait":
+    case "featureMissing":
     case "sent":
       return { word: "Waiting", mark: "wait", tone: "wait", group: "waiting" };
     default:

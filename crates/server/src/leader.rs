@@ -8,7 +8,7 @@
 //! that ran out on this node's clock, or a fact the core could not fold. What was not committed is dropped, and the
 //! node rebuilds its state from the journal before it may lead again.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io::Read as _;
 use std::pin::Pin;
@@ -16,8 +16,9 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use ostro_core::fact::{self, Fact};
-use ostro_core::leader::{Effect, Input, Leader, MAX_FACTS, Output, PARAMS_ROOM, Refusal, Reply as CoreReply};
+use ostro_core::leader::{Input, Leader, MAX_FACTS, Output, PARAMS_ROOM, Refusal, Reply as CoreReply};
 use ostro_core::model::{Ms, RunId};
+use ostro_proto::v2::ToAgent;
 use ostro_store::{Held, MOST_BYTES, MOST_ROWS, NewFact, NewKey, Store, StoreError};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -80,7 +81,8 @@ struct Rows {
 
 /// What leaves once an output's facts are committed.
 struct Release {
-    effects: Vec<Effect>,
+    /// Each with the agent and the stream it was decided for.
+    messages: Vec<(String, u64, ToAgent)>,
     reply: Option<(Reply, Result<Answer, Status>)>,
 }
 
@@ -118,6 +120,9 @@ struct Leading<'a> {
     epoch: i64,
     clock: Clock,
     leader: Leader,
+    /// By agent, the stream whose `Up` the core has been given and that is not cut. The hub may have a newer one, whose
+    /// `Up` still waits in the inbox: what is decided until then is not for that one.
+    streams: HashMap<String, u64>,
     recent: Recent,
     built: Built,
     /// The journal ends here, as far as this term has committed.
@@ -165,6 +170,7 @@ pub async fn lead(
         epoch: held.epoch,
         clock,
         leader,
+        streams: HashMap::new(),
         recent: follower.recent,
         built: Built::default(), // the last one was made without what a leader knows
         last_seq: held.last_seq,
@@ -190,7 +196,8 @@ pub async fn lead(
             () = sleep_until(wakeup.unwrap_or(now)), if wakeup.is_some() && room => term.decide(Input::Tick, None)?,
             read = reads.recv(), if room => term.read(read.context("the gateway is gone")?)?,
             command = commands.recv(), if room => {
-                let Command { input, reply } = command.context("the gateway is gone")?;
+                let Command { input, reply, session } = command.context("the gateway is gone")?;
+                term.follow(&input, session);
                 term.decide(input, reply)?;
             }
         }
@@ -214,6 +221,15 @@ pub async fn lead(
 }
 
 impl Leading<'_> {
+    /// Keeps `streams`, before the core decides on the input.
+    fn follow(&mut self, input: &Input, session: Option<u64>) {
+        match (input, session) {
+            (Input::AgentUp { agent, .. }, Some(session)) => drop(self.streams.insert(agent.clone(), session)),
+            (Input::AgentCut { agent }, _) => drop(self.streams.remove(agent)),
+            _ => {}
+        }
+    }
+
     fn decide(&mut self, input: Input, reply: Option<Reply>) -> anyhow::Result<()> {
         let output = self.leader.decide(input, self.clock.now());
         if let Some(fault) = output.fault {
@@ -229,14 +245,21 @@ impl Leading<'_> {
         for (run, row) in ended {
             self.recent.keep(run, &row);
         }
-        self.queue(facts, Release { effects, reply: answer })
+        // One for an agent without a stream goes nowhere: it is told again after its next `Up`.
+        let messages = effects.into_iter().filter_map(|effect| {
+            let (agent, message) = wire::to_agent(self.epoch, effect);
+            let session = *self.streams.get(&agent)?;
+            Some((agent, session, message))
+        });
+        let messages = messages.collect();
+        self.queue(facts, Release { messages, reply: answer })
     }
 
     /// Answers from the state as it will be once everything decided so far is committed.
     fn read(&mut self, read: Read) -> anyhow::Result<()> {
         let state = (self.leader.state(), self.decided);
         let (reply, answer) = standby::answer(read, state, &self.recent, Some(&self.leader), &mut self.built);
-        self.queue(Vec::new(), Release { effects: Vec::new(), reply: Some((reply, answer)) })
+        self.queue(Vec::new(), Release { messages: Vec::new(), reply: Some((reply, answer)) })
     }
 
     fn queue(&mut self, facts: Vec<Fact>, release: Release) -> anyhow::Result<()> {
@@ -331,10 +354,9 @@ impl Leading<'_> {
         if Instant::now() >= self.valid_until {
             bail!("the lease ran out before the effects could be released");
         }
-        for Release { effects, reply } in releases {
-            for effect in effects {
-                let (agent, message) = wire::to_agent(self.epoch, effect);
-                self.hub.send(&agent, message);
+        for Release { messages, reply } in releases {
+            for (agent, session, message) in messages {
+                self.hub.send(&agent, session, message);
             }
             if let Some((reply, answer)) = reply {
                 drop(reply.send(answer)); // the caller may have given up
@@ -405,6 +427,76 @@ async fn keep_partitions(store: Store) {
             if let Err(error) = result {
                 warn!("journal partitions: {error}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use ostro_core::leader::Build;
+    use serde_json::json;
+    use tokio::sync::oneshot;
+
+    use super::*;
+    use crate::views::tests::{flow, task};
+
+    /// A message is for the stream whose `Up` the core has been given, not for the newest one the hub has: while the
+    /// `Up` of that one waits in the inbox, the core still decides for the one before.
+    ///
+    /// The inbox is filled without an await, and all of this is one task: the leader sees none of it before it is whole.
+    #[tokio::test]
+    async fn what_is_decided_while_a_newer_streams_up_waits_does_not_go_to_that_stream() {
+        let store = Store::memory();
+        let asked_at = Instant::now();
+        let held = store.take_over("node", "http://node.test", LEASE).await.unwrap().unwrap();
+        let follower = Follower::load(&store).await.unwrap();
+        let (reads, mut asked) = mpsc::channel(1);
+        let (hub, (_stop, mut stopping)) = (Hub::new(reads), watch::channel(false));
+        let term = Term { own: store.clone(), held, asked_at };
+        let led = lead(term, &store, follower, &hub, &mut asked, &mut stopping);
+
+        let test = async {
+            while hub.leader().is_none() {
+                tokio::task::yield_now().await;
+            }
+            let (_, inbox) = hub.leader().unwrap();
+            let open = |features: &[&str]| {
+                let (stream, heard) = mpsc::channel(10);
+                let opened = hub.open("w", stream).unwrap();
+                let features = features.iter().map(|&feature| feature.to_owned()).collect();
+                let build = Build { protocol: 2, features };
+                let up = Input::AgentUp { agent: "w".into(), pool: "p".into(), capacity: 1, build, attempts: vec![] };
+                (opened, up, heard)
+            };
+            let ask = |input| {
+                let (reply, answer) = oneshot::channel();
+                assert!(inbox.try_send(Command { input, reply: Some(reply), session: None }).is_ok());
+                answer
+            };
+
+            let (old, up, _heard) = open(&["code"]);
+            assert!(hub.forward("w", old.session, inbox.try_reserve().unwrap(), up));
+            let image = format!("code:sha256:{}", "0".repeat(64));
+            let _put = ask(Input::PutFlow(flow("f", &[task("a", json!({}))], json!({"image": image}))));
+            let (flow, key) = ("f".to_owned(), "k".to_owned());
+            let run = ask(Input::Trigger { flow, key, params: json!({}), existing: None, partition: None });
+            let (new, up, mut heard) = open(&[]);
+            assert!(hub.forward("w", new.session, inbox.try_reserve().unwrap(), up));
+            let last = ask(Input::SetLimit { name: "x".into(), capacity: 1 });
+
+            run.await.unwrap().unwrap();
+            // Answers and messages leave in the order they were decided in.
+            last.await.unwrap().unwrap();
+            let heard = heard.try_recv();
+            assert!(matches!(heard, Err(mpsc::error::TryRecvError::Empty)), "decided for the stream before: {heard:?}");
+            // Not because nothing was assigned.
+            let facts = store.read_page(0, 100).await.unwrap().facts;
+            assert_eq!(facts.iter().filter(|fact| fact.kind == "task_assigned").count(), 1);
+        };
+        tokio::select! {
+            ended = led => panic!("the term ended: {ended:?}"),
+            done = tokio::time::timeout(Duration::from_secs(10), test) => done.unwrap(),
         }
     }
 }

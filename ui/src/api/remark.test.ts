@@ -80,6 +80,33 @@ const rows: [string, Why, string, string?][] = [
     "An agent of pool p has room.",
     "Waiting for the next pass.",
   ],
+  [
+    "pool_wait, none of those that have the feature with room",
+    { case: "poolWait", value: { pool: "p", known: true, connected: 2, feature: "code" } },
+    "No agent of pool p with the feature code has room.",
+  ],
+  [
+    "pool_wait, one that has the feature with room",
+    { case: "poolWait", value: { pool: "p", known: true, connected: 2, withRoom: 1, feature: "code" } },
+    "An agent of pool p with the feature code has room.",
+    "Waiting for the next pass.",
+  ],
+  [
+    "pool_wait, not known, with a feature",
+    { case: "poolWait", value: { pool: "p", feature: "code" } },
+    "Waiting for an agent of pool p with the feature code.",
+  ],
+  [
+    "pool_wait, none connected, whatever the feature",
+    { case: "poolWait", value: { pool: "p", known: true, feature: "code" } },
+    "No agent of pool p is connected.",
+  ],
+  [
+    "feature_missing",
+    { case: "featureMissing", value: { pool: "p", feature: "code", connected: 2 } },
+    "Needs the feature code, which no agent of pool p has, of 2 connected.",
+    "Nothing takes this task until an agent that has it connects.",
+  ],
   ["sent", { case: "sent", value: { agent: "agent-1" } }, "Sent to agent-1, which has not accepted it yet."],
   [
     "retry_wait",

@@ -92,7 +92,7 @@ connection.
 
 | From | To | Message | When |
 | --- | --- | --- | --- |
-| host | agent | `host` | first line, once; only from the process the agent started |
+| host | agent | `host {protocol}` | first line, once; only from the process the agent started; another number than the agent's is refused (0025) |
 | agent | host | `fork {id, entrypoint}`, with storage also `log` | an assignment arrived; `entrypoint` is `module:function` or `{"command": [...]}` (0020); `log` is the file for its output (0019) |
 | host | agent | `forked {id, pid}` | the child leads its own process group; the host keeps no `id` |
 | host | agent | `exited {pid, status}` | a task process was reaped, before any later `forked` |

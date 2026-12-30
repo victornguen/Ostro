@@ -11,10 +11,10 @@ use ostro_core::fact::{Fact, Trigger};
 use ostro_core::model::RunId;
 use ostro_proto::console::{
     self, CancelRequest, GetFlowRequest, GetOverviewRequest, GetPastRunRequest, GetRecentRunsRequest, GetRunRequest,
-    GetSourceRequest, GetTaskDataRequest, GetTaskLogRequest, ListEndedRunsRequest, RunState, SetPausedRequest,
-    TriggerRequest,
+    GetSourceRequest, GetTaskDataRequest, GetTaskLogRequest, ListEndedRunsRequest, Rank, RunState, SetPausedRequest,
+    TriggerRequest, remark::Why,
 };
-use ostro_proto::v2::{self as proto, AgentInfo, GetAgentsRequest};
+use ostro_proto::v2::{self as proto, AgentInfo, GetAgentsRequest, to_agent};
 use serde_json::{Value as Json, json};
 use tokio::time::{Duration, Instant, sleep};
 use tonic::{Code, Status};
@@ -379,6 +379,49 @@ async fn every_node_gives_a_tasks_log() {
     std::fs::remove_dir_all(&app).unwrap();
 }
 
+/// Packed code waits for an agent that says it can run it, and every node's console says so. An agent of a build from
+/// before the features, which says nothing, gets the other work meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn packed_code_waits_for_an_agent_with_the_feature_and_the_console_says_so() {
+    let app = app("features");
+    let Some(cluster) = cluster("features", &app).await else { return };
+    let addresses = cluster.addresses();
+    let image = format!("code:sha256:{}", sha256(b"packed"));
+    let mut packed: Json = serde_json::from_str(&flow("packed", &[("a", &[])], None)).unwrap();
+    packed["image"] = json!(image);
+    put_flow(&addresses, packed.to_string()).await;
+    put_flow(&addresses, flow("plain", &[("a", &[])], None)).await;
+    let mut old = FakeAgent::attach(&addresses, "old", 3).await;
+    let waits = trigger(&addresses, "packed", "k").await.run;
+    let goes = trigger(&addresses, "plain", "k").await.run;
+    let assigned = async |agent: &mut FakeAgent| match agent.next(Duration::from_secs(10)).await.unwrap().message {
+        Some(to_agent::Message::Assign(assign)) => (assign.token.unwrap().run, assign.work.unwrap().image),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(assigned(&mut old).await.0, goes, "the older run is not what it can do");
+
+    let missing = console::FeatureMissing { pool: "p".into(), feature: "code".into(), connected: 1 };
+    let why = Some(console::Remark { why: Some(Why::FeatureMissing(missing)) });
+    for console in cluster.consoles() {
+        let told = |overview: &console::Overview| {
+            overview.runs.iter().any(|row| row.run == waits && row.remark == why && row.rank == Rank::Ready as u32)
+        };
+        overview(&mut browser(&console, false), "which feature is missing", told).await;
+    }
+
+    let features = vec!["code".to_owned(), "teleport".to_owned()];
+    let (agent, pool) = ("new".to_owned(), "p".to_owned());
+    let up = proto::Up { agent, pool, capacity: 1, protocol: 2, features: features.clone(), ..Default::default() };
+    let mut new = FakeAgent::attach_as(&addresses, up).await;
+    assert_eq!(assigned(&mut new).await, (waits, image));
+    let (leader, _) = cluster.lease().await.unwrap();
+    let told = client(&addresses[leader]).get_agents(GetAgentsRequest {}).await.unwrap().into_inner().agents;
+    let told: Vec<_> = told.iter().map(|agent| (&*agent.name, agent.protocol, &agent.features)).collect();
+    assert_eq!(told, [("new", 2, &features), ("old", 0, &vec![])]);
+    std::fs::remove_dir_all(&cluster.directory).unwrap();
+    std::fs::remove_dir_all(&app).unwrap();
+}
+
 /// Agents are not journaled: the leader tells them, and a standby refuses, naming the leader.
 #[tokio::test(flavor = "multi_thread")]
 async fn only_the_leader_tells_its_agents() {
@@ -398,7 +441,14 @@ async fn only_the_leader_tells_its_agents() {
     };
     let answer = until(true).await;
     let since_ms = answer.agents[0].since_ms;
-    let expected = AgentInfo { name: "fake".into(), pool: "p".into(), capacity: 3, connected: true, since_ms };
+    let expected = AgentInfo {
+        name: "fake".into(),
+        pool: "p".into(),
+        capacity: 3,
+        connected: true,
+        since_ms,
+        ..Default::default()
+    };
     assert_eq!((answer.epoch, &answer.agents[..]), (epoch, &[expected][..]));
     assert!(since_ms > 0);
     drop(agent);

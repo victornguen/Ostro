@@ -56,7 +56,8 @@ impl World {
             }
             80..=89 => {
                 self.versions += 1;
-                self.flows[flow] = flows::next_version(&mut self.rng, &self.flows[flow], self.versions);
+                let packed = self.plan.packed && flows::packed(flow, self.versions);
+                self.flows[flow] = flows::next_version(&mut self.rng, &self.flows[flow], self.versions, packed);
                 self.feed(node, Input::PutFlow(self.flows[flow].clone()));
             }
             90..=94 => {

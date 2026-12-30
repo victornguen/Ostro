@@ -11,7 +11,7 @@ use ostro_core::leader::{AgentInfo, Leader, Outcome};
 use ostro_core::state::{Place, State, TaskState};
 use serde_json::Value as Json;
 
-use super::World;
+use super::{World, flows};
 use crate::db::{Ms, RunId};
 
 use TaskState::*;
@@ -546,18 +546,27 @@ type Used<'a> = (&'a str, u32, Option<(u32, u32)>);
 /// limit it names does not exist, while one has too little free, or while a task ahead keeps one. A task keeps the
 /// limits it lacks room in, if it waits for nothing but limits that exist, except one it could never fit. What the pass
 /// hands out takes its room at once. So the pass is replayed here, from the counts at its beginning, and each task is
-/// judged by the counts of the moment the pass came to it.
+/// judged by the counts of the moment the pass came to it. For a task of packed code only the agents that said they run
+/// it count: with none of them it waits, and keeps nothing.
 ///
 /// The counts and the queues are the core's own indexes, read from its state: this judges the pass, not them. An index
 /// that is wrong misleads both. What really runs and holds is judged from the journal and from the agents' processes.
 ///
 /// Not judged: a decision that left work for the next one, whose pass was cut short or did not run. The pass that ends
-/// that work is judged. Nor is the choice among a pool's agents, as long as it is one of them, connected and with room.
-pub(super) fn check_waiting(leader: &Leader, before: &BTreeMap<String, BTreeSet<Place>>, facts: &[Fact], clock: Ms) {
+/// that work is judged. Nor is the choice among a pool's agents, as long as it is one of them, connected, with room and
+/// able to run the task.
+///
+/// Returns how many tasks of packed code wait only for such an agent, while others of their pool have room.
+pub(super) fn check_waiting(
+    leader: &Leader,
+    before: &BTreeMap<String, BTreeSet<Place>>,
+    facts: &[Fact],
+    clock: Ms,
+) -> usize {
     let state = leader.state();
     // Journaled time never goes back, so a leader whose clock is behind it decides at the journal's time.
     if leader.next_wakeup().is_some_and(|at| at <= clock.max(state.time())) {
-        return;
+        return 0;
     }
     let ir = |run: RunId| state.flow_of(run).expect("invariant 4: a task of an unknown run is ready").ir();
     let uses = |run: RunId, task: u16| &ir(run).tasks[usize::from(task)].limits;
@@ -591,10 +600,15 @@ pub(super) fn check_waiting(leader: &Leader, before: &BTreeMap<String, BTreeSet<
         }
     }
     let mut kept = BTreeSet::new();
+    let mut passed_over = 0;
     for (pool, queue) in &queues {
         for &(_, run, task) in queue {
             let has_room = |agent: &AgentInfo<'_>| load.get(agent.name).copied().unwrap_or(0) < agent.capacity as usize;
-            let open = leader.agents().any(|agent| agent.connected && agent.pool == pool && has_room(&agent));
+            let packed = flows::is_packed(&ir(run).image);
+            let can = |agent: &AgentInfo<'_>| !packed || agent.build.features.contains("code");
+            let may_take = |agent: &AgentInfo<'_>| agent.connected && agent.pool == pool && has_room(agent);
+            let open = leader.agents().any(|agent| may_take(&agent) && can(&agent));
+            passed_over += usize::from(!open && leader.agents().any(|agent| may_take(&agent)));
             let (now, most) = (active[&run], ir(run).max_active_tasks);
             let limits = uses(run, task).iter().map(|used| {
                 let name = used.name.as_str();
@@ -611,14 +625,14 @@ pub(super) fn check_waiting(leader: &Leader, before: &BTreeMap<String, BTreeSet<
             };
             assert!(
                 fits == agent.is_some(),
-                "{found}: task {task} of run {run}; when the pass came to it, pool {pool} had an agent with room: \
-                 {open}; its run had {now} of {most} tasks active; its limits were (name, weight, held and capacity) \
-                 {limits:?}; tasks ahead kept {kept:?}"
+                "{found}: task {task} of run {run}; when the pass came to it, pool {pool} had an agent with room that \
+                 can run it (packed code: {packed}): {open}; its run had {now} of {most} tasks active; its limits \
+                 were (name, weight, held and capacity) {limits:?}; tasks ahead kept {kept:?}"
             );
             if let Some(agent) = agent {
                 let chosen = leader.agents().find(|chosen| chosen.name == *agent);
                 assert!(
-                    chosen.as_ref().is_some_and(|agent| agent.connected && agent.pool == pool && has_room(agent)),
+                    chosen.as_ref().is_some_and(|agent| may_take(agent) && can(agent)),
                     "a task was handed to an agent that may not take it: task {task} of run {run}, of pool {pool}, went \
                      to {agent}, {chosen:?}"
                 );
@@ -631,6 +645,7 @@ pub(super) fn check_waiting(leader: &Leader, before: &BTreeMap<String, BTreeSet<
             }
         }
     }
+    passed_over
 }
 
 impl World {

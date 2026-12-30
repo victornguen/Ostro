@@ -10,8 +10,8 @@ use ostro_core::fact::Token;
 use ostro_core::fact::{Cause, CodecError, Fact, Feature, RunEnd, SkipReason, Trigger, Value, decode, encode};
 use ostro_core::ir::{Flow, Ir, IrError};
 use ostro_core::leader::{
-    ACCEPT_MS, Effect, INLINE_MAX, Input, LEASE_MARGIN_MS, Outcome, PARAMS_ROOM, Phase, Refusal, Reply, SCHEMA_MAX,
-    is_scheduled_key, scheduled_key,
+    ACCEPT_MS, Build, Effect, INLINE_MAX, Input, LEASE_MARGIN_MS, Outcome, PARAMS_ROOM, Phase, Refusal, Reply,
+    SCHEMA_MAX, is_scheduled_key, scheduled_key,
 };
 use ostro_core::schedule::{Planned, Schedule};
 use ostro_core::state::{State, TaskState};
@@ -137,6 +137,7 @@ fn a_retry_names_the_image_of_its_runs_version() {
         (work.version, work.image, work.attempt)
     };
     let mut bench = Bench::with(version("1", "code:sha256:one"));
+    bench.agent_with("w", 10, Build { features: ["code".to_owned()].into(), ..Build::default() });
     let old = bench.trigger("old");
     assert_eq!(named(&bench, old), ("1".into(), "code:sha256:one".into(), 1));
     bench.run("a", failed());
@@ -1166,13 +1167,88 @@ fn a_reconnecting_agent_is_reconciled_with_the_journal() {
     let mut unknown = running;
     unknown.nonce ^= 1;
     let attempts = vec![(unknown, ostro_core::leader::Phase::Running)];
-    bench.send(Input::AgentUp { agent: "w".into(), pool: "p".into(), capacity: 10, attempts });
+    bench.send(Input::AgentUp {
+        agent: "w".into(),
+        pool: "p".into(),
+        capacity: 10,
+        build: Default::default(),
+        attempts,
+    });
     assert!(matches!(bench.out.effects[0], Effect::Kill { token, .. } if token == unknown));
     assert!(matches!(bench.out.effects[1], Effect::Assign { token, .. } if token == assigned), "sent again");
     assert_eq!(bench.out.effects.len(), 2);
     assert!(bench.out.facts.is_empty());
     let task = bench.leader.state().task(run, 0).unwrap();
     assert_eq!((task.state, task.token), (TaskState::Running, Some(running)), "left out is not proof of loss");
+}
+
+/// A message that was decided for an agent's stream is lost with that stream. The next one starts with an `Up` of the
+/// attempts the agent has. Then it asks for the start of those it has prepared, sends its results again and renews what
+/// it runs. So every kind of message comes again.
+#[test]
+fn what_an_agent_did_not_hear_is_said_again_after_its_next_up() {
+    let up = |attempts: Vec<(Token, Phase)>| {
+        let (agent, pool) = ("w".to_owned(), "p".to_owned());
+        Input::AgentUp { agent, pool, capacity: 10, build: Default::default(), attempts }
+    };
+    let begin = || {
+        let mut bench = Bench::with(flow(vec![task("a", json!({}))], json!({})));
+        let run = bench.trigger("k");
+        let (agent, token) = bench.token("a");
+        (bench, run, agent, token)
+    };
+
+    // The assignment, which the agent does not have then.
+    let (mut bench, _, agent, token) = begin();
+    bench.send(up(vec![]));
+    assert!(matches!(&bench.out.effects[..], [Effect::Assign { token: again, .. }] if *again == token));
+
+    // The start.
+    bench.send(Input::Accepted { agent: agent.clone(), token });
+    bench.send(up(vec![(token, Phase::Prepared)]));
+    bench.send(Input::AskStart { agent: agent.clone(), token });
+    assert_eq!(bench.out.effects, [Effect::Start { agent: agent.clone(), token }]);
+
+    // The answer to a renewal, with the number of the new one.
+    bench.send(Input::Renew { agent: agent.clone(), token, seq: 1 });
+    bench.send(up(vec![(token, Phase::Running)]));
+    bench.send(Input::Renew { agent: agent.clone(), token, seq: 2 });
+    assert!(matches!(bench.out.effects[..], [Effect::Renewed { seq: 2, .. }]));
+
+    // That the result is taken. It counts once.
+    let result = || Input::Result { agent: agent.clone(), token, outcome: ok() };
+    bench.send(result());
+    bench.send(up(vec![(token, Phase::Finished)]));
+    bench.send(result());
+    assert_eq!(bench.out.effects, [Effect::Settled { agent: agent.clone(), token }]);
+    assert!(bench.out.facts.is_empty());
+
+    // That an assignment is given up, told to the agent when it did not accept in time.
+    let (mut bench, _, agent, token) = begin();
+    bench.send(Input::AgentCut { agent: agent.clone() });
+    bench.wait_until(T0 + ACCEPT_MS);
+    assert_eq!(bench.out.effects, [Effect::Abandon { agent: agent.clone(), token }]);
+    bench.send(up(vec![(token, Phase::Prepared)]));
+    assert_eq!(bench.out.effects[0], Effect::Abandon { agent, token });
+
+    // A kill, whatever the agent says of the attempt, and even once the task is over without it.
+    for reported in [vec![], vec![Phase::Prepared], vec![Phase::Running]] {
+        let (mut bench, run, agent, token) = begin();
+        bench.send(Input::Accepted { agent: agent.clone(), token });
+        bench.send(Input::Cancel { run });
+        let kill = [Effect::Kill { agent, token }];
+        assert_eq!(bench.out.effects, kill);
+        bench.send(up(reported.into_iter().map(|phase| (token, phase)).collect()));
+        assert_eq!(bench.out.effects, kill);
+    }
+    let (mut bench, run, agent, token) = begin();
+    bench.send(Input::Accepted { agent: agent.clone(), token });
+    bench.send(Input::Cancel { run });
+    bench.send(Input::AgentCut { agent: agent.clone() });
+    bench.wait_until(T0 + 10 * HOUR);
+    assert_eq!(bench.end(run), Some(RunEnd::Cancelled));
+    bench.send(up(vec![(token, Phase::Running)]));
+    assert_eq!(bench.out.effects, [Effect::Kill { agent, token }]);
 }
 
 /// An agent's list of attempts may be old or repeated: leaving an attempt out of it never ends the attempt.
@@ -1186,6 +1262,7 @@ fn an_attempt_left_out_of_an_agents_list_ends_only_by_its_lease() {
         agent: agent.clone(),
         pool: "p".into(),
         capacity: 10,
+        build: Default::default(),
         attempts,
     };
     // Empty, repeated, and older (from before the start): none of them may start a second attempt.
@@ -1206,7 +1283,13 @@ fn an_attempt_left_out_of_an_agents_list_ends_only_by_its_lease() {
     let (agent, token) = bench.start("a");
     let started = bench.now;
     bench.send(Input::Cancel { run });
-    bench.send(Input::AgentUp { agent: agent.clone(), pool: "p".into(), capacity: 10, attempts: vec![] });
+    bench.send(Input::AgentUp {
+        agent: agent.clone(),
+        pool: "p".into(),
+        capacity: 10,
+        build: Default::default(),
+        attempts: vec![],
+    });
     assert!(bench.out.facts.is_empty());
     assert_eq!(bench.out.effects, [Effect::Kill { agent, token }]);
     bench.wait_until(started + LEASE + LEASE_MARGIN_MS - 1);
@@ -1223,12 +1306,18 @@ fn an_agent_that_tells_no_room_is_given_nothing_until_it_tells_room_again() {
     let first = bench.trigger("k1");
     let (agent, token) = bench.start("a");
     let attempts = vec![(token, Phase::Running)];
-    bench.send(Input::AgentUp { agent: agent.clone(), pool: "p".into(), capacity: 0, attempts: attempts.clone() });
+    bench.send(Input::AgentUp {
+        agent: agent.clone(),
+        pool: "p".into(),
+        capacity: 0,
+        build: Default::default(),
+        attempts: attempts.clone(),
+    });
     assert!(bench.out.facts.is_empty() && bench.out.effects.is_empty(), "{:?}", bench.out);
     let second = bench.trigger("k2");
     assert_eq!(bench.state_of(second, 0), TaskState::Ready, "given to an agent that told no room");
     assert_eq!(bench.state_of(first, 0), TaskState::Running);
-    bench.send(Input::AgentUp { agent, pool: "p".into(), capacity: 10, attempts });
+    bench.send(Input::AgentUp { agent, pool: "p".into(), capacity: 10, build: Default::default(), attempts });
     assert_eq!(bench.state_of(second, 0), TaskState::Assigned);
     assert_eq!(bench.state_of(first, 0), TaskState::Running);
 }
@@ -1242,7 +1331,13 @@ fn an_assigned_attempt_its_agent_reports_running_keeps_its_slot_for_a_lease() {
     let (agent, token) = bench.token("a");
     let reported = bench.now;
     let attempts = vec![(token, Phase::Running)];
-    bench.send(Input::AgentUp { agent: agent.clone(), pool: "p".into(), capacity: 10, attempts });
+    bench.send(Input::AgentUp {
+        agent: agent.clone(),
+        pool: "p".into(),
+        capacity: 10,
+        build: Default::default(),
+        attempts,
+    });
     assert!(bench.out.facts.is_empty());
     assert_eq!(bench.out.effects, [Effect::Kill { agent, token }]);
     bench.wait_until(reported + LEASE + LEASE_MARGIN_MS - 1);
