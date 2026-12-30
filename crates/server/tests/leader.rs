@@ -14,7 +14,8 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
 
 use crate::cluster::{
-    Cluster, FakeAgent, TestAgent, ask, client, enable_feature, flow, put_flow, trigger, trigger_with,
+    Cluster, FakeAgent, Forwarder, TestAgent, address, ask, client, enable_feature, flow, put_flow, trigger,
+    trigger_with,
 };
 
 const ONE: [(&str, &[&str]); 1] = [("only", &[])];
@@ -295,40 +296,175 @@ async fn a_refused_batch_is_logged_without_values() {
     assert!(!trigger(&addresses, "f", "fine").await.existed);
 }
 
-async fn applied(db: &sqlx::PgPool, version: i64) -> i64 {
-    sqlx::query_scalar("select count(*) from _sqlx_migrations where version = $1")
-        .bind(version)
-        .fetch_one(db)
-        .await
-        .unwrap()
+/// Takes the last change of the schema back, as if the servers started from now on were of the release that brings it.
+async fn undo_the_last_change(db: &sqlx::PgPool) {
+    sqlx::raw_sql("drop table fact_archive; delete from schema_change where version = 2").execute(db).await.unwrap();
 }
 
-/// A node that starts during a rolling upgrade must not migrate under the leader; the next leader does.
+async fn slow_down_the_change(db: &sqlx::PgPool, seconds: u32) {
+    let sql = format!(
+        "create function slow() returns event_trigger language plpgsql as $$ begin
+             if exists (select from pg_event_trigger_ddl_commands()
+                        where object_identity = 'public.fact_archive') then perform pg_sleep({seconds}); end if;
+         end $$;
+         create event trigger slow on ddl_command_end when tag in ('CREATE TABLE') execute function slow()"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(db).await.unwrap();
+}
+
+const CHANGED: &str = "select count(*) from schema_change where version = 2";
+
+/// During a rolling upgrade the first node of the new release changes the schema, however long that takes, and whoever
+/// leads goes on.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_starting_node_does_not_migrate_under_the_leader() {
+async fn a_starting_node_changes_the_schema_while_the_leader_leads() {
     let Some(mut cluster) = Cluster::start("migrate", &[]).await else { return };
     let addresses = cluster.addresses();
     put_flow(&addresses, flow("f", &ONE, None)).await;
     let (leader, epoch) = cluster.lease().await.unwrap();
-    // As if the new release added the last migration, which may be run again: the schema file is written that way,
-    // and so must every later one be.
-    let last: i64 =
-        sqlx::query_scalar("select max(version) from _sqlx_migrations").fetch_one(&cluster.db).await.unwrap();
-    sqlx::query("delete from _sqlx_migrations where version = $1").bind(last).execute(&cluster.db).await.unwrap();
+    undo_the_last_change(&cluster.db).await;
+    slow_down_the_change(&cluster.db, 7).await; // longer than the lease
     let standby = (leader + 1) % 3;
     cluster.servers[standby].kill();
+    let start = Instant::now();
     cluster.servers[standby] = cluster.server(standby);
-    sleep(Duration::from_secs(2)).await;
-    assert_eq!(applied(&cluster.db, last).await, 0, "a standby migrated");
-    assert_eq!(cluster.lease().await, Some((leader, epoch)));
-
-    cluster.servers[leader].kill();
-    cluster.leader(epoch).await;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while applied(&cluster.db, last).await == 0 {
-        assert!(Instant::now() < deadline, "the next leader did not migrate");
+    let (mut runs, mut followed) = (0, 0);
+    while cluster.count(CHANGED).await == 0 {
+        assert!(start.elapsed() < Duration::from_secs(30), "the change was not made");
+        assert!(!trigger(&addresses, "f", &format!("run{runs}")).await.existed);
+        runs += 1;
+        // The node that makes the change follows and answers meanwhile.
+        if let Ok(reply) = client(&addresses[standby]).get_state(proto::GetStateRequest {}).await {
+            followed = reply.into_inner().seq;
+        }
         sleep(Duration::from_millis(100)).await;
     }
+    println!("the change was there after {:?}, {runs} runs were created meanwhile", start.elapsed());
+    assert!(start.elapsed() >= Duration::from_secs(7) && runs > 10, "{:?}, {runs} runs", start.elapsed());
+    assert!(followed > 10, "it did not follow beside the change: seq {followed}");
+    assert_eq!(cluster.lease().await, Some((leader, epoch)));
+}
+
+/// It does not take the lease only to give it up either, which would keep an older node from leading.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_whose_schema_lacks_a_change_does_not_lead_and_says_so() {
+    let Some(mut cluster) = Cluster::start("lacks", &[]).await else { return };
+    put_flow(&cluster.addresses(), flow("f", &ONE, None)).await;
+    let (_, epoch) = cluster.lease().await.unwrap();
+    cluster.servers.iter_mut().for_each(cluster::Process::kill);
+    undo_the_last_change(&cluster.db).await;
+    // The change cannot be made: something else has the name.
+    sqlx::raw_sql("create view fact_archive as select 1 as n").execute(&cluster.db).await.unwrap();
+    let before = cluster.log(0).len();
+    cluster.servers[0] = cluster.server(0);
+    sleep(Duration::from_secs(10)).await; // two leases
+    let log = cluster.log(0)[before..].to_owned();
+    assert_eq!(cluster.count("select epoch from core_lease").await, epoch, "it took the lease:\n{log}");
+    assert_eq!(cluster.lease().await, None);
+    let said = "the schema lacks what this build needs: 0002 fact archive";
+    assert!(log.contains(said) && log.contains("already exists"), "{log}");
+    // The cause goes, and the node makes the change and leads by itself.
+    sqlx::raw_sql("drop view fact_archive").execute(&cluster.db).await.unwrap();
+    assert_eq!(cluster.leader(epoch).await, (0, epoch + 1));
+    assert_eq!(cluster.count(CHANGED).await, 1);
+}
+
+/// As after a restore to an earlier moment: the nodes that run looked at their start, and the change was there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_that_is_lost_under_running_nodes_is_made_before_one_leads() {
+    let Some(mut cluster) = Cluster::start("undone", &[]).await else { return };
+    put_flow(&cluster.addresses(), flow("f", &ONE, None)).await;
+    let (leader, epoch) = cluster.lease().await.unwrap();
+    sleep(Duration::from_secs(1)).await; // each node has looked
+    undo_the_last_change(&cluster.db).await;
+    cluster.servers[leader].kill();
+    let (next, _) = cluster.leader(epoch).await;
+    assert_ne!(next, leader);
+    assert_eq!(cluster.count(CHANGED).await, 1);
+}
+
+/// What the server that makes a change finds when nothing passes on its connections any more, and nothing closes them.
+#[derive(Clone, Copy, Debug)]
+enum Silence {
+    /// The host of the database vanished, and another one answers at its address: the session is nowhere.
+    Vanished,
+    /// Only the way to it is gone: Postgres goes on with the statement until its end.
+    Cut,
+    /// The same while the node waits for its turn, when no statement runs and no transaction is open.
+    Waiting,
+}
+
+/// The first try is lost. The next one takes longer than two looks at its session, and is let be.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_whose_connection_falls_silent_is_given_up_and_made_again() {
+    const TAKES: u32 = 12;
+    // At once, for the time they take. In tasks: a cluster that is dropped blocks its thread.
+    let cases = [Silence::Vanished, Silence::Cut, Silence::Waiting].map(|silence| tokio::spawn(lost(silence, TAKES)));
+    for case in cases {
+        case.await.unwrap();
+    }
+}
+
+async fn lost(silence: Silence, takes: u32) {
+    let name = format!("silent_{silence:?}").to_lowercase();
+    let Some(mut cluster) = Cluster::start(&name, &[]).await else { return };
+    put_flow(&cluster.addresses(), flow("f", &ONE, None)).await;
+    let (_, epoch) = cluster.lease().await.unwrap();
+    cluster.servers.iter_mut().for_each(cluster::Process::kill);
+    undo_the_last_change(&cluster.db).await;
+    slow_down_the_change(&cluster.db, takes).await;
+    let mut turn = cluster.db.acquire().await.unwrap();
+    if let Silence::Waiting = silence {
+        sqlx::raw_sql("select pg_advisory_lock(1751741301, 0)").execute(&mut *turn).await.unwrap();
+    }
+    let forwarder = Forwarder::start(address(&cluster.url)).await;
+    cluster.url = forwarder.url(&cluster.url);
+    let before = cluster.log(0).len();
+    cluster.servers[0] = cluster.server(0);
+    let at_it = match silence {
+        Silence::Waiting => {
+            "select count(*) from pg_stat_activity where query like 'select pg_try_advisory_lock%'
+                             and datname = current_database() and application_name = 'ostro'"
+        }
+        _ => "select count(*) from pg_stat_activity where wait_event = 'PgSleep' and datname = current_database()",
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while cluster.count(at_it).await == 0 {
+        assert!(Instant::now() < deadline, "{silence:?}: the node does not come to the change");
+        sleep(Duration::from_millis(20)).await;
+    }
+    forwarder.fall_silent();
+    let silent = Instant::now();
+    match silence {
+        Silence::Vanished => {
+            let sql = "select count(pg_terminate_backend(pid)) from pg_stat_activity
+                       where application_name = 'ostro' and datname = current_database()";
+            cluster.count(sql).await;
+        }
+        Silence::Cut => {}
+        Silence::Waiting => drop(turn.close().await),
+    }
+    let said = "the connection that changes the schema is lost";
+    let log = |cluster: &Cluster| cluster.log(0)[before..].to_owned();
+    // The statement that runs has to end first, if it goes on. Then Postgres gives the session 5 s, the node looks every
+    // 5 s, and a busy machine adds something.
+    let running = if let Silence::Cut = silence { takes.into() } else { 0 };
+    let within = Duration::from_secs(running + 15);
+    while !log(&cluster).contains(said) {
+        assert!(silent.elapsed() < within, "{silence:?}: nothing said after {:?}\n{}", silent.elapsed(), log(&cluster));
+        sleep(Duration::from_millis(20)).await;
+    }
+    let noticed = silent.elapsed();
+    while cluster.count(CHANGED).await == 0 {
+        assert!(silent.elapsed() < within + Duration::from_secs(30), "{silence:?}: not made\n{}", log(&cluster));
+        sleep(Duration::from_millis(20)).await;
+    }
+    println!(
+        "{silence:?}: noticed {noticed:?} after the silence, and the change was made after {:?}",
+        silent.elapsed()
+    );
+    assert_eq!(cluster.leader(epoch).await.0, 0);
+    assert_eq!(log(&cluster).matches(said).count(), 1, "{silence:?}:\n{}", log(&cluster));
 }
 
 /// An agent that does not read its messages is cut off, and the core assigns it nothing more: its tasks would wait

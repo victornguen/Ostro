@@ -1,7 +1,7 @@
 //! The facts journal against a real Postgres. Needs `TEST_DATABASE_URL`, and says so when it is missing.
 #![allow(clippy::unwrap_used)]
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ostro_store::{MOST_BYTES, NewFact, NewKey, Store, StoreError};
 use sqlx::postgres::PgConnectOptions;
@@ -17,6 +17,15 @@ async fn database(name: &str) -> Option<String> {
 
 /// The same, with a default time zone for the database's sessions.
 async fn database_in(name: &str, zone: Option<&str>) -> Option<String> {
+    let url = empty_database(name, zone).await?;
+    let store = Store::connect(&url, 0, 1).await.unwrap();
+    store.migrate().await.unwrap();
+    store.keep_fact_partitions().await.unwrap();
+    Some(url)
+}
+
+/// Without a schema.
+async fn empty_database(name: &str, zone: Option<&str>) -> Option<String> {
     let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
         // In CI a skipped suite would show as a pass.
         assert!(
@@ -33,11 +42,7 @@ async fn database_in(name: &str, zone: Option<&str>) -> Option<String> {
     for sql in setup {
         sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&admin).await.unwrap();
     }
-    let url = format!("{}/{name}", url.rsplit_once('/').unwrap().0);
-    let store = Store::connect(&url, 0, 1).await.unwrap();
-    store.migrate().await.unwrap();
-    store.keep_fact_partitions().await.unwrap();
-    Some(url)
+    Some(format!("{}/{name}", url.rsplit_once('/').unwrap().0))
 }
 
 async fn drop_database(url: &str) {
@@ -62,7 +67,8 @@ async fn last_seq(store: &Store) -> i64 {
 
 /// Returns once every one of these sessions waits for a lock, so the test knows the race is really on.
 async fn waiting(observer: &sqlx::PgPool, holders: &[&str]) {
-    let sql = "select count(*) from pg_stat_activity where application_name = any($1) and wait_event_type = 'Lock'";
+    let sql = "select count(*) from pg_stat_activity
+               where application_name = any($1) and wait_event_type = 'Lock' and datname = current_database()";
     let all = async {
         while sqlx::query_scalar::<_, i64>(sql).bind(holders).fetch_one(observer).await.unwrap() < holders.len() as i64
         {
@@ -479,4 +485,207 @@ async fn a_batch_over_the_caps_is_refused_before_it_is_sent() {
     assert!(matches!(a.append(1, 0, &[fact(now, &large)], &[], LEASE).await, Err(StoreError::TooBig { .. })));
     assert_eq!(last_seq(&a).await, 0);
     assert_eq!(a.append(1, 0, &many[1..], &[], LEASE).await.unwrap(), ostro_store::MOST_ROWS as i64);
+}
+
+/// Runs the first migration as every build from before `changes/` does at the start of each term: it refuses a table of
+/// migrations with a row that it does not know, and waits for sqlx's lock.
+async fn strict(pool: &sqlx::PgPool) {
+    // Shorter than a term may wait for it.
+    let run = tokio::time::timeout(Duration::from_secs(3), async { sqlx::migrate!("./migrations").run(pool).await });
+    run.await.unwrap().unwrap();
+}
+
+/// From now on `body` runs inside the change that makes `fact_archive`, in its transaction, as if it were part of it.
+async fn inside_the_change(pool: &sqlx::PgPool, body: &str) {
+    let sql = format!(
+        "create function inside_the_change() returns event_trigger language plpgsql as $$ begin
+             if exists (select from pg_event_trigger_ddl_commands() where object_identity = 'public.fact_archive') then
+                 {body}
+             end if;
+         end $$;
+         create event trigger inside_the_change on ddl_command_end when tag in ('CREATE TABLE')
+             execute function inside_the_change();"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(pool).await.unwrap();
+}
+
+const CHANGES: &str = "select version, installed_on::text from schema_change order by version";
+
+#[tokio::test]
+async fn a_change_this_build_does_not_know_does_not_stop_it() {
+    let Some(url) = database("unknown_change").await else { return };
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let sql = "create table of_a_newer_build (n integer);
+               insert into schema_change (version, description, success, checksum, execution_time)
+               values (9999, 'of a newer build', true, 'x', 0)";
+    sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+    let store = Store::connect(&url, 0, 1).await.unwrap();
+    store.create().await.unwrap();
+    store.migrate().await.unwrap();
+    store.check_schema().await.unwrap();
+    let a = leader(&url, "journal-unknown-change-a").await;
+    let held = a.take_over("journal-unknown-change-a", "a:1", LEASE).await.unwrap().unwrap();
+    assert_eq!(a.append(held.epoch, 0, &[fact(held.now, b"1")], &[], LEASE).await.unwrap(), 1);
+    drop_database(&url).await;
+}
+
+#[tokio::test]
+async fn a_database_migrated_by_the_strict_rule_takes_the_later_changes() {
+    let Some(url) = empty_database("strict", None).await else { return };
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    strict(&pool).await;
+    let store = Store::connect(&url, 0, 1).await.unwrap();
+    let lacks = "the schema lacks what this build needs: 0002 fact archive";
+    assert_eq!(store.check_schema().await.unwrap_err().to_string(), lacks);
+    store.migrate().await.unwrap();
+    store.check_schema().await.unwrap();
+    let first: Vec<(i64, String)> = sqlx::query_as(CHANGES).fetch_all(&pool).await.unwrap();
+    assert_eq!(first.iter().map(|change| change.0).collect::<Vec<_>>(), [2]);
+    sqlx::raw_sql("select shard, day, first_seq, last_seq, archived_at from fact_archive")
+        .execute(&pool)
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    let second: Vec<(i64, String)> = sqlx::query_as(CHANGES).fetch_all(&pool).await.unwrap();
+    assert_eq!(first, second, "the second time does nothing");
+    // Another change under the same number is not the one that this build needs, and is not run over.
+    sqlx::raw_sql("update schema_change set checksum = 'x'").execute(&pool).await.unwrap();
+    assert_eq!(store.check_schema().await.unwrap_err().to_string(), lacks);
+    assert!(matches!(store.migrate().await, Err(StoreError::Migration(_))));
+    // The older build finds what it knows, and no more: its next term begins as before.
+    strict(&pool).await;
+    drop_database(&url).await;
+}
+
+#[tokio::test]
+async fn a_change_longer_than_the_lease_completes() {
+    const LEASE: Duration = Duration::from_secs(5);
+    let Some(url) = empty_database("long_change", None).await else { return };
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    strict(&pool).await;
+    inside_the_change(&pool, "perform pg_sleep(6);").await;
+    let store = Store::connect(&url, 0, 1).await.unwrap();
+    store.keep_fact_partitions().await.unwrap();
+    let start = Instant::now();
+    let change = tokio::spawn(async move { store.migrate().await });
+    let sleeping =
+        "select count(*) from pg_stat_activity where datname = current_database() and wait_event = 'PgSleep'";
+    while sqlx::query_scalar::<_, i64>(sleeping).fetch_one(&pool).await.unwrap() == 0 {
+        assert!(start.elapsed() < Duration::from_secs(5) && !change.is_finished(), "the change never slept");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Meanwhile an older build begins a term, which runs its migrations, and leads.
+    let a = leader(&url, "journal-long-change-a").await;
+    let held = a.take_over("journal-long-change-a", "a:1", LEASE).await.unwrap().unwrap();
+    strict(&pool).await;
+    let (mut seq, mut slowest) = (0, Duration::ZERO);
+    while !change.is_finished() {
+        let sent = Instant::now();
+        seq = a.append(held.epoch, seq, &[fact(held.now, b"1")], &[], LEASE).await.unwrap();
+        slowest = slowest.max(sent.elapsed());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    change.await.unwrap().unwrap();
+    let took = start.elapsed();
+    println!("the change took {took:?}; {seq} batches meanwhile, the slowest in {slowest:?}");
+    assert!(took >= Duration::from_secs(6) && seq > 100, "{took:?}, {seq} batches");
+    let changes: Vec<(i64, String)> = sqlx::query_as(CHANGES).fetch_all(&pool).await.unwrap();
+    assert_eq!(changes.len(), 1);
+    drop_database(&url).await;
+}
+
+/// The change needs a lock that conflicts with every batch.
+#[tokio::test]
+async fn a_change_does_not_wait_behind_the_leaders_writes_for_ever() {
+    let Some(url) = empty_database("locked_change", None).await else { return };
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    strict(&pool).await;
+    inside_the_change(&pool, "lock table core_lease in access exclusive mode;").await;
+    let store = Store::connect(&url, 0, 1).await.unwrap();
+    store.keep_fact_partitions().await.unwrap();
+    let a = leader(&url, "journal-locked-change-a").await;
+    let held = a.take_over("journal-locked-change-a", "a:1", LEASE).await.unwrap().unwrap();
+    let gives_up = |tried: Result<(), StoreError>| {
+        let refused = tried.unwrap_err().to_string();
+        assert!(refused.contains("lock timeout"), "{refused}");
+    };
+
+    // A batch that stays open.
+    let mut batch = pool.begin().await.unwrap();
+    sqlx::query("update core_lease set address = address").execute(&mut *batch).await.unwrap();
+    let start = Instant::now();
+    let tried = tokio::time::timeout(Duration::from_secs(5), store.migrate()).await;
+    let waited = start.elapsed();
+    gives_up(tried.expect("it waits for as long as the batch lasts"));
+    batch.commit().await.unwrap();
+
+    // The reverse: the change waits for a dump, and the leader's batch behind the change.
+    let mut dump = pool.begin().await.unwrap();
+    sqlx::raw_sql("lock table core_lease in access share mode").execute(&mut *dump).await.unwrap();
+    let (mut behind, mut delays) = (vec![], vec![]);
+    for seq in 0..5 {
+        let change = tokio::spawn({
+            let store = store.clone();
+            async move { (store.migrate().await, Instant::now()) }
+        });
+        waiting(&pool, &["ostro"]).await;
+        let sent = Instant::now();
+        a.append(held.epoch, seq, &[fact(held.now, b"1")], &[], LEASE).await.unwrap();
+        delays.push(sent.elapsed());
+        let (tried, gone) = change.await.unwrap();
+        gives_up(tried);
+        behind.push(gone.saturating_duration_since(sent));
+    }
+    println!("the change gave up after {waited:?}; batches were behind it for {behind:?} and took {delays:?}");
+    // 200 ms, and what a busy machine adds. Not how long the batches took: a commit of theirs may be slow by itself.
+    assert!(behind.iter().all(|behind| *behind < Duration::from_millis(700)), "{behind:?}");
+    dump.rollback().await.unwrap();
+
+    store.migrate().await.unwrap();
+    assert_eq!(a.append(held.epoch, 5, &[fact(held.now, b"1")], &[], LEASE).await.unwrap(), 6);
+    drop_database(&url).await;
+}
+
+/// A statement that waits for the turn would keep an old snapshot, for which `create index concurrently` by the node that
+/// has the turn waits, as each needs the other to end first.
+#[tokio::test]
+async fn a_node_that_waits_for_its_turn_holds_nothing_open() {
+    let Some(url) = empty_database("turn", None).await else { return };
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    strict(&pool).await;
+    let mut turn = pool.acquire().await.unwrap();
+    sqlx::raw_sql("select pg_advisory_lock(1751741301, 0); set lock_timeout = '200ms'")
+        .execute(&mut *turn)
+        .await
+        .unwrap();
+    let store = Store::connect(&url, 0, 1).await.unwrap();
+    let waits = tokio::spawn(async move { store.migrate().await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for n in 0..5 {
+        let sql = format!("create index concurrently on_seq_{n} on snapshot (seq)");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&mut *turn).await.unwrap();
+    }
+    if waits.is_finished() {
+        panic!("it does not wait any more: {:?}", waits.await.unwrap());
+    }
+    sqlx::raw_sql("select pg_advisory_unlock(1751741301, 0)").execute(&mut *turn).await.unwrap();
+    waits.await.unwrap().unwrap();
+    drop_database(&url).await;
+}
+
+#[tokio::test]
+async fn two_nodes_that_start_together_apply_each_change_once() {
+    let Some(url) = empty_database("together", None).await else { return };
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    // A sequence counts the tries that were rolled back too. The pause has the other one get there meanwhile.
+    sqlx::raw_sql("create sequence tries").execute(&pool).await.unwrap();
+    inside_the_change(&pool, "perform nextval('tries'), pg_sleep(0.5);").await;
+    let (a, b) = (Store::connect(&url, 0, 1).await.unwrap(), Store::connect(&url, 1, 1).await.unwrap());
+    let (one, two) = tokio::join!(a.create(), b.create());
+    one.unwrap();
+    two.unwrap();
+    let tries: (i64, bool) = sqlx::query_as("select last_value, is_called from tries").fetch_one(&pool).await.unwrap();
+    assert_eq!(tries, (1, true));
+    drop_database(&url).await;
 }

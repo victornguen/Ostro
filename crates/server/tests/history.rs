@@ -14,8 +14,8 @@ use serde_json::json;
 use tokio::time::{Instant, sleep};
 
 use crate::cluster::{
-    Cluster, Forwarder, HistoryDatabase, LIMIT, Load, TASKS, TestAgent, ends, flow, put_flow, set_limit, settle,
-    trigger,
+    Cluster, Forwarder, HistoryDatabase, LIMIT, Load, TASKS, TestAgent, address, ends, flow, put_flow, set_limit,
+    settle, trigger,
 };
 
 fn work(_: &Token) -> Duration {
@@ -131,13 +131,10 @@ fn complaints(cluster: &Cluster) -> [BTreeMap<String, usize>; 3] {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_history_database_that_is_away_stops_nothing() {
     let Some(history) = HistoryDatabase::make("away").await else { return };
-    // `postgres://WHO@HOST:PORT/NAME`: the same through a port of the test's own, which leads nowhere at first.
-    let (who, place) = history.url.split_once('@').unwrap();
-    let (host, name) = place.split_once('/').unwrap();
-    let postgres: u16 = host.rsplit_once(':').map_or(5432, |(_, port)| port.parse().unwrap());
-    let nowhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let forwarder = Forwarder::start(nowhere).await;
-    let url = format!("{who}@127.0.0.1:{}/{name}", forwarder.port);
+    // Through a port of the test's own, which leads nowhere at first.
+    let nowhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let forwarder = Forwarder::start(nowhere.clone()).await;
+    let url = forwarder.url(&history.url);
     let Some(cluster) = Cluster::start("away", &[("OSTRO_HISTORY_URL", &url)]).await else { return };
     let _agents = agents(&cluster).await;
     let ended = async |key: &str| {
@@ -158,7 +155,7 @@ async fn a_history_database_that_is_away_stops_nothing() {
     }
     assert_eq!(history.seq().await, 0);
 
-    forwarder.repoint(postgres);
+    forwarder.repoint(address(&history.url));
     history.reaches(cluster.last_seq().await).await;
     assert_eq!(history.ends().await.into_keys().collect::<Vec<_>>(), [first]);
 
@@ -177,7 +174,7 @@ async fn a_history_database_that_is_away_stops_nothing() {
     }
     assert!(history.seq().await < end);
 
-    forwarder.repoint(postgres);
+    forwarder.repoint(address(&history.url));
     history.reaches(end).await;
     let kept = history.ends().await;
     assert!(kept.len() == 2 && kept.contains_key(&second), "{kept:?}");

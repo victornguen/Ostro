@@ -11,7 +11,8 @@ snapshots of the same kinds and fields, in the same form, as the binaries before
 `crates/core/tests/golden.rs` compares the bytes with files written before the feature existed, and its second pair
 (`feature-*`) pins the new form. Which facts a decision records may still change without a feature: a later binary
 may refuse what an earlier one accepted (0013), and every node reads and folds both journals alike. A roll-back is
-safe until the feature is enabled, and not after.
+safe until the feature is enabled, and not after. Changes of the schema do not end it earlier: they only add, and what
+an older binary cannot live with waits for a feature too (0024).
 
 - Provisional: `fact::Feature` is an enum of the features this binary knows. A name it does not know is refused where
   it is read: in

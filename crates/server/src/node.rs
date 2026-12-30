@@ -1,10 +1,11 @@
 //! A node's life: follow the journal, take the lease when it is free, lead, and after a term rebuild the state from
 //! the journal before anything else.
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use ostro_store::Store;
-use tokio::sync::{mpsc, watch};
+use ostro_store::{Store, StoreError};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::{Instant, sleep, timeout};
 use tracing::{error, info, warn};
 
@@ -18,6 +19,9 @@ const PAUSE: Duration = Duration::from_secs(1);
 const LONGEST_PAUSE: Duration = Duration::from_secs(64);
 /// Leading for less than this counts as failing to lead.
 const STEADY: Duration = Duration::from_secs(60);
+/// Between two tries to change the schema. A change that waits for a lock holds up the leader's writes for a moment
+/// each time.
+const CHANGE_AGAIN: Duration = Duration::from_secs(5);
 
 pub struct Node {
     /// Where the leader connects for its own writes. `None`: `plain` is a journal in this process's memory, and the
@@ -37,6 +41,8 @@ pub struct Node {
 pub async fn run(node: Node, hub: &Hub, mut reads: mpsc::Receiver<Read>, mut stop: watch::Receiver<bool>) {
     let (seen, mut tail) = watch::channel(0);
     let listener = tokio::spawn(crate::standby::tail(node.plain.clone(), seen));
+    let lacking = Arc::new(Notify::new());
+    let schema = tokio::spawn(keep_schema(node.plain.clone(), lacking.clone()));
     let (mut pause, mut ask_after) = (Duration::ZERO, Instant::now());
     'rebuild: loop {
         let mut follower = match Follower::load(&node.plain).await {
@@ -55,6 +61,12 @@ pub async fn run(node: Node, hub: &Hub, mut reads: mpsc::Receiver<Read>, mut sto
                 Ok(Next::Ask) => {}
                 Err(Stop::Fault(fault)) => break 'rebuild park(&fault, reads, &mut stop).await,
                 Err(Stop::Store(error)) => warn!("cannot read the journal: {error}"),
+            }
+            // It would take the lease only to drop it, again and again, and keep an older node from leading.
+            if node.plain.check_schema().await.is_err() {
+                lacking.notify_one(); // the task says why
+                ask_after = Instant::now() + PAUSE;
+                continue;
             }
             let asked_at = Instant::now();
             let Some(term) = take_over(&node, asked_at).await else { continue };
@@ -81,6 +93,34 @@ pub async fn run(node: Node, hub: &Hub, mut reads: mpsc::Receiver<Read>, mut sto
         }
     }
     listener.abort();
+    schema.abort();
+}
+
+/// Brings the schema up to date: at the start, and whenever the node finds it `lacking`. Beside the node's loop, which
+/// follows and answers however long a change takes, and never under the lease.
+async fn keep_schema(store: Store, lacking: Arc<Notify>) {
+    loop {
+        match store.check_schema().await {
+            Ok(()) => {
+                lacking.notified().await;
+                continue;
+            }
+            Err(lacks @ StoreError::Lacks(_)) => {
+                info!("this node changes the schema, and does not lead before that is done: {lacks}");
+                let start = Instant::now();
+                // Tried again without another look, which the pool's connections may be too dead for.
+                while let Err(error) = store.migrate().await {
+                    warn!("this node cannot lead, and tries again: {lacks}: {error}");
+                    sleep(CHANGE_AGAIN).await;
+                }
+                info!(took = ?start.elapsed(), "the schema is up to date");
+            }
+            Err(error) => {
+                warn!("cannot read what the schema has: {error}");
+                sleep(CHANGE_AGAIN).await;
+            }
+        }
+    }
 }
 
 async fn take_over(node: &Node, asked_at: Instant) -> Option<Term> {
@@ -129,8 +169,6 @@ pub async fn stopped(stop: &mut watch::Receiver<bool>) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic)]
 pub mod tests {
-    use std::sync::Arc;
-
     use ostro_core::fact::{self, Data, Fact, Token, Value};
     use ostro_core::leader::{Input, Outcome};
     use ostro_core::model::RunId;
@@ -543,6 +581,27 @@ pub mod tests {
             _ = async { tokio::join!(follow, asked) } => {}
             () = commits => {}
         }
+        scratch.drop().await;
+    }
+
+    /// Behind the node's own look before it asks: whatever changed since, a term that lacks a change ends at once.
+    #[tokio::test]
+    async fn a_term_ends_at_once_if_the_schema_lacks_a_change() {
+        let Some(scratch) = Scratch::new("lacks").await else { return };
+        let plain = scratch.store().await;
+        let own = Store::connect_as(&scratch.url, 0, "holder").await.unwrap();
+        let asked_at = Instant::now();
+        let held = own.take_over("holder", "http://node.test", LEASE).await.unwrap().unwrap();
+        let follower = Follower::load(&plain).await.unwrap();
+        let db = PgPool::connect(&scratch.url).await.unwrap();
+        sqlx::raw_sql("drop table fact_archive; delete from schema_change").execute(&db).await.unwrap();
+        let (reads, mut inbox) = mpsc::channel(1);
+        let (hub, (_stop, mut stopping)) = (Hub::new(reads), watch::channel(false));
+        let term = Term { own, held, asked_at };
+        let led = leader::lead(term, &plain, follower, &hub, &mut inbox, &mut stopping);
+        let error = timeout(LEASE, led).await.expect("it leads").unwrap_err();
+        assert_eq!(error.to_string(), "the schema lacks what this build needs: 0002 fact archive");
+        assert!(hub.leader().is_none());
         scratch.drop().await;
     }
 

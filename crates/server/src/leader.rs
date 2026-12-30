@@ -147,8 +147,9 @@ pub async fn lead(
     let Term { own, held, asked_at } = term;
     let valid_until = asked_at + LEASE;
     let clock = Clock::new(held.now, Instant::now());
-    // Here, because nobody else writes now; and before the first batch, which needs a partition for today.
-    timeout_at(valid_until, plain.migrate()).await.context("migrating the schema took too long")??;
+    // The node looked before it asked for the lease. Nothing is changed here: a change may take longer than the lease.
+    timeout_at(valid_until, plain.check_schema()).await.context("reading what the schema has took too long")??;
+    // Before the first batch, which needs a partition for today.
     timeout_at(valid_until, plain.keep_fact_partitions()).await.context("making partitions took too long")??;
     let mut upkeep = JoinSet::new(); // stops its task when the term ends
     upkeep.spawn(keep_partitions(plain.clone()));

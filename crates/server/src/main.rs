@@ -135,7 +135,7 @@ async fn serve() -> anyhow::Result<()> {
     // The leader writes on a connection of its own. These are for the journal's tail, which keeps one, and a second one
     // on the server that writes history; for reads, snapshots, upkeep and the gateway.
     let plain = Store::connect(&url, shard, 10).await?;
-    plain.create().await?; // an existing schema is brought up to date by the next leader
+    plain.create().await?; // an existing schema is brought up to date beside the node's loop
     if let Some(history) = &history {
         // Nobody waits for it, not even at the end: a batch that is cut off leaves nothing behind.
         tokio::spawn(projector::run(plain.clone(), history.clone()));

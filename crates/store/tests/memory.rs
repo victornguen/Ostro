@@ -445,6 +445,7 @@ async fn upkeep_leaves_the_journal_as_it_is(journal: &Journal) {
     let leader = plain.leader().await.unwrap();
     plain.create().await.unwrap();
     plain.migrate().await.unwrap();
+    plain.check_schema().await.unwrap();
     plain.keep_fact_partitions().await.unwrap();
     plain.drop_old_fact_partitions().await.unwrap();
     assert_eq!(payloads(plain).await, [b"1", b"2"]);

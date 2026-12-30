@@ -258,7 +258,7 @@ What they need beyond the toolchain (Rust 1.100, `protoc`, `uv`, `cargo-deny`):
 
 | Variable | For |
 | --- | --- |
-| `TEST_DATABASE_URL` | a Postgres in which the tests may create databases: the store and server suites |
+| `TEST_DATABASE_URL` | a Postgres in which the tests may create databases, as a superuser (some set event triggers): the store and server suites |
 | `OSTRO_TEST_PYTHON` | the interpreter of `python/.venv` after `uv sync` (`$PWD/python/.venv/bin/python`): flows run with the real agent and runner |
 | `OSTRO_TEST_S3`, `OSTRO_TEST_S3_KEY`, `OSTRO_TEST_S3_SECRET` | an S3-compatible store that keeps versions, and `curl`: values passed by reference |
 

@@ -1253,6 +1253,25 @@ async fn a_history_of_before_outputs_is_brought_up_to_date_and_reads_as_not_reco
     scratch.drop().await;
 }
 
+/// As a server of a newer build leaves it: a later change is there, which only adds, and is recorded.
+#[tokio::test]
+async fn an_older_projector_tolerates_a_later_history_change() {
+    let Some(scratch) = Scratch::new("later_change").await else { return };
+    let facts = scripted();
+    project(&mut scratch.projector(0).await, &facts[..5], 1000).await;
+    let sql = "create table history.later (n integer);
+               alter table history.run add column later text;
+               insert into history._sqlx_migrations (version, description, success, checksum, execution_time)
+               values (9999, 'later', true, 'x', 0)";
+    sqlx::raw_sql(sql).execute(&scratch.pool).await.unwrap();
+    let mut projector = scratch.projector(0).await;
+    assert_eq!(projector.cursor(), 5, "it goes on where history was");
+    projector.apply(&facts[5..]).await.unwrap();
+    assert_eq!(projector.cursor(), facts.len() as i64);
+    drop(projector);
+    scratch.drop().await;
+}
+
 /// The pages are read as before the column was there: what they cost was measured without it. The table is put behind a
 /// view on which reading the column is an error.
 #[tokio::test]

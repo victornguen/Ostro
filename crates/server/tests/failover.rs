@@ -296,7 +296,7 @@ async fn postgres_failovers_under_load_gated_by_failovers() {
     let mode = if std::env::var("FAILOVER_STANDBY").is_ok_and(|mode| mode == "async") { "async" } else { "sync" };
     let pair = Pair::up(mode);
     let (mut primary, mut standby) = ("a", "b");
-    let forwarder = Forwarder::start(Pair::port(primary)).await;
+    let forwarder = Forwarder::start(Pair::address(primary)).await;
     let admin = format!("postgres://postgres:postgres@127.0.0.1:{}/postgres", forwarder.port);
     let (cluster, agents) =
         with_agents(Cluster::start_on(&admin, SERVER, "pg_failover", &[]).await, now_and_then_long).await;
@@ -331,11 +331,11 @@ async fn postgres_failovers_under_load_gated_by_failovers() {
         pair.run(&["promote", standby]);
         let promoted = killed.elapsed();
         // Nothing reaches the new primary before the address moves: this is where the last commit left the lease.
-        let direct = format!("postgres://postgres:postgres@127.0.0.1:{}/{database}", Pair::port(standby));
+        let direct = format!("postgres://postgres:postgres@{}/{database}", Pair::address(standby));
         let direct = sqlx::PgPool::connect(&direct).await.unwrap();
         let (_, last_end) = lease_end(&direct).await.unwrap();
         direct.close().await;
-        forwarder.repoint(Pair::port(standby));
+        forwarder.repoint(Pair::address(standby));
         let moved = killed.elapsed();
         // The first commit on the new primary renews the lease past where the last one left it.
         let next_epoch = loop {

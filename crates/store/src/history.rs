@@ -430,6 +430,8 @@ impl History {
         let mut migrator = sqlx::migrate!("./history");
         migrator.create_schema(SCHEMA);
         migrator.set_locking(false);
+        // Changes of newer builds, which only add: history goes on after a roll-back.
+        migrator.set_ignore_missing(true);
         // Not `run`: its future cannot be spawned with a single connection, which has to be the one with the lock.
         // sqlx has this one public for that reason, but leaves it out of its documentation, so any release may change
         // it. When sqlx is raised: does this still compile, does it still do all that `run` does and no more, and can

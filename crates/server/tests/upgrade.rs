@@ -4,6 +4,10 @@
 //! (`EnableFeature failure-cause`); and a node of the older build that then meets it, in the journal or in a snapshot,
 //! stops following and never leads.
 //!
+//! This build also changes the journal's schema in a way that the older build does not know (`fact_archive`). Its first
+//! node makes the change while an older node leads; older nodes then follow with it in place, and in the roll-back lead
+//! with it in place.
+//!
 //! Runs only with `UPGRADE_OLD_SERVER`, the older `ostro-server` as `scripts/old_binary.sh` builds it, in the profile
 //! of this test, and with `TEST_DATABASE_URL`:
 //!
@@ -310,6 +314,15 @@ async fn db_ms(cluster: &Cluster) -> i64 {
     cluster.count("select to_ms(clock_timestamp())").await
 }
 
+/// How many changes the schema has that the older build does not know, or `None` if it never had one. The table that
+/// each build looks into is as the older build made it.
+async fn later_changes(cluster: &Cluster) -> Option<i64> {
+    assert_eq!(cluster.count("select sum(version)::bigint from _sqlx_migrations").await, 1);
+    let sql = "select to_regclass('schema_change') is not null and to_regclass('fact_archive') is not null";
+    let there: bool = sqlx::query_scalar(sql).fetch_one(&cluster.db).await.unwrap();
+    if there { Some(cluster.count("select count(*) from schema_change").await) } else { None }
+}
+
 /// The number `name=` in the last line of `log` that says `what`.
 fn field(log: &str, what: &str, name: &str) -> Option<i64> {
     let line = log.lines().rev().find(|line| line.contains(what))?;
@@ -370,12 +383,21 @@ async fn a_rolling_upgrade_under_load_a_roll_back_and_an_old_node_after_activati
     let disrupted = Instant::now();
     let (_, first_epoch) = upgrade.cluster.lease().await.unwrap();
 
-    // 2. The old nodes are replaced by new ones, the leader last. The feature is off.
+    // 2. The old nodes are replaced by new ones, the leader last. The feature is off. The new ones change the schema.
+    assert_eq!(later_changes(&upgrade.cluster).await, None);
     let (since, after) = upgrade.roll(Build::New, "2 upgrade", 0, 0).await;
+    let changes = later_changes(&upgrade.cluster).await;
+    assert!(changes > Some(0), "{changes:?}");
+    let sql = "select to_ms(max(installed_on)) from schema_change";
+    let changed = upgrade.cluster.count(sql).await;
+    assert!(changed < since, "the schema was changed at {changed}, after the last old node ended at {since}");
     load.burst(&addresses, "upgraded").await;
 
     // 3. Back to old nodes, which read what the new ones wrote, and forward again.
     let (since, after) = upgrade.roll(Build::Old, "3 roll-back", since, after).await;
+    assert_eq!(upgrade.terms.last().unwrap().1, Build::Old);
+    assert_eq!(later_changes(&upgrade.cluster).await, changes, "an old node led with the changes in place");
+    println!("3: an old node leads from seq {after} on, with {changes:?} later schema changes in place");
     load.burst(&addresses, "rolled_back").await;
     upgrade.roll(Build::New, "3 forward again", since, after).await;
     load.burst(&addresses, "forward").await;

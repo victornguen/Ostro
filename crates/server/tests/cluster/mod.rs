@@ -298,38 +298,66 @@ async fn make_database(admin_url: &str, database: &str) -> String {
 }
 
 /// Stands in for the address of a read-write database service: one port that the test points at the current
-/// primary. Repointing drops every open connection, as a real move of the service does.
+/// primary. Repointing drops every open connection, as a real move of the service does. A target is `HOST:PORT`: the
+/// tests' Postgres need not be on this machine.
 pub struct Forwarder {
     pub port: u16,
-    target: tokio::sync::watch::Sender<u16>,
+    target: tokio::sync::watch::Sender<String>,
+    silent: tokio::sync::watch::Sender<()>,
     task: JoinHandle<()>,
 }
 
 impl Forwarder {
-    pub async fn start(target: u16) -> Self {
+    pub async fn start(target: String) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (target, moved) = tokio::sync::watch::channel(target);
+        let (silent, silenced) = tokio::sync::watch::channel(());
         let task = tokio::spawn(async move {
             loop {
                 let Ok((mut inbound, _)) = listener.accept().await else { continue };
                 let mut moved = moved.clone();
-                let to = *moved.borrow_and_update();
+                let to = moved.borrow_and_update().clone();
+                let mut silenced = silenced.clone();
+                silenced.mark_unchanged();
                 tokio::spawn(async move {
-                    let Ok(mut outbound) = tokio::net::TcpStream::connect(("127.0.0.1", to)).await else { return };
+                    let Ok(mut outbound) = tokio::net::TcpStream::connect(to).await else { return };
                     tokio::select! {
                         _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
                         _ = moved.changed() => {}
+                        // Holds both ends open.
+                        _ = silenced.changed() => std::future::pending().await,
                     }
                 });
             }
         });
-        Self { port, target, task }
+        Self { port, target, silent, task }
     }
 
-    pub fn repoint(&self, target: u16) {
+    /// Passes nothing more on the connections that are open, and closes none, as when a host vanishes. New ones work.
+    pub fn fall_silent(&self) {
+        self.silent.send_replace(());
+    }
+
+    pub fn repoint(&self, target: String) {
         self.target.send_replace(target);
     }
+
+    /// `url` with this port, which is on this machine, in the place of its server.
+    pub fn url(&self, url: &str) -> String {
+        url.replacen(&format!("@{}/", place(url)), &format!("@127.0.0.1:{}/", self.port), 1)
+    }
+}
+
+/// The server in `postgres://WHO@HOST:PORT/NAME`, as written there.
+fn place(url: &str) -> &str {
+    url.split_once('@').unwrap().1.split_once('/').unwrap().0
+}
+
+/// The same as a target of [`Forwarder`].
+pub fn address(url: &str) -> String {
+    let place = place(url);
+    if place.contains(':') { place.into() } else { format!("{place}:5432") }
 }
 
 impl Drop for Forwarder {
@@ -367,8 +395,8 @@ impl Pair {
         text
     }
 
-    pub fn port(node: &str) -> u16 {
-        if node == "a" { 55441 } else { 55442 }
+    pub fn address(node: &str) -> String {
+        format!("127.0.0.1:{}", if node == "a" { 55441 } else { 55442 })
     }
 }
 

@@ -2,7 +2,10 @@
 
 use std::time::Duration;
 
-use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
+use sqlx::migrate::Migrator;
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions};
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection};
+use tokio::time::{sleep, timeout};
 
 mod history;
 mod journal;
@@ -16,12 +19,31 @@ pub use journal::{Entry, Held, LeaderInfo, MOST_BYTES, MOST_ROWS, NewFact, NewKe
 /// Sessions that are not a leader's. No holder may take this name: a takeover ends the old holder's sessions by name.
 const PLAIN_NAME: &str = "ostro";
 
+/// Where `changes/` is recorded. Not in sqlx's own table, `_sqlx_migrations`: builds from before this one refuse to lead
+/// once that has a row they do not know, so it holds the first migration alone for ever.
+const CHANGES: &str = "schema_change";
+/// The lock that nodes take in turn to run `changes/`, for all shards of the database. Not sqlx's, a single big integer:
+/// those older builds wait for that one at the start of each term, and a long change would cost them the lease. Nor
+/// history's, whose first number is another.
+const CHANGES_LOCK: (i32, i32) = (1_751_741_301, 0);
+/// The longest between two tries to get that lock.
+const TURN_AGAIN: Duration = Duration::from_millis(250);
+/// Between two looks whether Postgres still has the session that changes the schema. The longest that one look may take,
+/// and the start of that session.
+const LOOK: Duration = Duration::from_secs(5);
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("database: {0}")]
     Database(#[from] sqlx::Error),
     #[error("migration: {0}")]
     Migration(#[from] sqlx::migrate::MigrateError),
+    /// Until [`Store::migrate`] has succeeded, this build must not lead.
+    #[error("the schema lacks what this build needs: {0}")]
+    Lacks(String),
+    /// Postgres no longer has the session, or never answered. What it had committed stays.
+    #[error("the connection that changes the schema is lost")]
+    Lost,
     /// Invariant 3: another core is active now, or the journal no longer ends where the batch says. Nothing was
     /// written.
     #[error("epoch {0} cannot write: another core has taken the lease, or the journal moved")]
@@ -73,19 +95,57 @@ impl Store {
         Self { journal: Journal::Memory(memory::Memory::default()), shard: 0 }
     }
 
-    /// Brings the schema up to date. Call it while holding the lease: a migration may lock tables that the active
-    /// core writes.
+    /// Brings the schema up to date, for as long as that takes. Other nodes lead meanwhile, of this build and of older
+    /// ones, so never call it under a lease. After an error it may be called again.
     pub async fn migrate(&self) -> Result<(), StoreError> {
         // In memory there is no schema.
         let Journal::Postgres(pool) = &self.journal else { return Ok(()) };
-        // An index build may take longer than any statement of the core. The later setting wins.
-        // Not under a leader's name either, so that a takeover cannot end a migration halfway.
-        let options = (*pool.connect_options()).clone().application_name(PLAIN_NAME);
-        let options = options.options([("statement_timeout", "0")]);
-        let pool = PgPoolOptions::new().max_connections(1).connect_with(options).await?;
-        let migrated = sqlx::migrate!().run(&pool).await;
-        pool.close().await;
-        Ok(migrated?)
+        // Not under a leader's name, so that a takeover cannot end a change halfway.
+        let options = (*pool.connect_options()).clone().application_name(PLAIN_NAME).options([
+            // The later setting wins.
+            ("statement_timeout", "0"),
+            // A node that froze or vanished must not keep the locks of its change, nor the turn. Nor may a session stay
+            // that waits for a word which got lost: `ended` would take it for one at work.
+            ("idle_in_transaction_session_timeout", "5s"),
+            ("idle_session_timeout", "5s"),
+            ("tcp_keepalives_idle", "5"),
+            ("tcp_keepalives_interval", "1"),
+            ("tcp_keepalives_count", "3"),
+        ]);
+        let start = async {
+            let mut connection = options.connect().await?;
+            let sql = "select pid, backend_start::text from pg_stat_activity where pid = pg_backend_pid()";
+            let session: (i32, String) = sqlx::query_as(sql).fetch_one(&mut connection).await?;
+            Ok::<_, sqlx::Error>((connection, session))
+        };
+        let (mut connection, session) = timeout(LOOK, start).await.map_err(|_| StoreError::Lost)??;
+        // No limit for the change itself, which may be long. But this side would wait for ever for a host that vanished.
+        let migrated = tokio::select! {
+            biased;
+            migrated = migrate(&mut connection) => migrated,
+            () = ended(&options, &session) => return Err(StoreError::Lost),
+        };
+        // Whatever became of it, this session has nothing more to say, and its end gives the turn to the next node.
+        drop(timeout(LOOK, connection.close()).await);
+        migrated
+    }
+
+    /// [`StoreError::Lacks`] while the schema lacks a change that this build needs. One query. What a newer build has
+    /// added does not matter.
+    pub async fn check_schema(&self) -> Result<(), StoreError> {
+        let Journal::Postgres(pool) = &self.journal else { return Ok(()) }; // as in `migrate`
+        let sql = AssertSqlSafe(format!("select version, checksum from {CHANGES}"));
+        let there: Vec<(i64, Vec<u8>)> = match sqlx::query_as(sql).fetch_all(pool).await {
+            // No such table: no change was ever made here.
+            Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("42P01") => vec![],
+            there => there?,
+        };
+        let changes = changes();
+        let lacks = changes.iter().filter(|change| {
+            !there.iter().any(|(version, checksum)| *version == change.version && *checksum == *change.checksum)
+        });
+        let lacks: Vec<_> = lacks.map(|change| format!("{:04} {}", change.version, change.description)).collect();
+        if lacks.is_empty() { Ok(()) } else { Err(StoreError::Lacks(lacks.join(", "))) }
     }
 
     /// Creates the schema in a database that has none. An existing one is left to [`Store::migrate`].
@@ -96,6 +156,54 @@ impl Store {
             self.migrate().await?; // nodes that start together wait for each other there
         }
         Ok(())
+    }
+}
+
+/// What was added to the schema after its first migration, which stays alone in its directory.
+fn changes() -> Migrator {
+    let mut changes = sqlx::migrate!("./changes");
+    changes.dangerous_set_table_name(CHANGES);
+    changes.set_locking(false);
+    // Those of newer builds, which only add.
+    changes.set_ignore_missing(true);
+    changes
+}
+
+// `run_direct` for the reason that is given in `history.rs`.
+async fn migrate(connection: &mut PgConnection) -> Result<(), StoreError> {
+    sqlx::migrate!().run_direct(None, connection, false).await?;
+    // Asked for again and again, not waited for in a statement: that would hold an old snapshot for as long, and an index
+    // that the node before builds concurrently waits until there is none.
+    // At first after a moment: nodes that make a new database together serve nobody before that is done.
+    let mut pause = Duration::from_millis(10);
+    let turn = "select pg_try_advisory_lock($1, $2)";
+    while !sqlx::query_scalar(turn).bind(CHANGES_LOCK.0).bind(CHANGES_LOCK.1).fetch_one(&mut *connection).await? {
+        sleep(pause).await;
+        pause = (pause * 2).min(TURN_AGAIN);
+    }
+    // How long a change that sets no limit of its own waits for a lock: as little as the upkeep of partitions, since the
+    // leader's writes queue behind it.
+    sqlx::raw_sql("set lock_timeout = '200ms'").execute(&mut *connection).await?;
+    Ok(changes().run_direct(None, connection, false).await?)
+}
+
+/// Returns once Postgres no longer has this session. Asked on a connection of its own each time: those of a pool may be
+/// as dead as the session's.
+async fn ended(options: &PgConnectOptions, (pid, since): &(i32, String)) {
+    loop {
+        sleep(LOOK).await;
+        let look = async {
+            let mut connection = options.connect().await?;
+            // With its start: after a failover another session may have the number.
+            let sql = "select exists (select from pg_stat_activity where pid = $1 and backend_start::text = $2)";
+            let there: bool = sqlx::query_scalar(sql).bind(pid).bind(since).fetch_one(&mut connection).await?;
+            drop(connection.close().await);
+            Ok::<_, sqlx::Error>(there)
+        };
+        // A look that fails tells nothing of the session.
+        if let Ok(Ok(false)) = timeout(LOOK, look).await {
+            return;
+        }
     }
 }
 
@@ -117,6 +225,12 @@ fn millis(duration: Duration) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A second file here would keep every older build from leading. It belongs in `changes/`.
+    #[test]
+    fn the_first_migration_stays_alone() {
+        assert_eq!(sqlx::migrate!().iter().map(|migration| migration.version).collect::<Vec<_>>(), [1]);
+    }
 
     /// Of the role `history`, Postgres itself would look there first.
     #[test]
