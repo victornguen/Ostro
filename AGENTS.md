@@ -39,8 +39,9 @@ Tests that need a service skip when its variable is unset and say so. A skipped 
 
 1. Built in-house: no commercial service, no paid edition, nothing a vendor can switch off.
 2. Dependencies only under the licences in `deny.toml` (Rust) and `scripts/check_licenses.py`
-   (Python). Never add or copy from AGPL, GPL, SSPL or BSL projects. Airflow code is Apache-2.0:
-   reuse is allowed with the notice kept.
+   (Python). Never link, vendor or copy from AGPL, GPL, SSPL or BSL projects. AGPL software may
+   only run unmodified, as a separate service that the system works without. Airflow code is
+   Apache-2.0: reuse is allowed with the notice kept.
 3. Control plane in Rust with tokio and sqlx. Agents connect over gRPC.
 4. Postgres is the only required stateful service besides S3-compatible storage. No broker.
 5. One active core, two standbys. No sharding now, but every key includes a shard number.
