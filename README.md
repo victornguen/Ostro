@@ -103,7 +103,8 @@ A line begins with the task and its attempt. After `|` is what the attempt print
 Each line is shown once it is complete: a progress bar that never ends its line appears when the attempt ends, or in
 pieces of 64 KiB, as does any longer line. Control characters but tab are written out, as `\x1b` for an escape, so that
 no output can pass for a line of the command's own. The time is that of the attempt alone, and a value after it is what
-the task returned. A task that waits for a limit while others run is not mentioned until it starts.
+the task returned, or `a reference to N bytes` for one passed by reference. A task that waits for a limit while others
+run is not mentioned until it starts.
 
 | Option | |
 | --- | --- |
@@ -117,7 +118,7 @@ The exit status is 0 only for a run that succeeded: 1, it failed; 2, there was n
 its end; 130, it was cancelled. Ctrl-C, like Ctrl-\, cancels the run, waits for its tasks to end, which takes 10 s for
 one that ignores the signal, and leaves nothing behind. A second Ctrl-C ends the wait for the run, not the wait for its
 tasks. If the command itself is killed (SIGKILL), the tasks still end, but its directory stays, `ostro-*` in the
-temporary directory, with what the tasks printed and the parameters in it: remove it.
+temporary directory, with what the tasks printed, the parameters and the values passed by reference in it: remove it.
 
 What to know before trusting it:
 
@@ -129,8 +130,11 @@ What to know before trusting it:
 - **Not modelled:** the workers' own machine (its Python, packages, system and list of programs), the modules their
   runner was started with, limits as an operator set them, other runs beside this one, lost workers and changes of
   leader.
-- **Not there yet:** a flow that passes a value by reference (`Ref[...]`) is refused, since there is no local storage
-  for it. Neither is a debugger: a task has no terminal, so `breakpoint()` fails it.
+- **Values by reference** (`Ref[...]`) are files in the run's directory, those of failed attempts too, and go with it.
+  A cluster keeps them in a bucket, which differs: there a task gets a URL for one object and 15 minutes, here a path,
+  so it can find and change the files of others; `uri`, `version_id` and `checksum` look different, and the checksum is
+  no digest of the bytes; no network can fail or be slow; and the space is that of your temporary directory.
+- **No debugger:** a task has no terminal, so `breakpoint()` fails it.
 - **Retries wait as long as on a cluster**, a minute unless the task says otherwise.
 - `--partition` makes a run by hand. The scheduled run of the same partition is another run.
 

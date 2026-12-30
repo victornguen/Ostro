@@ -1,4 +1,4 @@
-"""Flows that `crates/server/tests/local_run.rs` runs with `python -m ostro run`, one of them on a
+"""Flows that `crates/server/tests/local_run.rs` runs with `python -m ostro run`, two of them on a
 cluster too.
 
 What waits here waits for less than a second or until it is stopped. Importing this module does
@@ -12,7 +12,9 @@ import time
 from datetime import timedelta
 
 import ostro
-from ostro import Limit, Retry, after, container, flow, task
+from ostro import Limit, Ref, Retry, Table, after, container, flow, task
+
+from .end_to_end import Sale, _summary, copy_rows, write_sales
 
 FOR_EVER = 600  # seconds: longer than any test waits
 SOON = timedelta(milliseconds=200)
@@ -149,3 +151,29 @@ def paths(n: int = 3) -> None:
     after(alarm(), lost)
     after(no_alarm(), first, second, sure)
     after(last(), lost, sure, unlisted_command())
+
+
+# Values by reference: a table that a Python task writes, a command's copy of its bytes, and a list.
+
+
+@task
+def count_rows(rows: Ref[Table[Sale]]) -> dict[str, object]:
+    return _summary(rows)
+
+
+@task
+def write_notes(n: int) -> Ref[list[str]]:
+    return [f"note {i}" for i in range(n)]
+
+
+@task
+def read_notes(notes: Ref[list[str]]) -> str:
+    return " ".join(notes)
+
+
+@flow(namespace="test")
+def references(n: int = 3) -> None:
+    rows = write_sales(n)
+    count_rows.named("count_written")(rows)
+    count_rows.named("count_copied")(copy_rows(rows))
+    read_notes(write_notes(n))

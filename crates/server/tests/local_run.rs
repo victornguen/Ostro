@@ -1,8 +1,9 @@
 //! `python -m ostro run`, as a developer types it: the SDK's supervisor with the real server and agent and the real
-//! runner. Needs `OSTRO_TEST_PYTHON`; the test that compares a local run with one on a cluster also needs
-//! `TEST_DATABASE_URL`. The flows are in `python/tests/flows/local_run.py`.
+//! runner. Needs `OSTRO_TEST_PYTHON`; the tests that compare a local run with one on a cluster also need
+//! `TEST_DATABASE_URL`, and the one with values by reference `OSTRO_TEST_S3`, `OSTRO_TEST_S3_KEY` and
+//! `OSTRO_TEST_S3_SECRET`. The flows are in `python/tests/flows/local_run.py`.
 //!
-//! These tests are in the server's crate because the comparison needs its test cluster. They start the agent as a
+//! These tests are in the server's crate because the comparisons need its test cluster. They start the agent as a
 //! program, so the crate does not depend on the agent's (`no_python.rs`). Neither program is an old one: cargo builds
 //! this package's server before its tests, and `agent_binary` has cargo build the agent before each run. That assumes
 //! cargo's own target directory, or one named by `CARGO_TARGET_DIR`, and the profile `dev` or `release`:
@@ -22,13 +23,14 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use ostro_core::fact::{self, FEATURES, Fact, RunEnd, Token, Trigger};
+use ostro_blob::testing::store;
+use ostro_core::fact::{self, Data, FEATURES, Fact, Ref, RunEnd, Token, Trigger, Value};
 use ostro_core::ir::Flow;
 use serde_json::{Value as Json, json};
 
 use crate::cluster::{
-    Cluster, RealAgent, agent_binary, compile, descendants, enable_feature, ends, put_flow, python_project, set_limit,
-    skip, test_python, trigger_with,
+    Cluster, RealAgent, agent_binary, bucket, compile, descendants, enable_feature, ends, put_flow, python_project,
+    set_limit, skip, test_python, trigger_with,
 };
 
 const MODULE: &str = "tests.flows.local_run";
@@ -53,6 +55,11 @@ struct Local {
 
 impl Local {
     fn start(python: &str, name: &str, arguments: &[&str]) -> Self {
+        Self::start_listing(python, name, arguments, None)
+    }
+
+    /// `start`, by a developer whose `OSTRO_COMMANDS` lists `commands`.
+    fn start_listing(python: &str, name: &str, arguments: &[&str], commands: Option<&str>) -> Self {
         // Not in the usual place, whose path is long on macOS: a socket goes in it.
         let temp = PathBuf::from(format!("/tmp/ostro_r_{name}_{}", std::process::id()));
         std::fs::create_dir_all(&temp).unwrap();
@@ -62,6 +69,7 @@ impl Local {
         // With it the core adds a trace of its own calls to an error.
         command.env("RUST_BACKTRACE", "1");
         command.env("OSTRO_BIN", agent_binary().parent().unwrap()).env("TMPDIR", &temp).env_remove("OSTRO_COMMANDS");
+        command.envs(commands.map(|commands| ("OSTRO_COMMANDS", commands)));
         // Any of these would stop a program that is given it, or send it to a cluster.
         for name in ["S3_ENDPOINT", "SERVERS", "AGENT_DIR", "CAPACITY", "POOL", "DATABASE_URL", "KILL_AFTER_MS"] {
             command.env(format!("OSTRO_{name}"), "not to be read");
@@ -97,10 +105,17 @@ impl Local {
     }
 
     /// Adds what runs below the command now. A process that was just forked has its parent's command line until it
-    /// starts its own program, so the last one counts.
+    /// starts its own program, so the last one counts. But of one that is just exiting `ps` has only the name, in
+    /// brackets: that never takes the place of a command line.
     fn gather(&mut self) {
         let below = descendants(self.child.id());
-        self.seen.extend(below.iter().filter_map(|&pid| Some((pid, command_of(pid)?))));
+        for (pid, command) in below.iter().filter_map(|&pid| Some((pid, command_of(pid)?))) {
+            if command.starts_with(['(', '[']) {
+                self.seen.entry(pid).or_insert(command);
+            } else {
+                self.seen.insert(pid, command);
+            }
+        }
     }
 
     fn count(&self, what: &str) -> usize {
@@ -260,6 +275,29 @@ fn an_unlisted_command_is_refused_in_the_workers_words() {
     in_order(&printed, &["unlisted_command#1 failed", words, "run failed"]);
 }
 
+/// The rows and the text that `references` writes for this `n`, as the runner stores them.
+fn stored(n: usize) -> (String, String) {
+    let row = |i| format!("{{\"id\":{i},\"label\":\"e2e-row-{i}\",\"amount\":{}}}\n", 10 * i);
+    let notes: Vec<String> = (0..n).map(|i| format!("note {i}")).collect();
+    ((0..n).map(row).collect(), json!(notes).to_string())
+}
+
+#[test]
+fn a_local_run_passes_references_and_leaves_nothing() {
+    let Some(python) = test_python() else { return };
+    let arguments = [&flow("references"), "--param", "n=12"];
+    let (status, printed, errors) = Local::start_listing(&python, "ref", &arguments, Some("sh")).end();
+    assert_eq!((status, errors.as_str()), (0, ""), "{printed}");
+    let (rows, notes) = stored(12);
+    let table = format!(": a reference to {} bytes\n", rows.len());
+    in_order(&printed, &["write_sales#1 succeeded after ", &table, "copy_rows#1 succeeded after ", &table]);
+    let text = format!(": a reference to {} bytes\n", notes.len());
+    in_order(&printed, &["write_notes#1 succeeded after ", &text, "read_notes#1 succeeded after ", "note 11"]);
+    // Of what the command copied, read again: the bytes are the rows.
+    let read = format!(r#": {{"count": 12, "digest": "{}"}}"#, ostro_blob::sha256(rows.as_bytes()));
+    in_order(&printed, &["count_copied#1 succeeded after ", &read, "run succeeded after "]);
+}
+
 #[test]
 fn what_the_core_refuses_is_one_line_and_status_2() {
     let Some(python) = test_python() else { return };
@@ -358,8 +396,9 @@ fn a_worker_that_dies_ends_the_run_and_its_tasks() {
 }
 
 /// What the journal says of the run, as a path of its own and one of each task, for a comparison. Every field that is
-/// left out has its reason here; a fact or a field that is new does not compile until somebody decides.
-fn paths(journal: &[Fact], flow: &Flow) -> BTreeMap<String, Vec<String>> {
+/// left out has its reason here; a fact or a field that is new does not compile until somebody decides. `say` puts the
+/// outputs of an attempt into words.
+fn paths(journal: &[Fact], flow: &Flow, say: impl Fn(&Token, &[Data]) -> String) -> BTreeMap<String, Vec<String>> {
     let mut paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut add = |task: Option<u16>, step: String| {
         let whose = task.map_or("the run".to_owned(), |task| flow.task(task).unwrap().id.clone());
@@ -379,8 +418,8 @@ fn paths(journal: &[Fact], flow: &Flow) -> BTreeMap<String, Vec<String>> {
             Fact::TaskAssigned { at: _, token: Token { run: _, task, attempt, nonce: _ }, agent: _ } => {
                 add(Some(*task), format!("{kind} {attempt}"));
             }
-            Fact::TaskSucceeded { at: _, token: Token { run: _, task, attempt, nonce: _ }, outputs } => {
-                add(Some(*task), format!("{kind} {attempt} {outputs:?}"));
+            Fact::TaskSucceeded { at: _, token: token @ Token { run: _, task, attempt, nonce: _ }, outputs } => {
+                add(Some(*task), format!("{kind} {attempt} {}", say(token, outputs)));
             }
             // The wait and not the time it ends at.
             Fact::TaskFailed { at, run: _, task, cause, retry_at, reason } => {
@@ -408,11 +447,29 @@ fn paths(journal: &[Fact], flow: &Flow) -> BTreeMap<String, Vec<String>> {
     paths
 }
 
+/// Outputs whose references are in the storage that `prefix` names, as far as two runs with other storage can agree.
+fn apart(prefix: &str, token: &Token, outputs: &[Data]) -> String {
+    let said = outputs.iter().map(|Data { name, value }| match value {
+        Value::Inline(value) => format!("{name} = {value}"),
+        // `version_id`: a store makes one up, and of a file it is the time it was written. `checksum`: a store's tag,
+        // or one made of that time; the readers' digests compare the bytes.
+        Value::Ref(Ref { uri, version_id: _, checksum: _, size, schema }) => {
+            // The storage's name is not the run's, and the run id and the nonce differ, but must be this attempt's own.
+            let key = uri.strip_prefix(prefix).unwrap_or_else(|| panic!("{uri} is not in {prefix}"));
+            let (run, attempt) = (format!("/{}/", token.run), format!("/{}-{}/", token.attempt, token.nonce));
+            assert!(key.contains(&run) && key.contains(&attempt), "{key} is not of {token:?}");
+            let key = key.replacen(&run, "/RUN/", 1).replacen(&attempt, &format!("/{}-NONCE/", token.attempt), 1);
+            format!("{name} -> {key}, {size} bytes, {schema}")
+        }
+    });
+    said.collect::<Vec<_>>().join("; ")
+}
+
 /// The flow as it was published, without its image and the version, a hash that covers the image: a cluster's names
 /// the workers' image, and a local run has none.
-fn published(journal: &[Fact]) -> (Flow, Json) {
+fn published(journal: &[Fact], id: &str) -> (Flow, Json) {
     let mut flows = journal.iter().filter_map(|fact| match fact {
-        Fact::FlowRegistered { flow, .. } if flow.id() == "paths" => Some(flow.clone()),
+        Fact::FlowRegistered { flow, .. } if flow.id() == id => Some(flow.clone()),
         _ => None,
     });
     let flow = flows.next().unwrap();
@@ -458,6 +515,59 @@ fn retried(journal: &[Fact]) -> Vec<(i64, i64)> {
     failures.map(next).collect()
 }
 
+/// The facts that `ostro run --json` printed.
+fn facts(printed: &str) -> Vec<Fact> {
+    let lines = printed.lines().enumerate().map(|(before, line)| {
+        let line: Json = serde_json::from_str(line).unwrap();
+        assert_eq!(line["seq"], json!(before + 1));
+        let fact = &line["fact"];
+        fact::decode(fact["kind"].as_str().unwrap(), fact.to_string().as_bytes()).unwrap()
+    });
+    lines.collect()
+}
+
+/// One run of the flow `id` on three servers with Postgres and an agent with the settings `env`, and the journal once
+/// it has ended.
+async fn on_a_cluster(
+    python: &str,
+    name: &str,
+    id: &str,
+    params: &str,
+    env: &[(&str, String)],
+) -> (Cluster, RealAgent, Vec<Fact>) {
+    let cluster = Cluster::start(name, &[]).await.unwrap();
+    let addresses = cluster.addresses();
+    // A local run has every feature on, and a cluster has those its operators turned on.
+    for feature in FEATURES {
+        enable_feature(&addresses, feature.name()).await;
+    }
+    let (mut flows, limits) = compile(python, MODULE, "local", &cluster.directory.join("ir"));
+    for (limit, capacity) in limits {
+        set_limit(&addresses, &limit, capacity).await;
+    }
+    put_flow(&addresses, flows.remove(id).unwrap()).await;
+    let mut agent = RealAgent::start(&cluster, python, MODULE, "local", 16, GRACE, env);
+    let run = trigger_with(&addresses, id, "one", params).await.run;
+    let deadline = Instant::now() + LONG;
+    let journal = loop {
+        let journal = cluster.journal().await;
+        if ends(&journal).contains_key(&run) {
+            break journal;
+        }
+        agent.check_alive();
+        assert!(Instant::now() < deadline, "the run did not end, see {}", cluster.directory.display());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    (cluster, agent, journal.into_iter().map(|(_, fact)| fact).collect())
+}
+
+/// Ends what [`on_a_cluster`] left up, once the test has found what it wanted.
+fn take_down(cluster: &Cluster, agent: RealAgent) {
+    let left = agent.stop();
+    assert!(left.is_empty(), "left running: {left:?}, see {}", cluster.directory.display());
+    std::fs::remove_dir_all(&cluster.directory).unwrap();
+}
+
 /// The gate of local runs: one flow with a limit, retries, a timeout, both reasons to skip and a program that the
 /// worker refuses, run by `ostro run` and on three servers with Postgres. The two journals must tell the same of every
 /// task: the kinds of facts in their order, attempts, causes, waits, reasons and outputs. The order in which facts of
@@ -475,47 +585,15 @@ async fn a_local_run_takes_the_path_of_a_run_on_a_cluster() {
     let command = Local::start(&python, "gate", &[&flow("paths"), "--param", "n=5", "--json"]);
     let (status, printed, errors) = tokio::task::spawn_blocking(|| command.end()).await.unwrap();
     assert_eq!(status, 1, "{errors}");
-    let local: Vec<Fact> = printed
-        .lines()
-        .enumerate()
-        .map(|(before, line)| {
-            let line: Json = serde_json::from_str(line).unwrap();
-            assert_eq!(line["seq"], json!(before + 1));
-            let fact = &line["fact"];
-            fact::decode(fact["kind"].as_str().unwrap(), fact.to_string().as_bytes()).unwrap()
-        })
-        .collect();
+    let local = facts(&printed);
+    let (cluster, agent, clustered) = on_a_cluster(&python, "local_run", "paths", r#"{"n": 5}"#, &[]).await;
 
-    let cluster = Cluster::start("local_run", &[]).await.unwrap();
-    let addresses = cluster.addresses();
-    // A local run has every feature on, and a cluster has those its operators turned on.
-    for feature in FEATURES {
-        enable_feature(&addresses, feature.name()).await;
-    }
-    let (mut flows, limits) = compile(&python, MODULE, "local", &cluster.directory.join("ir"));
-    for (limit, capacity) in limits {
-        set_limit(&addresses, &limit, capacity).await;
-    }
-    put_flow(&addresses, flows.remove("paths").unwrap()).await;
-    let mut agent = RealAgent::start(&cluster, &python, MODULE, "local", 16, GRACE, &[]);
-    let run = trigger_with(&addresses, "paths", "one", r#"{"n": 5}"#).await.run;
-    let deadline = Instant::now() + LONG;
-    let journal = loop {
-        let journal = cluster.journal().await;
-        if ends(&journal).contains_key(&run) {
-            break journal;
-        }
-        agent.check_alive();
-        assert!(Instant::now() < deadline, "the run did not end, see {}", cluster.directory.display());
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
-    let clustered: Vec<Fact> = journal.into_iter().map(|(_, fact)| fact).collect();
-
-    let ((flow, ir), (clustered_flow, clustered_ir)) = (published(&local), published(&clustered));
+    let ((flow, ir), (clustered_flow, clustered_ir)) = (published(&local, "paths"), published(&clustered, "paths"));
     assert_eq!(ir, clustered_ir);
     assert_eq!(settings(&local), settings(&clustered));
     assert_eq!(settings(&local).len(), FEATURES.len() + 1);
-    let (paths_here, paths_there) = (paths(&local, &flow), paths(&clustered, &clustered_flow));
+    let whole = |_: &Token, outputs: &[Data]| format!("{outputs:?}");
+    let (paths_here, paths_there) = (paths(&local, &flow, whole), paths(&clustered, &clustered_flow, whole));
     assert_eq!(paths_here, paths_there);
     // The same is not enough: what the flow is there for did happen.
     let all: Vec<&String> = paths_here.values().flatten().collect();
@@ -541,9 +619,55 @@ async fn a_local_run_takes_the_path_of_a_run_on_a_cluster() {
     }
     assert!(ends_as(&local, RunEnd::Failed), "{paths_here:#?}");
 
-    let left = agent.stop();
-    assert!(left.is_empty(), "left running: {left:?}, see {}", cluster.directory.display());
-    std::fs::remove_dir_all(&cluster.directory).unwrap();
+    take_down(&cluster, agent);
+}
+
+/// A table, a command's copy of it and a value that is no table, all by reference: as files in a local run, in a
+/// bucket on a cluster. The journals must say the same but for what names the storage, and the readers must have read
+/// the same bytes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_local_run_passes_references_as_a_cluster_does() {
+    if std::env::var_os("TEST_DATABASE_URL").is_none() {
+        return skip("TEST_DATABASE_URL is not set");
+    }
+    let Some(python) = test_python() else { return };
+    let Some(store) = store() else { return };
+
+    let arguments = [&flow("references"), "--param", "n=5", "--json"];
+    let command = Local::start_listing(&python, "refs", &arguments, Some("sh"));
+    let (status, printed, errors) = tokio::task::spawn_blocking(|| command.end()).await.unwrap();
+    assert_eq!(status, 0, "{errors}");
+    let local = facts(&printed);
+    let (bucket, mut env) = bucket(&store, "local-run");
+    env.push(("OSTRO_COMMANDS", "sh".to_owned()));
+    let (cluster, agent, clustered) = on_a_cluster(&python, "local_run_ref", "references", r#"{"n": 5}"#, &env).await;
+
+    let ((flow, ir), (clustered_flow, clustered_ir)) =
+        (published(&local, "references"), published(&clustered, "references"));
+    assert_eq!(ir, clustered_ir);
+    assert_eq!(settings(&local), settings(&clustered));
+    let paths_here = paths(&local, &flow, |token, outputs| apart("local://", token, outputs));
+    let in_bucket = format!("s3://{bucket}/");
+    let paths_there = paths(&clustered, &clustered_flow, |token, outputs| apart(&in_bucket, token, outputs));
+    assert_eq!(paths_here, paths_there);
+    // The same is not enough: three values did go by reference, each reader read one, and the copy is the table.
+    let (rows, notes) = stored(5);
+    let result = |task: &str| {
+        let step = paths_here[task].iter().find(|step| step.starts_with("task_succeeded 1 "));
+        step.unwrap_or_else(|| panic!("{task} did not succeed: {paths_here:#?}")).as_str()
+    };
+    for (task, size) in [("write_sales", rows.len()), ("copy_rows", rows.len()), ("write_notes", notes.len())] {
+        let key = format!("return -> artifacts/test/references/RUN/{task}/1-NONCE/return, {size} bytes, {{");
+        assert!(result(task).contains(&key), "no `{key}` in {}", result(task));
+    }
+    let read = format!(r#"{{"count":5,"digest":"{}"}}"#, ostro_blob::sha256(rows.as_bytes()));
+    assert!(result("count_written").contains(&read), "{paths_here:#?}");
+    assert_eq!(result("count_written"), result("count_copied"));
+    assert!(result("read_notes").contains("note 0 note 1 note 2 note 3 note 4"), "{paths_here:#?}");
+    assert_eq!(paths_here.len(), flow.tasks().len() + 1);
+    assert!(ends_as(&local, RunEnd::Succeeded), "{paths_here:#?}");
+
+    take_down(&cluster, agent);
 }
 
 /// One run, started by hand, with this end.

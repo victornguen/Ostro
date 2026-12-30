@@ -364,7 +364,7 @@ class _Story:
 
     def _succeeded(self, fact: Fact) -> str:
         line, outputs = self._over(fact, "succeeded"), fact["outputs"]
-        values = [_short(output["value"].get("inline", "a reference")) for output in outputs]
+        values = [_said(output["value"]) for output in outputs]
         return line + (f": {', '.join(values)}" if values else "")
 
     def _failed(self, fact: Fact) -> str:
@@ -428,6 +428,12 @@ def _span(ms: int) -> str:
         return f"{seconds:.2f} s"
     minutes, rest = divmod(round(seconds), 60)
     return f"{minutes} min" + (f" {rest} s" if rest else "")
+
+
+def _said(value: Fact) -> str:
+    if "ref" in value:
+        return f"a reference to {value['ref']['size']} bytes"
+    return _short(value["inline"])
 
 
 def _short(value: object) -> str:
@@ -511,16 +517,6 @@ class _Run:
         if flow not in flows:
             raise LocalError(f"`{module}` has no flow `{flow}`: it has {', '.join(flows)}")
         ir: Fact = json.loads((out / f"{flow}.json").read_text())
-        by_reference = [
-            f"`{task['id']}`"
-            for task in ir["tasks"]
-            if not all(output["inline"] for output in task["outputs"])
-        ]
-        if by_reference:
-            raise LocalError(
-                f"`{flow}` cannot run locally yet: a `Ref` goes through object storage, a local "
-                f"run has none for now, and it is what {', '.join(by_reference)} returns"
-            )
         return ir
 
     def start(
@@ -560,6 +556,7 @@ class _Run:
             "OSTRO_POOL": POOL,
             "OSTRO_KEEP_LOGS": "yes",
             "OSTRO_STOP_WITH_STDIN": "yes",
+            "OSTRO_LOCAL_STORAGE": "yes",
         }
         argv = [agent, sys.executable, "-m", "ostro.runner", module]
         with (self._directory / "worker.log").open("wb") as log:

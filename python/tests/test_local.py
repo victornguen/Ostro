@@ -179,6 +179,17 @@ class Telling(unittest.TestCase):
         failed = {"kind": "task_failed", "at": 1100, "run": 1, "task": 0, "cause": "user"}
         second = {**ASSIGNED, "token": {**TOKEN, "attempt": 2}}
         value = {"name": "return", "value": {"inline": {"n": 6}}}
+        nothing = {"name": "return", "value": {"inline": None}}
+        table = {
+            "name": "return",
+            "value": {
+                "ref": {
+                    "uri": "local://artifacts/test/f/1/a/2-7/return",
+                    "version_id": "17", "checksum": "etag:17-4096", "size": 4096,
+                    "schema": {"codec": "jsonl", "type": {"kind": "table", "columns": {}}},
+                },
+            },
+        }  # fmt: skip
         rows = [
             ({"kind": "feature_enabled", "at": 1, "feature": "failure-cause"}, None),
             ({"kind": "limit_set", "at": 1, "name": "l", "capacity": 1}, None),
@@ -219,6 +230,8 @@ class Telling(unittest.TestCase):
             (RUNNING, "a#2 started"),
             ({**SUCCEEDED, "outputs": [value]}, 'a#2 succeeded after 0.25 s: {"n": 6}'),
             ({**SUCCEEDED, "outputs": []}, "a#2 succeeded"),
+            ({**SUCCEEDED, "outputs": [nothing]}, "a#2 succeeded: null"),
+            ({**SUCCEEDED, "outputs": [table]}, "a#2 succeeded: a reference to 4096 bytes"),
             ({**failed, "retry_at": None}, "a#2 failed: no reason given"),
             (
                 {"kind": "task_skipped", "at": 1, "run": 1, "task": 1, "reason": "upstream_failed"},
@@ -447,10 +460,15 @@ class Asking(Stage):
                 "OSTRO_POOL": "local",
                 "OSTRO_KEEP_LOGS": "yes",
                 "OSTRO_STOP_WITH_STDIN": "yes",
+                "OSTRO_LOCAL_STORAGE": "yes",
             },
         )
         argv = json.loads((self.bin / "worker.argv").read_text())
         self.assertEqual(argv, [sys.executable, "-m", "ostro.runner", FLOWS])
+
+    def test_a_flow_that_passes_values_by_reference_is_started(self):
+        self.assertEqual(self.execute("references").end, "succeeded")
+        self.assertEqual(self.events()[0], "core: started local references")
 
     def test_with_json_standard_output_has_the_cores_lines_alone(self):
         status, out, err = self.command(f"{FLOWS}:fails", "--json")
@@ -462,12 +480,6 @@ class Asking(Stage):
 
 
 class Refusing(Stage):
-    def test_a_ref_is_refused_before_anything_starts(self):
-        with self.assertRaises(local.LocalError) as caught:
-            local.execute("tests.flows.sales", "sales_daily", {}, None, self.said.append)
-        self.assertRegex(str(caught.exception), "`sales_daily` cannot run locally yet: a `Ref`")
-        self.assertEqual((self.said, self.events()), ([], []))
-
     def test_a_missing_binary_is_named(self):
         (self.bin / "ostro-agent").unlink()
         said = self.refused()

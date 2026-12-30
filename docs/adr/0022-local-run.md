@@ -23,6 +23,7 @@ the same leader, facts and timers, on a journal in memory in place of Postgres. 
 cluster's too. Nothing decides a second time, in Python, what a retry or a skip is, so nothing can decide it
 differently. `a_local_run_takes_the_path_of_a_run_on_a_cluster` holds it: one flow with a limit, retries, a timeout,
 both reasons to skip and a refused program runs both ways, and the two journals must say the same of every task.
+`a_local_run_passes_references_as_a_cluster_does` holds it for values by reference.
 
 **The facts are the account of the run.** The core prints each committed fact as a line, and the supervisor says them in
 words, or as they are with `--json`. What a task prints comes from the file of its attempt (0019, "Kept on the worker"),
@@ -53,9 +54,10 @@ be interrupted at the same instant as the supervisor, and the core could be gone
   nobody removes the run's directory.
 
 **The run's directory is private and goes with the run.** `mkdtemp` makes it with mode 0700. It holds the compiled flow,
-the request with the parameters, the socket, both programs' logs and what every attempt printed, unredacted. There is no
-option to keep it. All a developer needs of it has been printed by then, the facts are to be had with `--json` and the
-compiled flow with `python -m ostro compile`, and what stays would hold whatever secret a task printed.
+the request with the parameters, the socket, both programs' logs, the values passed by reference and what every attempt
+printed, unredacted. There is no option to keep it. All a developer needs of it has been printed by then, the facts are
+to be had with `--json` and the compiled flow with `python -m ostro compile`, a task can print what it wants to see of a
+table, and what stays would hold whatever secret a task printed.
 
 **The programs inherit no setting of Ostro's but `OSTRO_COMMANDS`.** With a developer's `OSTRO_S3_*`, a worker would
 write its logs to a real bucket, under keys made of run ids, which begin anew with every journal. `OSTRO_COMMANDS` is
@@ -70,8 +72,10 @@ in its first line.
 
 **The schedule is taken off the flow** before the core gets it, or a long local run would have scheduled runs beside it.
 
-**Values by reference are refused** before anything starts, for `Ref[...]` goes through object storage and a local run
-has none yet. The core does not refuse such a flow, and the worker would only refuse its tasks, one by one.
+**Values by reference are files in the run's directory.** The worker is started with `OSTRO_LOCAL_STORAGE=yes` (0013,
+"Values as files, for a run on one machine") and keeps each object of a `Ref[...]` in `a/objects/`. No store and no
+other process is needed for it. The declarations, the keys, the checks of size, schema and type, and whose failure a
+problem is are the code that a cluster runs. The command prints such a value as `a reference to N bytes`.
 
 ## A run for a partition
 
@@ -98,6 +102,19 @@ very text that the scheduled run has. The core reads it, not the command.
   `max_active_runs`; and no lost workers, no change of leader, no pools. The limits have the capacities that the module
   declares, not those an operator set.
 - **Time.** A machine that sleeps counts its sleep against timeouts and leases.
+- **A bucket.** Values by reference are files here, and that shows in this:
+  - A URL is a path. Nothing limits it to one object, one method or 15 minutes, and a task that looks for the files of
+    other tasks finds them. On a cluster the store refuses that.
+  - An accepted object has a name of its own, so a later write through the task's URL does not change it. Only another
+    process that writes to that file by its path changes accepted bytes, or one that was still writing when its task
+    answered (0013). In a bucket nothing changes an accepted version.
+  - `uri`, `version_id` and `checksum` have other forms, and `checksum` is no digest of the bytes. A command that reads
+    the `uri` by itself, or takes the checksum for an MD5, works on a cluster and not here.
+  - There is no network: no outage, slow store, expired URL or skewed clock, none of the failures and retries they
+    cause, and no limit of a store on the size of one object.
+  - The disk is the developer's. Every value stays until the run ends, those of failed attempts too, and where the
+    temporary directory is in memory, so are they.
+  - Nothing stays after the run, but if the command is killed outright, its directory does, with the values in it.
 - **An image of a task's own** is refused in the worker's words, as on every worker today.
 - **No debugger.** A task has no terminal: its standard input is empty, and `breakpoint()` fails the attempt.
 - **No history.** Nothing of the run is kept.
