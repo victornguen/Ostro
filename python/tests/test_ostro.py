@@ -3,20 +3,25 @@
 Tasks are defined at module level: the compiler refuses tasks the runner could not import.
 """
 
+import contextlib
 import enum
 import functools
 import hashlib
 import importlib
 import inspect
+import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import textwrap
 import typing
 import unittest
+import unittest.mock
+import zipfile
 from dataclasses import FrozenInstanceError, dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -38,7 +43,8 @@ from ostro import (
     flow,
     task,
 )
-from ostro.__main__ import MOST_SOURCE_BYTES, main
+from ostro.__main__ import MOST_SOURCE_BYTES, main, write_code
+from ostro.code import MOST_BYTES, MOST_FILES, pack
 from ostro.compiler import MAX_TASKS, canonical
 from ostro.schedule import cron_problem
 from ostro.types import UnsupportedTypeError, accepts, describe, fits, mismatch, unref
@@ -1623,3 +1629,345 @@ class Cli(unittest.TestCase):
             ],
         )
         self.assertEqual(written, [])
+
+
+HELPED = """
+from ostro import flow, task
+
+from helper import FACTOR
+from parts.unit import UNIT
+
+
+@task
+def double(x: int) -> str:
+    return f"{x * FACTOR} {UNIT}"
+
+
+@flow(namespace="n")
+def f(x: int) -> None:
+    double(x)
+"""
+
+
+class Code(unittest.TestCase):
+    """What `compile --code` packs, and what it compiles."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="ostro-"))
+        self.addCleanup(shutil.rmtree, self.root)
+        self.outs = 0
+
+    def tree(self, name="code", **changed):
+        """A directory with a flow that uses a helper and a package. `changed` is the text of
+        further files, or of these; None leaves one out."""
+        files = {
+            "flow_under_test.py": HELPED,
+            "helper.py": "FACTOR = 2\n",
+            "parts/__init__.py": "",
+            "parts/unit.py": 'UNIT = "kg"\n',
+        } | changed
+        directory = self.root / name
+        for file, text in files.items():
+            if text is not None:
+                (directory / file).parent.mkdir(parents=True, exist_ok=True)
+                (directory / file).write_text(text, encoding="utf-8")
+        return directory
+
+    def compile(self, *options, module="flow_under_test", path=(), out=None, cwd=None):
+        """The command, run where none of the code is, and the directory it was to write."""
+        self.outs += 1
+        out = out or self.root / f"out-{self.outs}"
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir(exist_ok=True)
+        argv = ["compile", module, *map(str, options), "--pool", POOL, "--out", str(out)]
+        result = subprocess.run(
+            [sys.executable, "-m", "ostro", *argv],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "PYTHONPATH": os.pathsep.join(map(str, [PYTHON, *path]))},
+            cwd=cwd or elsewhere,
+            check=False,
+        )
+        return result, out
+
+    def compiled(self, *options, **more):
+        result, out = self.compile(*options, **more)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        return json.loads((out / "f.json").read_bytes()), out
+
+    def refused(self, *options, **more):
+        """What a refusal says. It leaves nothing behind."""
+        result, out = self.compile(*options, **more)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertFalse(out.exists(), "nothing is written")
+        return result.stderr
+
+    def test_the_file_is_named_by_its_digest_and_the_image_names_it(self):
+        directory = self.tree()
+        first, out = self.compiled("--code", directory)
+        [file] = (out / "code").iterdir()
+        digest = hashlib.sha256(file.read_bytes()).hexdigest()
+        self.assertEqual(file.name, f"{digest}.zip")
+        self.assertEqual(first["image"], f"code:sha256:{digest}")
+        # Of a tree nobody touched, the same bytes again.
+        second, again = self.compiled("--code", directory)
+        self.assertEqual(second, first)
+        self.assertEqual((again / "code" / file.name).read_bytes(), file.read_bytes())
+
+    def test_the_same_tree_gives_the_same_bytes(self):
+        one = self.tree("one")
+        two = self.root / "two"
+        (two / "parts" / "__pycache__").mkdir(parents=True)
+        (two / "parts" / "__pycache__" / "unit.cpython-312.pyc").write_bytes(b"old")
+        for file in sorted(one.rglob("*.py"), reverse=True):
+            copy = two / file.relative_to(one)
+            copy.write_bytes(file.read_bytes())
+            copy.chmod(0o700)
+            os.utime(copy, (1_000_000_000, 1_000_000_000))
+        self.assertEqual(pack(one), pack(two))
+        with zipfile.ZipFile(io.BytesIO(pack(one)[0])) as archive:
+            entries = archive.infolist()
+        self.assertEqual(
+            [entry.filename for entry in entries],
+            ["flow_under_test.py", "helper.py", "parts/__init__.py", "parts/unit.py"],
+        )
+        for entry in entries:
+            self.assertEqual(entry.date_time, (1980, 1, 1, 0, 0, 0))
+            self.assertEqual(entry.compress_type, zipfile.ZIP_STORED)
+            self.assertEqual((entry.create_system, entry.external_attr >> 16), (3, 0o100644))
+
+    def test_a_changed_helper_changes_the_version(self):
+        before, after_it = self.tree("before"), self.tree("after", **{"helper.py": "FACTOR = 3\n"})
+        first, _ = self.compiled("--code", before)
+        second, _ = self.compiled("--code", after_it)
+        self.assertNotEqual(first["version"], second["version"])
+        self.assertEqual(first["tasks"], second["tasks"], "a task's own hash is of its own text")
+        # An image is what its name says: a helper changed under one name is not seen.
+        named = [
+            self.compiled("--image", IMAGE, path=[directory])[0] for directory in (before, after_it)
+        ]
+        self.assertEqual(named[0], named[1])
+
+    def test_only_python_files_are_packed(self):
+        directory = self.tree(
+            **{
+                ".env": "SECRET=1",
+                ".venv/x.py": "",
+                ".hidden.py": "",
+                "parts/.git/hook.py": "",
+                "parts/__pycache__/stale.py": "",
+                "q.sql": "select 1",
+                "parts/data.json": "{}",
+            }
+        )
+        # Python only by its name, and its open would wait for a writer.
+        os.mkfifo(directory / "pipe.py")
+        # Where nothing is packed or walked, a link is no matter.
+        (directory / ".venv" / "lib").symlink_to(directory)
+        (directory / "latest.sql").symlink_to(directory / "q.sql")
+        result, out = self.compile("--code", directory)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        [file] = (out / "code").iterdir()
+        with zipfile.ZipFile(file) as archive:
+            self.assertEqual(
+                archive.namelist(),
+                ["flow_under_test.py", "helper.py", "parts/__init__.py", "parts/unit.py"],
+            )
+        # What starts with a dot is never code, so it is not counted.
+        self.assertEqual(
+            result.stderr, f"4 files under {directory} are not Python files: they are not packed\n"
+        )
+
+    def test_a_link_a_large_tree_a_taken_name_or_a_bare_directory_is_refused(self):
+        no_package = "holds Python files and no `__init__.py`"
+        taken = "is a name of Python's standard library or of this SDK"
+        half = "#" * (MOST_BYTES // 2)
+        # Beside the tree's own four files: more files, and links by name with what they name.
+        cases = [
+            ({}, {"linked.py": "helper.py"}, ["`linked.py` is a link"]),
+            ({}, {"parts/linked.py": "missing.py"}, ["`parts/linked.py` is a link"]),
+            ({}, {"linked": "parts"}, ["`linked` is a link"]),
+            (
+                {f"m{number}.py": "" for number in range(MOST_FILES - 3)},
+                {},
+                [f"{MOST_FILES + 1} Python files, more than {MOST_FILES}"],
+            ),
+            ({"large.py": half + half}, {}, [f"more than {MOST_BYTES} bytes"]),
+            ({"a.py": half, "b.py": half}, {}, [f"more than {MOST_BYTES} bytes"]),
+            ({"json.py": ""}, {}, [f"`json` {taken}"]),
+            ({"ostro/__init__.py": ""}, {}, [f"`ostro` {taken}"]),
+            ({"bare/x.py": "", "bare/below/y.py": ""}, {}, [f"`bare` {no_package}"]),
+            ({"parts/bare/x.py": ""}, {}, [f"`parts/bare` {no_package}"]),
+            # Python would take `outer` for the package of that name a worker has.
+            ({"outer/inner/__init__.py": ""}, {}, [f"`outer` {no_package}"]),
+            (
+                {"json.py": "", "bare/x.py": ""},
+                {"linked.py": "helper.py"},
+                ["`linked.py` is a link", f"`bare` {no_package}", f"`json` {taken}"],
+            ),
+        ]
+        for number, (files, links, expected) in enumerate(cases):
+            with self.subTest(expected):
+                directory = self.tree(f"code-{number}", **files)
+                for name, target in links.items():
+                    (directory / name).symlink_to(directory / target)
+                lines = self.refused("--code", directory).splitlines()
+                self.assertEqual(len(lines), len(expected), lines)
+                for line, part in zip(lines, expected, strict=True):
+                    self.assertIn(part, line)
+        with self.subTest("no such directory"):
+            self.assertIn("nowhere", self.refused("--code", self.root / "nowhere"))
+
+    def test_a_tree_of_just_the_most_files_and_bytes_is_packed(self):
+        directory = self.root / "most"
+        directory.mkdir()
+        for number in range(MOST_FILES):
+            (directory / f"m{number}.py").touch()
+        room = MOST_BYTES - len(pack(directory)[0])
+        (directory / "m0.py").write_text("#" * room)
+        self.assertEqual(len(pack(directory)[0]), MOST_BYTES)
+        (directory / "m0.py").write_text("#" * (room + 1))
+        with self.assertRaises(CompileError):
+            pack(directory)
+
+    def test_a_module_from_elsewhere_is_refused(self):
+        elsewhere = self.tree("installed")
+        directory = self.tree(**{"flow_under_test.py": None})
+        told = self.refused("--code", directory, path=[elsewhere])
+        self.assertIn(f"`flow_under_test` is not from {directory}", told)
+        self.assertIn(str(elsewhere / "flow_under_test.py"), told)
+        # Found in both, the one that is shipped is compiled.
+        ir, _ = self.compiled("--code", self.tree("both"), path=[elsewhere])
+        self.assertEqual(ir["tasks"][0]["entrypoint"], "flow_under_test:double")
+
+    def test_a_helper_loaded_before_the_shipped_one_is_refused(self):
+        # As an installation's own start-up may load one: it is not what a worker would run.
+        installed = self.tree("installed", **{"sitecustomize.py": "import helper\n"})
+        told = self.refused("--code", self.tree(), path=[installed])
+        self.assertIn("`helper` is not from", told)
+        self.assertIn(str(installed / "helper.py"), told)
+
+    def test_a_flow_that_does_not_compile_leaves_no_code(self):
+        told = self.refused(
+            "--code", self.tree(**{"flow_under_test.py": HELPED.replace("x: int) -> None", "x)")})
+        )
+        self.assertIn("flow `f`", told)
+
+    def test_an_output_directory_inside_the_code_is_refused(self):
+        directory = self.tree()
+        before = sorted(directory.rglob("*"))
+        (self.root / "link").symlink_to(directory)
+        for out in (directory / "build", directory, self.root / "link" / "build"):
+            with self.subTest(out):
+                result, _ = self.compile("--code", directory, out=out)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(
+                    result.stderr,
+                    f"--out {out} is inside --code {directory}: what is written there would be "
+                    "packed the next time, so name a directory outside it\n",
+                )
+                self.assertEqual(sorted(directory.rglob("*")), before, "nothing is written")
+        (directory / "build").mkdir()
+        again, _ = self.compile("--code", directory, out=directory / "build")
+        self.assertEqual(again.returncode, 1)
+        self.assertIn("is inside --code", again.stderr)
+        self.assertEqual(list((directory / "build").iterdir()), [])
+
+    def test_a_submodule_that_a_shipped_module_makes_is_no_stranger(self):
+        made = """
+import sys
+import types
+
+FACTOR = 2
+sys.modules["helper.made"] = types.ModuleType("helper.made")
+"""
+        self.compiled("--code", self.tree(**{"helper.py": made}))
+
+    def test_a_module_beside_the_code_is_said_not_to_be_packed(self):
+        project = self.tree("project", **{"common/__init__.py": "", "common/units.py": "KG = 1\n"})
+        packages = project / ".venv" / "lib" / "site-packages"
+        packages.mkdir(parents=True)
+        (packages / "installed.py").touch()
+        flow_text = "import json\nimport installed\nfrom common.units import KG\n" + HELPED
+        directory = self.tree("project/flows", **{"flow_under_test.py": flow_text})
+        result, out = self.compile("--code", directory, cwd=project, path=[packages])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((out / "f.json").exists())
+        common = project.resolve() / "common"
+        self.assertEqual(
+            result.stderr.splitlines(),
+            [
+                f"module `{name}` is not packed: {file} is not under {directory}, so a worker must "
+                "have it installed"
+                for name, file in (
+                    ("common", common / "__init__.py"),
+                    ("common.units", common / "units.py"),
+                )
+            ],
+        )
+
+    def test_a_file_name_that_is_not_utf_8_is_refused(self):
+        directory = self.root / "code"
+        directory.mkdir()
+        name = os.fsdecode(b"\xff.py")
+        with contextlib.ExitStack() as patches:
+            try:
+                (directory / name).touch()
+            except OSError:  # this file system has no such names: as if it had this one
+                found = ([name], 0, [])
+                patches.enter_context(unittest.mock.patch("ostro.code._find", return_value=found))
+                opened = unittest.mock.patch.object(Path, "open", return_value=io.BytesIO())
+                patches.enter_context(opened)
+            with self.assertRaisesRegex(CompileError, "the code cannot be read: 'utf-8' codec"):
+                pack(directory)
+
+    def test_a_file_of_code_that_cannot_be_written_whole_is_not_there(self):
+        code = self.root / "digest.zip"
+        code.write_bytes(b"whole")
+        write_whole = Path.write_bytes
+
+        def full_disk(path, data):
+            write_whole(path, data[:2])
+            raise OSError("no space left")
+
+        with (
+            unittest.mock.patch.object(Path, "write_bytes", full_disk),
+            self.assertRaisesRegex(OSError, "no space left"),
+        ):
+            write_code(self.root / "out", code)
+        self.assertEqual(list((self.root / "out").iterdir()), [])
+        write_code(self.root / "out", code)
+        [written] = (self.root / "out").iterdir()
+        self.assertEqual((written.name, written.read_bytes()), ("digest.zip", b"whole"))
+
+    def test_code_hash_is_the_same_from_a_zip(self):
+        directory = self.tree()
+        shipped, out = self.compiled("--code", directory)
+        plain, plain_out = self.compiled("--image", IMAGE, path=[directory])
+        self.assertEqual(shipped["tasks"], plain["tasks"])
+        [text], [plain_text] = (list((each / "source").iterdir()) for each in (out, plain_out))
+        self.assertEqual((text.name, text.read_bytes()), (plain_text.name, plain_text.read_bytes()))
+
+    def test_what_ends_a_line_to_a_string_and_not_to_python_moves_no_task_text(self):
+        # A page break above a task, another encoding, line ends of two characters, none at the end.
+        flow_text = HELPED.replace("\n@task", "\n\f\n# \x85\n@task").rstrip("\n")
+        text = "# coding: latin-1" + flow_text
+        directory = self.tree()
+        (directory / "flow_under_test.py").write_bytes(text.replace("\n", "\r\n").encode("latin-1"))
+        shipped, out = self.compiled("--code", directory)
+        plain, _ = self.compiled("--image", IMAGE, path=[directory])
+        self.assertEqual(shipped["tasks"], plain["tasks"])
+        [source] = (out / "source").iterdir()
+        self.assertTrue(source.read_text().startswith("@task\ndef double("), source.read_text())
+
+    def test_code_and_an_image_exclude_each_other_and_one_is_required(self):
+        directory = self.tree()
+        for options, expected in (
+            (["--code", directory, "--image", IMAGE], "not allowed with argument"),
+            ([], "one of the arguments"),
+        ):
+            result, out = self.compile(*options)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(expected, result.stderr)
+            self.assertFalse(out.exists())

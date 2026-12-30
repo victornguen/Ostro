@@ -26,6 +26,7 @@ from urllib.parse import quote, urlsplit
 
 import ostro
 from ostro import Table, compile_flow, flow, runner
+from ostro.code import pack
 from ostro.runtime import Context
 from ostro.types import describe
 
@@ -2048,6 +2049,199 @@ def held(log: Path) -> bool:
         except BlockingIOError:
             return True
     return False
+
+
+class Shipped(unittest.TestCase):
+    """A task whose code comes as a file that `fork` names."""
+
+    TASK = """
+        from ostro import task
+
+        from shipped_helper import ANSWER
+        from shipped_parts.unit import UNIT
+
+        print("shipped_flow was imported")
+
+
+        @task
+        def answer() -> str:
+            return f"{ANSWER} {UNIT}"
+
+
+        def not_a_task() -> None:
+            pass
+    """
+
+    def code(self, answer: int = 1, **files: str) -> Path:
+        """A file of code as `compile --code` writes it, with these files beside its own."""
+        directory = Path(tempfile.mkdtemp(prefix="ostro-"))
+        self.addCleanup(shutil.rmtree, directory)
+        tree = {
+            "shipped_flow.py": self.TASK,
+            "shipped_helper.py": f"ANSWER = {answer}\n",
+            "shipped_parts/__init__.py": "",
+            "shipped_parts/unit.py": f'UNIT = "kg of {answer}"\n',
+        } | files
+        for name, text in tree.items():
+            path = directory / "tree" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(textwrap.dedent(text))
+        file = directory / "code.zip"
+        file.write_bytes(pack(directory / "tree")[0])
+        return file
+
+    def fork(self, agent: Agent, code: Path | None, target: str = "shipped_flow:answer") -> Attempt:
+        id = secrets.token_hex(16)
+        fork = {"id": id, "entrypoint": target, "log": str(agent.log(id))}
+        agent.host.say({"fork": fork | {"code": None if code is None else str(code)}})
+        return agent.connected(id, *agent.forked(id))
+
+    def failed(self, agent: Agent, attempt: Attempt) -> tuple[str, str]:
+        """The reason of a failure that is retried, and the attempt's log."""
+        retry, reason = failure(agent.start(attempt))
+        self.assertTrue(retry)
+        self.assertTrue(alive(attempt.pid), "it waits for its socket to close after answering")
+        return reason, agent.log(attempt.id).read_text()
+
+    def test_inv5_shipped_code_is_not_imported_before_start(self):
+        agent = Agent(self)
+        attempt = self.fork(agent, self.code())
+        self.assertEqual(attempt.first, {"ready": {}})
+        self.assertTrue(attempt.task.silent(0.5))
+        line, output = "shipped_flow was imported", agent.directory / "output"
+        self.assertEqual(agent.log(attempt.id).read_text(), "")
+        self.assertEqual(agent.start(attempt), returned("1 kg of 1"))
+        self.assertEqual(agent.log(attempt.id).read_text(), f"{line}\n")
+        self.assertNotIn(line, output.read_text())
+        # Not even looked at: a file that is not there is the attempt's failure, after `start`.
+        missing = self.fork(agent, agent.directory / "missing.zip")
+        self.assertEqual(missing.first, {"ready": {}})
+        self.assertIn("FileNotFoundError", self.failed(agent, missing)[0])
+
+    def test_two_codes_of_one_module_run_side_by_side(self):
+        # A copy of another version that the worker could import, and has not, is never the one.
+        agent = Agent(self, env={"PYTHONPATH": str(self.code(3))})
+        first, second = self.code(1), self.code(2)
+        attempts = [self.fork(agent, code) for code in (first, second, first)]
+        for attempt in attempts:
+            agent.begin(attempt)
+        answers = [attempt.task.hear() for attempt in attempts]
+        self.assertEqual(
+            answers, [returned("1 kg of 1"), returned("2 kg of 2"), returned("1 kg of 1")]
+        )
+        # The host has none of it: without a file the module is as unknown as before.
+        for unnamed in (self.fork(agent, None), agent.fork_at("shipped_flow:answer")):
+            self.assertEqual(unnamed.first, {"broken": {"reason": not_loaded("shipped_flow")}})
+
+    def test_a_module_the_host_has_loaded_is_not_taken_for_the_shipped_one(self):
+        old = self.code(1)
+        for loaded in ("shipped_flow", "shipped_helper", "shipped_parts"):
+            with self.subTest(loaded):
+                agent = Agent(self, loaded, env={"PYTHONPATH": str(old)})
+                reason, _ = self.failed(agent, self.fork(agent, self.code(2)))
+                self.assertIn("start the worker's runner with libraries only", reason)
+                self.assertIn(f"`{loaded}`", reason)
+
+    def test_what_the_host_has_loaded_beside_the_shipped_code_is_used(self):
+        agent = Agent(self, MODULE)
+        code = self.code(
+            **{
+                "shipped_flow.py": f"""
+                    from ostro import task
+                    from {MODULE} import IMPORTED_IN
+
+                    @task
+                    def loaded_in() -> int:
+                        return IMPORTED_IN
+                """,
+                # Every Python program has a module of this name: it is no reason to refuse.
+                "__main__.py": "",
+            }
+        )
+        attempt = self.fork(agent, code, "shipped_flow:loaded_in")
+        self.assertEqual(agent.start(attempt), returned(agent.process.pid))
+
+    def test_shipped_code_that_cannot_be_imported_fails_the_attempt(self):
+        agent = Agent(self)
+        cases = [
+            ("raise ValueError('at import')  # this line", "ValueError: at import", "# this line"),
+            ("import shipped_missing", "No module named 'shipped_missing'", "import shipped_m"),
+            ("def broken(:", "SyntaxError", "def broken(:"),
+            ("raise SystemExit(3)", "SystemExit: 3", "raise SystemExit(3)"),
+        ]
+        for text, expected, line in cases:
+            with self.subTest(expected):
+                code = self.code(**{"shipped_helper.py": text})
+                reason, log = self.failed(agent, self.fork(agent, code))
+                self.assertIn(expected, reason)
+                self.assertIn("Traceback", log)
+                self.assertIn(line, log)
+                self.assertIn("from shipped_helper import ANSWER", log)
+
+    def test_only_a_function_made_a_task_runs_from_shipped_code(self):
+        agent, code = Agent(self), self.code()
+        for name, expected in (
+            ("not_a_task", "only functions made tasks with `task` run"),
+            ("missing", "AttributeError"),
+        ):
+            with self.subTest(name):
+                attempt = self.fork(agent, code, f"shipped_flow:{name}")
+                self.assertEqual(attempt.first, {"ready": {}})
+                self.assertIn(expected, self.failed(agent, attempt)[0])
+
+    def test_logging_that_shipped_code_sets_up_at_import_stands(self):
+        agent = Agent(self)
+        text = """
+            import logging
+            from ostro import task
+            {}
+
+            @task
+            def told() -> None:
+                logging.getLogger("flow").info("said")
+        """
+        own = 'logging.basicConfig(level=logging.INFO, format="mine: %(message)s")'
+        for set_up, expected in ((own, r"^mine: said\n$"), ("", r"^\S+ \S+ INFO flow: said\n$")):
+            code = self.code(**{"shipped_flow.py": text.format(set_up)})
+            attempt = self.fork(agent, code, "shipped_flow:told")
+            self.assertEqual(agent.start(attempt), returned_nothing())
+            self.assertRegex(agent.log(attempt.id).read_text(), expected)
+
+    def test_code_that_is_no_path_fails_the_attempt(self):
+        agent = Agent(self)
+        for code in (5, [], False):
+            with self.subTest(code):
+                id = secrets.token_hex(16)
+                fork = {"id": id, "entrypoint": "shipped_flow:answer", "log": str(agent.log(id))}
+                agent.host.say({"fork": fork | {"code": code}})
+                attempt = agent.connected(id, *agent.forked(id))
+                self.assertEqual(attempt.first, {"ready": {}})
+                self.assertIn("TypeError", self.failed(agent, attempt)[0])
+
+    def test_a_task_that_changes_its_directory_still_imports_from_its_code(self):
+        agent = Agent(self)
+        # Deeper than the runner's own directory: from the root, `../..` would lead there as well.
+        elsewhere = agent.directory.joinpath(*["d"] * 40)
+        elsewhere.mkdir(parents=True)
+        text = f"""
+            import os
+            from ostro import task
+
+            @task
+            def late() -> int:
+                os.chdir({str(elsewhere)!r})
+                import shipped_helper
+                return shipped_helper.ANSWER
+        """
+        code = Path(os.path.relpath(self.code(**{"shipped_flow.py": text}), PYTHON))
+        attempt = self.fork(agent, code, "shipped_flow:late")
+        self.assertEqual(agent.start(attempt), returned(1))
+
+    def test_a_command_takes_no_notice_of_code(self):
+        agent = Agent(self)
+        target = json.dumps({"command": ["true"]})
+        attempt = self.fork(agent, agent.directory / "missing.zip", target)
+        self.assertEqual(agent.start(attempt, outputs=[]), returned_nothing())
 
 
 class Logs(unittest.TestCase):

@@ -10,14 +10,22 @@ Only a function that `task` has made a task runs, and only from a module the hos
 MODULE, or what one imported. Nothing is imported for an entrypoint, so publishing a flow cannot run
 the top level of a module that happens to be installed on a worker.
 
+That is so unless the agent's `fork` names a file of `code`, which `python -m ostro compile --code`
+packed. A task process then says `ready` without having looked at the file. On `start` it puts the
+file first on its path, imports the entrypoint's module and runs the function; what goes wrong in
+that is the attempt's own failure, as an exception of the task is. The host never imports any of
+it, so attempts of two versions run side by side. A module of the file that the host has loaded
+itself fails the attempt, or an old copy would run unseen: such a host is given libraries only.
+
 The contract for task code: importing a module has no side effects, because the host imports it
-once and every task process starts from that copy. A task's code is its function's body, and it
-runs only after the agent says `start`. A task's annotations are evaluated before `start`, as
-they are when the flow is compiled, so they are plain types. A descriptor a module opens at
-import does not work in a task: in a task process it points at /dev/null.
+once and every task process starts from that copy, or, from a file of code, every attempt imports it
+again. A task's code is its function's body, and it runs only after the agent says `start`. If the
+host has loaded its module, a task's annotations are evaluated before `start`, as they are when the
+flow is compiled, so they are plain types. A descriptor a module opens at import in the host does
+not work in a task: in a task process it points at /dev/null.
 
 With storage, the agent names a file for each attempt. What the task and its subprocesses print then
-goes there, and so do the traceback of a failure and what `logging` is told from INFO up.
+goes there, and so do the traceback of a failure and what the function tells `logging` from INFO up.
 
 A command task has no function: its entrypoint is a command, which the task process runs as its own
 child, in a directory of the attempt's own, with its inputs as files and its outputs named by a
@@ -58,6 +66,7 @@ from typing import Any, NoReturn
 
 from . import runtime
 from .authoring import TASK_FUNCTIONS, Task
+from .code import modules
 from .compiler import I64, OUTPUT, encode, too_big
 from .types import (
     PLAIN_JSON,
@@ -160,7 +169,7 @@ def _serve(agent: socket.socket) -> bool:
         return False
     fork = json.loads(line).get("fork")
     if fork is not None:
-        _fork(agent, fork["id"], fork["entrypoint"], fork.get("log"))
+        _fork(agent, fork["id"], fork["entrypoint"], fork.get("log"), fork.get("code"))
     return True
 
 
@@ -183,11 +192,13 @@ def _reap(agent: socket.socket, left: dict[Path, tuple[int, float]], removers: s
             left[directory] = (pid, time.monotonic() + grace + LEFT_MARGIN)
 
 
-def _fork(agent: socket.socket, id: str, entrypoint: str, log: str | None) -> None:
+def _fork(
+    agent: socket.socket, id: str, entrypoint: str, log: str | None, shipped: str | None
+) -> None:
     _flush()  # or the child would write the host's pending output again
     pid = os.fork()
     if pid == 0:
-        _child(agent, id, entrypoint, log)
+        _child(agent, id, entrypoint, log, shipped)
     # The child sets it too; whichever is first, it holds before the agent hears the pid.
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.setpgid(pid, pid)
@@ -210,7 +221,13 @@ def _lead_own_group() -> None:
             time.sleep(GROUP_PAUSE)
 
 
-def _child(host_connection: socket.socket, id: str, entrypoint: str, log: str | None) -> NoReturn:
+def _child(
+    host_connection: socket.socket,
+    id: str,
+    entrypoint: str,
+    log: str | None,
+    shipped: str | None,
+) -> NoReturn:
     code = 0
     try:
         _lead_own_group()
@@ -222,7 +239,7 @@ def _child(host_connection: socket.socket, id: str, entrypoint: str, log: str | 
         # A task ended by a signal never flushes: each line it prints is written as it goes.
         if isinstance(sys.stdout, io.TextIOWrapper):
             sys.stdout.reconfigure(line_buffering=True)
-        _task(id, entrypoint, logged)
+        _task(id, entrypoint, logged, shipped)
     except BaseException:  # noqa: BLE001 - this process must never return into the host's loop
         traceback.print_exc()
         code = 1
@@ -284,12 +301,12 @@ def _silence_inherited() -> None:
     os.close(null)
 
 
-def _task(id: str, entrypoint: str, logged: bool) -> None:
+def _task(id: str, entrypoint: str, logged: bool, shipped: str | None) -> None:
     agent = socket.socket(socket.AF_UNIX)
     agent.connect(os.environ[SOCKET])
     _say(agent, {"hello": {"id": id}})
     try:
-        run = _prepare(entrypoint, logged)
+        run = _prepare(entrypoint, logged, shipped)
     except BaseException as error:  # noqa: BLE001 - annotations are user code
         _trace(logged)
         _say(agent, {"broken": {"reason": _reason(error)}})
@@ -303,9 +320,6 @@ def _task(id: str, entrypoint: str, logged: bool) -> None:
     answers: queue.Queue[bytes] = queue.Queue()
     listening = (agent, answers, _is_command(entrypoint))
     threading.Thread(target=_listen, args=listening, daemon=True).start()
-    if logged:
-        # To stderr, unless a module of the flow has set up logging at import.
-        logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
     answer = run(_Agent(agent, answers), start)
     # Before the answer: the agent may end the process at once, and os._exit does not flush.
     _flush()
@@ -313,13 +327,43 @@ def _task(id: str, entrypoint: str, logged: bool) -> None:
     threading.Event().wait()
 
 
-def _prepare(entrypoint: str, logged: bool) -> Callable[["_Agent", Message], Message]:
+def _prepare(
+    entrypoint: str, logged: bool, shipped: str | None
+) -> Callable[["_Agent", Message], Message]:
     """What `start` runs. Of user code, only a Python task's annotations are evaluated here."""
     if _is_command(entrypoint):
         command, program = _program(entrypoint)
         return lambda agent, start: _run_command(agent, command, program, start, logged)
+    if shipped is not None:
+        return lambda agent, start: _run_shipped(agent, entrypoint, shipped, start, logged)
     fn, hints = _resolve(entrypoint)
     return lambda agent, start: _run(agent, fn, hints, start, logged)
+
+
+def _run_shipped(
+    agent: "_Agent", entrypoint: str, shipped: str, start: Message, logged: bool
+) -> Message:
+    """As `_run`, of a function in a file of code, none of which was looked at before `start`."""
+    try:
+        _import_shipped(entrypoint.partition(":")[0], Path(shipped))
+        fn, hints = _resolve(entrypoint)
+    except BaseException as error:  # noqa: BLE001 - the module's top level is user code
+        _trace(logged)
+        return _failure(retry=True, reason=_reason(error))
+    return _run(agent, fn, hints, start, logged)
+
+
+def _import_shipped(module: str, shipped: Path) -> None:
+    if loaded := sorted(modules(shipped) & sys.modules.keys()):
+        # The names last: a long reason loses its end.
+        raise LookupError(
+            "the runner has loaded modules that this task's code brings along, and would run its "
+            "own: start the worker's runner with libraries only, without "
+            + ", ".join(f"`{name}`" for name in loaded)
+        )
+    # Absolute: the task may change its directory and import more after that.
+    sys.path.insert(0, str(shipped.absolute()))
+    importlib.import_module(module)
 
 
 def _is_command(entrypoint: str) -> bool:
@@ -380,6 +424,9 @@ def _run(
     start: Message,
     logged: bool = False,
 ) -> Message:
+    if logged:
+        # To stderr, unless a module of the flow has set up logging at import.
+        logging.basicConfig(level=logging.INFO, format=LOG_FORMAT)
     returns, inline = unref(hints["return"])
     tables: list[_Rows] = []
     try:
