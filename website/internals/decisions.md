@@ -5,7 +5,7 @@ description: The decision records behind the current design, each with what was 
 
 # Decisions
 
-Each decision of the design has a record in `docs/adr` in the repository. A record says what was decided, why, and what was left out. This page lists records 0007 to 0026 and 0028, which describe the current design. Records 0002 to 0006 describe an earlier one, which ran Airflow's Task SDK in the workers.
+Each decision of the design has a record in `docs/adr` in the repository. A record says what was decided, why, and what was left out. This page lists records 0007 to 0026, 0028 and 0030, which describe the current design. Records 0002 to 0006 describe an earlier one, which ran Airflow's Task SDK in the workers.
 
 Some records mark single points as provisional: they are built, and not yet confirmed. Where a record and the code differ, the code is what runs.
 
@@ -25,7 +25,7 @@ Some records mark single points as provisional: they are built, and not yet conf
 | Record | Title | What was decided, and why |
 | --- | --- | --- |
 | 0010 | The agent | One process per worker. One part of it owns every attempt, and slow work runs elsewhere, so that no lease timer waits for it |
-| 0011 | A native SDK and a runner instead of the Airflow Task SDK | Flows are written with the `ostro` package and run by the project's own runner. The Airflow Task SDK needs Airflow and over 130 packages in every worker image |
+| 0011 | A native SDK and a runner instead of the Airflow Task SDK | Python flows are written with the `ostro` package and run by the project's own runner. The Airflow Task SDK needs Airflow and over 130 packages in every worker image |
 | 0013 | Outputs by reference: the agent hands out storage URLs and builds references from what storage says | A value too large for the journal goes through object storage. The agent hands out storage URLs and builds the reference from what the store answers, not from what the task claims |
 | 0014 | The agent's spool writes in batches | The agent writes what waits together in one batch, because one write at a time was the limit on how many tasks an agent could start |
 | 0020 | Tasks that are commands | A task can be a program in any language that the worker's image holds. The worker's operator lists the programs that may run |
@@ -49,3 +49,4 @@ Some records mark single points as provisional: they are built, and not yet conf
 | --- | --- | --- |
 | 0022 | Running one flow on a developer's machine | `python -m ostro run` starts the real core and worker without Postgres, so that a flow can be tried before it is published |
 | 0023 | Testing a flow | The test kit is the local run as a function: a real run and not a model of one |
+| 0030 | SDKs for compiled languages: one program that compiles its flows and runs its tasks | A project builds one Rust or Go program, and each of its tasks is a command task. So nothing changes in the servers, the agent or the runner |

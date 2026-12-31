@@ -1,0 +1,42 @@
+[workspace]
+resolver = "3"
+members = [".", "examples/pipeline"]
+default-members = [".", "examples/pipeline"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace.dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+# Exact floats: what one task writes, the next must read as the same number.
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[package]
+name = "ostro"
+description = "Flows and their tasks in Rust"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2 = { version = "0.11.3", default-features = false }
+
+[lints]
+workspace = true

@@ -11,6 +11,8 @@ description: Все команды и параметры python -m ostro, ostro-
 | [`ostro-server`](#ostro-server) | [serve](#serve), [check-flow](#check-flow), [local](#local), [put-flow](#put-flow), [deactivate](#deactivate), [pause](#pause), [resume](#resume), [set-limit](#set-limit), [trigger](#trigger), [cancel](#cancel), [get-run](#get-run), [agent-gone](#agent-gone), [enable-feature](#enable-feature), [leader](#leader) |
 | [`ostro-agent`](#ostro-agent) | принимает команду запуска раннера |
 
+У программы, собранной с SDK для Rust или Go, есть две собственные команды: `ostro compile` и `ostro task`. См. [«Написать поток на Rust или Go»](/ru/guides/rust-and-go#собрать-опубликовать-и-запустить).
+
 Переменные окружения, которые они читают, перечислены на странице [«Настройки»](/ru/reference/settings).
 
 ## python -m ostro

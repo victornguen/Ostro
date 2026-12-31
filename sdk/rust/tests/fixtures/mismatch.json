@@ -1,0 +1,163 @@
+{
+  "anything into dict": {
+    "reader": {
+      "kind": "json"
+    },
+    "why": null,
+    "writer": {
+      "item": {
+        "kind": "int"
+      },
+      "kind": "list"
+    }
+  },
+  "float into int": {
+    "reader": {
+      "kind": "int"
+    },
+    "why": "expected int, got float",
+    "writer": {
+      "kind": "float"
+    }
+  },
+  "from optional": {
+    "reader": {
+      "kind": "int"
+    },
+    "why": "expected int, got int | None",
+    "writer": {
+      "kind": "optional",
+      "of": {
+        "kind": "int"
+      }
+    }
+  },
+  "int into float": {
+    "reader": {
+      "kind": "float"
+    },
+    "why": null,
+    "writer": {
+      "kind": "int"
+    }
+  },
+  "into optional": {
+    "reader": {
+      "kind": "optional",
+      "of": {
+        "kind": "int"
+      }
+    },
+    "why": null,
+    "writer": {
+      "kind": "int"
+    }
+  },
+  "item": {
+    "reader": {
+      "item": {
+        "kind": "str"
+      },
+      "kind": "list"
+    },
+    "why": "list item: expected str, got int",
+    "writer": {
+      "item": {
+        "kind": "int"
+      },
+      "kind": "list"
+    }
+  },
+  "missing field": {
+    "reader": {
+      "fields": {
+        "a": {
+          "kind": "float"
+        },
+        "c": {
+          "kind": "str"
+        }
+      },
+      "kind": "record"
+    },
+    "why": "field `c` is missing",
+    "writer": {
+      "fields": {
+        "a": {
+          "kind": "int"
+        },
+        "b": {
+          "kind": "str"
+        }
+      },
+      "kind": "record"
+    }
+  },
+  "wider record": {
+    "reader": {
+      "fields": {
+        "qty": {
+          "kind": "int"
+        },
+        "sku": {
+          "kind": "str"
+        }
+      },
+      "kind": "record"
+    },
+    "why": "field `sku` is missing",
+    "writer": {
+      "fields": {
+        "amount": {
+          "kind": "decimal"
+        },
+        "at": {
+          "kind": "datetime"
+        },
+        "color": {
+          "kind": "enum",
+          "values": [
+            "red",
+            "dark_blue"
+          ]
+        },
+        "day": {
+          "kind": "date"
+        },
+        "extra": {
+          "kind": "json"
+        },
+        "lines": {
+          "item": {
+            "fields": {
+              "qty": {
+                "kind": "int"
+              },
+              "sku": {
+                "kind": "str"
+              }
+            },
+            "kind": "record"
+          },
+          "kind": "list"
+        },
+        "note": {
+          "kind": "optional",
+          "of": {
+            "kind": "str"
+          }
+        },
+        "order_id": {
+          "kind": "int"
+        },
+        "paid": {
+          "kind": "bool"
+        },
+        "rate": {
+          "kind": "float"
+        }
+      },
+      "kind": "record"
+    }
+  }
+}

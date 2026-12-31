@@ -9,7 +9,7 @@ The leader decides what runs, and runs nothing itself. A task needs a process on
 
 ## One agent on each worker
 
-An agent is the program `ostro-agent`, one on each worker. It connects to the servers. It starts a runner host, which runs your Python, and it takes orders from the leader alone.
+An agent is the program `ostro-agent`, one on each worker. It connects to the servers. It starts a runner host, which runs your Python functions and starts listed programs, and it takes orders from the leader alone.
 
 `OSTRO_AGENT` names it: a name that is unique to this machine and stays the same when the agent restarts on it. A new machine never takes the name of a dead one. `OSTRO_AGENT_DIR` is a directory of the agent's own, and is required too. [Settings](/reference/settings) lists these and the rest.
 

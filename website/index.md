@@ -9,7 +9,7 @@ description: A workflow orchestrator that records every decision as a fact in Po
 
 # A workflow orchestrator that writes every decision down first
 
-You write flows in Python with %product%'s own SDK, and workers run them. One leader decides what happens next, and records each decision as a fact in Postgres before anyone acts on it.
+You write flows in Python, Rust or Go with %product%'s own SDKs, and workers run them. One leader decides what happens next, and records each decision as a fact in Postgres before anyone acts on it.
 
 <div class="hero-do">
 
@@ -26,9 +26,9 @@ You write flows in Python with %product%'s own SDK, and workers run them. One le
 <div class="write-words">
 <div>
 
-## Tasks are Python functions
+## Tasks are typed functions
 
-A decorator makes a function a task, and a flow is a function that calls tasks. What a task returns has a type, and the compiler checks the types from task to task before a flow is published.
+In Python a decorator makes a function a task, and a flow is a function that calls tasks. What a task returns has a type, and the compiler checks the types from task to task before a flow is published. A whole flow can also be [written in Rust or Go](./guides/rust-and-go).
 
 A task can also be a program in any language. A worker runs only the programs that its operator has listed.
 
@@ -191,7 +191,7 @@ The standbys fold the same facts, the console shows what they fold to, and after
 - **Sign-in and roles.** A server can ask callers for a token, but people cannot sign in, and any known caller can publish, start and cancel. Without tokens, which is the default, anyone who reaches a server can. Traffic is not encrypted.
 - **Isolation between tasks.** They run as the agent's user, with no CPU or memory limit from the system.
 - **Container images for single tasks.** A task runs in its worker's own image.
-- **SDKs for other languages.** There is one, for Python. Other languages take part as programs.
+- **SDKs for Java, Kotlin and other languages.** There are SDKs for Python, Rust and Go. Other languages take part as programs.
 - **Secrets in the SDK.** Until there are any, tasks read them from the environment.
 - **Alerts.** Nothing calls you when a run fails.
 - **Proof that a worker is dead.** Nothing watches for it, so a task whose worker falls silent starts again only when its lease and another minute have passed.

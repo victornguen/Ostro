@@ -5,6 +5,8 @@ description: Every name the Python SDK exports, with its signature, its paramete
 
 # SDK
 
+This is the reference of the Python SDK. Flows can also be [written in Rust or Go](/guides/rust-and-go); those two SDKs are described there and in the README files in `sdk/rust` and `sdk/go`.
+
 The `ostro` package exports the 17 names below. It needs Python 3.12.
 
 A flow's body runs once, when the flow is compiled. A task call in it adds a node to a graph and returns a handle, not

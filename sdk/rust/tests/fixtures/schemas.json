@@ -1,0 +1,67 @@
+{
+  "table": {
+    "codec": "jsonl",
+    "type": {
+      "columns": {
+        "amount": {
+          "kind": "decimal"
+        },
+        "at": {
+          "kind": "datetime"
+        },
+        "color": {
+          "kind": "enum",
+          "values": [
+            "red",
+            "dark_blue"
+          ]
+        },
+        "day": {
+          "kind": "date"
+        },
+        "extra": {
+          "kind": "json"
+        },
+        "lines": {
+          "item": {
+            "fields": {
+              "qty": {
+                "kind": "int"
+              },
+              "sku": {
+                "kind": "str"
+              }
+            },
+            "kind": "record"
+          },
+          "kind": "list"
+        },
+        "note": {
+          "kind": "optional",
+          "of": {
+            "kind": "str"
+          }
+        },
+        "order_id": {
+          "kind": "int"
+        },
+        "paid": {
+          "kind": "bool"
+        },
+        "rate": {
+          "kind": "float"
+        }
+      },
+      "kind": "table"
+    }
+  },
+  "value": {
+    "codec": "json",
+    "type": {
+      "item": {
+        "kind": "int"
+      },
+      "kind": "list"
+    }
+  }
+}

@@ -1,0 +1,41 @@
+{
+  "catch_up": "latest",
+  "format": 2,
+  "id": "tick",
+  "image": "none",
+  "max_active_runs": 16,
+  "max_active_tasks": 16,
+  "namespace": "examples",
+  "params": {},
+  "pool": "default",
+  "schedule": {
+    "anchor": 1767225600000,
+    "interval": false,
+    "kind": "every",
+    "ms": 300000
+  },
+  "tasks": [
+    {
+      "after": [],
+      "code_hash": "646bc935c14b5fe569d3e5cfa74c9944b0f85d133038cb2702d51f28c7bec95a",
+      "entrypoint": "{\"command\": [\"pipeline\", \"ostro\", \"task\", \"ping\"]}",
+      "id": "ping",
+      "inputs": [],
+      "kind": "container",
+      "lease_ms": 300000,
+      "limits": [],
+      "mode": "warm",
+      "outputs": [],
+      "resources": {},
+      "retry": {
+        "backoff": 1.0,
+        "delay_ms": 60000,
+        "max_attempts": 1,
+        "max_delay_ms": 3600000
+      },
+      "rule": "all_success",
+      "timeout_ms": null
+    }
+  ],
+  "version": "6c5eec2fa8588afdedb1e67e69c102a6dfc9c7345be509661bacd4148b405829"
+}

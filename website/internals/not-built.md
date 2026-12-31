@@ -18,7 +18,8 @@ description: What %product% does not have yet, so that you can judge whether it 
 
 ## Flows and the SDK
 
-- **Airflow DAGs do not run.** Flows are written with the `ostro` package, in Python.
+- **Airflow DAGs do not run.** Flows are written with the SDKs, in Python, [Rust or Go](/guides/rust-and-go).
+- **No SDK for Java or Kotlin.** The Rust and Go SDKs are not published to registries, and no one command runs their flows on your machine.
 - **The graph is fixed when a flow is compiled.** No task can be mapped over values that are known only during a run.
 - **No backfill.** No command runs a flow over a range of past times, and a run that you trigger on a cluster has no partition.
 - **No container image of its own for a task.** A [command task](/guides/command-tasks) runs a program of the worker's image; one that names an image fails.

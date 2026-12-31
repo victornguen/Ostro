@@ -11,6 +11,8 @@ description: Every command and option of python -m ostro, ostro-server and ostro
 | [`ostro-server`](#ostro-server) | [serve](#serve), [check-flow](#check-flow), [local](#local), [put-flow](#put-flow), [deactivate](#deactivate), [pause](#pause), [resume](#resume), [set-limit](#set-limit), [trigger](#trigger), [cancel](#cancel), [get-run](#get-run), [agent-gone](#agent-gone), [enable-feature](#enable-feature), [leader](#leader) |
 | [`ostro-agent`](#ostro-agent) | takes the runner host's command |
 
+A program built with the Rust or Go SDK has two commands of its own, `ostro compile` and `ostro task`. See [Write a flow in Rust or Go](/guides/rust-and-go#build-publish-and-run).
+
 [Settings](/reference/settings) lists the environment variables they read.
 
 ## python -m ostro

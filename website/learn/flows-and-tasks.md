@@ -9,7 +9,7 @@ Work often has several steps. One step needs what another one made. If the steps
 
 ## Tasks
 
-A task is a typed Python function marked with `@task`. It is the unit that runs on a worker and that is retried.
+In the Python SDK a task is a typed function marked with `@task`. It is the unit that runs on a worker and that is retried.
 
 ```python
 from datetime import date
@@ -47,7 +47,7 @@ Called outside a flow, a task is its plain function. You can test it like any ot
 
 Every parameter and the return value need a type annotation. Write `-> None` for a task that returns nothing. A task is a plain function: `async def` and generator functions are refused. It is defined at the top level of a module, because a worker finds it by module and name.
 
-A task can also be a program in any language. See [command tasks](/guides/command-tasks).
+A task can also be a program in any language. See [command tasks](/guides/command-tasks). A whole flow can also be [written in Rust or Go](/guides/rust-and-go).
 
 ## Flows
 

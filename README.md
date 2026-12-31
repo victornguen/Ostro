@@ -20,7 +20,8 @@ of the run path imports Airflow.
 | `crates/sim` | the deterministic simulator |
 | `ui` | the browser console: a React app that each server serves |
 | `website` | the documentation site, in English and Russian: `npm ci && npm run build && npm run preview` in it serves it on <http://127.0.0.1:7490> |
-| `python/ostro` | the SDK, the compiler (`python -m ostro compile`), a run on one machine (`python -m ostro run`), the test kit (`ostro.testing`) and the runner |
+| `python/ostro` | the Python SDK, the compiler (`python -m ostro compile`), a run on one machine (`python -m ostro run`), the test kit (`ostro.testing`) and the runner |
+| `sdk/rust`, `sdk/go` | the SDKs for Rust and Go, each a project of its own: a program that compiles its flows and runs their tasks as commands (`docs/adr/0030-sdks-for-compiled-languages.md`) |
 
 `python/analyzer`, `python/compiler`, `python/oracle`, the decision records 0002 to 0006 and `docs/evidence/step-*.md`
 belong to the earlier design, which ran Airflow's Task SDK in the workers, and are kept for now. (`python/oracle`

@@ -7,6 +7,8 @@ description: Make a program in any language a task, with its inputs as files and
 
 A step of your flow is a program that is not a Python function: a compiled binary or a shell script. You can make it a task. It gets its inputs as files and names its outputs in a manifest file. %product% is an early prototype, not usable yet.
 
+To write a whole flow in Rust or Go, see [Write a flow in Rust or Go](/guides/rust-and-go). The SDK handles the input files and the manifest for you.
+
 ## Write the program
 
 This wrapper is `examples/add-one.sh`. It reads a number `n` and answers with one more:

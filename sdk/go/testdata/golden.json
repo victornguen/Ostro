@@ -1,0 +1,360 @@
+{
+  "catch_up": {
+    "all": {
+      "window_ms": 86400000
+    }
+  },
+  "format": 2,
+  "id": "golden",
+  "image": "none",
+  "max_active_runs": 1,
+  "max_active_tasks": 4,
+  "namespace": "examples",
+  "params": {
+    "day": {
+      "default": "2026-01-02",
+      "type": {
+        "kind": "date"
+      }
+    },
+    "n": {
+      "default": 10,
+      "type": {
+        "kind": "int"
+      }
+    }
+  },
+  "pool": "default",
+  "schedule": {
+    "expression": "30 6 * * mon-fri",
+    "interval": false,
+    "kind": "cron",
+    "tz": "Europe/Berlin"
+  },
+  "tasks": [
+    {
+      "after": [],
+      "code_hash": "8225e9ed87a7d2115b42c55d2940742594813f934377b38f794e12ca9a02d10e",
+      "entrypoint": "{\"command\": [\"pipeline\", \"ostro\", \"task\", \"extract\"]}",
+      "id": "extract",
+      "inputs": [
+        {
+          "from": {
+            "param": "day"
+          },
+          "name": "day"
+        },
+        {
+          "from": {
+            "param": "n"
+          },
+          "name": "n"
+        }
+      ],
+      "kind": "container",
+      "lease_ms": 60000,
+      "limits": [
+        {
+          "name": "database",
+          "weight": 2
+        }
+      ],
+      "mode": "warm",
+      "outputs": [
+        {
+          "inline": false,
+          "name": "return",
+          "type": {
+            "columns": {
+              "amount": {
+                "kind": "decimal"
+              },
+              "at": {
+                "kind": "datetime"
+              },
+              "day": {
+                "kind": "date"
+              },
+              "extra": {
+                "kind": "json"
+              },
+              "lines": {
+                "item": {
+                  "fields": {
+                    "qty": {
+                      "kind": "int"
+                    },
+                    "sku": {
+                      "kind": "str"
+                    }
+                  },
+                  "kind": "record"
+                },
+                "kind": "list"
+              },
+              "note": {
+                "kind": "optional",
+                "of": {
+                  "kind": "str"
+                }
+              },
+              "order_id": {
+                "kind": "int"
+              },
+              "paid": {
+                "kind": "bool"
+              },
+              "rate": {
+                "kind": "float"
+              }
+            },
+            "kind": "table"
+          }
+        }
+      ],
+      "resources": {},
+      "retry": {
+        "backoff": 2.0,
+        "delay_ms": 10000,
+        "max_attempts": 3,
+        "max_delay_ms": 600000
+      },
+      "rule": "all_success",
+      "timeout_ms": 120000
+    },
+    {
+      "after": [],
+      "code_hash": "b826a549920690afbe766d0a2bbf636a4d4cd561e13cdbd59b5421a4395d8b07",
+      "entrypoint": "{\"command\": [\"pipeline\", \"ostro\", \"task\", \"count\"]}",
+      "id": "count",
+      "inputs": [
+        {
+          "from": {
+            "output": {
+              "name": "return",
+              "task": "extract"
+            }
+          },
+          "name": "orders"
+        }
+      ],
+      "kind": "container",
+      "lease_ms": 300000,
+      "limits": [
+        {
+          "name": "database",
+          "weight": 1
+        }
+      ],
+      "mode": "warm",
+      "outputs": [
+        {
+          "inline": true,
+          "name": "return",
+          "type": {
+            "kind": "int"
+          }
+        }
+      ],
+      "resources": {},
+      "retry": {
+        "backoff": 1.0,
+        "delay_ms": 60000,
+        "max_attempts": 1,
+        "max_delay_ms": 3600000
+      },
+      "rule": "all_success",
+      "timeout_ms": null
+    },
+    {
+      "after": [],
+      "code_hash": "00245cf5cc19fe86c1e2629ec08c94464ed7fe1f8c37f8246a0be84c0af56346",
+      "entrypoint": "{\"command\": [\"pipeline\", \"ostro\", \"task\", \"ids\"]}",
+      "id": "ids",
+      "inputs": [
+        {
+          "from": {
+            "output": {
+              "name": "return",
+              "task": "extract"
+            }
+          },
+          "name": "orders"
+        }
+      ],
+      "kind": "container",
+      "lease_ms": 300000,
+      "limits": [],
+      "mode": "warm",
+      "outputs": [
+        {
+          "inline": false,
+          "name": "return",
+          "type": {
+            "item": {
+              "kind": "int"
+            },
+            "kind": "list"
+          }
+        }
+      ],
+      "resources": {},
+      "retry": {
+        "backoff": 1.0,
+        "delay_ms": 60000,
+        "max_attempts": 1,
+        "max_delay_ms": 3600000
+      },
+      "rule": "all_success",
+      "timeout_ms": null
+    },
+    {
+      "after": [],
+      "code_hash": "687c1c43baf576b4f8909e216269b0f0b475ba1b38330f16a1728f682552897b",
+      "entrypoint": "{\"command\": [\"pipeline\", \"ostro\", \"task\", \"report\"]}",
+      "id": "report",
+      "inputs": [
+        {
+          "from": {
+            "output": {
+              "name": "return",
+              "task": "count"
+            }
+          },
+          "name": "count"
+        },
+        {
+          "from": {
+            "output": {
+              "name": "return",
+              "task": "ids"
+            }
+          },
+          "name": "ids"
+        },
+        {
+          "from": {
+            "constant": "Z\u00fcrich \u007f \ud83d\ude00"
+          },
+          "name": "tag"
+        },
+        {
+          "from": {
+            "constant": {
+              "amount": "9.50",
+              "at": "2026-01-02T03:04:05+00:00",
+              "day": "2026-01-02",
+              "extra": {
+                "b": 2
+              },
+              "lines": [
+                {
+                  "qty": 2,
+                  "sku": "a-1"
+                }
+              ],
+              "note": null,
+              "order_id": 1,
+              "paid": true,
+              "rate": 1.0
+            }
+          },
+          "name": "order"
+        },
+        {
+          "from": {
+            "param": "n"
+          },
+          "name": "ratio"
+        },
+        {
+          "from": {
+            "constant": 1e-05
+          },
+          "name": "eps"
+        }
+      ],
+      "kind": "container",
+      "lease_ms": 300000,
+      "limits": [],
+      "mode": "warm",
+      "outputs": [],
+      "resources": {},
+      "retry": {
+        "backoff": 1.0,
+        "delay_ms": 60000,
+        "max_attempts": 1,
+        "max_delay_ms": 3600000
+      },
+      "rule": "all_done",
+      "timeout_ms": null
+    },
+    {
+      "after": [
+        "count",
+        "report"
+      ],
+      "code_hash": "646bc935c14b5fe569d3e5cfa74c9944b0f85d133038cb2702d51f28c7bec95a",
+      "entrypoint": "{\"command\": [\"pipeline\", \"ostro\", \"task\", \"ping\"]}",
+      "id": "ping",
+      "inputs": [],
+      "kind": "container",
+      "lease_ms": 300000,
+      "limits": [],
+      "mode": "warm",
+      "outputs": [],
+      "resources": {},
+      "retry": {
+        "backoff": 1.0,
+        "delay_ms": 60000,
+        "max_attempts": 1,
+        "max_delay_ms": 3600000
+      },
+      "rule": "all_success",
+      "timeout_ms": null
+    },
+    {
+      "after": [],
+      "code_hash": "646bc935c14b5fe569d3e5cfa74c9944b0f85d133038cb2702d51f28c7bec95a",
+      "entrypoint": "{\"command\": [\"pipeline\", \"ostro\", \"task\", \"ping\"]}",
+      "id": "ping_last",
+      "inputs": [],
+      "kind": "container",
+      "lease_ms": 300000,
+      "limits": [],
+      "mode": "warm",
+      "outputs": [],
+      "resources": {},
+      "retry": {
+        "backoff": 1.0,
+        "delay_ms": 60000,
+        "max_attempts": 1,
+        "max_delay_ms": 3600000
+      },
+      "rule": "all_success",
+      "timeout_ms": null
+    },
+    {
+      "after": [],
+      "code_hash": "646bc935c14b5fe569d3e5cfa74c9944b0f85d133038cb2702d51f28c7bec95a",
+      "entrypoint": "{\"command\": [\"pipeline\", \"ostro\", \"task\", \"ping\"]}",
+      "id": "ping_2",
+      "inputs": [],
+      "kind": "container",
+      "lease_ms": 300000,
+      "limits": [],
+      "mode": "warm",
+      "outputs": [],
+      "resources": {},
+      "retry": {
+        "backoff": 1.0,
+        "delay_ms": 60000,
+        "max_attempts": 1,
+        "max_delay_ms": 3600000
+      },
+      "rule": "all_success",
+      "timeout_ms": null
+    }
+  ],
+  "version": "a40514624f57f6729043417408c0e750e5be6530545c9d2179e73c59ac25f3e4"
+}

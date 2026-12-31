@@ -1,0 +1,2 @@
+{"order_id":1,"day":"2026-01-02","at":"2026-01-02T03:04:05+00:00","amount":"9.50","rate":0.25,"paid":true,"note":null,"color":"red","lines":[{"sku":"a-1","qty":2}],"extra":{"b":2}}
+{"order_id":-7,"day":"1999-12-31","at":"2026-07-08T09:10:11.120000+00:00","amount":"-0.001","rate":3.0,"paid":false,"note":"Zürich \"quoted\"\n\ttab","color":"dark_blue","lines":[],"extra":{}}
