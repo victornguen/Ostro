@@ -3,7 +3,7 @@ name: ci
 on:
   pull_request:
   push:
-    branches: [main, decide-fold]
+    branches: [main]
 
 concurrency:
   group: ci-${{ github.ref }}

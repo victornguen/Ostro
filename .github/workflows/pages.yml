@@ -4,7 +4,7 @@ name: pages
 # `ci`, with the same checks before them, so that nothing is published that those would refuse.
 on:
   push:
-    branches: [decide-fold]
+    branches: [main]
     paths:
       - website/**
       - scripts/check_npm_licenses.py
