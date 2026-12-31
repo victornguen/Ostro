@@ -135,7 +135,8 @@ What to know before trusting it:
   are taken away: of your `OSTRO_*` variables `OSTRO_COMMANDS` alone is handed on. The others that a task sees are the
   settings of this run's own worker. An idempotency key here is never one of a real run.
 - **Every feature of the core is on**, and a cluster has those its operators enabled. One without `failure-cause`
-  retries a failure of its workers at the cost of the task's own attempts.
+  counts a failure that an agent reports of itself against the task's own attempts; a worker that is lost costs one of
+  the platform's either way.
 - **Not modelled:** the workers' own machine (its Python, packages, system and list of programs), the modules their
   runner was started with, limits as an operator set them, other runs beside this one, lost workers and changes of
   leader.

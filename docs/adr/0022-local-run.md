@@ -65,7 +65,8 @@ handed on so that an unlisted program is refused here in the worker's own words.
 variable of the developer's does not find it; those it sees are the settings of this run's own worker.
 
 **Every feature of the core is on** (0012). A cluster has those that its operators enabled. Without `failure-cause`,
-say, a cluster counts the platform's failures against the task's own attempts and records no reason. The command says so
+say, a cluster counts the failures that an agent reports of itself against the task's own attempts and records no
+reason (a worker that is lost costs one of the platform's attempts either way). The command says so
 in its first line.
 
 **Retries wait as long as they would on a cluster**, a minute by default, and the wait is said.
