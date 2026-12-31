@@ -3,11 +3,11 @@ name: ci
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, decide-fold]
 
 concurrency:
   group: ci-${{ github.ref }}
-  # A newer PR push cancels the older run. On main a running run is never cancelled.
+  # A newer PR push cancels the older run. On a branch a running run is never cancelled.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -130,7 +130,7 @@ jobs:
       - run: npm run build
 
   # The documentation site: the licences of all its lockfile installs, the test of what its diagrams show, and the
-  # built pages, which fail on a link to a page that is not there. Nothing here publishes it.
+  # built pages, which fail on a link to a page that is not there. Publishing is the workflow `pages`.
   website:
     runs-on: ubuntu-latest
     timeout-minutes: 10

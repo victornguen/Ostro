@@ -8,7 +8,8 @@ builds it. Whoever wants to know what it is, or to write a first flow, had no pl
 ## Decision
 
 A static site in `website/`, built by VitePress 1.6.4, in English at `/` and in Russian at `/ru/`. It is built and
-served on one's own machine (`npm ci && npm run build && npm run preview`, <http://127.0.0.1:7490>). Nothing publishes it.
+served on one's own machine (`npm ci && npm run build && npm run preview`, <http://127.0.0.1:7490>), and published to
+GitHub Pages.
 
 **What it holds.** A home page, "How it works", a quick start, and four sections: Learn (the ideas, in reading order),
 Guides (one task each), Reference (every name of the SDK and of the test kit, every command, every setting, every kind
@@ -44,6 +45,12 @@ Starlight was the other candidate; its image library ships binaries under the LG
 **CI builds it** (the job `website`): licences, the two tests, and the build, which fails on a link to a page that is
 not there and when the framework rewords one of the six labels that the site translates by replacing them.
 
+**Published from the default branch.** The workflow `pages` runs when `website/` changes there: the licence check,
+the tests and the build as in CI, then the built pages go to GitHub Pages. They are served under the repository's
+name, so the build takes its base path from `DOCS_BASE`, which the workflow sets from the repository; on one's own
+machine it is `/`. Only the deploying job may write to Pages, and it publishes what the job before it built. The actions
+are pinned by commit, as in CI. The site itself still asks no other host for anything: it is GitHub that serves it.
+
 ## What this costs
 
 - Two languages are kept equal by hand. The test sees a missing page or changed code, not a sentence that drifted.
@@ -58,6 +65,5 @@ not there and when the framework rewords one of the six labels that the site tra
 
 ## Not done
 
-- Publishing it anywhere, and with that an address to link to.
 - Pages per released version: there is no release yet.
 - Generating the reference from the code.

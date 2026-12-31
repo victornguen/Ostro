@@ -114,12 +114,16 @@ function menus(lang: "en" | "ru") {
   return { nav, sidebar };
 }
 
+// Where the site is served from: "/" on one's own machine, "/<repository>/" where it is published.
+const BASE = process.env.DOCS_BASE ?? "/";
+
 export default defineConfig({
+  base: BASE,
   title: PRODUCT,
   cleanUrls: true,
   vite: { plugins: [labels] },
   head: [
-    ["link", { rel: "icon", type: "image/svg+xml", href: "/icon.svg" }],
+    ["link", { rel: "icon", type: "image/svg+xml", href: `${BASE}icon.svg` }],
     ["meta", { name: "theme-color", content: "#0b2a4a" }],
     ["script", {}, FIRST],
   ],
