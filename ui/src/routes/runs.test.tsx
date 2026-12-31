@@ -524,7 +524,8 @@ test("run again asks for the flow's parameters once per click", async () => {
   await show("/runs/7", "chain first");
   expect(node.calls).toStrictEqual([]);
   node.fails.getFlow = Code.Unavailable;
-  node.delay = 20;
+  // Long enough for the two clicks and the look at the button on a slow machine: the button is asked while the call is out.
+  node.delay = 200;
   await userEvent.click(button("Run again") as HTMLElement);
   await userEvent.click(button("Opening") as HTMLElement);
   expect(button("Opening")).toHaveAttribute("aria-disabled", "true");
@@ -1067,7 +1068,7 @@ test("run again keeps its key for as long as the dialog is open, and takes anoth
   const second = dialog.getByLabelText<HTMLInputElement>(/^Key/).value;
   expect(second).not.toBe(first);
   node.fails.trigger = Code.Unavailable;
-  node.delay = 20;
+  node.delay = 200;
   await userEvent.click(dialog.getByRole("button", { name: "Run again" }));
   // Said while the servers have not answered.
   expect(dialog.getByRole("button", { name: "Starting" })).toHaveAttribute("aria-disabled", "true");

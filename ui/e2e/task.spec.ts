@@ -247,6 +247,10 @@ for (const colorScheme of ["light", "dark"] as const) {
   });
 }
 
+// How far the page scrolls sideways: none when it is 0 or less. The page's own width is not asked, since a browser
+// that draws its scrollbar beside the page (on Linux) gives it that much less than the screen has.
+const sidewaysOfPage = () => document.documentElement.scrollWidth - document.documentElement.clientWidth;
+
 test("on a narrow page a long line of source scrolls in its box and the sheet does not", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`${ANY}/flows/orders?task=extract_orders`);
@@ -256,7 +260,7 @@ test("on a narrow page a long line of source scrolls in its box and the sheet do
   expect(wide).toBeGreaterThan(room);
   const open = sheet(page, "extract_orders");
   expect(await open.evaluate((element) => [element.clientWidth, element.scrollWidth])).toEqual([390, 390]);
-  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+  expect(await page.evaluate(sidewaysOfPage)).toBeLessThanOrEqual(0);
 });
 
 test("on a narrow page the tag that counts the plates out of sight lies on no row of a plate", async ({ page }) => {
@@ -276,7 +280,7 @@ test("on a narrow page the sheet has the whole width and nothing scrolls sideway
   const open = sheet(page, "double");
   await expect(open).toBeVisible();
   expect(await open.evaluate((element) => [element.clientWidth, element.scrollWidth])).toEqual([390, 390]);
-  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+  expect(await page.evaluate(sidewaysOfPage)).toBeLessThanOrEqual(0);
 });
 
 const logOf = (page: Page, task: string, attempt = 1) =>
@@ -564,5 +568,5 @@ test("on a narrow page a log's long line is wrapped, and nothing scrolls sideway
       (element) => element.scrollWidth - element.clientWidth,
     ),
   );
-  expect(sideways).toEqual([0, 0, 0, 0]);
+  expect(sideways.map((over) => Math.max(over, 0))).toEqual([0, 0, 0, 0]);
 });
