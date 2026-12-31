@@ -1,6 +1,7 @@
 # 0011. A native SDK and a runner instead of the Airflow Task SDK
 
-Status: accepted, 2026-12-19. Two points marked provisional below are not yet confirmed by the owner.
+Status: accepted, 2026-12-19; amended by 0026, for workers that may run published code. Two points marked provisional
+below are not yet confirmed by the owner.
 
 ## Decision
 
@@ -92,8 +93,8 @@ connection.
 
 | From | To | Message | When |
 | --- | --- | --- | --- |
-| host | agent | `host {protocol}` | first line, once; only from the process the agent started; another number than the agent's is refused (0025) |
-| agent | host | `fork {id, entrypoint}`, with storage also `log` | an assignment arrived; `entrypoint` is `module:function` or `{"command": [...]}` (0020); `log` is the file for its output (0019) |
+| host | agent | `host {protocol}` | first line, once; only from the process the agent started; another number than the agent's is refused (0025), and none where published code runs (0026) |
+| agent | host | `fork {id, entrypoint}`, with storage also `log` | an assignment arrived; `entrypoint` is `module:function` or `{"command": [...]}` (0020); `log` is the file for its output (0019), and `code` that of the packed code it runs from, if it does (0026) |
 | host | agent | `forked {id, pid}` | the child leads its own process group; the host keeps no `id` |
 | host | agent | `exited {pid, status}` | a task process was reaped, before any later `forked` |
 | task | agent | `hello {id}` | first line of the task process's own connection; `id` is a secret per attempt |
@@ -117,7 +118,8 @@ runs only if its module is loaded, being a `MODULE` or one that a `MODULE` impor
 with nothing imported, and the reason says to name the module when the worker's runner is started, or, for a named
 module that could not be imported, why. There is no sign-in, so whoever reaches the control port can publish a flow,
 and a flow must not run the top level of whatever module is installed on a worker. What it costs: a flow in a new module
-needs its workers' runners restarted with that module named; picking up new code without a restart is not designed.
+needs its workers' runners restarted with that module named. A worker whose operator sets `OSTRO_CODE` also runs code
+that is published with the flow, without a restart: each task process imports it for itself, after `start` (0026).
 
 The refusal is the task's failure, retried as any entrypoint that cannot be loaded is: nothing a task process says
 charges the platform (0012). Another worker of the pool, which may have the module, gets the task only while it has

@@ -9,7 +9,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ostro_blob::testing::{Front, bucket, closing, fetch, object, signed, store, versions};
+use ostro_blob::testing::{self, Front, bucket, closing, fetch, object, signed, store, versions};
+use ostro_blob::{MOST_CODE_BYTES, code_key, sha256};
 use ostro_proto::prost::Message as _;
 use ostro_proto::v2::control_server::{Control, ControlServer};
 use ostro_proto::v2::{self as proto, FromAgent, ToAgent, from_agent, result::Outcome, to_agent};
@@ -237,9 +238,10 @@ impl Agent {
         for variable in ["OSTRO_TEST_S3", "OSTRO_TEST_S3_KEY", "OSTRO_TEST_S3_SECRET"] {
             agent.env_remove(variable);
         }
-        // Which programs an agent runs, and what it keeps and stops on, is each test's to say, not that of whoever runs
-        // it.
-        for variable in ["OSTRO_COMMANDS", "OSTRO_KEEP_LOGS", "OSTRO_STOP_WITH_STDIN", "OSTRO_LOCAL_STORAGE"] {
+        // What an agent runs, and what it keeps and stops on, is each test's to say, not that of whoever runs it.
+        for variable in
+            ["OSTRO_COMMANDS", "OSTRO_CODE", "OSTRO_KEEP_LOGS", "OSTRO_STOP_WITH_STDIN", "OSTRO_LOCAL_STORAGE"]
+        {
             agent.env_remove(variable);
         }
         agent.envs(env.iter().copied()).stdin(stdin).stderr(log);
@@ -1493,7 +1495,8 @@ async fn a_guessed_id_is_refused_and_no_id_is_logged() {
     assert!(!log.contains(&id), "the id was logged");
 }
 
-/// Before it has a runner host, and with no feature: none that work can need is built yet.
+/// Before it has a runner host, and with no feature: its operator allowed none (see
+/// `an_agent_says_the_feature_only_where_its_operator_allowed_it`).
 #[tokio::test]
 async fn an_agent_says_the_number_of_its_protocol_and_its_features_when_it_connects() {
     let mut rig = rig("hello", &[]).await;
@@ -1861,14 +1864,19 @@ fn curl(args: &[&str]) -> (u16, String) {
 /// A versioned bucket of the test's own, and the agent's settings for it.
 fn storage_env(store: &(String, String, String), name: &str) -> (String, Vec<(&'static str, String)>) {
     let bucket = bucket(store, name, true);
-    let env = vec![
-        ("OSTRO_S3_ENDPOINT", store.0.clone()),
-        ("OSTRO_S3_BUCKET", bucket.clone()),
+    let env = settings_of(store, &store.0, &bucket);
+    (bucket, env)
+}
+
+/// The agent's settings for `bucket`, asked at `endpoint`.
+fn settings_of(store: &(String, String, String), endpoint: &str, bucket: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("OSTRO_S3_ENDPOINT", endpoint.to_owned()),
+        ("OSTRO_S3_BUCKET", bucket.to_owned()),
         ("OSTRO_S3_REGION", "us-east-1".to_owned()),
         ("OSTRO_S3_KEY", store.1.clone()),
         ("OSTRO_S3_SECRET", store.2.clone()),
-    ];
-    (bucket, env)
+    ]
 }
 
 fn borrowed<'a>(env: &'a [(&'static str, String)]) -> Vec<(&'static str, &'a str)> {
@@ -2395,6 +2403,10 @@ enum Way {
     Closed,
     /// A request whose head contains this reaches the store and is done there; its answer is kept.
     Unanswered(&'static str),
+    /// A request whose head contains this waits here until there is another way.
+    Held(&'static str),
+    /// A request whose head contains this is answered 403, as by a store whose policy keeps the agent's keys from it.
+    Forbidden(&'static str),
 }
 
 struct Between {
@@ -2402,6 +2414,8 @@ struct Between {
     way: watch::Sender<Way>,
     /// Told when an answer is kept.
     kept: Arc<tokio::sync::Notify>,
+    /// The first line of each request that went on to the store.
+    asked: Arc<Mutex<Vec<String>>>,
 }
 
 impl Between {
@@ -2411,10 +2425,13 @@ impl Between {
         let (way, open) = watch::channel(Way::Open);
         let kept = Arc::new(tokio::sync::Notify::new());
         let (store, told) = (store.strip_prefix("http://").unwrap().to_owned(), kept.clone());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let heard = asked.clone();
         tokio::spawn(async move {
             loop {
                 let (mut agent, _) = listener.accept().await.unwrap();
                 let (way, store, told) = (open.borrow().clone(), store.clone(), told.clone());
+                let (heard, mut open) = (heard.clone(), open.clone());
                 if matches!(way, Way::Closed) {
                     continue;
                 }
@@ -2425,6 +2442,19 @@ impl Between {
                         if tokio::io::AsyncReadExt::read_buf(&mut agent, &mut head).await.unwrap_or(0) == 0 {
                             return;
                         }
+                    }
+                    let first = String::from_utf8_lossy(&head).lines().next().unwrap_or_default().to_owned();
+                    heard.lock().unwrap().push(first);
+                    let has = |part: &str| String::from_utf8_lossy(&head).contains(part);
+                    match way {
+                        Way::Held(part) if has(part) => {
+                            drop(open.wait_for(|way| !matches!(way, Way::Held(_))).await);
+                        }
+                        Way::Forbidden(part) if has(part) => {
+                            drop(agent.write_all(b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n").await);
+                            return;
+                        }
+                        _ => {}
                     }
                     closing(&mut head);
                     store.write_all(&head).await.unwrap();
@@ -2449,7 +2479,21 @@ impl Between {
                 });
             }
         });
-        Self { endpoint, way, kept }
+        Self { endpoint, way, kept, asked }
+    }
+
+    /// The keys of code that were asked for, each as often as it was, in order. Not the one that the agent asks for at
+    /// start, which nobody wrote.
+    fn code_asked(&self) -> Vec<String> {
+        let asked = self.asked.lock().unwrap();
+        let keys = asked.iter().filter_map(|line| {
+            let path = line.strip_prefix("GET /")?.split(' ').next()?;
+            path.split_once('/').map(|(_, key)| key.to_owned()).filter(|key| key.starts_with("code/"))
+        });
+        let keys = keys.filter(|key| !key.starts_with("code/probe-"));
+        let mut keys: Vec<String> = keys.collect();
+        keys.sort();
+        keys
     }
 }
 
@@ -2933,6 +2977,8 @@ async fn without_storage_no_attempt_gets_a_log_of_its_own() {
 // Kept logs, and the end of standard input.
 
 const KEEP: (&str, &str) = ("OSTRO_KEEP_LOGS", "yes");
+/// Where the `ostro` package is, and the test flows.
+const SDK: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../python");
 const STOP_WITH_STDIN: (&str, &str) = ("OSTRO_STOP_WITH_STDIN", "yes");
 
 /// The interpreter named by `OSTRO_TEST_PYTHON`. `None`, after saying so, without it; in CI, where a skipped test would
@@ -2956,7 +3002,9 @@ async fn real_fed(name: &str, python: &str, env: &[(&str, &str)], stdin: Stdio) 
     let directory = directory(name);
     let mut leader = Leader::start().await;
     let mut env = env.to_vec();
-    env.push(("PYTHONPATH", concat!(env!("CARGO_MANIFEST_DIR"), "/../../python")));
+    if !env.iter().any(|(name, _)| *name == "PYTHONPATH") {
+        env.push(("PYTHONPATH", SDK));
+    }
     let command = [python, "-m", "ostro.runner", "tests.flows.runner_tasks", "tests.flows.end_to_end"];
     let agent = Agent::start_fed(&directory, &[&leader.address], &env, &command, stdin);
     let mut link = leader.link().await;
@@ -3492,4 +3540,513 @@ async fn the_end_of_stdin_ends_a_running_task_of_the_real_runner_host_and_the_ho
     // The runner host ends its tasks too once the agent is gone: this is that the agent itself set about it.
     logged(&directory, "stopping: ending every task").await;
     drop(std::fs::remove_dir_all(directory));
+}
+
+// Published code.
+
+const CODE: (&str, &str) = ("OSTRO_CODE", "yes");
+
+/// An agent that may run published code, unless `allowed` says otherwise, on a bucket of the test's own behind
+/// `Between`. The bucket's name comes with it.
+async fn coding(name: &str, store: &(String, String, String), more: &[(&str, &str)]) -> (Rig, Between, String) {
+    let between = Between::start(&store.0).await;
+    let bucket = bucket(store, name, true);
+    let env = settings_of(store, &between.endpoint, &bucket);
+    let mut env = borrowed(&env);
+    env.extend(more);
+    let rig = rig(name, &env).await;
+    (rig, between, bucket)
+}
+
+/// Stores `bytes` where the code of digest `digest` belongs.
+async fn store_code(store: &(String, String, String), bucket: &str, digest: &str, bytes: &[u8]) {
+    let storage = testing::real(store, bucket);
+    storage.put(&code_key(digest), bytes.to_vec(), std::time::SystemTime::now()).await.unwrap();
+}
+
+/// Removes the newest code of that digest from the store for good, so that large code does not pile up in it.
+fn unstore(store: &(String, String, String), bucket: &str, digest: &str) {
+    let url = format!("{}/{bucket}/{}", store.0, code_key(digest));
+    let head = String::from_utf8(signed(store, &["-I", &url]).1).unwrap();
+    let mut headers = head.lines().filter_map(|line| line.split_once(": "));
+    let version = headers.find(|(name, _)| name.eq_ignore_ascii_case("x-amz-version-id")).unwrap().1.trim();
+    assert_eq!(signed(store, &["-X", "DELETE", &format!("{url}?versionId={version}")]).0, 204, "{digest} stays");
+}
+
+/// A task of a version whose image is `image`.
+fn of_image(image: &str) -> proto::Work {
+    proto::Work { image: image.into(), ..work(60_000) }
+}
+
+/// A task of the version whose packed code has the digest `digest`.
+fn of_code(digest: &str) -> proto::Work {
+    of_image(&format!("code:sha256:{digest}"))
+}
+
+/// Where the agent keeps the code of that digest.
+fn code_file(rig: &Rig, digest: &str) -> PathBuf {
+    rig.directory.join(format!("a/code/{digest}.zip"))
+}
+
+/// The files in the agent's `code/`.
+fn kept_code(rig: &Rig) -> Vec<PathBuf> {
+    listing(&rig.directory.join("a/code"))
+}
+
+/// The attempt is accepted and fails on `Start` as the platform's, with a retry, and nothing was forked for it: why.
+async fn refused_as_the_platforms(rig: &mut Rig, run: i64, work: proto::Work) -> String {
+    let image = work.image.clone();
+    let result = ran(&mut rig.link, token(run), work).await;
+    assert_eq!(failure(&result), Some((true, true)), "{image}: {result:?}");
+    rig.link.say(EPOCH, to_agent::Message::Settled(token(run))).await;
+    assert!(rig.host.hear_within(Duration::from_millis(100)).await.is_none(), "{image}: forked");
+    reason(&result).to_owned()
+}
+
+fn mode(path: &Path) -> u32 {
+    std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(path).unwrap().permissions()) & 0o777
+}
+
+/// Attempts of one version share one GET, whether they wait for it or come after it. A command task runs a program of
+/// the worker's image, so its flow's code is nothing to it.
+#[tokio::test]
+async fn code_is_fetched_once_and_each_attempt_gets_its_versions() {
+    let Some(store) = store() else { return };
+    let (mut rig, between, bucket) = coding("codeonce", &store, &[CODE, ("OSTRO_COMMANDS", "square")]).await;
+    let digests = [&b"one version"[..], b"another version"].map(sha256);
+    store_code(&store, &bucket, &digests[0], b"one version").await;
+    store_code(&store, &bucket, &digests[1], b"another version").await;
+    let ask = |run: usize| proto::Work { entrypoint: format!("module:f{run}"), ..of_code(&digests[run % 2]) };
+    for run in 0..4 {
+        rig.link.say(EPOCH, assign(run as i64, ask(run))).await;
+    }
+    let mut given = HashMap::new();
+    for _ in 0..4 {
+        let fork = rig.host.hear().await["fork"].take();
+        given.insert(fork["entrypoint"].as_str().unwrap().to_owned(), fork["code"].as_str().map(PathBuf::from));
+    }
+    rig.link.say(EPOCH, assign(4, ask(4))).await;
+    given.insert("module:f4".into(), rig.host.hear().await["fork"]["code"].as_str().map(PathBuf::from));
+    for run in 0..5 {
+        let expected = code_file(&rig, &digests[run % 2]);
+        assert_eq!(given[&format!("module:f{run}")], Some(expected), "attempt {run}");
+    }
+    let mut keys = digests.each_ref().map(|digest| code_key(digest));
+    keys.sort();
+    assert_eq!(between.code_asked(), keys, "not each once");
+
+    assert_eq!(std::fs::read(code_file(&rig, &digests[0])).unwrap(), b"one version");
+    assert_eq!(kept_code(&rig).len(), 2, "more than the two files stay");
+    assert_eq!((mode(&code_file(&rig, &digests[0])), mode(&rig.directory.join("a/code"))), (0o400, 0o700));
+
+    let entrypoint = r#"{"command": ["square"]}"#.to_owned();
+    let command = proto::Work { kind: proto::Kind::Container.into(), entrypoint, ..of_code(&sha256(b"not stored")) };
+    rig.link.say(EPOCH, assign(5, command)).await;
+    let fork = rig.host.hear().await;
+    assert_eq!((fork["fork"]["entrypoint"].is_string(), fork["fork"].get("code")), (true, None), "{fork}");
+    assert_eq!(between.code_asked().len(), 2, "fetched for a command task");
+}
+
+/// Neither other bytes nor more than code may have is run or kept, whether there was a good file before or not.
+#[tokio::test]
+async fn code_that_is_not_what_its_digest_says_never_runs() {
+    let Some(store) = store() else { return };
+    let (mut rig, _between, bucket) = coding("codeother", &store, &[CODE]).await;
+    let digest = sha256(b"what was published");
+    let other = format!("the code under {digest} in the bucket is not what its digest says");
+    store_code(&store, &bucket, &digest, b"what was tampered").await;
+    assert_eq!(refused_as_the_platforms(&mut rig, 1, of_code(&digest)).await, other);
+    assert_eq!(kept_code(&rig), [] as [PathBuf; 0]);
+
+    let large = vec![b'x'; MOST_CODE_BYTES + 1];
+    let long = sha256(&large);
+    store_code(&store, &bucket, &long, &large).await;
+    let said = refused_as_the_platforms(&mut rig, 2, of_code(&long)).await;
+    assert_eq!(
+        said,
+        format!("the code under {long} in the bucket is longer than the 8388608 bytes that code may have")
+    );
+    assert_eq!(kept_code(&rig), [] as [PathBuf; 0]);
+
+    unstore(&store, &bucket, &long);
+
+    // A good one was fetched; then neither the file nor the object is what it was.
+    store_code(&store, &bucket, &digest, b"what was published").await;
+    rig.fork(3, of_code(&digest)).await;
+    store_code(&store, &bucket, &digest, b"what was tampered").await;
+    std::fs::remove_file(code_file(&rig, &digest)).unwrap();
+    std::fs::write(code_file(&rig, &digest), b"what a task wrote").unwrap();
+    assert_eq!(refused_as_the_platforms(&mut rig, 4, of_code(&digest)).await, other);
+    assert_eq!(kept_code(&rig), [] as [PathBuf; 0]);
+}
+
+/// Eight digests are fetched at once. Those past them wait for a place, and get it when one of the eight is done.
+#[tokio::test]
+async fn code_of_more_versions_than_are_fetched_at_once_is_all_fetched() {
+    let Some(store) = store() else { return };
+    let (mut rig, between, bucket) = coding("codemany", &store, &[CODE]).await;
+    let digests: Vec<String> = (0..12).map(|n| sha256(format!("version {n}").as_bytes())).collect();
+    for (n, digest) in digests.iter().enumerate() {
+        store_code(&store, &bucket, digest, format!("version {n}").as_bytes()).await;
+    }
+    between.way.send_replace(Way::Held("/code/"));
+    for (run, digest) in (1..).zip(&digests) {
+        rig.link.say(EPOCH, assign(run, of_code(digest))).await;
+    }
+    let deadline = Instant::now() + WAIT;
+    while between.code_asked().len() < 8 {
+        assert!(Instant::now() < deadline, "asked for {:?} only", between.code_asked());
+        sleep(Duration::from_millis(20)).await;
+    }
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(between.code_asked().len(), 8, "more at once than the open files are counted for");
+    between.way.send_replace(Way::Open);
+    let mut forked = Vec::new();
+    for _ in &digests {
+        forked.push(rig.host.hear().await["fork"]["code"].as_str().unwrap().to_owned());
+    }
+    let mut expected: Vec<_> = digests.iter().map(|digest| code_file(&rig, digest).display().to_string()).collect();
+    forked.sort();
+    expected.sort();
+    assert_eq!(forked, expected);
+}
+
+/// The most that code may have is taken.
+#[tokio::test]
+async fn code_of_the_most_bytes_is_fetched_and_run() {
+    let Some(store) = store() else { return };
+    let (mut rig, _between, bucket) = coding("codemost", &store, &[CODE]).await;
+    let most = vec![b'x'; MOST_CODE_BYTES];
+    let digest = sha256(&most);
+    store_code(&store, &bucket, &digest, &most).await;
+    rig.fork(1, of_code(&digest)).await;
+    assert!(std::fs::read(code_file(&rig, &digest)).unwrap() == most);
+    unstore(&store, &bucket, &digest);
+}
+
+#[tokio::test]
+async fn code_that_nobody_stored_is_the_platforms_failure() {
+    let Some(store) = store() else { return };
+    let (mut rig, _between, _) = coding("codenone", &store, &[CODE]).await;
+    let digest = sha256(b"never stored");
+    let said = refused_as_the_platforms(&mut rig, 1, of_code(&digest)).await;
+    assert_eq!(said, format!("the bucket holds no code under {digest}"));
+    assert_eq!(kept_code(&rig), [] as [PathBuf; 0]);
+}
+
+/// The leader hears nothing of an attempt whose code cannot be had, takes it back at its accept deadline and spends no
+/// retry on it.
+#[tokio::test]
+async fn a_store_that_is_away_costs_the_task_nothing() {
+    let Some(store) = store() else { return };
+    let (mut rig, between, bucket) = coding("codeaway", &store, &[CODE, ("OSTRO_ACCEPT_MS", "3000")]).await;
+    let digest = sha256(b"some code");
+    store_code(&store, &bucket, &digest, b"some code").await;
+    between.way.send_replace(Way::Closed);
+    rig.link.say(EPOCH, assign(1, of_code(&digest))).await;
+    let heard = rig.link.during(Duration::from_millis(3_500)).await;
+    assert!(heard.is_empty(), "told the leader something: {heard:?}");
+    assert!(rig.host.hear_within(Duration::from_millis(100)).await.is_none(), "forked without its code");
+    logged(&rig.directory, "discarded: it was not prepared in time").await;
+    assert!(rig.reconnect().await.is_empty(), "still holds it");
+
+    between.way.send_replace(Way::Open);
+    let (mut task, _, _) = rig.prepare(2, of_code(&digest), "sleep 371", 1).await;
+    assert!(rig.start(2, &mut task).await.get("start").is_some());
+}
+
+/// One that is away for less than the preparing deadline is not noticed at all. The log says why the code is not there,
+/// and neither it nor anything else that the agent writes holds the secret or a signature.
+#[tokio::test]
+async fn a_store_that_comes_back_in_time_is_asked_again() {
+    let Some(store) = store() else { return };
+    let (mut rig, between, bucket) = coding("codeback", &store, &[CODE]).await;
+    let digest = sha256(b"some code");
+    store_code(&store, &bucket, &digest, b"some code").await;
+    between.way.send_replace(Way::Closed);
+    rig.link.say(EPOCH, assign(1, of_code(&digest))).await;
+    logged(&rig.directory, "cannot fetch code").await;
+    between.way.send_replace(Way::Open);
+    assert_eq!(rig.host.hear().await["fork"]["code"], json!(code_file(&rig, &digest)));
+    for (path, text) in files(&rig.directory) {
+        assert!(!text.contains(store.2.as_str()), "{} holds the secret", path.display());
+        assert!(!text.contains("Signature="), "{} holds a signature", path.display());
+    }
+}
+
+/// Nothing of published code runs before `Start`, so a process of it that is late is not the task's doing: the store
+/// may have had most of the time. Compare `an_attempt_not_ready_in_time_fails_as_the_tasks_own_on_start`.
+#[tokio::test]
+async fn an_attempt_of_published_code_that_is_not_ready_in_time_is_dropped() {
+    let Some(store) = store() else { return };
+    let (mut rig, _between, bucket) = coding("codelate", &store, &[CODE, ("OSTRO_ACCEPT_MS", "3000")]).await;
+    let digest = sha256(b"some code");
+    store_code(&store, &bucket, &digest, b"some code").await;
+    let id = rig.fork(1, of_code(&digest)).await;
+    let (root, pids) = spawn("sleep 372", 1, &mut rig.pids).await;
+    rig.host.say(&json!({"forked": {"id": id, "pid": root}})).await;
+    let mut task = Line::connect(&rig.agent.socket()).await;
+    task.say(&json!({"hello": {"id": id}})).await;
+    assert!(all_dead(&pids, WAIT).await, "its process was left");
+    let heard = rig.link.during(Duration::from_millis(300)).await;
+    assert!(heard.is_empty(), "told the leader something: {heard:?}");
+    assert!(rig.reconnect().await.is_empty(), "still holds it");
+}
+
+/// Only a leader from before the features sends such work.
+#[tokio::test]
+async fn published_code_does_not_run_where_the_operator_did_not_allow_it() {
+    let Some(store) = store() else { return };
+    let (mut rig, between, bucket) = coding("codeoff", &store, &[]).await;
+    let digest = sha256(b"some code");
+    store_code(&store, &bucket, &digest, b"some code").await;
+    let said = refused_as_the_platforms(&mut rig, 1, of_code(&digest)).await;
+    assert_eq!(said, "this worker does not run code that is published: its operator allows it with OSTRO_CODE");
+    assert_eq!(between.code_asked(), [] as [String; 0]);
+    assert!(!rig.directory.join("a/code").exists());
+}
+
+/// The text of an image becomes a key and a path only if it is a digest.
+#[tokio::test]
+async fn an_image_that_says_code_and_names_no_digest_is_refused_and_nothing_is_asked_for() {
+    let Some(store) = store() else { return };
+    let (mut rig, between, _) = coding("codeform", &store, &[CODE]).await;
+    let digest = sha256(b"some code");
+    let short = &digest[1..];
+    for (run, rest) in (1..).zip([
+        String::new(),
+        "sha256:".into(),
+        digest.clone(),
+        format!("sha512:{digest}"),
+        format!("sha256:{short}"),
+        format!("sha256:{digest}0"),
+        format!("sha256:{}", digest.to_uppercase()),
+        format!("sha256:../{}", &digest[3..]),
+        format!("sha256:{short}\n"),
+    ]) {
+        let image = format!("code:{rest}");
+        let said = refused_as_the_platforms(&mut rig, run, of_image(&image)).await;
+        let expected = format!(
+            "this flow's image, {image:?}, names no code: it is not `code:sha256:` and 64 lower-case hex digits"
+        );
+        assert_eq!(said, expected);
+    }
+    // It may be nearly as long as a flow may be.
+    let said = refused_as_the_platforms(&mut rig, 20, of_image(&format!("code:{}", "é".repeat(5_000)))).await;
+    assert!(said.len() < 400, "{said}");
+    assert_eq!((between.code_asked(), kept_code(&rig)), (vec![], vec![]));
+}
+
+/// An empty image is that of a leader from before the field.
+#[tokio::test]
+async fn an_assignment_without_an_image_runs_as_before_where_code_is_shipped() {
+    let Some(store) = store() else { return };
+    let (mut rig, between, _) = coding("codeplain", &store, &[CODE]).await;
+    for (run, image) in [(1, ""), (2, "registry.example/flows@sha256:1"), (3, "local")] {
+        rig.link.say(EPOCH, assign(run, of_image(image))).await;
+        let fork = rig.host.hear().await;
+        assert_eq!((&fork["fork"]["entrypoint"], fork["fork"].get("code")), (&json!("module:function"), None));
+    }
+    assert_eq!(between.code_asked(), [] as [String; 0]);
+}
+
+/// The word is the core's own: the leader gives packed code only to agents that said exactly it.
+#[tokio::test]
+async fn an_agent_says_the_feature_only_where_its_operator_allowed_it() {
+    let Some(store) = store() else { return };
+    let (mut rig, _between, _) = coding("codesaid", &store, &[CODE]).await;
+    assert_eq!(rig.link.up.features, [ostro_core::ir::CODE]);
+    rig.reconnect().await;
+    assert_eq!(rig.link.up.features, [ostro_core::ir::CODE], "not said to the next leader");
+    drop(rig);
+    let (rig, _between, _) = coding("codeunsaid", &store, &[]).await;
+    assert_eq!(rig.link.up.features, [] as [String; 0]);
+}
+
+/// What an agent that does not start with these settings says.
+fn refused_at_start(name: &str, env: &[(&str, &str)]) -> String {
+    let directory = directory(name);
+    let mut agent = Agent::start(&directory, &["http://127.0.0.1:1"], env, &[]);
+    assert!(!agent.ended("its settings").success(), "{env:?}");
+    let said = read(directory.join("agent.log"));
+    drop(std::fs::remove_dir_all(directory));
+    said
+}
+
+/// Files of this machine are no bucket either: nobody publishes to them.
+#[test]
+fn the_setting_needs_a_bucket() {
+    for (name, env) in [("codenos3", vec![CODE]), ("codelocal", vec![CODE, LOCAL])] {
+        let said = refused_at_start(name, &env);
+        assert!(said.contains("OSTRO_CODE needs the bucket that code is published to: set OSTRO_S3_*"), "{said}");
+    }
+}
+
+/// Without this its every fetch would count as an outage for as long as the keys stay so, and the tasks would go round.
+/// Waiting for the agent to end holds up a thread, and what stands before the store needs another.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_may_not_read_published_code_does_not_start() {
+    let Some(store) = store() else { return };
+    let between = Between::start(&store.0).await;
+    between.way.send_replace(Way::Forbidden("/code/"));
+    let env = settings_of(&store, &between.endpoint, &bucket(&store, "codeforbidden", true));
+    let mut env = borrowed(&env);
+    let directory = directory("codeforbidden");
+    let mut leader = Leader::start().await;
+    let agent = Agent::start(&directory, &[&leader.address], &env, &[]);
+    leader.link().await;
+    drop(agent);
+    drop(std::fs::remove_dir_all(directory));
+
+    env.push(CODE);
+    let said = refused_at_start("codeforbidden", &env);
+    assert!(said.contains("OSTRO_CODE") && said.contains("it answered 403"), "{said}");
+}
+
+/// A host that says no number may be from before packed code: it would skip `code` and run a module of its own under
+/// the same entrypoint. Without the setting it is taken (`a_host_is_taken_if_it_speaks_the_agents_runner_protocol_...`).
+#[tokio::test]
+async fn a_host_that_says_no_number_is_refused_where_published_code_runs() {
+    let Some(store) = store() else { return };
+    let (bucket, env) = storage_env(&store, "codesilent");
+    let mut env = borrowed(&env);
+    env.push(CODE);
+    let digest = sha256(b"some code");
+    store_code(&store, &bucket, &digest, b"some code").await;
+    let directory = directory("codesilent");
+    let mut leader = Leader::start().await;
+    let agent = Agent::start(&directory, &[&leader.address], &env, &[]);
+    let mut link = leader.link().await;
+    link.say(EPOCH, assign(1, of_code(&digest))).await;
+    let mut silent = Line::connect(&agent.socket()).await;
+    silent.say(&json!({"host": {}})).await;
+    let told = timeout(WAIT, silent.read.next_line()).await.expect("left waiting").unwrap();
+    assert_eq!(told, None, "it was taken");
+    logged(&directory, "the ostro package beside this agent is older than published code needs (OSTRO_CODE)").await;
+    let mut host = host(&agent).await;
+    assert_ne!(link.room().await, 0, "one that says its number was not taken");
+    assert!(host.hear().await["fork"]["code"].as_str().unwrap().contains(&digest));
+    drop(agent);
+    drop(std::fs::remove_dir_all(directory));
+}
+
+#[test]
+fn a_setting_that_is_neither_yes_nor_absent_is_refused() {
+    for (number, value) in ["no", "true", "1", "YES"].into_iter().enumerate() {
+        let said = refused_at_start(&format!("codenot{number}"), &[("OSTRO_CODE", value)]);
+        assert!(said.contains(&format!("OSTRO_CODE is `yes` or not set, not `{value}`")), "{said}");
+    }
+}
+
+/// Not even one that is as it should be: a task of the agent before may have written it, or still be about to.
+#[tokio::test]
+async fn a_restarted_agent_does_not_use_the_file_it_finds() {
+    let Some(store) = store() else { return };
+    let (mut rig, between, bucket) = coding("coderestart", &store, &[CODE]).await;
+    let digest = sha256(b"some code");
+    store_code(&store, &bucket, &digest, b"some code").await;
+    rig.fork(1, of_code(&digest)).await;
+    std::fs::write(rig.directory.join("a/code/left"), "over").unwrap();
+    let env = settings_of(&store, &between.endpoint, &bucket);
+    let mut env = borrowed(&env);
+    env.push(CODE);
+    rig.next_agent(&env).await;
+    assert_eq!(kept_code(&rig), [] as [PathBuf; 0], "not emptied");
+    rig.fork(2, of_code(&digest)).await;
+    assert_eq!(between.code_asked(), [code_key(&digest), code_key(&digest)]);
+}
+
+/// Tasks run as the agent's user, so the file may be anything by the time the next attempt needs it.
+#[tokio::test]
+async fn a_file_that_was_changed_under_the_agent_is_fetched_again_before_it_is_used() {
+    let Some(store) = store() else { return };
+    let (mut rig, between, bucket) = coding("codechanged", &store, &[CODE]).await;
+    let digest = sha256(b"some code");
+    store_code(&store, &bucket, &digest, b"some code").await;
+    rig.fork(1, of_code(&digest)).await;
+    let file = code_file(&rig, &digest);
+    let elsewhere = rig.directory.join("elsewhere");
+    std::fs::write(&elsewhere, b"some code").unwrap();
+    let changes: [(&str, &dyn Fn()); 5] = [
+        ("other bytes", &|| std::fs::write(&file, b"same size").unwrap()),
+        ("more bytes", &|| std::fs::write(&file, b"some code, and more").unwrap()),
+        ("nothing", &|| {}),
+        // The bytes are right, but whoever made the link decides what they are next.
+        ("a link", &|| std::os::unix::fs::symlink(&elsewhere, &file).unwrap()),
+        // Opened, it would never answer.
+        ("a pipe", &|| assert!(Command::new("mkfifo").arg(&file).status().unwrap().success())),
+    ];
+    for (run, (what, change)) in (2..).zip(changes) {
+        std::fs::remove_file(&file).unwrap();
+        change();
+        rig.fork(run, of_code(&digest)).await;
+        assert_eq!(between.code_asked().len() as i64, run, "{what}: not fetched again");
+        assert!(file.symlink_metadata().unwrap().is_file(), "{what}: stayed");
+        assert_eq!(std::fs::read(&file).unwrap(), b"some code", "{what}");
+    }
+}
+
+#[tokio::test]
+async fn ending_does_not_wait_for_a_fetch() {
+    let Some(store) = store() else { return };
+    let (mut rig, between, bucket) = coding("codeending", &store, &[CODE]).await;
+    let digest = sha256(b"some code");
+    store_code(&store, &bucket, &digest, b"some code").await;
+    between.way.send_replace(Way::Unanswered("/code/"));
+    rig.link.say(EPOCH, assign(1, of_code(&digest))).await;
+    timeout(WAIT, between.kept.notified()).await.expect("the agent did not ask for the code");
+    let stopping = Instant::now();
+    let status = rig.agent.terminate();
+    let took = stopping.elapsed();
+    assert!(status.success(), "{status}");
+    // The request itself is given up after 5 s.
+    assert!(took < KILL_AFTER + Duration::from_secs(3), "the stop waited: {took:?}");
+}
+
+/// Two versions of one module, packed by the compiler and run by the runner host, which could import a third from its
+/// own path: each attempt answers with what its version says.
+#[tokio::test]
+async fn packed_flows_run_from_the_bucket_with_the_real_runner_host() {
+    let (Some(store), Some(python)) = (store(), test_python()) else { return };
+    let (bucket, env) = storage_env(&store, "codereal");
+    let made = directory("codemade");
+    let module = |directory: &Path, word: &str| {
+        std::fs::create_dir_all(directory).unwrap();
+        std::fs::write(directory.join("shipped_words.py"), format!("WORD = {word:?}\n")).unwrap();
+        let flow = "from shipped_words import WORD\n\nfrom ostro import flow, task\n\n\n\
+                    @task\ndef say() -> str:\n    return WORD\n\n\n\
+                    @flow(namespace=\"n\")\ndef shipped() -> None:\n    say()\n";
+        std::fs::write(directory.join("shipped_flow.py"), flow).unwrap();
+    };
+    let own = made.join("own");
+    module(&own, "of the host");
+    let path = format!("{SDK}:{}", own.display());
+    let mut env = borrowed(&env);
+    env.extend([CODE, ("PYTHONPATH", path.as_str())]);
+    let mut own = Command::new(&python);
+    own.args(["-c", "import shipped_flow; print(shipped_flow.WORD)"]).env("PYTHONPATH", &path);
+    let told = own.output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&told.stdout), "of the host\n", "{}", String::from_utf8_lossy(&told.stderr));
+    let (directory, _leader, agent, mut link) = real("codereal", &python, &env).await;
+    for (run, word) in [(1, "of version one"), (2, "of version two"), (3, "of version one")] {
+        let (code, out) = (made.join(format!("code{run}")), made.join(format!("out{run}")));
+        module(&code, word);
+        let mut compile = Command::new(&python);
+        compile.args(["-m", "ostro", "compile", "shipped_flow", "--pool", "default", "--code"]).arg(&code);
+        let compiled = compile.arg("--out").arg(&out).env("PYTHONPATH", SDK).output().unwrap();
+        assert!(compiled.status.success(), "{}", String::from_utf8_lossy(&compiled.stderr));
+        let ir: Value = serde_json::from_str(&read(out.join("shipped.json"))).unwrap();
+        let image = ir["image"].as_str().unwrap();
+        let digest = image.strip_prefix("code:sha256:").unwrap();
+        let packed = std::fs::read(out.join(format!("code/{digest}.zip"))).unwrap();
+        store_code(&store, &bucket, digest, &packed).await;
+        let entrypoint = ir["tasks"][0]["entrypoint"].as_str().unwrap().to_owned();
+        assert_eq!(entrypoint, "shipped_flow:say");
+        let result = ran(&mut link, token(run), proto::Work { entrypoint, inputs: vec![], ..of_code(digest) }).await;
+        let Some(Outcome::Success(success)) = &result.outcome else { panic!("{result:?}") };
+        assert_eq!(success.outputs, [inline("return", &json!(word))]);
+    }
+    drop(agent);
+    drop(std::fs::remove_dir_all(directory));
+    drop(std::fs::remove_dir_all(made));
 }

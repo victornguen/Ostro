@@ -19,6 +19,8 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 ostro-blob = { workspace = true, features = ["testing"] }
+# For the word of a feature, which the agent says and the core asks for.
+ostro-core.workspace = true
 
 [lints]
 workspace = true

@@ -1,6 +1,7 @@
 //! Runs tasks for the control plane: one agent per worker, user code only in the runner's processes.
 
 mod agent;
+mod code;
 mod logs;
 mod procs;
 mod runner;
@@ -49,10 +50,20 @@ Settings, from the environment:
                                                 separated by spaces, each as the flow writes it; a relative path is
                                                 refused at start. Listing a shell or an interpreter lets a flow run
                                                 anything
+  OSTRO_CODE            not set                 `yes`: this worker runs the code that flows are published with
+                                                (`compile --code`), fetched from the bucket. Whoever may publish and
+                                                write in the bucket then runs any Python here as the agent's user, and
+                                                a task can read the bucket's keys. Needs OSTRO_S3_*, with keys that may
+                                                read code/, and an ostro package that is not older than published code;
+                                                start the runner host with libraries only. The code is kept in
+                                                code/ of OSTRO_AGENT_DIR, which is emptied at each start. Without the
+                                                setting such a task is not run here, and Python tasks run only from
+                                                modules that the runner host was started with
   OSTRO_AGAIN_MS        3000                    an unanswered AskStart or renewal is repeated this often
   OSTRO_ACCEPT_MS       8000                    the preparing deadline: a task whose process is not ready this long
                                                 after its assignment arrived fails on Start as its own, and one with
-                                                no known process is dropped. Keep it below the core's 10 s
+                                                no known process, or of published code, is dropped. Keep it below the
+                                                core's 10 s
   OSTRO_START_MS        10000                   a prepared task with no Start this long after Accepted is dropped,
                                                 and a started one whose record is not written by then too; should
                                                 cover a takeover of the control plane plus a reconnect
@@ -150,7 +161,13 @@ async fn main() -> anyhow::Result<()> {
             .map_err(anyhow::Error::msg)?
             .map(|bucket| Arc::new(Objects::Bucket(bucket))),
         keep_logs: yes("OSTRO_KEEP_LOGS", std::env::var_os("OSTRO_KEEP_LOGS").as_deref())?,
+        // Its directory is made once this agent is alone in its own.
+        code: None,
     };
+    let runs_code = yes("OSTRO_CODE", std::env::var_os("OSTRO_CODE").as_deref())?;
+    if runs_code && settings.bucket().is_none() {
+        bail!("OSTRO_CODE needs the bucket that code is published to: set OSTRO_S3_*");
+    }
     let stop_with_stdin = yes("OSTRO_STOP_WITH_STDIN", std::env::var_os("OSTRO_STOP_WITH_STDIN").as_deref())?;
     // Refused rather than ignored: whoever asks for files that stay must not find them removed once they are stored.
     if settings.keep_logs && settings.bucket().is_some() {
@@ -178,6 +195,12 @@ async fn main() -> anyhow::Result<()> {
     } else {
         info!("a command task may run: {}", settings.commands.join(" "));
     }
+    if runs_code {
+        info!(
+            "published code runs here (OSTRO_CODE): whoever may publish and write in the bucket runs any \
+             Python as this agent's user"
+        );
+    }
     // Its kills could never be sent or confirmed: it would take work it cannot finish.
     procs::readable().await.context(TABLE_REQUIRED)?;
     procs::can_signal().await.context(KILL_REQUIRED)?;
@@ -191,6 +214,10 @@ async fn main() -> anyhow::Result<()> {
     if let Some(storage) = bucket {
         let probe = format!("artifacts/probe-{}", agent::secret()?);
         storage.check(&probe, std::time::SystemTime::now()).await.map_err(anyhow::Error::msg)?;
+        if runs_code {
+            let probe = ostro_blob::code_key(&format!("probe-{}", agent::secret()?));
+            storage.check_code(&probe, std::time::SystemTime::now()).await.map_err(anyhow::Error::msg)?;
+        }
     }
     std::fs::create_dir_all(&directory)?;
     let (spool, earlier) = Spool::open(&directory)?;
@@ -238,6 +265,13 @@ async fn main() -> anyhow::Result<()> {
     // Kept logs have no cursor either, and are looked for by their names: none of them is moved or removed.
     if !settings.keep_logs {
         spool.put_aside(&earlier.logs)?;
+    }
+    // Nor does a process of the agent before write into it any more.
+    if runs_code {
+        let kept = code::emptied(&directory).context("cannot empty the directory for published code")?;
+        // The runner host is told the path as text.
+        kept.to_str().context("OSTRO_CODE: the path of OSTRO_AGENT_DIR is not UTF-8")?;
+        settings.code = Some(kept);
     }
 
     let (listener, socket) = runner::listen(&directory.join("runner"))?;
@@ -313,6 +347,10 @@ const FILES_FIXED: u64 = 64;
 /// their own connections, used or kept, one file read, written or looked at, since that takes turns on their thread,
 /// and a runtime of their own (4). Doubled.
 const FILES_STORAGE: u64 = 2 * (ostro_blob::MOST_IDLE as u64 + logs::PLACES as u64 + 1 + 4);
+/// The code that is checked or fetched at once (`OSTRO_CODE`), a descriptor each, has no part of its own: it fits what
+/// the doubling above leaves. Nor does it need that: each is started for an attempt that is not forked yet and so holds
+/// none of its own.
+const _: () = assert!(code::FETCHES as u64 <= FILES_STORAGE / 2, "fetching code may take more files than are counted");
 const _: () = assert!(logs::PLACES <= ostro_blob::MOST_IDLE, "the logs would close connections that they need again");
 
 fn open_files_needed(capacity: u32, storage: bool) -> u64 {

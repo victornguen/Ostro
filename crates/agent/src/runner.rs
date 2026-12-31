@@ -2,8 +2,9 @@
 //! host, which forks a process per attempt; one comes from each such task process.
 //!
 //! Runner host: it says `{"host": {"protocol": 1}}` first, with the number of this protocol. One from before the number
-//! says none, which is 1. The agent closes the connection of a host that says another and logs which side is older.
-//! Agent → `{"fork": {"id", "entrypoint", "log"}}`; host → `{"forked": {"id", "pid"}}` once the process exists,
+//! says none, which is 1. The agent closes the connection of a host that says another and logs which side is older, and
+//! with `OSTRO_CODE` that of a host that says none.
+//! Agent → `{"fork": {"id", "entrypoint", "log", "code"}}`; host → `{"forked": {"id", "pid"}}` once the process exists,
 //! `{"exited": {"pid", "status"}}` when one of its processes ended.
 //!
 //! `log` is the absolute path of a file for this attempt alone, left out without storage unless the agent keeps logs
@@ -11,6 +12,10 @@
 //! on the host's output, and from then on has it as its stdout and stderr and nowhere else. So whatever keeps either
 //! stream holds the lock, and a later agent, which waits for both locks, knows that it is there. A process that cannot
 //! use the file writes where the host does.
+//!
+//! `code` is the absolute path of a file with the packed code of the flow's version, for a Python task of a flow that
+//! has one, and left out otherwise (`OSTRO_CODE`). The process says `ready` without having looked at it, and imports
+//! the entrypoint's module from it once it is told to start.
 //!
 //! Task process: it says `{"hello": {"id"}}` first, then `{"ready": {}}` once its entrypoint is resolved, or
 //! `{"broken": {"reason"}}`. Its user code runs only on `{"start": {"inputs", "params", "partition", "attempt",
@@ -21,11 +26,11 @@
 //!
 //! The entrypoint is a Python task's `module:function`, or `{"command": [...]}` for a command task, which the task
 //! process starts as its own child, in its own group. The runner resolves a function only if `task` made it a task, in
-//! a module that the host has loaded. It tells the two apart by the leading `{` alone and does not ask which programs
-//! may run: the agent does (`OSTRO_COMMANDS`), before it forks, and forks for no Python task with an entrypoint that
-//! starts so. Nothing else gives the runner a command: the host forks only on a line of the connection that it opened
-//! to the agent's socket, and a task process is told no other entrypoint than its fork's. `outputs` of `start` are the
-//! declared ones, `{"name", "inline"}` each, which only a command task needs.
+//! a module that the host has loaded or that `code` holds. It tells the two apart by the leading `{` alone and does
+//! not ask which programs may run: the agent does (`OSTRO_COMMANDS`), before it forks, and forks for no Python task
+//! with an entrypoint that starts so. Nothing else gives the runner a command: the host forks only on a line of the
+//! connection that it opened to the agent's socket, and a task process is told no other entrypoint than its fork's.
+//! `outputs` of `start` are the declared ones, `{"name", "inline"}` each, which only a command task needs.
 //!
 //! While its code runs, a task process may ask on its connection for `{"write_url": {"output"}}`, for one of its
 //! outputs declared by reference, or `{"read_url": {"input"}}`, for one of its inputs passed by reference. The agent
@@ -69,6 +74,8 @@ pub enum ToRunner {
         entrypoint: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         log: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<PathBuf>,
     },
     Start {
         inputs: Vec<Value>,
@@ -129,13 +136,8 @@ pub enum FromRunner {
 /// not as a line that does not parse.
 #[derive(Debug, Deserialize)]
 pub struct Host {
-    #[serde(default = "unsaid")]
-    pub protocol: u32,
-}
-
-/// What a host from before the number speaks, whatever [`PROTOCOL`] becomes.
-fn unsaid() -> u32 {
-    1
+    /// `None` from a host from before the number.
+    pub protocol: Option<u32>,
 }
 
 /// One of the two, which the agent checks against what the attempt declared.
@@ -162,6 +164,8 @@ pub type Writer = mpsc::Sender<String>;
 /// The number of the runner protocol this agent speaks. It is raised by a change that an agent or a host written for
 /// the number before could not live with.
 pub const PROTOCOL: u32 = 1;
+/// What a host from before the number speaks, whatever [`PROTOCOL`] becomes.
+pub const UNSAID: u32 = 1;
 /// The most lines that may wait for one connection to read them: more than the attempts a runner host is asked to fork
 /// at once, and far more than a task that reads its answers ever leaves unread. A task that asks without reading
 /// cannot grow the agent's memory past it.

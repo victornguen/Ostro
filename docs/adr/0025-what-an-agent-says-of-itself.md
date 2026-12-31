@@ -20,8 +20,9 @@ log it would say nothing. There is no register of features either: the one name 
 code that asks for it (`Flow::needs` in `crates/core/src/ir.rs`).
 
 **Work that needs a feature goes only to an agent that said it.** One kind does today: a flow whose image begins with
-`code:`, which is packed code, needs `code`. No agent says `code` yet. An agent without it would not fail such a task:
-it would run whatever its own runner host has under the same entrypoint. So the rule fails closed.
+`code:`, which is packed code, needs `code`. An agent says it where its operator allows it (0026). One from before that
+would not fail such a task: it would run whatever its own runner host has under the same entrypoint. So the rule fails
+closed.
 
 - A task that no connected agent of its pool can take stays ready. It takes no slot, reserves no limit, and the tasks
   behind it in the pool go out past it. It goes out when an agent with the feature connects.
@@ -67,7 +68,8 @@ its lease and the margin are over.
 new leader learns it from the agents as they connect.
 
 **The runner host says a number too**: `{"host": {"protocol": 1}}`. The agent takes a host that says 1, or none, which
-is 1: a host from before the field. It refuses any other number, says in its log both numbers and which side is older,
+is 1: a host from before the field. An agent that runs published code takes none that says no number, as it may not know
+packed code (0026). The agent refuses any other number, says in its log both numbers and which side is older,
 and closes the connection. The host then exits and is started again after a pause that doubles up to 10 s, and each
 time the log says the same. The agent has no room meanwhile (0010), so no task is lost to it. An agent reads the number
 even if a later host says more beside it.
@@ -84,8 +86,9 @@ carried, because no agent is deployed yet.
   names no feature. A console of an older build beside a new leader does not know the reason, and says that agents have
   room.
 - **An older leader does not ask.** After a roll-back of the control plane packed code goes to any agent again, so a
-  flow of packed code is published only once a roll-back to a build before this one is ruled out. The agent does not
-  refuse such work by itself yet.
+  flow of packed code is published only once a roll-back to a build before this one is ruled out. An agent that knows
+  packed code and may not run it refuses such work by itself, at the platform's cost (0026); one from before 0026 runs
+  what its own runner host has.
 - **The other direction is only logged.** An agent that gets a message of a kind it does not know logs a warning and
   goes on; the leader is not told. If it was an assignment, the leader sees one that nobody accepts, takes it back
   after 10 s and gives it out again, perhaps to the same agent. A new field in a known message is not noticed at all.

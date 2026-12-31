@@ -31,6 +31,14 @@ Only functions that were made tasks with `task`, in modules that the worker's ru
 the worker's operator listed. The host loads the modules it is started with (`python -m ostro.runner MODULE...`) and
 what they import, and nothing later: a flow in a new module needs the runner restarted with that module named.
 
+A worker whose operator sets `OSTRO_CODE=yes` for the agent also runs code that is published: `python -m ostro compile
+MODULE --code DIR` packs the modules under DIR, `put-flow` stores them in the bucket, and the agent fetches them for
+each version. It needs the `OSTRO_S3_*` settings, with keys that may read `code/`. Start the runner host of such a worker
+with libraries only: a flow whose module the host has itself loaded fails there. **Whoever may publish and write in the
+bucket then runs any Python as the agent's user**, and a task can read the bucket's keys from the agent's environment.
+There is no sign-in yet, so set it only where everyone who reaches the control port may do that. It is off by default,
+and tasks of such flows then wait for a worker that has it (`docs/adr/0026-published-code-on-a-worker.md`).
+
 A command task names a program that the worker's image holds. A worker runs only the programs that its operator lists
 in the agent's `OSTRO_COMMANDS`, names or absolute paths separated by spaces, each matched as the flow writes it; unset
 or empty, it runs no command task. A listed program gets any arguments a flow gives it, so never list a shell or an
@@ -269,8 +277,9 @@ without Airflow installed.
 Some tests are measurements and do nothing unless asked; their headers say how. `FAILOVERS=N` runs the Postgres
 failover campaign on a Docker pair from `scripts/pg_pair.sh`, `KILLS=N` sets the number of leader kills (3 by default),
 `UPGRADE_OLD_SERVER` names the older server that `scripts/old_binary.sh` builds for the rolling-upgrade test (CI sets
-it), `REAL_RATE`, `LOAD_RATE` and `WARM_RUNS` size the start-rate, load and warm-start measurements, and
-`KILL_ATTEMPTS` runs the agent's measurement of ending many attempts at once.
+it), `REAL_RATE`, `LOAD_RATE` and `WARM_RUNS` size the start-rate, load and warm-start measurements,
+`KILL_ATTEMPTS` runs the agent's measurement of ending many attempts at once, and `CODE_CHECKS=N` that of checking a
+file of packed code.
 `python3 scripts/sim_mutants.py` breaks the system on purpose, one rule at a time, in a copy of the repository, and
 checks that the simulator notices.
 

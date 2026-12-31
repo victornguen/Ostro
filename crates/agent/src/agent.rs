@@ -1,17 +1,17 @@
 //! One task owns every attempt: it hears the leader and the runner, keeps the timers, and decides. Slow work (ending
 //! processes, finding a process, connecting) runs in tasks of its own that report back, so a lease is never held up.
 //!
-//! An attempt goes Preparing (the runner forks a process and resolves its entrypoint) → Prepared (`Accepted` sent,
-//! waiting for `Start`) → Running (user code runs, the lease is renewed) → Dying (its processes are ended) →
-//! Finished (the result is in the spool and sent until settled). Discarded attempts and lease self-kills report
-//! nothing.
+//! An attempt goes Preparing (the runner forks a process and resolves its entrypoint, once the packed code it runs from
+//! is there) → Prepared (`Accepted` sent, waiting for `Start`) → Running (user code runs, the lease is renewed) → Dying
+//! (its processes are ended) → Finished (the result is in the spool and sent until settled). Discarded attempts and
+//! lease self-kills report nothing.
 //!
 //! Every deadline counts time the machine spent suspended, which the monotonic clock leaves out (see
 //! `check_clock`).
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -27,6 +27,7 @@ use tonic::Streaming;
 use tonic::transport::Endpoint;
 use tracing::{debug, error, info, warn};
 
+use crate::code::{self, Had};
 use crate::logs::Logs;
 use crate::procs::{self, Proc};
 use crate::runner::{self, Conn, Event, FromRunner, Output, PENDING_LINES, ToRunner, Writer, line};
@@ -38,6 +39,12 @@ pub const MOST_CAPACITY: u32 = 1_000;
 const MOST_ATTEMPTS: usize = 2 * MOST_CAPACITY as usize;
 // Every fork line of the attempts the agent holds fits what the runner host may leave unread.
 const _: () = assert!(PENDING_LINES > MOST_ATTEMPTS);
+/// The feature that packed code needs, in the core's word (`ostro_core::ir::CODE`), which a test holds it to.
+const CODE: &str = "code";
+/// Why a task of packed code is refused where `OSTRO_CODE` is not set. The leader sends none here, as this agent does
+/// not say the feature; one from before the features does.
+const CODE_NOT_ALLOWED: &str =
+    "this worker does not run code that is published: its operator allows it with OSTRO_CODE";
 /// The number of the protocol with the control plane that this agent speaks. Those before it said none.
 const PROTOCOL: u32 = 2;
 /// One bound on what storage takes to say what all of an answer's outputs hold, checked one after another: the
@@ -107,6 +114,9 @@ pub struct Settings {
     pub log_flush: Duration,
     /// The programs a command task may run, each matched as written. Empty: no command task runs.
     pub commands: Vec<String>,
+    /// Where the packed code of flows is kept, if this agent runs any: whoever may publish then has it run any Python
+    /// as this agent's user. Only with a bucket.
+    pub code: Option<PathBuf>,
 }
 
 impl Settings {
@@ -157,6 +167,22 @@ fn command_refused(entrypoint: &str, listed: &[String]) -> Option<String> {
             )
         }),
     }
+}
+
+/// The digest of the packed code that a Python task of a version with `image` runs from. `None` for any other image,
+/// also the empty one of a leader that does not send it: the task then runs from what the runner host loaded.
+fn packed(image: &str, allowed: bool) -> Result<Option<&str>, String> {
+    if !image.starts_with("code:") {
+        return Ok(None);
+    }
+    let Some(digest) = ostro_blob::code_digest(image) else {
+        // The word is the flow's, and may be nearly as long as a flow may be.
+        let image = &image[..image.floor_char_boundary(200)];
+        return Err(format!(
+            "this flow's image, {image:?}, names no code: it is not `code:sha256:` and 64 lower-case hex digits"
+        ));
+    };
+    if allowed { Ok(Some(digest)) } else { Err(CODE_NOT_ALLOWED.into()) }
 }
 
 struct Refusal {
@@ -212,6 +238,8 @@ struct Attempt {
     entrypoint: String,
     /// The file its process is to write to; without one it writes where the runner host does.
     log: Option<String>,
+    /// The digest of the packed code it runs from, for whose file it waits before it is forked.
+    code: Option<String>,
     lease: Duration,
     timeout: Option<Duration>,
     start: Option<String>,
@@ -239,6 +267,22 @@ enum Role {
     New(Writer),
     Host,
     Task(Key),
+}
+
+impl Attempt {
+    /// The digest whose file it waits for.
+    fn waits_for(&self) -> Option<&str> {
+        self.code.as_deref().filter(|_| matches!(self.stage, Stage::Preparing { forked: false, .. }))
+    }
+
+    /// Asks the runner host for its process, once. `code` is the file it runs from, if it is not the host's modules.
+    fn fork(&mut self, host: &Writer, code: Option<&Path>) {
+        if let Stage::Preparing { forked: forked @ false, .. } = &mut self.stage {
+            let (id, entrypoint) = (self.id.clone(), self.entrypoint.clone());
+            let fork = ToRunner::Fork { id, entrypoint, log: self.log.clone(), code: code.map(Path::to_owned) };
+            *forked = host.try_send(line(&fork)).is_ok();
+        }
+    }
 }
 
 type Attached = (mpsc::Sender<FromAgent>, Streaming<ToAgent>);
@@ -280,6 +324,9 @@ pub struct Agent {
     identifying: JoinSet<(Key, std::io::Result<Option<Proc>>)>,
     /// What storage said of an answer's outputs, as the outcome to report.
     storing: JoinSet<(Key, Outcome)>,
+    /// The code of these digests is being checked or fetched, each by one task: attempts of one version share it.
+    fetching: HashSet<String>,
+    fetches: JoinSet<(String, Had)>,
     /// The spool's writer ended: nothing can be recorded any more.
     writer_gone: bool,
     /// The spool refused its latest write: until one succeeds the agent takes no assignment, and at this instant it
@@ -323,6 +370,7 @@ impl Agent {
                 id: String::new(),
                 entrypoint: String::new(),
                 log: None,
+                code: None,
                 lease: Duration::ZERO,
                 timeout: None,
                 start: None,
@@ -373,6 +421,8 @@ impl Agent {
             ending: JoinSet::new(),
             identifying: JoinSet::new(),
             storing: JoinSet::new(),
+            fetching: HashSet::new(),
+            fetches: JoinSet::new(),
             writer_gone: false,
             probe: None,
             told,
@@ -523,6 +573,11 @@ impl Agent {
                         self.stored(key, outcome);
                     }
                 }
+                Some(had) = self.fetches.join_next() => {
+                    if let Ok((digest, had)) = had {
+                        self.fetched(&digest, &had);
+                    }
+                }
                 done = self.written.recv(), if !self.writer_gone => match done {
                     Some(done) => self.wrote(done),
                     None => self.writer_ended(),
@@ -606,7 +661,7 @@ impl Agent {
             capacity: self.room(),
             attempts,
             protocol: PROTOCOL,
-            features: Vec::new(),
+            features: settings.code.iter().map(|_| CODE.to_owned()).collect(),
         }
     }
 
@@ -701,16 +756,24 @@ impl Agent {
         let unstorable =
             self.settings.storage.is_none() && (values.outputs.iter().any(|o| !o.inline) || !values.refs.is_empty());
         // A command task goes to the runner as a Python one does, and the runner tells them apart by the entrypoint.
-        let denied = match work.kind() {
-            proto::Kind::Container => command_refused(&work.entrypoint, &self.settings.commands),
+        let (denied, code) = match work.kind() {
+            proto::Kind::Container => {
+                let denied = command_refused(&work.entrypoint, &self.settings.commands);
+                (denied.map(|reason| refusal(reason, false, false)), None)
+            }
             // What a runner takes for a command (`[`: the one before this). A Python task's names its function.
-            proto::Kind::Python if work.entrypoint.starts_with(['{', '[']) => Some(UNWRITTEN.into()),
-            _ => None,
+            proto::Kind::Python if work.entrypoint.starts_with(['{', '[']) => {
+                (Some(refusal(UNWRITTEN.into(), false, false)), None)
+            }
+            // The run's author did nothing wrong, and another worker may run it.
+            proto::Kind::Python => match packed(&work.image, self.settings.code.is_some()) {
+                Ok(digest) => (None, digest.map(str::to_owned)),
+                Err(reason) => (Some(refusal(reason, true, true)), None),
+            },
+            _ => (None, None),
         };
         let (id, start, refusal) = match (work.kind(), secret()) {
-            (proto::Kind::Python | proto::Kind::Container, _) if denied.is_some() => {
-                (String::new(), None, denied.map(|reason| refusal(reason, false, false)))
-            }
+            (proto::Kind::Python | proto::Kind::Container, _) if denied.is_some() => (String::new(), None, denied),
             (proto::Kind::Python | proto::Kind::Container, Ok(id)) if unstorable => {
                 (id, None, Some(refusal("this agent has no object storage".into(), true, true)))
             }
@@ -743,20 +806,62 @@ impl Agent {
             let cursor = Cursor { task: token.task, place: values.place.clone(), ..Cursor::default() };
             kept.join(cursor.name()).to_str().map(str::to_owned)
         });
-        self.attempts.insert(key, Attempt { token, id, entrypoint, log, lease, timeout, start, values, stage });
+        self.attempts.insert(key, Attempt { token, id, entrypoint, log, code, lease, timeout, start, values, stage });
         self.fork_waiting();
     }
 
-    /// Asks the runner host for the processes of attempts that wait for one.
+    /// Asks the runner host for the processes of attempts that wait for one. Those of packed code wait for its file
+    /// first, which is looked at here, for all that wait now, and forked with as soon as it is there (see `fetched`).
     fn fork_waiting(&mut self) {
+        let at = (self.wall)();
         let Some((_, host)) = &self.host else { return };
         for attempt in self.attempts.values_mut() {
-            if let Stage::Preparing { forked: forked @ false, .. } = &mut attempt.stage {
-                let (id, entrypoint) = (attempt.id.clone(), attempt.entrypoint.clone());
-                let fork = ToRunner::Fork { id, entrypoint, log: attempt.log.clone() };
-                *forked = host.try_send(line(&fork)).is_ok();
+            if attempt.code.is_none() {
+                attempt.fork(host, None);
+            }
+            let Some(digest) = attempt.waits_for() else { continue };
+            // The others' turn comes when one of these is done.
+            if self.fetching.contains(digest) || self.fetching.len() >= code::FETCHES {
+                continue;
+            }
+            // Not reached without them: the attempt was refused when it was assigned, and the agent not started.
+            let (Some(directory), Some(storage)) = (self.settings.code.clone(), self.settings.storage.clone()) else {
+                continue;
+            };
+            let digest = digest.to_owned();
+            self.fetching.insert(digest.clone());
+            self.fetches.spawn(async move {
+                let had = match &*storage {
+                    Objects::Bucket(bucket) => code::have(&directory, &digest, bucket, at).await,
+                    Objects::Directory(_) => Had::Refused("published code is in a bucket only".into()),
+                };
+                (digest, had)
+            });
+        }
+    }
+
+    /// The code of `digest` was looked for: every attempt that waits for it is forked with its file, or refused. If the
+    /// store did not say, they wait on and it is asked again, until their preparing deadline drops them.
+    fn fetched(&mut self, digest: &str, had: &Had) {
+        self.fetching.remove(digest);
+        let now = self.now();
+        let mut refused = Vec::new();
+        for attempt in self.attempts.values_mut().filter(|attempt| attempt.waits_for() == Some(digest)) {
+            match (had, &self.host) {
+                (Had::Ready(file), Some((_, host))) => attempt.fork(host, Some(file)),
+                (Had::Refused(reason), _) => {
+                    // The task did nothing wrong: what is in the bucket, or this machine, is the platform's.
+                    let refusal = Some(Refusal { reason: reason.clone(), retry: true, infra: true });
+                    attempt.stage = Stage::Prepared { accepted: now, asked: now, process: None, writer: None, refusal };
+                    refused.push(attempt.token);
+                }
+                (Had::Ready(_), None) | (Had::Away, _) => {}
             }
         }
+        for token in refused {
+            self.say(from_agent::Message::Accepted(token));
+        }
+        self.fork_waiting();
     }
 
     fn start(&mut self, key: Key) {
@@ -934,6 +1039,19 @@ impl Agent {
                     self.conns.remove(&conn);
                     return;
                 }
+                // It may be from before packed code: it would skip `code` and run a module of its own, as if that were
+                // what was published. Every host that says a number knows it.
+                if protocol.is_none() && self.settings.code.is_some() {
+                    error!(
+                        ?pid,
+                        "refused the runner host: it says no number of the runner protocol, so the ostro package beside \
+                         this agent is older than published code needs (OSTRO_CODE), and no task runs here until the \
+                         package is a newer one or OSTRO_CODE is not set"
+                    );
+                    self.conns.remove(&conn);
+                    return;
+                }
+                let protocol = protocol.unwrap_or(runner::UNSAID);
                 if protocol != runner::PROTOCOL {
                     let older = if protocol > runner::PROTOCOL { "the agent" } else { "the ostro package" };
                     error!(
@@ -1394,7 +1512,9 @@ impl Agent {
         for key in due {
             let Some(attempt) = self.attempts.get_mut(&key) else { continue };
             match &mut attempt.stage {
-                Stage::Preparing { process: Some(_), .. } => {
+                // Of packed code nothing runs before `Start`, and the store may have had most of the time: that is not
+                // the task's doing, so such a one is dropped below.
+                Stage::Preparing { process: Some(_), .. } if attempt.code.is_none() => {
                     self.refuse(key, format!("it was not ready in {} ms", accept.as_millis()));
                     self.accept(key);
                 }
@@ -1712,6 +1832,7 @@ mod tests {
             id: String::new(),
             entrypoint: String::new(),
             log: None,
+            code: None,
             lease: Duration::ZERO,
             timeout: None,
             start: None,
@@ -1737,6 +1858,7 @@ mod tests {
             keep_logs: false,
             log_flush: Duration::from_secs(2),
             commands: vec![],
+            code: None,
         }
     }
 
@@ -1962,7 +2084,7 @@ mod tests {
         agent.tell_room();
         let before = told(&mut said);
         agent.runner(Event::Opened(1, mpsc::channel(8).0, None));
-        agent.line(1, FromRunner::Host(runner::Host { protocol: runner::PROTOCOL }));
+        agent.line(1, FromRunner::Host(runner::Host { protocol: Some(runner::PROTOCOL) }));
         agent.tell_room();
         agent.tell_room();
         let connected = told(&mut said);

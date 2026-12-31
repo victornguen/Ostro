@@ -108,6 +108,10 @@ pub trait AgentStorage {
     /// output a task never wrote would count as the platform's failure.
     async fn check(&self, probe: &str, at: SystemTime) -> Result<(), String>;
 
+    /// An agent that runs published code starts only if it can read it. `probe` is a key under `code/` that no one
+    /// wrote.
+    async fn check_code(&self, probe: &str, at: SystemTime) -> Result<(), String>;
+
     /// The newest version of the object. Only the attempt that owns the key ever got a URL to write it.
     async fn stat(&self, key: &str, at: SystemTime) -> Result<Stored, Unstored>;
 }
@@ -133,6 +137,20 @@ impl AgentStorage for Storage {
             )),
             // An outage, not a permission: the versioning was just read.
             Err(error) => Err(format!("cannot ask the store about the key {probe}: {error}")),
+        }
+    }
+
+    async fn check_code(&self, probe: &str, at: SystemTime) -> Result<(), String> {
+        // Asked as code is.
+        let answer = ask(self, "GET", Some(probe), "", at).await;
+        match answer.map(|answer| answer.status) {
+            Ok(404) => Ok(()),
+            Ok(status) => Err(format!(
+                "OSTRO_CODE: the store must answer 404 for code that nobody stored, so that the agent can fetch what is \
+                 published: for {probe}, it answered {status} to the keys in OSTRO_S3_KEY (allow them to read code/ \
+                 and to list the bucket)"
+            )),
+            Err(error) => Err(format!("OSTRO_CODE: cannot ask the store about the key {probe}: {error}")),
         }
     }
 
@@ -527,6 +545,27 @@ mod tests {
         let down = "HTTP/1.1 503 Slow Down\r\ncontent-length: 0\r\n\r\n";
         let error = answering(versioned, down).await.check(PROBE, SystemTime::now()).await.unwrap_err();
         assert!(error.contains("cannot ask the store") && !error.contains("list the bucket"), "{error}");
+    }
+
+    /// A 403 there would look like an outage for as long as it lasts. The one that is no permission is told apart.
+    #[tokio::test]
+    async fn published_code_runs_only_where_a_missing_key_of_it_answers_404() {
+        const PROBE: &str = "code/probe-6f1d0c";
+        let unasked = "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n";
+        for (answer, words) in [
+            ("HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\n\r\n", Some("allow them to read code/")),
+            ("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", Some("it answered 200")),
+            ("HTTP/1.1 503 Slow Down\r\ncontent-length: 0\r\n\r\n", Some("cannot ask the store")),
+            ("HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n", None),
+        ] {
+            let checked = answering(answer, unasked).await.check_code(PROBE, SystemTime::now()).await;
+            match words {
+                None => assert_eq!(checked, Ok(())),
+                Some(words) => assert!(checked.as_ref().is_err_and(|why| why.contains(words)), "{checked:?}"),
+            }
+        }
+        let Some(store) = store() else { return };
+        real(&store, &bucket(&store, "codeprobe", true)).check_code(PROBE, SystemTime::now()).await.unwrap();
     }
 
     #[tokio::test]
