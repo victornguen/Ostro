@@ -39,14 +39,19 @@ The three standalone timings came from throwaway scripts, run in `sdk/rust` afte
 for `nothing` (no input), then for `squares` (with `in/n.json` holding `20000000`):
 
 ```python
-base = tempfile.mkdtemp(prefix="ostro-exec-"); os.mkdir(base + "/in"); os.mkdir(base + "/out")
-open(base + "/in/n.json", "w").write("20000000")   # for squares
+base = tempfile.mkdtemp(prefix="ostro-exec-")
+os.mkdir(base + "/in")
+os.mkdir(base + "/out")
+open(base + "/in/n.json", "w").write("20000000")  # for squares
 env = dict(os.environ, OSTRO_CONTRACT="1", OSTRO_IN=base + "/in", OSTRO_OUT=base + "/out")
 spans = []
 for turn in range(21):
     start = time.perf_counter()
-    subprocess.run([os.path.abspath("target/release/speed"), "ostro", "task", NAME], env=env, check=True)
-    if turn: spans.append((time.perf_counter() - start) * 1000)
+    subprocess.run(
+        [os.path.abspath("target/release/speed"), "ostro", "task", NAME], env=env, check=True
+    )
+    if turn:
+        spans.append((time.perf_counter() - start) * 1000)
 print(statistics.median(spans), min(spans), max(spans))
 ```
 
@@ -55,8 +60,10 @@ The function, with `python/.venv/bin/python`:
 ```python
 spans = []
 for turn in range(21):
-    start = time.perf_counter(); answer = squares(20_000_000)   # the body of speed_flow.py's task
-    if turn: spans.append((time.perf_counter() - start) * 1000)
+    start = time.perf_counter()
+    answer = squares(20_000_000)  # the body of speed_flow.py's task
+    if turn:
+        spans.append((time.perf_counter() - start) * 1000)
 print(statistics.median(spans), min(spans), max(spans))
 ```
 

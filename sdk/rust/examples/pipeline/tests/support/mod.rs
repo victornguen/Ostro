@@ -126,6 +126,14 @@ pub fn run(tools: &Tools, compiled: &Path, flow: &str, params: &Value, module: O
     let text = json!({"params": params, "partition": null}).to_string();
     let mut file = File::options().write(true).create_new(true).mode(0o600).open(&request).unwrap();
     file.write_all(text.as_bytes()).unwrap();
+    // The core puts its socket beside the descriptions, so they go inside the directory that only this user can enter:
+    // where the temporary directory is everybody's, as on Linux, the core refuses descriptions that lie in it directly.
+    let inside = directory.0.join("ir");
+    fs::create_dir(&inside).unwrap();
+    for entry in fs::read_dir(compiled).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), inside.join(entry.file_name())).unwrap();
+    }
     let log = |name: &str| File::create(directory.0.join(name)).unwrap();
     // A failed assertion says what the programs said, before the directory goes.
     let _said = Said(directory.0.clone());
@@ -134,7 +142,7 @@ pub fn run(tools: &Tools, compiled: &Path, flow: &str, params: &Value, module: O
     let mut core = Started(
         clean(&tools.server)
             .arg("local")
-            .arg(compiled)
+            .arg(&inside)
             .arg(flow)
             .arg(&request)
             .env("RUST_LIB_BACKTRACE", "0")

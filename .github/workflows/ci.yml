@@ -226,12 +226,16 @@ jobs:
         working-directory: sdk/rust
       - run: cargo test --workspace --locked --no-fail-fast
         working-directory: sdk/rust
+      # The Go steps run whatever became of the Rust ones, so that one run names all that fail.
       - name: gofmt
+        if: ${{ !cancelled() }}
         run: test -z "$(gofmt -l .)"
         working-directory: sdk/go
-      - run: go vet ./...
+      - if: ${{ !cancelled() }}
+        run: go vet ./...
         working-directory: sdk/go
-      - run: go test -race -count=1 ./...
+      - if: ${{ !cancelled() }}
+        run: go test -race -count=1 ./...
         working-directory: sdk/go
       # Each SDK holds the description that the Python compiler writes for one flow, and its own compiler must write
       # the same bytes: the two copies are one file.
