@@ -1,6 +1,7 @@
 # 0029. Sign-in modules
 
 Status: accepted, 2026-12-31. Amends 0028, where a token of the file was the only way to be known.
+Amended by 0031, which says what a caller may do.
 
 With 0028 a caller is known by a token that somebody wrote into a file. That suits agents, servers and automation. It
 does not suit people: a company has a place where they sign in already, and expects a program to take its word. Which
@@ -20,7 +21,8 @@ beyond loopback, and `OSTRO_NO_AUTH=yes` beside them stops the start.
 file can say that a token is a server's. A caller from a module is marked with the word `oidc` or `webhook`, and the
 leader hears of the person with that word. A group whose name begins with `system:` is left out if it comes from a
 module, so nobody outside can make a server of a person. A server that starts with a module and without the file warns
-of it: no standby can then pass a change on, and the webhook's service is sent the tokens of servers and agents.
+of it: no standby can then pass a change on, no agent can attach (0031), and the webhook's service is sent the tokens of
+servers and agents.
 
 **A name from a module is one that a reader sees whole.** It ends in logs, on pages and in what gives rights. A caller
 is refused if the name is blank, begins or ends with white space, is longer than 256 bytes, or has a control character
@@ -195,7 +197,7 @@ between `aws-lc` and RustCrypto, so it is RustCrypto.
 - Groups that only the provider's userinfo endpoint has.
 - Certificates that a client presents, here or to the service of a webhook.
 - Requests through a proxy: the servers must reach the provider or the service themselves.
-- TLS on the servers' own ports, and roles, as in 0028.
+- TLS on the servers' own ports, as in 0028, and roles, which 0031 adds.
 
 ## Checked by
 

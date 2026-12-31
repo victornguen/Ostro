@@ -101,5 +101,5 @@ A flow cannot make a worker run just anything. By default a worker runs two thin
 An operator can open a worker further with `OSTRO_CODE=yes`. The agent then also fetches code that was published with a flow and runs that. It checks the code against its SHA-256 before it uses it.
 
 ::: warning Who may publish then decides what runs
-By default nobody is asked who they are. With `OSTRO_CODE=yes`, whoever can publish a flow and write to the bucket can run any Python on that worker, as the agent's user. The setting is off by default. Turn it on only where everyone who may call the server may do that: everyone who reaches it, or, where it asks who calls, everyone whom it lets in by [a token](/guides/tokens) or [your sign-in](/guides/sign-in). There are no roles.
+By default nobody is asked who they are. With `OSTRO_CODE=yes`, whoever can publish a flow and write to the bucket can run any Python on that worker, as the agent's user. The setting is off by default. Turn it on only where everyone who may publish may do that: where the server asks nobody, everyone who reaches it, and where it asks who calls, everyone who has the permission [`publish`](/guides/roles).
 :::

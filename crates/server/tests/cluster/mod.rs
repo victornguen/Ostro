@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::OpenOptions;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,12 +14,15 @@ use std::time::Duration;
 
 use hyper_util::client::legacy::{Client, connect::HttpConnector};
 use hyper_util::rt::TokioExecutor;
+use ostro_blob::sha256;
 use ostro_core::fact::{self, Cause, Fact, RunEnd};
 use ostro_proto::console::console_client::ConsoleClient;
 use ostro_proto::v2::control_client::ControlClient;
 use ostro_proto::v2::{self as proto, FromAgent, ToAgent, from_agent, to_agent};
-use serde_json::json;
+use serde_json::{Value as Json, json};
 use sqlx::PgPool;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
@@ -34,7 +38,8 @@ use tower::Layer as _;
 pub const SERVER: &str = env!("CARGO_BIN_EXE_ostro-server");
 
 /// Who calls and who may: each test's to say, not that of whoever runs it.
-pub const CALLERS: [&str; 18] = [
+pub const CALLERS: [&str; 19] = [
+    "OSTRO_ADMINS",
     "OSTRO_TOKENS",
     "OSTRO_TOKEN",
     "OSTRO_TOKEN_FILE",
@@ -520,19 +525,24 @@ pub async fn trigger_with(addresses: &[String], flow: &str, key: &str, params_js
     .await
 }
 
-type Web = GrpcWebClientService<Client<HttpConnector, GrpcWebCall<Body>>>;
-type Origin = Box<dyn FnMut(Request<()>) -> Result<Request<()>, Status> + Send>;
+pub type Web = GrpcWebClientService<Client<HttpConnector, GrpcWebCall<Body>>>;
+pub type Origin = Box<dyn FnMut(Request<()>) -> Result<Request<()>, Status> + Send>;
 pub type Browser = ConsoleClient<InterceptedService<Web, Origin>>;
 
 /// What the app does in a browser that loaded it from this console.
 pub fn browser(console: &str, http2: bool) -> Browser {
+    ConsoleClient::with_origin(web(console, http2), console.parse().unwrap())
+}
+
+/// What carries a call of that app, whichever it is.
+pub fn web(console: &str, http2: bool) -> InterceptedService<Web, Origin> {
     let web = GrpcWebClientLayer::new().layer(Client::builder(TokioExecutor::new()).http2_only(http2).build_http());
     let origin: tonic::metadata::AsciiMetadataValue = console.parse().unwrap();
     let own: Origin = Box::new(move |mut request| {
         request.metadata_mut().insert("origin", origin.clone());
         Ok(request)
     });
-    ConsoleClient::with_origin(InterceptedService::new(web, own), console.parse().unwrap())
+    InterceptedService::new(web, own)
 }
 
 /// A directory with a page, for `OSTRO_CONSOLE_DIR`.
@@ -558,6 +568,184 @@ pub fn put_flow_command(cluster: &Cluster, file: &Path, storage: &[(&str, String
         command.env_remove(name);
     }
     command.envs(storage.iter().map(|(name, value)| (name, value))).output().unwrap()
+}
+
+/// What a server of these tests presents to another.
+pub const SERVER_NAME: &str = "the servers";
+
+/// Not ASCII, as a person's name may be, and metadata may not.
+pub const PERSON: &str = "zo\u{eb}";
+/// For the tests of who calls: whoever is known there may do everything, as is the caller that a server names.
+pub const ADMINS: (&str, &str) = ("OSTRO_ADMINS", "group:data-eng,user:token:somebody");
+
+/// A file of tokens, each made for the test, and the tokens by their names.
+pub struct Tokens {
+    pub file: PathBuf,
+    pub known: Vec<(&'static str, String)>,
+    /// By name.
+    pub groups: HashMap<&'static str, Vec<&'static str>>,
+}
+
+pub fn random() -> String {
+    let mut bytes = [0; 32];
+    std::fs::File::open("/dev/urandom").unwrap().read_exact(&mut bytes).unwrap();
+    sha256(&bytes)
+}
+
+impl Tokens {
+    pub fn new(name: &str) -> Self {
+        Self::with(name, &[(PERSON, &["data-eng"]), ("publisher", &["data-eng"])])
+    }
+
+    /// For the servers, the agents and these callers with their groups.
+    pub fn with(name: &str, callers: &[(&'static str, &[&'static str])]) -> Self {
+        let file = std::env::temp_dir().join(format!("ostro_tokens_{name}_{}.json", std::process::id()));
+        let system: [(_, &[_]); 2] = [(SERVER_NAME, &["system:servers"]), ("agents", &["system:agents"])];
+        let all = [&system, callers].concat();
+        let known = all.iter().map(|(name, _)| (*name, random())).collect();
+        let tokens = Self { file, known, groups: all.iter().map(|(name, groups)| (*name, groups.to_vec())).collect() };
+        tokens.write(|_| true);
+        tokens
+    }
+
+    /// Writes the file with those that `keep` names.
+    pub fn write(&self, keep: impl Fn(&str) -> bool) {
+        let entry = |(name, token): &(&str, String)| json!({"sha256": sha256(token.as_bytes()), "name": name, "groups": self.groups[name]});
+        let entries: Vec<Json> = self.known.iter().filter(|(name, _)| keep(name)).map(entry).collect();
+        std::fs::write(&self.file, Json::from(entries).to_string()).unwrap();
+    }
+
+    pub fn of(&self, name: &str) -> &str {
+        &self.known.iter().find(|(known, _)| *known == name).unwrap().1
+    }
+
+    pub async fn cluster(&self, name: &str, more: &[(&str, &str)]) -> Option<Cluster> {
+        let env = [("OSTRO_TOKENS", self.file.to_str().unwrap()), ("OSTRO_TOKEN", self.of(SERVER_NAME)), ADMINS];
+        Cluster::start(name, &[&env, more].concat()).await
+    }
+
+    /// No token and no digest is in what the servers logged.
+    pub fn unsaid(&self, cluster: &Cluster) {
+        for log in (0..3).map(|server| cluster.log(server)) {
+            for (name, token) in &self.known {
+                assert!(!log.contains(token) && !log.contains(&sha256(token.as_bytes())), "of {name}: {log}");
+            }
+        }
+    }
+}
+
+impl Drop for Tokens {
+    fn drop(&mut self) {
+        drop(std::fs::remove_file(&self.file));
+    }
+}
+
+/// The command line with these settings and no others of who it is: whether it succeeded, and what it said.
+pub fn command(cluster: &Cluster, env: &[(&str, &str)], arguments: &[&str]) -> (bool, String) {
+    let mut command = Command::new(SERVER);
+    for name in ostro_blob::VARIABLES.iter().chain(&CALLERS) {
+        command.env_remove(name);
+    }
+    command.args(arguments).env("OSTRO_SERVERS", cluster.addresses().join(",")).envs(env.iter().copied());
+    let output = command.output().unwrap();
+    let said = String::from_utf8(output.stdout).unwrap() + &String::from_utf8(output.stderr).unwrap();
+    (output.status.success(), said)
+}
+
+/// Repeats a command until a leader is there to take it.
+pub async fn done(cluster: &Cluster, token: &str, arguments: &[&str]) -> String {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (succeeded, said) = command(cluster, &[("OSTRO_TOKEN", token)], arguments);
+        if succeeded {
+            return said;
+        }
+        assert!(Instant::now() < deadline, "{arguments:?}: {said}");
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+pub fn from<T>(token: &str, message: T) -> Request<T> {
+    let mut request = Request::new(message);
+    request.metadata_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+    request
+}
+
+pub fn refused<T: std::fmt::Debug>(answer: Result<T, Status>, code: Code) -> Status {
+    let refused = answer.unwrap_err();
+    assert_eq!(refused.code(), code, "{refused}");
+    refused
+}
+
+/// `serve` with these settings, which ends by itself before it looks for a database.
+pub fn not_started(env: &[(&str, &str)]) -> String {
+    let mut command = Command::new(SERVER);
+    for name in ostro_blob::VARIABLES.iter().chain(&CALLERS) {
+        command.env_remove(name);
+    }
+    command.arg("serve").env("OSTRO_DATABASE_URL", "postgres://127.0.0.1:1/none").envs(env.iter().copied());
+    let output = command.output().unwrap();
+    assert!(!output.status.success(), "{env:?}");
+    String::from_utf8(output.stderr).unwrap()
+}
+
+/// A service outside the cluster, which answers over HTTP. Down once it is dropped.
+pub struct Service {
+    pub address: String,
+    /// The head and the body of each request.
+    pub asked: Arc<Mutex<Vec<(String, String)>>>,
+    serving: JoinHandle<()>,
+}
+
+impl Service {
+    /// `answer` is given the path and the body.
+    pub async fn start(answer: impl Fn(&str, &str) -> (u16, Json) + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (answer, heard) = (Arc::new(answer), asked.clone());
+        let serving = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (answer, heard) = (answer.clone(), heard.clone());
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let (head, body) = loop {
+                        if stream.read_buf(&mut request).await.unwrap() == 0 {
+                            return;
+                        }
+                        let text = String::from_utf8(request.clone()).unwrap();
+                        let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+                        let length = head.lines().find_map(|line| line.strip_prefix("content-length: "));
+                        if body.len() >= length.map_or(0, |length| length.parse().unwrap()) {
+                            break (head.to_owned(), body.to_owned());
+                        }
+                    };
+                    let (status, body) = answer(head.split(' ').nth(1).unwrap(), &body);
+                    heard.lock().unwrap().push((head, request_body(&request)));
+                    let body = body.to_string();
+                    let head = format!("HTTP/1.1 {status} So\r\ncontent-length: {}\r\n\r\n", body.len());
+                    drop(stream.write_all((head + &body).as_bytes()).await);
+                });
+            }
+        });
+        Self { address, asked, serving }
+    }
+
+    /// How many requests have this in the head or the body.
+    pub fn times(&self, what: &str) -> usize {
+        self.asked.lock().unwrap().iter().filter(|(head, body)| head.contains(what) || body.contains(what)).count()
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.serving.abort();
+    }
+}
+
+fn request_body(request: &[u8]) -> String {
+    std::str::from_utf8(request).unwrap().split_once("\r\n\r\n").unwrap().1.to_owned()
 }
 
 /// The end of every run in the journal, by run.

@@ -3,6 +3,7 @@
 Status: accepted, 2026-12-31. Amends 0008 and 0015, which say that nobody who reaches a server is asked who they are:
 that stays true of a server without `OSTRO_TOKENS`. Amended by 0029, which adds two ways to sign in, by `OSTRO_AUTH`:
 what is said below of a server with the file holds for one with either of them.
+Amended by 0031, which says what a caller may do: a known caller has only the rights that a role gives.
 
 A server took every request from whoever reached its port. A client could act as an agent, declare an agent dead or
 publish a flow, and nothing could say afterwards who had done it. Roles and a record of who did what both need one thing
@@ -49,7 +50,7 @@ and a caller sends `authorization: Bearer TOKEN`. No token, another scheme, two 
 - **An empty `OSTRO_TOKENS` is an error**, not a server that asks nobody.
 
 **Two names of groups have a meaning here.** `system:servers` is for the tokens of the servers and `system:agents` for
-those of the agents. The first is asked for below. Nothing asks for the second yet.
+those of the agents. The first is asked for below, and the second when an agent attaches (0031).
 
 **Clients present a token by `OSTRO_TOKEN_FILE` or `OSTRO_TOKEN`.** They are the same two for the command line, an
 agent, and a server that asks the leader something. The file wins, and is read again at every connection, so a token can
@@ -98,9 +99,9 @@ line that says that an agent connected has the caller's name. A request that is 
 
 ## What this costs
 
-- **Any known caller may do anything**, as anybody could before. A token of an agent can publish a flow, and any token
-  can attach as an agent of any name.
-- **A server's token is worth every person's.** Its holder can act in any name.
+- **Any known caller may do anything**, as anybody could before, until 0031. A token of an agent can still attach as an
+  agent of any name.
+- **A server's token is worth every person's,** an administrator's too. Its holder can act in any name.
 - **An open stream outlives its token.** `Attach` is checked when it begins. An agent whose token is withdrawn stays
   connected until its connection breaks or the leader changes; to cut it off at once, restart the leader or the agent.
 - **Turning it on takes an order.** First give every client, agent and server its token, which servers without
@@ -114,7 +115,7 @@ line that says that an agent connected has the caller's name. A request that is 
 
 - Signing in: OpenID Connect and a check by another service over HTTP, which 0029 adds, and a session for the browser.
   Each is one more way to prove a principal, beside the token.
-- Roles, that is, what a group may do, and tying an agent's name and pool to its token.
+- Roles, that is, what a group may do, which 0031 adds, and tying an agent's name and pool to its token.
 - A record of who did what. The principal reaches the handlers, and no fact of the journal has it.
 - TLS. Until then, tokens belong on a network that nobody else listens to, or behind a proxy that encrypts.
 

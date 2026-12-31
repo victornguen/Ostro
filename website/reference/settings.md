@@ -9,7 +9,7 @@ The programs of %product% are set up through environment variables. They read no
 
 | Read by | Variables |
 | --- | --- |
-| [`ostro-server serve`](#server) | `OSTRO_DATABASE_URL`, `OSTRO_LISTEN`, `OSTRO_NO_AUTH`, `OSTRO_TOKENS`, `OSTRO_AUTH`, `OSTRO_OIDC_*`, `OSTRO_AUTH_WEBHOOK*`, `OSTRO_CA_FILE`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `OSTRO_ADDRESS`, `OSTRO_SHARD`, `OSTRO_SNAPSHOT_SECS`, `OSTRO_HISTORY_URL`, `OSTRO_CONSOLE_*`, `OSTRO_S3_*`, `RUST_LOG` |
+| [`ostro-server serve`](#server) | `OSTRO_DATABASE_URL`, `OSTRO_LISTEN`, `OSTRO_NO_AUTH`, `OSTRO_TOKENS`, `OSTRO_AUTH`, `OSTRO_OIDC_*`, `OSTRO_AUTH_WEBHOOK*`, `OSTRO_CA_FILE`, `OSTRO_ADMINS`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `OSTRO_ADDRESS`, `OSTRO_SHARD`, `OSTRO_SNAPSHOT_SECS`, `OSTRO_HISTORY_URL`, `OSTRO_CONSOLE_*`, `OSTRO_S3_*`, `RUST_LOG` |
 | [the client commands of `ostro-server`](#several-programs) | `OSTRO_SERVERS`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `RUST_LOG`, and `OSTRO_S3_*` for `put-flow` |
 | [`ostro-agent`](#agent) | `OSTRO_AGENT`, `OSTRO_AGENT_DIR`, `OSTRO_SERVERS`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `OSTRO_POOL`, `OSTRO_CAPACITY`, `OSTRO_COMMANDS`, `OSTRO_CODE`, its timings, `OSTRO_S3_*`, `RUST_LOG` and three for a supervising program |
 | [the runner host](#runner-host) | `OSTRO_RUNNER_SOCKET`, `OSTRO_AGENT_DIR`, `OSTRO_KILL_AFTER_MS` |
@@ -19,8 +19,9 @@ The programs of %product% are set up through environment variables. They read no
 
 ::: warning
 By default nobody is asked who they are: whoever reaches a server may publish, trigger, cancel and pause. With
-[`OSTRO_TOKENS`](#ostro-tokens) or [`OSTRO_AUTH`](#ostro-auth) a caller needs a token, and every caller who is let in
-may do all of that. See [Ask callers for a token](/guides/tokens) and [Connect your sign-in](/guides/sign-in).
+[`OSTRO_TOKENS`](#ostro-tokens) or [`OSTRO_AUTH`](#ostro-auth) a caller needs a token, and may do only what
+[a role](/guides/roles) gives it. See [Ask callers for a token](/guides/tokens) and
+[Connect your sign-in](/guides/sign-in).
 :::
 
 An empty value is not the same as no value everywhere. Where an entry does not say that empty counts as unset, leave
@@ -73,6 +74,17 @@ A file that says who may call, on both ports. A request without a token from the
 - Wrong: an empty value, a file that cannot be read or is not a regular file, one that is not such a list or names
   nobody stops the start, as does `OSTRO_NO_AUTH=yes` beside it. A later change that is wrong is not taken, and neither
   is a read that does not return within 5 s: the server keeps the last good list and says so in its log.
+
+### OSTRO_ADMINS
+
+Who has the role `admin` on this server, whatever the grants say. They have it also while the server cannot read the roles. It is the way in for the first administrator: a server
+that asks who calls allows nothing that no role gives. See [Who may do what](/guides/roles).
+
+- Default: not set.
+- Allowed: subjects separated by commas: `group:NAME`, or `user:PROOF:NAME` where `PROOF` is `token`, `oidc` or
+  `webhook`. It is read at start, and each server goes by its own.
+- Wrong: an empty value, or an entry that is not a subject, stops the start. A server that asks nobody who calls warns
+  that the setting is not used.
 
 ### OSTRO_ADDRESS
 

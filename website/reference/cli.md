@@ -8,7 +8,7 @@ description: Every command and option of python -m ostro, ostro-server and ostro
 | Program | Commands |
 | --- | --- |
 | [`python -m ostro`](#python-m-ostro) | [compile](#compile), [run](#run) |
-| [`ostro-server`](#ostro-server) | [serve](#serve), [check-flow](#check-flow), [local](#local), [put-flow](#put-flow), [deactivate](#deactivate), [pause](#pause), [resume](#resume), [set-limit](#set-limit), [trigger](#trigger), [cancel](#cancel), [get-run](#get-run), [agent-gone](#agent-gone), [enable-feature](#enable-feature), [leader](#leader) |
+| [`ostro-server`](#ostro-server) | [serve](#serve), [check-flow](#check-flow), [local](#local), [put-flow](#put-flow), [deactivate](#deactivate), [pause](#pause), [resume](#resume), [set-limit](#set-limit), [trigger](#trigger), [cancel](#cancel), [get-run](#get-run), [agent-gone](#agent-gone), [enable-feature](#enable-feature), [leader](#leader), [put-role](#put-role), [delete-role](#delete-role), [grant](#grant), [revoke](#revoke), [access](#access), [whoami](#whoami) |
 | [`ostro-agent`](#ostro-agent) | takes the runner host's command |
 
 A program built with the Rust or Go SDK has two commands of its own, `ostro compile` and `ostro task`. See [Write a flow in Rust or Go](/guides/rust-and-go#build-publish-and-run).
@@ -103,13 +103,15 @@ More: [Test a flow](/guides/test-a-flow) and [Quick start](/quick-start).
 One program is both the server and the client of a cluster.
 
 A command that talks to a cluster tries each server in [`OSTRO_SERVERS`](/reference/settings#ostro-servers) until one
-takes it: a standby refuses a change, and the next is asked. The exit status is `0` on success and `1` on any error,
+takes it: a standby refuses a change, and a server that has not read the
+[roles](/guides/roles) yet cannot say what you may do, and the next is asked. The exit status is `0` on success and `1` on any error,
 which is written to standard error. There is no `--help`: run it with no arguments for the usage text.
 
 Where a command refuses, the message is the server's. These can come from any command that changes something:
 
 | Message | When |
 | --- | --- |
+| `… may not call …: it needs the permission …` | The servers ask who calls, and no [role](/guides/roles) of yours allows the command. |
 | `this node is a standby` | No server in the list leads. |
 | `the leader stepped down; the change may or may not have been made` | The leader changed meanwhile. Look, then ask again. |
 
@@ -300,6 +302,58 @@ ostro-server leader
 ```
 
 Prints the leader's epoch, a tab, and its address, or `nobody leads`.
+
+### put-role
+
+```sh
+ostro-server put-role NAME PERMISSION...
+```
+
+Makes a role, or replaces the one of this name. The permissions are `read`, `read-data`, `run`, `operate`, `publish` and
+`admin`. Replacing a role changes the rights of everyone who has it, at once. It needs `admin` and prints nothing on success. See [Who may do what](/guides/roles).
+
+### delete-role
+
+```sh
+ostro-server delete-role NAME
+```
+
+Deletes a role that somebody made. It is refused while the role is granted. A role that is not there is no error. It
+needs `admin` and prints nothing.
+
+### grant
+
+```sh
+ostro-server grant SUBJECT ROLE
+```
+
+Gives a role to `group:NAME`, or to `user:PROOF:NAME` where `PROOF` is `token`, `oidc` or `webhook`. It needs
+`admin` and prints nothing. Granting it again is harmless.
+
+### revoke
+
+```sh
+ostro-server revoke SUBJECT ROLE
+```
+
+Takes a role from a subject. It needs `admin` and prints nothing. Revoking what was not granted is harmless.
+
+### access
+
+```sh
+ostro-server access
+```
+
+Prints a line for each role, with its permissions, a line for each grant, how many subjects `OSTRO_ADMINS` names and
+how many changes there were, separated by tabs. It needs `admin`.
+
+### whoami
+
+```sh
+ostro-server whoami
+```
+
+Prints your name, how it was proven, your groups, roles and permissions, one line each. It needs no role.
 
 In the local stack of `compose.yaml`, these commands run in a container of their own, for example
 `docker compose run --rm cli leader`. See [Local stack](/guides/local-stack).

@@ -8,7 +8,7 @@ description: Все команды и параметры python -m ostro, ostro-
 | Программа | Команды |
 | --- | --- |
 | [`python -m ostro`](#python-m-ostro) | [compile](#compile), [run](#run) |
-| [`ostro-server`](#ostro-server) | [serve](#serve), [check-flow](#check-flow), [local](#local), [put-flow](#put-flow), [deactivate](#deactivate), [pause](#pause), [resume](#resume), [set-limit](#set-limit), [trigger](#trigger), [cancel](#cancel), [get-run](#get-run), [agent-gone](#agent-gone), [enable-feature](#enable-feature), [leader](#leader) |
+| [`ostro-server`](#ostro-server) | [serve](#serve), [check-flow](#check-flow), [local](#local), [put-flow](#put-flow), [deactivate](#deactivate), [pause](#pause), [resume](#resume), [set-limit](#set-limit), [trigger](#trigger), [cancel](#cancel), [get-run](#get-run), [agent-gone](#agent-gone), [enable-feature](#enable-feature), [leader](#leader), [put-role](#put-role), [delete-role](#delete-role), [grant](#grant), [revoke](#revoke), [access](#access), [whoami](#whoami) |
 | [`ostro-agent`](#ostro-agent) | принимает команду запуска раннера |
 
 У программы, собранной с SDK для Rust или Go, есть две собственные команды: `ostro compile` и `ostro task`. См. [«Написать поток на Rust или Go»](/ru/guides/rust-and-go#собрать-опубликовать-и-запустить).
@@ -95,12 +95,13 @@ python -m ostro run MODULE[:FLOW] [--param NAME=VALUE]... [--params FILE] [--par
 
 Одна и та же программа служит и сервером, и клиентом кластера.
 
-Команда, которая обращается к кластеру, пробует серверы из [`OSTRO_SERVERS`](/ru/reference/settings#ostro-servers) по очереди, пока один не примет ее: резервный узел отказывает в изменении, и команда обращается к следующему. Код завершения — `0` при успехе и `1` при любой ошибке, а сама ошибка пишется в вывод stderr. `--help` нет: чтобы увидеть справку по использованию, запустите программу без аргументов.
+Команда, которая обращается к кластеру, пробует серверы из [`OSTRO_SERVERS`](/ru/reference/settings#ostro-servers) по очереди, пока один не примет ее: резервный узел отказывает в изменении, а сервер, еще не прочитавший [роли](/ru/guides/roles), не может сказать, что вам можно, и команда обращается к следующему. Код завершения — `0` при успехе и `1` при любой ошибке, а сама ошибка пишется в вывод stderr. `--help` нет: чтобы увидеть справку по использованию, запустите программу без аргументов.
 
 Когда команде отказывают, сообщение об отказе приходит от сервера. Эти сообщения может вернуть любая команда, которая что-то меняет:
 
 | Сообщение | Когда |
 | --- | --- |
+| `… may not call …: it needs the permission …` | Серверы спрашивают, кто обращается, и ни одна ваша [роль](/ru/guides/roles) не разрешает эту команду. |
 | `this node is a standby` | Ни один сервер из списка не лидер. |
 | `the leader stepped down; the change may or may not have been made` | Тем временем сменился лидер. Проверьте, затем повторите. |
 
@@ -264,6 +265,54 @@ ostro-server leader
 ```
 
 Выводит эпоху лидера, табуляцию и его адрес или `nobody leads`.
+
+### put-role
+
+```sh
+ostro-server put-role NAME PERMISSION...
+```
+
+Создает роль или заменяет роль с этим именем. Разрешения — `read`, `read-data`, `run`, `operate`, `publish` и `admin`. Замена роли сразу меняет права всех, у кого она есть. Нужно разрешение `admin`; при успехе команда ничего не выводит. См. [«Кто что может»](/ru/guides/roles).
+
+### delete-role
+
+```sh
+ostro-server delete-role NAME
+```
+
+Удаляет созданную кем-то роль. Пока роль кому-то выдана, команда отклоняется. Если такой роли нет, это не ошибка. Нужно `admin`; ничего не выводит.
+
+### grant
+
+```sh
+ostro-server grant SUBJECT ROLE
+```
+
+Дает роль субъекту `group:NAME` или `user:PROOF:NAME`, где `PROOF` — `token`, `oidc` или `webhook`. Нужно `admin`; ничего не выводит. Повторная выдача безвредна.
+
+### revoke
+
+```sh
+ostro-server revoke SUBJECT ROLE
+```
+
+Отбирает роль у субъекта. Нужно `admin`; ничего не выводит. Отозвать то, что не выдавали, безвредно.
+
+### access
+
+```sh
+ostro-server access
+```
+
+Выводит по строке на каждую роль с ее разрешениями, по строке на каждую выдачу, сколько субъектов называет `OSTRO_ADMINS` и сколько было изменений; поля разделены табуляцией. Нужно `admin`.
+
+### whoami
+
+```sh
+ostro-server whoami
+```
+
+Выводит ваше имя, как оно подтверждено, ваши группы, роли и разрешения, по строке на каждое. Роль не нужна.
 
 В локальном стеке из `compose.yaml` эти команды выполняются в отдельном контейнере, например `docker compose run --rm cli leader`. См. [«Запустить локальный стек»](/ru/guides/local-stack).
 

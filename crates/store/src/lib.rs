@@ -8,10 +8,12 @@ use sqlx::{AssertSqlSafe, ConnectOptions, Connection};
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 
+mod access;
 mod archive;
 mod history;
 mod journal;
 mod memory;
+pub use access::{Access, AccessChange, Changed};
 pub use archive::{ArchivedDay, Archiver, Day};
 pub use history::{
     Blame, EndedRun, FailedTask, Gap, History, MOST_ATTEMPTS, MOST_OUTPUT_BYTES, Outcome, PastAttempt, PastOutputs,
@@ -74,6 +76,17 @@ pub enum StoreError {
     /// Nothing was written.
     #[error("history is no longer at seq {0}: another server moved it")]
     Moved(i64),
+    /// Nothing was written.
+    #[error("there is no role {0:?}")]
+    NoRole(String),
+    /// Nothing was written.
+    #[error("the role {role:?} is given by {grants} grants")]
+    Granted { role: String, grants: i64 },
+    /// Nothing was written.
+    #[error("there are {most} {what} already, which is as many as there can be")]
+    Full { what: &'static str, most: i64 },
+    #[error("a journal in memory has no roles")]
+    NoRoles,
 }
 
 #[derive(Debug, Clone)]

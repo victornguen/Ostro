@@ -9,6 +9,9 @@ pub mod console {
     tonic::include_proto!("ostro.console.v1");
 }
 
+/// What the two files declare, encoded: for tests that must not leave a call out.
+pub const DESCRIPTORS: &[u8] = tonic::include_file_descriptor_set!("descriptors");
+
 mod token;
 
 pub use prost;
@@ -23,6 +26,9 @@ pub const STANDBY: &str = "ostro-standby";
 
 /// Metadata key of the leader's address in a standby's refusal, when the standby knows it.
 pub const LEADER: &str = "ostro-leader";
+
+/// Metadata key of a refusal by a node that has not read who may do what. As for [`STANDBY`], the next one may know.
+pub const ROLES_UNREAD: &str = "ostro-roles-unread";
 
 /// The refusal of a node that is not the active core.
 pub fn standby() -> tonic::Status {

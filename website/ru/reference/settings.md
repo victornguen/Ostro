@@ -9,7 +9,7 @@ description: Все переменные окружения, которые чи
 
 | Кто читает | Переменные |
 | --- | --- |
-| [`ostro-server serve`](#server) | `OSTRO_DATABASE_URL`, `OSTRO_LISTEN`, `OSTRO_NO_AUTH`, `OSTRO_TOKENS`, `OSTRO_AUTH`, `OSTRO_OIDC_*`, `OSTRO_AUTH_WEBHOOK*`, `OSTRO_CA_FILE`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `OSTRO_ADDRESS`, `OSTRO_SHARD`, `OSTRO_SNAPSHOT_SECS`, `OSTRO_HISTORY_URL`, `OSTRO_CONSOLE_*`, `OSTRO_S3_*`, `RUST_LOG` |
+| [`ostro-server serve`](#server) | `OSTRO_DATABASE_URL`, `OSTRO_LISTEN`, `OSTRO_NO_AUTH`, `OSTRO_TOKENS`, `OSTRO_AUTH`, `OSTRO_OIDC_*`, `OSTRO_AUTH_WEBHOOK*`, `OSTRO_CA_FILE`, `OSTRO_ADMINS`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `OSTRO_ADDRESS`, `OSTRO_SHARD`, `OSTRO_SNAPSHOT_SECS`, `OSTRO_HISTORY_URL`, `OSTRO_CONSOLE_*`, `OSTRO_S3_*`, `RUST_LOG` |
 | [клиентские команды `ostro-server`](#several-programs) | `OSTRO_SERVERS`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `RUST_LOG`, а для `put-flow` еще `OSTRO_S3_*` |
 | [`ostro-agent`](#agent) | `OSTRO_AGENT`, `OSTRO_AGENT_DIR`, `OSTRO_SERVERS`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `OSTRO_POOL`, `OSTRO_CAPACITY`, `OSTRO_COMMANDS`, `OSTRO_CODE`, его интервалы и сроки, `OSTRO_S3_*`, `RUST_LOG` и три переменные для управляющей программы |
 | [раннер](#runner-host) | `OSTRO_RUNNER_SOCKET`, `OSTRO_AGENT_DIR`, `OSTRO_KILL_AFTER_MS` |
@@ -18,7 +18,7 @@ description: Все переменные окружения, которые чи
 `python -m ostro compile` не читает ни одной.
 
 ::: warning Внимание
-По умолчанию ни у кого не спрашивают, кто он: любой, кто может подключиться к серверу, может публиковать, запускать, отменять и приостанавливать. С [`OSTRO_TOKENS`](#ostro-tokens) или [`OSTRO_AUTH`](#ostro-auth) вызывающему нужен токен, и каждый, кого пустили, может все это. См. [«Требовать токен»](/ru/guides/tokens) и [«Подключить вход компании»](/ru/guides/sign-in).
+По умолчанию ни у кого не спрашивают, кто он: любой, кто может подключиться к серверу, может публиковать, запускать, отменять и приостанавливать. С [`OSTRO_TOKENS`](#ostro-tokens) или [`OSTRO_AUTH`](#ostro-auth) вызывающему нужен токен, и он может только то, что дает ему [роль](/ru/guides/roles). См. [«Требовать токен»](/ru/guides/tokens) и [«Подключить вход компании»](/ru/guides/sign-in).
 :::
 
 Пустое значение не везде равносильно отсутствию значения. Если в описании переменной не сказано, что пустая считается незаданной, не задавайте ее вовсе, а не присваивайте ей пустую строку.
@@ -57,6 +57,14 @@ description: Все переменные окружения, которые чи
 - По умолчанию: не задана. Без нее и без `OSTRO_AUTH` ни у кого не спрашивают, кто он.
 - Допустимо: путь к обычному файлу или ссылке на него с JSON-списком записей `{"sha256": "...", "name": "...", "groups": ["..."]}`. Сервер читает его каждую секунду и принимает, когда изменилось содержимое.
 - При ошибке: пустое значение, файл, который нельзя прочитать или который не является обычным файлом, файл, где не такой список или никто не назван, не дают серверу запуститься, как и `OSTRO_NO_AUTH=yes` рядом. Позднее ошибочное изменение не принимается, как и чтение, не завершившееся за 5 с: сервер оставляет последний верный список и пишет об этом в лог.
+
+### OSTRO_ADMINS
+
+У кого на этом сервере есть роль `admin`, что бы ни говорили выдачи. Она есть у них и тогда, когда сервер не может прочитать роли. Это вход для первого администратора: сервер, который спрашивает, кто обращается, не разрешает ничего, что не дает роль. См. [«Кто что может»](/ru/guides/roles).
+
+- По умолчанию: не задана.
+- Допустимо: субъекты через запятую: `group:NAME` или `user:PROOF:NAME`, где `PROOF` — `token`, `oidc` или `webhook`. Читается при старте, и каждый сервер руководствуется своей.
+- При ошибке: пустое значение или запись, не являющаяся субъектом, не дает серверу запуститься. Сервер, который ни у кого не спрашивает, кто он, предупреждает, что настройка не используется.
 
 ### OSTRO_ADDRESS
 

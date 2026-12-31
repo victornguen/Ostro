@@ -5,7 +5,7 @@ description: The decision records behind the current design, each with what was 
 
 # Decisions
 
-Each decision of the design has a record in `docs/adr` in the repository. A record says what was decided, why, and what was left out. This page lists records 0007 to 0026 and 0028 to 0030, which describe the current design. Records 0002 to 0006 describe an earlier one, which ran Airflow's Task SDK in the workers.
+Each decision of the design has a record in `docs/adr` in the repository. A record says what was decided, why, and what was left out. This page lists records 0007 to 0026 and 0028 to 0031, which describe the current design. Records 0002 to 0006 describe an earlier one, which ran Airflow's Task SDK in the workers.
 
 Some records mark single points as provisional: they are built, and not yet confirmed. Where a record and the code differ, the code is what runs.
 
@@ -51,3 +51,4 @@ Some records mark single points as provisional: they are built, and not yet conf
 | 0022 | Running one flow on a developer's machine | `python -m ostro run` starts the real core and worker without Postgres, so that a flow can be tried before it is published |
 | 0023 | Testing a flow | The test kit is the local run as a function: a real run and not a model of one |
 | 0030 | SDKs for compiled languages: one program that compiles its flows and runs its tasks | A project builds one Rust or Go program, and each of its tasks is a command task. So nothing changes in the servers, the agent or the runner |
+| 0031 | Who may do what | A server that asks who calls allows only what a role gives, since a token made for one job could do every other. Roles are rows of Postgres, which the leader writes |

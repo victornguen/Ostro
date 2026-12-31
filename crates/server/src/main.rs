@@ -1,5 +1,6 @@
 //! Gateway and core in one binary, and a small command line for both.
 
+mod access;
 mod clock;
 mod console;
 mod gateway;
@@ -38,6 +39,7 @@ use tonic::service::Routes;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::{Channel, Endpoint, Server};
 
+use crate::access::Access;
 use crate::identity::{Callers, SignIn};
 use crate::oidc::Oidc;
 use crate::webhook::Webhook;
@@ -81,14 +83,18 @@ const USAGE: &str = r#"usage:
                                         "expires_s": 60} or {"authenticated": false};
                                         OSTRO_AUTH_WEBHOOK_TOKEN_FILE, a file of the token to present there;
                                         OSTRO_AUTH_WEBHOOK_INSECURE_HTTP=yes allows http://
+                                        OSTRO_ADMINS, who has the role admin whatever the grants say: subjects
+                                        (see `grant`) separated by commas. A server that asks who calls allows
+                                        nothing that no role gives, so this is the way in for the first administrator
                                         OSTRO_CA_FILE, a PEM file of certificate authorities to trust besides the
                                         system's, for every HTTPS request of a server
                                         OSTRO_HISTORY_URL, a Postgres database for the runs that ended (unset: none
                                         are kept). It only grows. On a server of its own it leaves scheduling as it
                                         is; on the journal's it shares the disk and the load
                                         and for the browser console, on a port of its own (unset: none):
-                                        OSTRO_CONSOLE_LISTEN, an address under the same rule: whoever it lets in
-                                        may read, trigger, cancel and pause; OSTRO_CONSOLE_DIR, the built app;
+                                        OSTRO_CONSOLE_LISTEN, an address under the same rule: if nobody is asked who
+                                        they are, whoever reaches it may read, trigger, cancel and pause, and else
+                                        whom a role allows it; OSTRO_CONSOLE_DIR, the built app;
                                         OSTRO_CONSOLE_HOSTS (localhost:PORT,127.0.0.1:PORT,[::1]:PORT), what a
                                         browser may have in its address bar, HOST:PORT separated by commas.
                                         On port 80 or 443, or behind a proxy, a browser may send the host alone:
@@ -122,6 +128,17 @@ const USAGE: &str = r#"usage:
   ostro-server agent-gone AGENT
   ostro-server enable-feature NAME          once every node runs a binary that knows it; cannot be undone
   ostro-server leader
+  ostro-server put-role NAME PERMISSION ... makes a role, or replaces it: that changes the rights of everybody who has
+                                        it, at once. The permissions are read; read-data (what tasks wrote, their source
+                                        and logs); run (trigger and cancel); operate (pause, limits and agent-gone);
+                                        publish (put-flow and deactivate); admin (roles, grants and enable-feature). The
+                                        roles viewer, operator, publisher and admin are built in
+  ostro-server delete-role NAME             once nobody has it
+  ostro-server grant SUBJECT ROLE           to group:NAME, or to user:PROOF:NAME where PROOF is token (of OSTRO_TOKENS),
+                                        oidc or webhook. Every server knows of it within seconds
+  ostro-server revoke SUBJECT ROLE
+  ostro-server access                       the roles, who has them, and how many administrators OSTRO_ADMINS names
+  ostro-server whoami                       the caller's own name, groups, roles and permissions; needs no role
 The others talk to the nodes in OSTRO_SERVERS (http://127.0.0.1:7400), separated by commas. To those that ask who
 calls they present the token in the file OSTRO_TOKEN_FILE, without the line end, or else the one in OSTRO_TOKEN."#;
 
@@ -160,7 +177,13 @@ fn check_flow(file: &str) -> anyhow::Result<()> {
 
 async fn serve() -> anyhow::Result<()> {
     let url = std::env::var("OSTRO_DATABASE_URL").context("OSTRO_DATABASE_URL is not set")?;
-    let callers = callers().await?;
+    let access = Access::from(|name| std::env::var_os(name).map(|value| value.to_string_lossy().into_owned()))?;
+    let callers = callers().await?.who_may(access.clone());
+    if !callers.are_asked() && access.admins() > 0 {
+        tracing::warn!(
+            "OSTRO_ADMINS is set and not used: this server asks nobody who calls, and everybody may do everything"
+        );
+    }
     let listen = address(&setting("OSTRO_LISTEN", "127.0.0.1:7400"), &callers).context("OSTRO_LISTEN")?;
     let console = console_settings(&callers)?;
     let open = [Some(listen), console.as_ref().map(|(listen, ..)| *listen)];
@@ -194,6 +217,12 @@ async fn serve() -> anyhow::Result<()> {
     // on the server that writes history; for reads, snapshots, upkeep and the gateway.
     let plain = Store::connect(&url, shard, 10).await?;
     plain.create().await?; // an existing schema is brought up to date beside the node's loop
+    if callers.are_asked() {
+        // Before the first call. One that fails is no reason to stop: the schema may still lack them.
+        tracing::info!(admins = access.admins(), "roles say who may do what, and OSTRO_ADMINS who may in any case");
+        access.look(&plain, true).await;
+        tokio::spawn(access.keep(plain.clone()));
+    }
     if let Some(history) = &history {
         // Nobody waits for it, not even at the end: a batch that is cut off leaves nothing behind.
         tokio::spawn(projector::run(plain.clone(), history.clone()));
@@ -296,7 +325,7 @@ async fn callers() -> anyhow::Result<Callers> {
         let seen = if way == "webhook" { ", and those that they present are sent to the sign-in service" } else { "" };
         tracing::warn!(
             "OSTRO_AUTH={way} without OSTRO_TOKENS: no token proves a server or an agent, so a standby can pass no change \
-             on to the leader{seen}"
+             on to the leader and no agent can attach{seen}"
         );
     }
     let bundle = std::env::var_os("OSTRO_CA_FILE").map(PathBuf::from);
@@ -467,6 +496,12 @@ fn is_unimplemented(error: &anyhow::Error) -> bool {
     error.downcast_ref::<tonic::Status>().is_some_and(|status| status.code() == tonic::Code::Unimplemented)
 }
 
+/// Whether the node refused before it did anything, and another one may not: it does not lead, or cannot tell yet what
+/// the caller may do.
+fn did_nothing(status: &tonic::Status) -> bool {
+    ostro_proto::is_standby(status) || status.metadata().contains_key(ostro_proto::ROLES_UNREAD)
+}
+
 /// Tries every node, because only the leader accepts changes.
 async fn control(command: &str, arguments: &[&str]) -> anyhow::Result<()> {
     // Once, before any node is asked: after a standby's refusal the command is sent again. The description is read once
@@ -481,6 +516,12 @@ async fn control(command: &str, arguments: &[&str]) -> anyhow::Result<()> {
     }
     let bearer = own_token().bearer().map_err(anyhow::Error::msg)?;
     let servers = setting("OSTRO_SERVERS", "http://127.0.0.1:7400");
+    // What builds from before do not have.
+    let lacks = match command {
+        "pause" | "resume" => Some("pause a schedule"),
+        "put-role" | "delete-role" | "grant" | "revoke" | "access" | "whoami" => Some("say who may do what"),
+        _ => None,
+    };
     let (mut last, mut older) = (None, false);
     for server in servers.split(',') {
         let connect = async { Endpoint::from_shared(server.to_owned())?.connect().await };
@@ -492,16 +533,16 @@ async fn control(command: &str, arguments: &[&str]) -> anyhow::Result<()> {
             }
         };
         match ask(client, command, &arguments).await {
-            Err(error) if error.downcast_ref::<tonic::Status>().is_some_and(ostro_proto::is_standby) => {
+            Err(error) if error.downcast_ref::<tonic::Status>().is_some_and(did_nothing) => {
                 last = Some(error);
             }
             // A build from before the call answers so, with no words, leading or not: the next one may lead.
-            Err(error) if matches!(command, "pause" | "resume") && is_unimplemented(&error) => older = true,
+            Err(error) if lacks.is_some() && is_unimplemented(&error) => older = true,
             result => return result,
         }
     }
-    if older {
-        anyhow::bail!("the leader runs an older build, which cannot pause a schedule");
+    if let Some(lacks) = lacks.filter(|_| older) {
+        bail!("the leader runs an older build, which cannot {lacks}");
     }
     Err(last.unwrap_or_else(|| anyhow::anyhow!("OSTRO_SERVERS is empty")))
 }
@@ -552,6 +593,33 @@ async fn ask(
                 Some(epoch) => println!("{epoch}\t{}", reply.address),
                 None => println!("nobody leads"),
             }
+        }
+        ("put-role", [name, permissions @ ..]) if !permissions.is_empty() => {
+            let permissions = permissions.iter().map(|&permission| permission.into()).collect();
+            client.put_role(proto::PutRoleRequest { name: (*name).into(), permissions }).await?;
+        }
+        ("delete-role", [name]) => drop(client.delete_role(proto::DeleteRoleRequest { name: (*name).into() }).await?),
+        ("grant", [subject, role]) => {
+            client.grant(proto::GrantRequest { subject: (*subject).into(), role: (*role).into() }).await?;
+        }
+        ("revoke", [subject, role]) => {
+            client.revoke(proto::RevokeRequest { subject: (*subject).into(), role: (*role).into() }).await?;
+        }
+        ("access", []) => {
+            let access = client.get_access(proto::GetAccessRequest {}).await?.into_inner();
+            for role in access.roles {
+                let origin = if role.built_in { "built in" } else { "made" };
+                println!("role\t{}\t{origin}\t{}", role.name, role.permissions.join(", "));
+            }
+            for grant in access.grants {
+                println!("grant\t{}\t{}", grant.subject, grant.role);
+            }
+            println!("OSTRO_ADMINS\t{} there\nchanges\t{}", access.admins, access.version);
+        }
+        ("whoami", []) => {
+            let mine = client.get_my_access(proto::GetMyAccessRequest {}).await?.into_inner();
+            println!("name\t{}\nproven\t{}\ngroups\t{}", mine.name, mine.proven, mine.groups.join(", "));
+            println!("roles\t{}\npermissions\t{}", mine.roles.join(", "), mine.permissions.join(", "));
         }
         _ => bail!(USAGE),
     }

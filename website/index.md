@@ -188,7 +188,7 @@ The standbys fold the same facts, the console shows what they fold to, and after
 
 </div>
 
-- **Sign-in from the browser, and roles.** A server can ask callers for a token, of a file or of your sign-in, but the console cannot sign a person in, and every known caller can publish, start and cancel. By default nobody is asked, and anyone who reaches a server can. Traffic to the servers is not encrypted.
+- **Sign-in from the browser, and limits by flow.** A server can ask callers for a token, of a file or of your sign-in, and allows what [roles](/guides/roles) give, but the console cannot sign a person in, and a role counts for all flows. By default nobody is asked, and anyone who reaches a server can publish, start and cancel. Traffic to the servers is not encrypted.
 - **Isolation between tasks.** They run as the agent's user, with no CPU or memory limit from the system.
 - **Container images for single tasks.** A task runs in its worker's own image.
 - **SDKs for Java, Kotlin and other languages.** There are SDKs for Python, Rust and Go. Other languages take part as programs.

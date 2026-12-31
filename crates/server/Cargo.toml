@@ -33,6 +33,9 @@ flate2 = "1.1.11"
 hyper-util = { version = "0.1.22", features = ["client-legacy", "http1", "http2", "tokio"] }
 # The object store of the test kit.
 ostro-blob = { workspace = true, features = ["testing"] }
+# Every call of the services, by their descriptors, and a client for any of them.
+prost-types = "0.14.6"
+tonic-prost = "0.14.11"
 # The keys of the tests' sign-in provider.
 rcgen = { version = "0.14.12", default-features = false, features = ["ring"] }
 rsa = "0.10.0"

@@ -122,7 +122,7 @@ Beside a task that waits, the console says why in one sentence:
 
 ## What the console does not do
 
-- It cannot sign you in or send a token, it has no roles, and it keeps no record of who triggered or cancelled.
+- It cannot sign you in or send a token, it has no pages for [roles](/guides/roles) and hides nothing by them, and it keeps no record of who triggered or cancelled.
 - It does not publish flows or set limits. Use the [command line](/guides/publish-and-run).
 - The Pools and Limits pages show the present only, with no history.
 - It asks for data at intervals. No server pushes changes to it.

@@ -8,7 +8,7 @@ use ostro_core::leader::Input;
 use ostro_core::model::RunId;
 use ostro_proto::v2::control_server::Control;
 use ostro_proto::v2::{self as proto, from_agent};
-use ostro_store::Store;
+use ostro_store::{AccessChange, Store, StoreError};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 use tokio_stream::wrappers::ReceiverStream;
@@ -16,8 +16,10 @@ use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status, Streaming};
 use tracing::{error, info, warn};
 
+use crate::access::{self, Access};
 use crate::hub::{Answer, Command, Hub, Opened, Read, Reply};
-use crate::{identity, wire};
+use crate::identity::{self, Principal, Proven};
+use crate::wire;
 
 /// Messages an agent may leave unread before it is cut off.
 const UNREAD: usize = 10_000;
@@ -38,10 +40,14 @@ fn stepped_down() -> Status {
 }
 
 impl Gateway {
-    /// The leader's inbox, or the refusal of a standby that names the leader if it knows one.
     async fn inbox(&self) -> Result<mpsc::Sender<Command>, Status> {
-        if let Some((_, inbox)) = self.hub.leader() {
-            return Ok(inbox);
+        Ok(self.term().await?.1)
+    }
+
+    /// The leader's epoch and inbox, or the refusal of a standby that names the leader if it knows one.
+    async fn term(&self) -> Result<(i64, mpsc::Sender<Command>), Status> {
+        if let Some(term) = self.hub.leader() {
+            return Ok(term);
         }
         Err(match self.store.leader().await {
             Ok(Some(leader)) => ostro_proto::standby_of(&leader.address),
@@ -59,6 +65,21 @@ impl Gateway {
 
     async fn done(&self, input: Input) -> Answered<proto::Done> {
         self.decide(input).await?;
+        Ok(Response::new(proto::Done {}))
+    }
+
+    /// Changes who may do what. It is no input of the core: the store checks the epoch itself.
+    async fn change_access(
+        &self,
+        (caller, access): (Principal, Access),
+        change: AccessChange,
+    ) -> Answered<proto::Done> {
+        let (epoch, _) = self.term().await?;
+        let store = self.store.clone();
+        // A task of its own, since a client that goes away ends its request: the change could be made and nobody told
+        // of it, neither the log nor this server's copy.
+        let made = tokio::spawn(async move { make_change(&store, epoch, &caller, &access, change).await });
+        made.await.map_err(|_| stepped_down())??;
         Ok(Response::new(proto::Done {}))
     }
 
@@ -117,6 +138,58 @@ impl Drop for Cut {
             }
         });
     }
+}
+
+async fn make_change(
+    store: &Store,
+    epoch: i64,
+    caller: &Principal,
+    access: &Access,
+    change: AccessChange,
+) -> Result<(), Status> {
+    let (name, proven) = (&caller.name, caller.proven.word());
+    let keeps_copy = caller.proven != Proven::Anonymous; // a server that asks nobody has no use for one
+    let changed = match store.change_access(epoch, &change).await {
+        Ok(changed) => changed,
+        Err(StoreError::Fenced(_)) => return Err(ostro_proto::standby()), // since a moment ago
+        Err(error @ StoreError::NoRole(_)) => return Err(Status::invalid_argument(error.to_string())),
+        Err(error @ StoreError::Granted { .. }) => {
+            let refusal = format!("{error}, which are to be revoked before it can be deleted");
+            return Err(Status::failed_precondition(refusal));
+        }
+        Err(error @ (StoreError::NoRoles | StoreError::Full { .. })) => {
+            return Err(Status::failed_precondition(error.to_string()));
+        }
+        Err(StoreError::Unknown(error)) => {
+            warn!(caller = name, proven, ?change, "the outcome of a change of roles or grants is unknown: {error}");
+            if keeps_copy {
+                access.look(store, true).await; // it may be there
+            }
+            return Err(stepped_down());
+        }
+        Err(error) => {
+            warn!("cannot change roles or grants: {error}");
+            return Err(Status::unavailable("the journal's database did not answer, and nothing was changed"));
+        }
+    };
+    if !changed.anything {
+        return Ok(());
+    }
+    if let Some((before, grants)) = changed.role {
+        info!(caller = name, proven, ?change, ?before, grants, "changed who may do what");
+    } else {
+        info!(caller = name, proven, ?change, "changed who may do what");
+    }
+    // So that whoever made the change finds it made, here at once and elsewhere at the next look.
+    if !keeps_copy || access.look(store, true).await {
+        return Ok(());
+    }
+    Err(Status::unavailable("the change was made, and this server has not read it yet"))
+}
+
+/// Who makes a request, and what this server knows of who may do what.
+fn asked<T>(request: &Request<T>) -> Result<(Principal, Access), Status> {
+    Ok((identity::caller(request)?, access::known(request)?))
 }
 
 pub fn unexpected(answer: Answer) -> Status {
@@ -256,5 +329,60 @@ impl Control for Gateway {
             Answer::State { seq, json } => Ok(Response::new(proto::GetStateReply { seq, state_json: json })),
             other => Err(unexpected(other)),
         }
+    }
+
+    async fn put_role(&self, request: Request<proto::PutRoleRequest>) -> Answered<proto::Done> {
+        let by = asked(&request)?;
+        let proto::PutRoleRequest { name, permissions } = request.into_inner();
+        access::new_role(&name).map_err(Status::invalid_argument)?;
+        let permissions = access::permissions(&permissions).map_err(Status::invalid_argument)?;
+        self.change_access(by, AccessChange::PutRole { name, permissions }).await
+    }
+
+    async fn delete_role(&self, request: Request<proto::DeleteRoleRequest>) -> Answered<proto::Done> {
+        let by = asked(&request)?;
+        let name = request.into_inner().name;
+        access::new_role(&name).map_err(Status::invalid_argument)?;
+        self.change_access(by, AccessChange::DeleteRole { name }).await
+    }
+
+    async fn grant(&self, request: Request<proto::GrantRequest>) -> Answered<proto::Done> {
+        let by = asked(&request)?;
+        let proto::GrantRequest { subject, role } = request.into_inner();
+        access::check_subject(&subject).and(access::check_role(&role)).map_err(Status::invalid_argument)?;
+        let built_in = access::built_in(&role).is_some();
+        self.change_access(by, AccessChange::Grant { subject, role, built_in }).await
+    }
+
+    async fn revoke(&self, request: Request<proto::RevokeRequest>) -> Answered<proto::Done> {
+        let by = asked(&request)?;
+        let proto::RevokeRequest { subject, role } = request.into_inner();
+        access::check_revoked(&subject).and(access::check_revoked(&role)).map_err(Status::invalid_argument)?;
+        let built_in = access::built_in(&role).is_some();
+        self.change_access(by, AccessChange::Revoke { subject, role, built_in }).await
+    }
+
+    async fn get_access(&self, request: Request<proto::GetAccessRequest>) -> Answered<proto::Access> {
+        let admins = access::known(&request)?.admins();
+        self.term().await?;
+        // Not this server's copy: one that asks nobody who calls has none.
+        let there = self.store.access().await.map_err(|error| {
+            warn!("cannot read the roles and grants: {error}");
+            Status::unavailable("the journal's database did not answer")
+        })?;
+        let made =
+            there.roles.into_iter().map(|(name, permissions)| proto::Role { name, permissions, built_in: false });
+        let grants = there.grants.into_iter().map(|(subject, role)| proto::RoleGrant { subject, role });
+        Ok(Response::new(proto::Access {
+            roles: access::built_in_roles().chain(made).collect(),
+            grants: grants.collect(),
+            admins: u32::try_from(admins).unwrap_or(u32::MAX),
+            version: there.version,
+        }))
+    }
+
+    async fn get_my_access(&self, request: Request<proto::GetMyAccessRequest>) -> Answered<proto::MyAccess> {
+        let (caller, access) = asked(&request)?;
+        Ok(Response::new(access.mine(&caller)?))
     }
 }

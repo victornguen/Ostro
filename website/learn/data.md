@@ -98,5 +98,5 @@ The [console](/guides/console) shows, for each task, what it was given and what 
 - For a run that has ended, the values come from [run history](/reference/settings). Without it the console has none.
 
 ::: warning Do not pass secrets as values
-The console redacts nothing and has no roles. By default whoever reaches it reads the parameters and the values; where the server asks who calls, by [a token](/guides/tokens) or [a sign-in](/guides/sign-in), everyone whom it lets in.
+The console redacts nothing. By default whoever reaches it reads the parameters and the values. Where the server asks who calls, [roles](/guides/roles) decide, and the permission `read` already shows the parameters of runs and the texts of failures. Task values need `read-data`.
 :::

@@ -93,6 +93,8 @@ they hold. Whoever archives a day writes it, and since 0003 the drop of old part
 `drop_old_fact_partitions`: once a shard archives, a day with a fact of it that is not recorded as archived is not dropped, by
 builds from before either. The rule for dropping lives there from now on, and no longer in `0001_journal.sql`.
 
+`0004_roles_and_grants.sql` makes the tables of who may do what (0031), and changes none.
+
 ## Not built
 
 - A step behind a feature, and the command for it.

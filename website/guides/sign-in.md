@@ -8,7 +8,7 @@ description: Let a server take callers from an OpenID Connect provider or from a
 Your company has a place where people sign in already. A server can take that place's word about whose a token is. Servers, agents and automation go on with [tokens of a file](/guides/tokens).
 
 ::: warning
-There are no roles: everyone whom a server lets in may do everything. With a provider, that is everyone who has a token of it that passes the audience or client check. The servers have no TLS: every token crosses the network to them unencrypted. Use a network that nobody else listens to, or a proxy that encrypts. %product% is an early prototype, not usable yet.
+Signing in gives a caller a name and groups, not a right: what it may do is decided by [roles](/guides/roles). With a provider, everyone who has a token of it that passes the audience or client check is known to the server. The servers have no TLS: every token crosses the network to them unencrypted. Use a network that nobody else listens to, or a proxy that encrypts. %product% is an early prototype, not usable yet.
 :::
 
 ## Choose a way
@@ -21,7 +21,7 @@ There are no roles: everyone whom a server lets in may do everything. With a pro
 
 `OSTRO_AUTH` chooses one of `oidc` and `webhook`, or `none`, which is the default. The file of `OSTRO_TOKENS` works beside either and is asked first. A token that the file has is not sent anywhere.
 
-Keep the servers' and agents' tokens in the file. Only the file can say that a token is a server's: a group whose name begins with `system:` is left out when it comes from a provider or a webhook. A server that has a way to sign in and no file warns at start. Then a [standby cannot pass a change on](/guides/tokens#a-change-made-at-a-standby), and a webhook is also sent the tokens of servers and agents.
+Keep the servers' and agents' tokens in the file. Only the file can say that a token is a server's: a group whose name begins with `system:` is left out when it comes from a provider or a webhook. A server that has a way to sign in and no file warns at start. Then no agent can attach, a [standby cannot pass a change on](/guides/tokens#a-change-made-at-a-standby), and a webhook is also sent the tokens of servers and agents.
 
 Give every server the same settings. Any server may lead, and the server that a call reaches checks the token.
 
@@ -51,7 +51,7 @@ A token of this provider holds claims such as these. This is the decoded content
 }
 ```
 
-With the settings above the server knows this caller as `alice`, in the groups `data-eng` and `platform-admins`.
+With the settings above the server knows this caller as `alice`, in the groups `data-eng` and `platform-admins`. To let it do something, give a [role](/guides/roles) to one of the groups or to `user:oidc:alice`.
 
 - The issuer is compared with the `iss` of a token character by character.
 - The server finds the keys by discovery, under the issuer at `/.well-known/openid-configuration`. The issuer that discovery names must be the same text.
@@ -168,7 +168,7 @@ It is sent every token that the file does not have, mistyped and withdrawn ones 
 
 ## What a refused caller sees
 
-A refused call has the status `UNAUTHENTICATED` and a message that says which check failed, never what the token held. The server logs a warning that starts with `refused a request:`. The one other status here is `UNAVAILABLE`, when a webhook does not answer.
+A refused call has the status `UNAUTHENTICATED` and a message that says which check failed, never what the token held. The server logs a warning that starts with `refused a request:`. The one other status here is `UNAVAILABLE`, when a webhook does not answer. A caller that is known and lacks a right is refused [another way](/guides/roles#when-something-is-refused).
 
 When the keys of a provider cannot be fetched, the log says `cannot fetch the sign-in provider's keys`, then either `nobody signs in` or `those it gave before still count`, the time of the next try and the reason. The wait is 1 second at first and doubles up to 60 seconds. When the keys arrive, the log says `the sign-in provider's keys are here`.
 
@@ -177,7 +177,7 @@ A token of a provider is good until it expires: nothing asks the provider whethe
 ## What is not built yet
 
 - The console's page sends no token, so a person cannot sign in from a browser.
-- There are no roles: every known caller may do everything.
+- A role counts for [all flows](/guides/roles#what-is-not-built).
 - There is one provider. A webhook can check the tokens of several.
 - Groups that only the provider's userinfo endpoint has are not read.
 - Requests do not go through a proxy: the servers must reach the provider or the webhook themselves.

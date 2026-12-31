@@ -3,8 +3,7 @@
 
 mod cluster;
 
-use std::io::Read as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -16,118 +15,14 @@ use ostro_core::fact::{Fact, RunEnd};
 use ostro_proto::console::{self, GetOverviewRequest};
 use ostro_proto::v2::{self as proto, FromAgent};
 use serde_json::{Value as Json, json};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::TcpListener;
-use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant, sleep};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Request, Status};
 
 use crate::cluster::{
-    Browser, CALLERS, Cluster, RealAgent, SERVER, app, browser, client, compile, ends, flow, test_python,
+    ADMINS, Browser, CALLERS, Cluster, PERSON, RealAgent, SERVER, SERVER_NAME, Service, Tokens, app, browser, client,
+    command, compile, done, ends, flow, from, not_started, random, refused, test_python,
 };
-
-/// What a server of these tests presents to another.
-const SERVER_NAME: &str = "the servers";
-/// Not ASCII, as a person's name may be, and metadata may not.
-const PERSON: &str = "zo\u{eb}";
-
-/// A file of tokens, each made for the test, and the tokens by their names.
-struct Tokens {
-    file: PathBuf,
-    known: Vec<(&'static str, String)>,
-}
-
-fn random() -> String {
-    let mut bytes = [0; 32];
-    std::fs::File::open("/dev/urandom").unwrap().read_exact(&mut bytes).unwrap();
-    sha256(&bytes)
-}
-
-impl Tokens {
-    fn new(name: &str) -> Self {
-        let file = std::env::temp_dir().join(format!("ostro_tokens_{name}_{}.json", std::process::id()));
-        let known = [SERVER_NAME, PERSON, "agents", "publisher"].map(|name| (name, random()));
-        let tokens = Self { file, known: known.into() };
-        tokens.write(|_| true);
-        tokens
-    }
-
-    /// Writes the file with those that `keep` names.
-    fn write(&self, keep: impl Fn(&str) -> bool) {
-        let entry = |(name, token): &(&str, String)| {
-            let groups = match *name {
-                SERVER_NAME => json!(["system:servers"]),
-                "agents" => json!(["system:agents"]),
-                _ => json!(["data-eng"]),
-            };
-            json!({"sha256": sha256(token.as_bytes()), "name": name, "groups": groups})
-        };
-        let entries: Vec<Json> = self.known.iter().filter(|(name, _)| keep(name)).map(entry).collect();
-        std::fs::write(&self.file, Json::from(entries).to_string()).unwrap();
-    }
-
-    fn of(&self, name: &str) -> &str {
-        &self.known.iter().find(|(known, _)| *known == name).unwrap().1
-    }
-
-    async fn cluster(&self, name: &str, more: &[(&str, &str)]) -> Option<Cluster> {
-        let env = [("OSTRO_TOKENS", self.file.to_str().unwrap()), ("OSTRO_TOKEN", self.of(SERVER_NAME))];
-        Cluster::start(name, &[&env, more].concat()).await
-    }
-
-    /// No token and no digest is in what the servers logged.
-    fn unsaid(&self, cluster: &Cluster) {
-        for log in (0..3).map(|server| cluster.log(server)) {
-            for (name, token) in &self.known {
-                assert!(!log.contains(token) && !log.contains(&sha256(token.as_bytes())), "of {name}: {log}");
-            }
-        }
-    }
-}
-
-impl Drop for Tokens {
-    fn drop(&mut self) {
-        drop(std::fs::remove_file(&self.file));
-    }
-}
-
-/// The command line with these settings and no others of who it is: whether it succeeded, and what it said.
-fn command(cluster: &Cluster, env: &[(&str, &str)], arguments: &[&str]) -> (bool, String) {
-    let mut command = Command::new(SERVER);
-    for name in ostro_blob::VARIABLES.iter().chain(&CALLERS) {
-        command.env_remove(name);
-    }
-    command.args(arguments).env("OSTRO_SERVERS", cluster.addresses().join(",")).envs(env.iter().copied());
-    let output = command.output().unwrap();
-    let said = String::from_utf8(output.stdout).unwrap() + &String::from_utf8(output.stderr).unwrap();
-    (output.status.success(), said)
-}
-
-/// Repeats a command until a leader is there to take it.
-async fn done(cluster: &Cluster, token: &str, arguments: &[&str]) -> String {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let (succeeded, said) = command(cluster, &[("OSTRO_TOKEN", token)], arguments);
-        if succeeded {
-            return said;
-        }
-        assert!(Instant::now() < deadline, "{arguments:?}: {said}");
-        sleep(Duration::from_millis(50)).await;
-    }
-}
-
-fn from<T>(token: &str, message: T) -> Request<T> {
-    let mut request = Request::new(message);
-    request.metadata_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
-    request
-}
-
-fn refused<T: std::fmt::Debug>(answer: Result<T, Status>, code: Code) -> Status {
-    let refused = answer.unwrap_err();
-    assert_eq!(refused.code(), code, "{refused}");
-    refused
-}
 
 fn limits(journal: &[(i64, Fact)]) -> Vec<String> {
     let limits = journal.iter().filter_map(|(_, fact)| match fact {
@@ -353,7 +248,8 @@ async fn a_token_that_is_taken_out_of_the_file_is_refused_within_two_seconds() {
     let time = std::fs::metadata(&tokens.file).unwrap().modified().unwrap();
     let old =
         std::mem::replace(tokens.known.iter_mut().find(|(name, _)| *name == "agents").unwrap(), ("agents", random()));
-    let copy = Tokens { file: tokens.file.with_extension("copy"), known: tokens.known.clone() };
+    let (known, groups) = (tokens.known.clone(), tokens.groups.clone());
+    let copy = Tokens { file: tokens.file.with_extension("copy"), known, groups };
     copy.write(|name| name != PERSON);
     std::fs::File::options().write(true).open(&copy.file).unwrap().set_modified(time).unwrap();
     std::fs::rename(&copy.file, &tokens.file).unwrap();
@@ -415,7 +311,8 @@ async fn a_standby_changes_nothing_in_its_own_name() {
     let console = cluster.consoles()[standby].clone();
     let mut again = |env: &[(&str, &str)]| {
         cluster.servers[standby].kill();
-        cluster.env = [&[dir], env].concat().iter().map(|(name, value)| ((*name).into(), (*value).into())).collect();
+        cluster.env =
+            [&[dir, ADMINS], env].concat().iter().map(|(name, value)| ((*name).into(), (*value).into())).collect();
         cluster.servers[standby] = cluster.server(standby);
     };
 
@@ -461,7 +358,9 @@ async fn servers_with_tokens_of_their_own_and_no_file_pass_changes_on() {
     let tokens = Tokens::new("before");
     let standby = (leader + 1) % 3;
     cluster.servers[standby].kill();
-    cluster.env.push(("OSTRO_TOKENS".into(), tokens.file.to_str().unwrap().into()));
+    for (name, value) in [("OSTRO_TOKENS", tokens.file.to_str().unwrap()), ADMINS] {
+        cluster.env.push((name.into(), value.into()));
+    }
     cluster.servers[standby] = cluster.server(standby);
     let status = refused(triggered(&cluster.consoles()[standby], Some(tokens.of(PERSON))).await, Code::Unavailable);
     assert!(status.message().contains("OSTRO_TOKENS") && !status.message().contains("system:servers"), "{status}");
@@ -490,18 +389,6 @@ async fn a_file_that_became_a_pipe_holds_up_neither_a_server_nor_its_end() {
         assert!(ended.is_some_and(|status| status.success()), "{ended:?}");
     }
     std::fs::remove_dir_all(&cluster.directory).unwrap();
-}
-
-/// `serve` with these settings, which ends by itself before it looks for a database.
-fn not_started(env: &[(&str, &str)]) -> String {
-    let mut command = Command::new(SERVER);
-    for name in ostro_blob::VARIABLES.iter().chain(&CALLERS) {
-        command.env_remove(name);
-    }
-    command.arg("serve").env("OSTRO_DATABASE_URL", "postgres://127.0.0.1:1/none").envs(env.iter().copied());
-    let output = command.output().unwrap();
-    assert!(!output.status.success(), "{env:?}");
-    String::from_utf8(output.stderr).unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -574,65 +461,6 @@ fn a_file_of_tokens_that_is_wrong_stops_the_start_with_the_reason() {
     // A token where the file's name belongs.
     let said = start(Path::new(&digest));
     assert!(said.contains("OSTRO_TOKENS") && !said.contains(&digest), "{said}");
-}
-
-/// A service outside the cluster, which answers over HTTP. Down once it is dropped.
-struct Service {
-    address: String,
-    /// The head and the body of each request.
-    asked: Arc<Mutex<Vec<(String, String)>>>,
-    serving: JoinHandle<()>,
-}
-
-impl Service {
-    /// `answer` is given the path and the body.
-    async fn start(answer: impl Fn(&str, &str) -> (u16, Json) + Send + Sync + 'static) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = format!("http://{}", listener.local_addr().unwrap());
-        let asked = Arc::new(Mutex::new(Vec::new()));
-        let (answer, heard) = (Arc::new(answer), asked.clone());
-        let serving = tokio::spawn(async move {
-            loop {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let (answer, heard) = (answer.clone(), heard.clone());
-                tokio::spawn(async move {
-                    let mut request = Vec::new();
-                    let (head, body) = loop {
-                        if stream.read_buf(&mut request).await.unwrap() == 0 {
-                            return;
-                        }
-                        let text = String::from_utf8(request.clone()).unwrap();
-                        let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
-                        let length = head.lines().find_map(|line| line.strip_prefix("content-length: "));
-                        if body.len() >= length.map_or(0, |length| length.parse().unwrap()) {
-                            break (head.to_owned(), body.to_owned());
-                        }
-                    };
-                    let (status, body) = answer(head.split(' ').nth(1).unwrap(), &body);
-                    heard.lock().unwrap().push((head, request_body(&request)));
-                    let body = body.to_string();
-                    let head = format!("HTTP/1.1 {status} So\r\ncontent-length: {}\r\n\r\n", body.len());
-                    drop(stream.write_all((head + &body).as_bytes()).await);
-                });
-            }
-        });
-        Self { address, asked, serving }
-    }
-
-    /// How many requests have this in the head or the body.
-    fn times(&self, what: &str) -> usize {
-        self.asked.lock().unwrap().iter().filter(|(head, body)| head.contains(what) || body.contains(what)).count()
-    }
-}
-
-impl Drop for Service {
-    fn drop(&mut self) {
-        self.serving.abort();
-    }
-}
-
-fn request_body(request: &[u8]) -> String {
-    std::str::from_utf8(request).unwrap().split_once("\r\n\r\n").unwrap().1.to_owned()
 }
 
 /// A key of a sign-in provider, made for the test.

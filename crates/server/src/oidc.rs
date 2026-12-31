@@ -295,7 +295,7 @@ impl Provider {
 
 /// The names in the setting `name`, separated by commas. One that is set and has none is a mistake: left out without
 /// a word, it could take a check with it.
-fn names(get: &impl Fn(&str) -> Option<String>, name: &str) -> anyhow::Result<Option<Vec<String>>> {
+pub fn names(get: &impl Fn(&str) -> Option<String>, name: &str) -> anyhow::Result<Option<Vec<String>>> {
     let Some(value) = get(name) else { return Ok(None) };
     let names = value.split(',').map(str::trim).filter(|one| !one.is_empty());
     let names: Vec<_> = names.map(str::to_owned).collect();

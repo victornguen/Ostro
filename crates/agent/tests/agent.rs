@@ -168,6 +168,24 @@ impl Control for Fake {
     async fn get_agents(&self, _: Request<proto::GetAgentsRequest>) -> Answer<proto::Agents> {
         Err(Status::unimplemented("not in tests"))
     }
+    async fn put_role(&self, _: Request<proto::PutRoleRequest>) -> Answer<proto::Done> {
+        Err(Status::unimplemented("not in tests"))
+    }
+    async fn delete_role(&self, _: Request<proto::DeleteRoleRequest>) -> Answer<proto::Done> {
+        Err(Status::unimplemented("not in tests"))
+    }
+    async fn grant(&self, _: Request<proto::GrantRequest>) -> Answer<proto::Done> {
+        Err(Status::unimplemented("not in tests"))
+    }
+    async fn revoke(&self, _: Request<proto::RevokeRequest>) -> Answer<proto::Done> {
+        Err(Status::unimplemented("not in tests"))
+    }
+    async fn get_access(&self, _: Request<proto::GetAccessRequest>) -> Answer<proto::Access> {
+        Err(Status::unimplemented("not in tests"))
+    }
+    async fn get_my_access(&self, _: Request<proto::GetMyAccessRequest>) -> Answer<proto::MyAccess> {
+        Err(Status::unimplemented("not in tests"))
+    }
     async fn get_run(&self, _: Request<proto::GetRunRequest>) -> Answer<proto::GetRunReply> {
         Err(Status::unimplemented("not in tests"))
     }

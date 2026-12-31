@@ -1,6 +1,6 @@
 //! Who is calling: each request to a server carries a known caller, its principal, or is refused.
 //!
-//! What a caller may do is not decided here. Whoever is known may call anything.
+//! What a caller may do is decided right after, in the same layer, by [`Access`].
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -24,16 +24,16 @@ use tonic::service::Routes;
 use tonic::{Request, Status};
 use tracing::{debug, info, warn};
 
+use crate::access::Access;
 use crate::oidc::Oidc;
 use crate::webhook::Webhook;
 
 /// What the names of the groups begin with that give rights between the system's own parts. Only the file of tokens
 /// puts a caller in one.
-const SYSTEM: &str = "system:";
+pub const SYSTEM: &str = "system:";
 /// The group of the servers themselves. A caller in it may make a request for somebody else ([`FOR`]).
 pub const SERVERS: &str = "system:servers";
-/// The group of the agents. Nothing asks for it yet: an agent needs a token, and any will do.
-#[allow(dead_code, reason = "named here so that files of tokens can say it before anything asks for it")]
+/// The group of the agents. Only a caller in it may attach as one.
 pub const AGENTS: &str = "system:agents";
 
 /// The metadata in which a server that passes a request on says whose it is: a [`Principal`] in JSON.
@@ -64,13 +64,27 @@ pub enum Proven {
 }
 
 impl Proven {
-    /// Whether nobody asked the caller itself, through however many servers it came.
-    fn by_nobody(&self) -> bool {
+    /// How the caller itself was proven, through however many servers it came.
+    pub fn own(&self) -> &Self {
         match self {
-            Self::Anonymous => true,
-            Self::OnBehalfOf { proven, .. } => proven.by_nobody(),
-            Self::Token | Self::Other(_) => false,
+            Self::OnBehalfOf { proven, .. } => proven.own(),
+            proven => proven,
         }
+    }
+
+    /// The word for that.
+    pub fn word(&self) -> &str {
+        match self.own() {
+            Self::Token => "token",
+            Self::Other(Json::String(word)) => word,
+            Self::Other(Json::Object(one)) => one.keys().next().map_or("", String::as_str),
+            _ => "anonymous",
+        }
+    }
+
+    /// Whether nobody asked the caller itself.
+    fn by_nobody(&self) -> bool {
+        *self.own() == Self::Anonymous
     }
 }
 
@@ -113,14 +127,19 @@ pub struct Principal {
 }
 
 impl Principal {
-    fn anonymous() -> Self {
+    pub fn anonymous() -> Self {
         Self { name: "anonymous".into(), groups: vec![], proven: Proven::Anonymous }
     }
 
-    /// Whether this caller's word for who somebody else is counts. The name of the group alone gives no such right:
-    /// other ways to prove a caller, and other servers, have groups of their own making.
+    /// Whether this caller itself presents a token of the file in this group of the system's. The name of the group
+    /// alone gives no right: other ways to prove a caller, and other servers, have groups of their own making.
+    pub fn has_token_in(&self, group: &str) -> bool {
+        self.proven == Proven::Token && self.groups.iter().any(|one| one == group)
+    }
+
+    /// Whether this caller's word for who somebody else is counts.
     fn may_speak_for_others(&self) -> bool {
-        self.proven == Proven::Token && self.groups.iter().any(|group| group == SERVERS)
+        self.has_token_in(SERVERS)
     }
 
     /// The value of [`FOR`] with which a server passes this caller's request on. An error must keep the request here,
@@ -210,6 +229,8 @@ pub struct Callers {
     sign_in: Option<Arc<SignIn>>,
     /// The names of those whose groups were not all taken, and that was said.
     warned: Arc<Mutex<HashSet<String>>>,
+    /// What those may do who are asked. Without it they may do nothing.
+    access: Access,
 }
 
 impl Callers {
@@ -226,6 +247,11 @@ impl Callers {
     #[must_use]
     pub fn or_by(self, sign_in: SignIn) -> Self {
         Self { sign_in: Some(sign_in.into()), ..self }
+    }
+
+    #[must_use]
+    pub fn who_may(self, access: Access) -> Self {
+        Self { access, ..self }
     }
 
     pub fn are_asked(&self) -> bool {
@@ -312,7 +338,8 @@ pub fn asked(callers: Callers, service: Routes) -> Routes {
     service.into_axum_router().route_layer(middleware::from_fn_with_state(callers, ask)).into()
 }
 
-/// The layer in front of every service: a call is known to be somebody's, or refused before its body is read.
+/// The layer in front of every service: a call is known to be somebody's who may make it, or refused before its body is
+/// read.
 pub async fn ask(State(callers): State<Callers>, mut request: HttpRequest, next: Next) -> HttpResponse {
     let rpc = request.uri().path();
     match callers.principal(request.headers()).await {
@@ -320,7 +347,14 @@ pub async fn ask(State(callers): State<Callers>, mut request: HttpRequest, next:
             if let Proven::OnBehalfOf { by, proven } = &caller.proven {
                 debug!(rpc, caller = caller.name, groups = ?caller.groups, by, ?proven, "on behalf of somebody else");
             }
+            // Also of somebody who was passed on: the server before may have an older copy of the roles.
+            if callers.are_asked()
+                && let Err(refusal) = callers.access.check(rpc, &caller)
+            {
+                return refusal.into_http();
+            }
             request.extensions_mut().insert(caller);
+            request.extensions_mut().insert(callers.access);
             next.run(request).await
         }
         Err(refusal) => {
@@ -402,7 +436,7 @@ pub fn is_name(name: &str) -> bool {
 }
 
 /// Whether a name from outside is one that a reader sees whole, and as it is, wherever it is written.
-fn is_plain(name: &str) -> bool {
+pub fn is_plain(name: &str) -> bool {
     // Those that take no room, and those that turn the direction of the text around them.
     let unseen = |one: char| {
         one.is_control()

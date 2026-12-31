@@ -8,7 +8,7 @@ description: Let workers run the Python code that is published with a flow, inst
 By default a worker runs only the code that its runner host loaded. A worker whose operator allows it also runs code that is published with a flow. A changed task then reaches the worker with the next publish, with no new image and no restart.
 
 ::: warning
-Whoever may publish and write in the bucket then runs any Python as the agent's user. There are no roles: whoever may call the servers may publish, and where they ask nobody who they are, that is whoever reaches them. This is off by default. Read [what you accept](#know-what-you-accept) before you turn it on.
+Whoever may publish and write in the bucket then runs any Python as the agent's user. Where the servers ask who calls, publishing needs the permission [`publish`](/guides/roles); where they ask nobody who they are, whoever reaches them may publish. This is off by default. Read [what you accept](#know-what-you-accept) before you turn it on.
 :::
 
 ## Allow it on a worker
@@ -97,12 +97,12 @@ A disk that hangs while the agent looks at the file or writes it holds up that c
 
 With `OSTRO_CODE=yes`, the one who decides what Python runs on the worker is no longer the one who starts the worker. It is whoever may publish.
 
-- There are no roles. Where the servers ask nobody, whoever reaches the control port can publish. Where they ask who calls, everyone whom they let in can: a [token of the file](/guides/tokens), an agent's too, or a token that [your sign-in](/guides/sign-in) accepts.
+- Where the servers ask nobody, whoever reaches the control port can publish. Where they ask who calls, everyone with the permission [`publish`](/guides/roles) can. It counts for all flows.
 - Publishing code also needs write access to the bucket. That comes with the first task: a task runs as the agent's user and, on Linux, can read the bucket's keys in the agent's environment.
 - A task cannot put other code in the place of an existing version, because the digest is checked. It can store code of its own.
 - A task that replaces the file on the worker between the check and the import is not stopped.
 - Such a task can also end the agent, or write results in its name, also for other running attempts. Only another user for tasks would close that, and it is not built.
 
-Turn it on only for workers whose publishers you trust with everything those workers can reach. Workers that several people share need roles that limit who publishes, and signed code. Neither is built.
+Turn it on only for workers whose publishers you trust with everything those workers can reach. Workers that several people share need roles that limit who publishes which flow, and signed code. Neither is built.
 
 The record behind this is `docs/adr/0026-published-code-on-a-worker.md`. [Measurements](/internals/measurements#published-code) has what a start of published code took.

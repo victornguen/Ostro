@@ -10,7 +10,7 @@ By default a server asks nobody who they are. With `OSTRO_TOKENS` set, a request
 The file suits agents, servers and automation. For people there is another way beside it: [connect your sign-in](/guides/sign-in).
 
 ::: warning
-There are no roles: any known caller may do anything. An agent's token can publish a flow, and any token can attach as an agent of any name. There is no TLS: tokens cross the network unencrypted. Use them on a network that nobody else listens to, or behind a proxy that encrypts. %product% is an early prototype, not usable yet.
+A token says who calls, not what the caller may do: that is decided by [roles](/guides/roles), and a caller without one may do next to nothing. An agent's token in `system:agents` can attach as an agent of any name. There is no TLS: tokens cross the network unencrypted. Use them on a network that nobody else listens to, or behind a proxy that encrypts. %product% is an early prototype, not usable yet.
 :::
 
 ## What you get and what you do not
@@ -21,7 +21,7 @@ You do not get:
 
 - sign-in for people by the file alone: [connect your sign-in](/guides/sign-in) for that;
 - a token in the browser app: with `OSTRO_TOKENS` the console page loads and its calls are refused;
-- roles, or a tie between a token and an agent's name or pool;
+- a tie between a token and an agent's name or pool;
 - a record of who did what.
 
 The console's own files are served without a token. A [local run](/reference/cli#local) asks nobody.
@@ -54,7 +54,8 @@ The server's file holds digests, never tokens. It is a JSON list with one entry 
 - Each entry has these three fields and no other. `groups` may be an empty list.
 - `name` may not be blank. No two entries may have the same digest.
 - The tokens of servers are in the group `system:servers`. A server needs this to [pass changes on](#a-change-made-at-a-standby).
-- The tokens of agents go in `system:agents`. Nothing asks for this group yet.
+- The tokens of agents go in `system:agents`. Without this group an agent cannot attach.
+- Other callers need [a role](/guides/roles) to do anything.
 - A list with no entry is an error.
 - It must be a regular file, or a link to one. A pipe or a device is refused.
 
@@ -90,11 +91,11 @@ Do it in this order. The browser console stops working at the last step.
 
 1. Make the tokens and write the file.
 2. Give every client, agent and server its token, and restart the agents and the servers. A server without `OSTRO_TOKENS` ignores tokens, so nothing changes yet. Each server warns once that it has a token of its own and neither `OSTRO_TOKENS` nor `OSTRO_AUTH`; this is expected.
-3. Restart the servers with `OSTRO_TOKENS`. Remove `OSTRO_NO_AUTH` at the same time: with both, a server does not start. A server that listens beyond this machine then warns once that tokens cross the network unencrypted; this is expected.
+3. Restart the servers with `OSTRO_TOKENS` and [`OSTRO_ADMINS`](/guides/roles#the-first-administrator). Remove `OSTRO_NO_AUTH` at the same time: with both, a server does not start. A server that listens beyond this machine then warns once that tokens cross the network unencrypted; this is expected.
 
 During step 3 some servers have the file and some do not:
 
-- client commands and agents that have their tokens work with both;
+- agents that have their tokens work with both, and so do the client commands of an administrator; other callers need [a role](/guides/roles) at a server with the file;
 - a server without the file still lets anyone in;
 - a change made at a standby's console is refused if the leader has no file and the standby asked who the caller is;
 - it is also refused if the leader has the file and the standby asked nobody.
@@ -122,6 +123,7 @@ The browser app cannot send a token, so with tokens this serves only programs th
 | Message or status | Cause | What to do |
 | --- | --- | --- |
 | `UNAUTHENTICATED`, `no token: …` | the program sends no token | set `OSTRO_TOKEN_FILE` or `OSTRO_TOKEN` |
+| `PERMISSION_DENIED`, `… may not call …` or `Attach is for workers, …` | the caller is known and has no right to this | see [Who may do what](/guides/roles#when-something-is-refused) |
 | `UNAUTHENTICATED`, `no such token is known here` | the file has no digest of this token, or the digest was made with a line end | make the digest again with `printf %s`, and check that the server read the file |
 | `OSTRO_TOKEN_FILE: …`, or `a token is one word of printable ASCII` | the program's token cannot be read, or is not one word | fix the setting or the file |
 | `UNAUTHENTICATED`, `… asked nobody who was calling: it has neither OSTRO_TOKENS nor OSTRO_AUTH` | the standby has a token of its own and asks nobody | give the standby the settings of the other servers |
