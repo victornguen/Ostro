@@ -1,6 +1,7 @@
-"""Fails when a package of the console's npm lockfile is not under an allowed licence.
+"""Fails when a package of an npm lockfile is not under an allowed licence.
 
-Reads `ui/package-lock.json`, so it needs neither Node nor installed packages.
+Reads the lockfiles of the console and of the documentation site, so it needs neither Node nor
+installed packages.
 """
 
 import json
@@ -8,7 +9,9 @@ import re
 import sys
 from pathlib import Path
 
-LOCKFILE = Path(__file__).parents[1] / "ui" / "package-lock.json"
+ROOT = Path(__file__).parents[1]
+LOCKFILE = ROOT / "ui" / "package-lock.json"
+LOCKFILES = (LOCKFILE, ROOT / "website" / "package-lock.json")
 # Adding a licence needs the owner's approval. OFL-1.1 is the typeface.
 ALLOWED = {
     "MIT",
@@ -78,8 +81,11 @@ def allowed(expression: str) -> bool:
 
 def main(lockfile: Path = LOCKFILE) -> int:
     entries = json.loads(lockfile.read_text(encoding="utf-8")).get("packages", {})
-    # The entry with the empty path is the console itself.
-    packages = sorted((path, entry) for path, entry in entries.items() if path)
+    # The entry with the empty path is the project itself. A link has no licence of its own: what it
+    # points at is an entry too, and is checked there.
+    packages = sorted(
+        (path, entry) for path, entry in entries.items() if path and not entry.get("link")
+    )
     if not packages:
         print(f"{lockfile.name}: no packages to check", file=sys.stderr)
         return 1
@@ -97,4 +103,4 @@ def main(lockfile: Path = LOCKFILE) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(max(main(lockfile) for lockfile in LOCKFILES))

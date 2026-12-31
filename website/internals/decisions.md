@@ -1,0 +1,50 @@
+---
+title: Decisions
+description: The decision records behind the current design, each with what was decided and why.
+---
+
+# Decisions
+
+Each decision of the design has a record in `docs/adr` in the repository. A record says what was decided, why, and what was left out. This page lists records 0007 to 0026, which describe the current design. Records 0002 to 0006 describe an earlier one, which ran Airflow's Task SDK in the workers.
+
+Some records mark single points as provisional: they are built, and not yet confirmed. Where a record and the code differ, the code is what runs.
+
+## The core, the journal and the servers
+
+| Record | Title | What was decided, and why |
+| --- | --- | --- |
+| 0007 | The core decides once and records facts | The core is two functions: one decides and emits facts, one folds a fact into state. The journal is the only source of truth, so a standby that folds the same facts has the same state |
+| 0008 | One leader, fenced writes, takeover | One server leads and the others follow. Every write names the leader's epoch and the last fact it knows, so an old leader writes nothing |
+| 0009 | Starting a task in three steps, and leases | A task's function starts only after the journal says that it runs. A lease bounds how long the core waits for a silent worker |
+| 0012 | New journal content behind a feature, and a failure's cause | A server first learns to read new content and an operator then enables it, so that a roll-back is safe until then. A failure says whether the task or the platform caused it |
+| 0024 | Schema changes that leave the roll-back open | A change of the database schema only adds, and an older build reads past what it does not know. One more row in the old migration table had stopped an older server from leading |
+
+## Agents, workers and data
+
+| Record | Title | What was decided, and why |
+| --- | --- | --- |
+| 0010 | The agent | One process per worker. One part of it owns every attempt, and slow work runs elsewhere, so that no lease timer waits for it |
+| 0011 | A native SDK and a runner instead of the Airflow Task SDK | Flows are written with the `ostro` package and run by the project's own runner. The Airflow Task SDK needs Airflow and over 130 packages in every worker image |
+| 0013 | Outputs by reference: the agent hands out storage URLs and builds references from what storage says | A value too large for the journal goes through object storage. The agent hands out storage URLs and builds the reference from what the store answers, not from what the task claims |
+| 0014 | The agent's spool writes in batches | The agent writes what waits together in one batch, because one write at a time was the limit on how many tasks an agent could start |
+| 0020 | Tasks that are commands | A task can be a program in any language that the worker's image holds. The worker's operator lists the programs that may run |
+| 0025 | What an agent says of itself when it connects | An agent names its protocol and features, so that work which needs a feature goes only to agents that have it |
+| 0026 | A worker runs the code that a flow was published with | A worker may fetch published code, so that a changed task needs no new image. It is off by default, because whoever may publish then runs any Python there |
+
+## Console, history and schedules
+
+| Record | Title | What was decided, and why |
+| --- | --- | --- |
+| 0015 | The browser console: a service of its own, served by every node | A service of its own for the browser, served by every server, a standby too |
+| 0016 | Run history: rows derived from the journal, that nothing decides by | Rows for people to read, written from committed facts. Nothing decides by them, so a slow or lost history database on a server of its own leaves scheduling alone |
+| 0017 | What a task is given and what it returned, in the console's service | The console shows a task's declared inputs and outputs, and fetches the values of one task in a call of their own |
+| 0018 | The source of tasks, published with a flow and told by the console's service | The text of each task's function is stored beside the flow at publish time, outside the description and the journal |
+| 0019 | Each attempt's output is a log of its own in object storage | One log per attempt in object storage, so that it can be read while the task runs, from any server and after the worker is gone |
+| 0021 | Pausing a flow's schedule | A pause is a flag of its own, which only a resume ends. Publishing does not resume, since a deployment does not know why the schedule was paused |
+
+## Writing and testing flows
+
+| Record | Title | What was decided, and why |
+| --- | --- | --- |
+| 0022 | Running one flow on a developer's machine | `python -m ostro run` starts the real core and worker without Postgres, so that a flow can be tried before it is published |
+| 0023 | Testing a flow | The test kit is the local run as a function: a real run and not a model of one |

@@ -212,6 +212,18 @@ class CheckNpmLicensesMain(unittest.TestCase):
         lock = {"packages": {"": {"name": "ui"}, "node_modules/a": {"license": "MIT"}}}
         self.assertEqual(self.run_main(lock), (0, "1 packages checked, 0 rejected\n", ""))
 
+    def test_a_link_is_not_checked_but_what_it_points_at_is(self):
+        lock = {
+            "packages": {
+                "": {"name": "site"},
+                "node_modules/a": {"resolved": "stubs/a", "link": True},
+                "stubs/a": {"version": "0.0.0", "license": "GPL-3.0-only"},
+            }
+        }
+        code, out, err = self.run_main(lock)
+        self.assertEqual((code, out), (1, "1 packages checked, 1 rejected\n"))
+        self.assertIn("a@0.0.0: GPL-3.0-only", err)
+
     def test_each_rejected_package_is_named_with_its_version(self):
         packages = {
             "node_modules/a": {"version": "1.0.0", "license": "MIT"},

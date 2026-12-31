@@ -1,0 +1,59 @@
+---
+title: What is not built
+description: What %product% does not have yet, so that you can judge whether it fits.
+---
+
+# What is not built
+
+%product% is an early prototype, not usable yet. This page lists what is missing, from the code, the README and the decision records. This page is not a roadmap: nothing here is promised.
+
+## Security
+
+- **No sign-in and no roles**, on the control port or the console. Whoever reaches them can publish, trigger, cancel, pause and act as an agent. Whoever reaches the console reads parameters, task values, source and logs. A server listens beyond the local machine only with `OSTRO_NO_AUTH=yes`.
+- **No TLS**, between clients, agents and servers, or to object storage.
+- **No record of who** triggered, cancelled or paused.
+- **No separation between tasks and their agent.** Tasks run as the agent's user, so a task can write results for other running attempts, and on Linux it can read the storage keys.
+- **No signed code.** With [published code](/guides/published-code), whoever may publish runs any Python on those workers.
+- **No secrets in the SDK**, and nothing is redacted from logs, task values or published source.
+
+## Flows and the SDK
+
+- **Airflow DAGs do not run.** Flows are written with the `ostro` package, in Python.
+- **The graph is fixed when a flow is compiled.** No task can be mapped over values that are known only during a run.
+- **No backfill.** No command runs a flow over a range of past times, and a run that you trigger on a cluster has no partition.
+- **No container image of its own for a task.** A [command task](/guides/command-tasks) runs a program of the worker's image; one that names an image fails.
+
+## Workers
+
+- **No CPU or memory limits** for tasks, and no cgroup for each attempt. A task that makes itself a daemon outlives its attempt.
+- **Nothing detects a dead machine.** The core waits for the lease to run out, unless an operator says that the agent is gone with `ostro-server agent-gone`.
+
+## Scale
+
+- **No sharding.** Keys carry a shard number, and one leader does all the work.
+- **No separate gateway replicas.** Each server is gateway and core in one.
+
+## Data and history
+
+- **Little expires.** The journal drops days older than 30 days. Stored values, logs, published source and code, and history grow until you remove them yourself.
+- **No archive of the journal.** The store can record which days are archived, but no server or command archives it.
+- **No lineage**, no audit and no metrics.
+- **No search in parameters**, and no way to rebuild history older than what the journal still holds.
+- **No check of a value's checksum** by the reader: only the number of bytes is checked. JSON is the only format for values passed by reference.
+
+## Console and operations
+
+- The console does not publish flows or set limits, and keeps no history for pools and limits.
+- The console asks for data at intervals. Nothing is pushed to it.
+- A pause does not end by itself, and there is no way to pause all flows.
+
+## Testing
+
+- The test kit has no plugin for a test runner, no stand-ins for secrets and no faster clock. A retry waits as long as it would on a cluster.
+
+## Not proven
+
+- **Real flows.** The check that was to port the 20 hardest flows is blocked: no flow repository was available.
+- **More than one machine.** See [Measurements](/internals/measurements).
+
+What is built and checked is in [Guarantees](/internals/guarantees).

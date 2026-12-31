@@ -1,0 +1,386 @@
+/* The page around the diagrams: bar, sidebar, reading text, the page that is not there. */
+html {
+  scroll-padding-top: 84px;
+}
+body {
+  font-feature-settings: "ss01" 0;
+}
+::selection {
+  background: var(--action);
+  color: #fff;
+}
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+:root[data-motion="reduced"] *,
+:root[data-motion="reduced"] *::before,
+:root[data-motion="reduced"] *::after {
+  animation: none !important;
+  scroll-behavior: auto !important;
+  /* Colours and fades may still change gently. Nothing moves, and no line draws itself. */
+  transition-property: opacity, color, background-color, border-color, box-shadow, stroke, text-decoration-color !important;
+}
+/* Without scripts nothing reads the switch, so the system's setting counts. */
+@media (prefers-reduced-motion: reduce) {
+  html:not(.js) * {
+    animation: none !important;
+  }
+}
+
+.cta {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 20px;
+  border-radius: var(--r-control);
+  background: var(--action);
+  box-shadow: var(--lift-chip);
+  color: #fff;
+  font-weight: 550;
+  text-decoration: none;
+  transition: background-color 160ms ease, transform 160ms var(--enter);
+}
+.cta:active {
+  transform: scale(0.97);
+}
+@media (hover: hover) {
+  .cta:hover {
+    background: var(--action-hover);
+    color: #fff;
+  }
+}
+
+/* The bar: the console's navy in both themes. */
+.VPNavBar.VPNavBar {
+  background: var(--shell) !important;
+  color-scheme: dark;
+  border-bottom: 1px solid var(--shell-rule);
+}
+.VPNavBar.VPNavBar .content-body {
+  background: transparent !important;
+}
+.VPNavBar .divider {
+  display: none;
+}
+.VPNavBar :focus-visible {
+  outline-color: #fff;
+}
+.VPNavBarTitle .title.title {
+  border: 0;
+  color: #fff;
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+.VPNavBarTitle .logo {
+  margin-right: 10px;
+}
+.VPNavBarMenuLink.VPNavBarMenuLink {
+  height: 34px;
+  margin: 0 2px;
+  padding: 0 12px;
+  border-radius: var(--r-control);
+  color: var(--shell-ink-2);
+  font-size: 14.5px;
+  line-height: 34px;
+  transition: background-color 160ms ease, color 160ms ease;
+}
+.VPNavBarMenuLink.VPNavBarMenuLink.active {
+  background: var(--shell-chip);
+  color: #fff;
+}
+@media (hover: hover) {
+  .VPNavBarMenuLink.VPNavBarMenuLink:hover {
+    background: var(--shell-hover);
+    color: #fff;
+  }
+}
+.VPNavBar .menu {
+  align-items: center;
+}
+.VPNavBar .menu + .translations::before,
+.VPNavBar .translations + .appearance::before {
+  background: #2b4d73 !important;
+}
+.VPNavBar .DocSearch-Button {
+  border-radius: var(--r-control);
+  background: var(--shell-chip) !important;
+  transition: background-color 160ms ease;
+}
+@media (max-width: 767px) {
+  .VPNavBar .DocSearch-Button {
+    background: transparent !important;
+  }
+}
+.VPNavBar .VPFlyout > .menu > .VPMenu {
+  border-color: var(--sheet-edge);
+  border-radius: var(--r-sheet);
+}
+html:not(.dark) .VPNavBar .VPFlyout > .menu {
+  color-scheme: light;
+}
+
+.motion-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: var(--r-control);
+  color: var(--shell-ink-2);
+  font-size: 13.5px;
+  font-weight: 500;
+  transition: background-color 160ms ease, color 160ms ease, transform 160ms var(--enter);
+}
+.motion-switch:active {
+  transform: scale(0.97);
+}
+.motion-switch svg {
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+}
+.motion-switch.in-bar {
+  margin-left: 10px;
+}
+.motion-switch.in-screen {
+  width: 100%;
+  height: 48px;
+  margin-top: 12px;
+  padding: 0 16px;
+  border-radius: var(--r-control);
+  background: var(--sheet);
+  color: var(--ink);
+}
+@media (hover: hover) {
+  .motion-switch.in-bar:hover {
+    background: var(--shell-hover);
+    color: #fff;
+  }
+}
+.motion-switch.in-bar .said {
+  display: none;
+}
+
+/* Six entries in Russian need 1244 px beside the sidebar's column, and 1350 px with the language and theme switches. The
+   default theme goes over from its hamburger at 768 px and from its "..." menu at 1280 px: both are moved up here. */
+@media (max-width: 1279px) {
+  .VPNavBar .VPNavBarMenu.VPNavBarMenu,
+  .VPNavBar .VPNavBarExtra.VPNavBarExtra,
+  .motion-switch.in-bar {
+    display: none;
+  }
+  .VPNavBar .VPNavBarHamburger.VPNavBarHamburger {
+    display: flex;
+  }
+  .VPNav .VPNavScreen.VPNavScreen {
+    display: block;
+  }
+}
+@media (min-width: 1280px) and (max-width: 1379px) {
+  .VPNavBar .VPNavBarTranslations.VPNavBarTranslations,
+  .VPNavBar .VPNavBarAppearance.VPNavBarAppearance {
+    display: none;
+  }
+  .VPNavBar .VPNavBarExtra.VPNavBarExtra {
+    display: block;
+  }
+}
+
+.VPSidebar.VPSidebar {
+  border-right: 1px solid var(--rule);
+}
+.VPSidebar .curtain {
+  background: transparent !important;
+}
+.VPSidebar .VPSidebarItem .item {
+  border-radius: var(--r-control);
+}
+.VPSidebar .VPSidebarItem.level-0 {
+  padding-bottom: 0;
+}
+.VPSidebar .VPSidebarItem .link {
+  margin: 1px -12px;
+  padding: 0 12px;
+  border-radius: var(--r-control);
+  transition: background-color 160ms ease;
+}
+.VPSidebar .VPSidebarItem .link .text.text {
+  padding: 7px 0;
+  font-weight: 500;
+}
+.VPSidebar .VPSidebarItem.is-active > .item .link {
+  background: var(--sheet);
+  box-shadow: var(--lift-chip);
+}
+@media (hover: hover) {
+  .VPSidebar .VPSidebarItem:not(.is-active) .link:hover {
+    background: var(--track);
+  }
+}
+
+/* Reading. */
+@media (min-width: 960px) {
+  .VPDoc.VPDoc .content {
+    padding: 0 20px 112px;
+  }
+}
+.VPDoc.has-aside.has-aside .content-container {
+  max-width: 760px;
+}
+.VPDoc .aside {
+  max-width: 232px;
+  padding-left: 24px;
+}
+.VPDoc .aside-container {
+  width: 208px;
+}
+.VPDocOutlineItem .outline-link.outline-link {
+  padding: 5px 0;
+  white-space: normal;
+  line-height: 1.4;
+}
+.vp-doc {
+  font-size: 16.5px;
+}
+.vp-doc h1 {
+  max-width: 18em;
+  font-size: clamp(2.125rem, 1.6rem + 2vw, 2.875rem);
+  font-weight: 600;
+  letter-spacing: -0.03em;
+  line-height: 1.1;
+  text-wrap: balance;
+}
+.vp-doc h2 {
+  margin: 72px 0 14px;
+  padding-top: 0;
+  border-top: 0;
+  font-size: 1.75rem;
+  font-weight: 600;
+  letter-spacing: -0.022em;
+  line-height: 1.2;
+  text-wrap: balance;
+}
+.vp-doc h3 {
+  margin: 36px 0 8px;
+  font-size: 1.1875rem;
+  font-weight: 600;
+  letter-spacing: -0.012em;
+}
+.vp-doc p,
+.vp-doc li {
+  max-width: 68ch;
+  line-height: 1.68;
+}
+.vp-doc > div > p:first-of-type {
+  margin-top: 20px;
+  color: var(--ink-2);
+  font-size: 1.1875rem;
+  line-height: 1.6;
+}
+.vp-doc a {
+  font-weight: 500;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+.vp-doc :not(pre) > code {
+  padding: 1.5px 4px;
+  border-radius: 5px;
+  font-size: 0.86em;
+}
+.vp-doc .table-sheet {
+  margin: 20px 0;
+  overflow-x: auto;
+  border-radius: var(--r-sheet);
+  background: var(--sheet);
+  box-shadow: var(--lift), 0 0 0 1px var(--sheet-edge);
+}
+.vp-doc table {
+  display: table;
+  width: 100%;
+  margin: 0;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 15px;
+}
+.vp-doc :is(tr, th, td) {
+  border: 0;
+  background: transparent !important;
+}
+.vp-doc th {
+  background: var(--layer) !important;
+  color: var(--ink-3);
+  font-size: 13px;
+  font-weight: 500;
+}
+.vp-doc :is(th, td) {
+  padding: 11px 16px;
+  vertical-align: top;
+}
+.vp-doc td {
+  border-top: 1px solid var(--rule);
+}
+.vp-doc div[class*="language-"] {
+  border-radius: var(--r-sheet);
+  box-shadow: var(--lift), 0 0 0 1px var(--sheet-edge);
+}
+.VPLocalSearchBox .shell.shell {
+  border-radius: var(--r-large);
+  background: var(--over);
+}
+
+/* The page that is not there: a hole in the tape. */
+.lost {
+  display: grid;
+  justify-items: center;
+  padding: 96px 24px 128px;
+  text-align: center;
+}
+.lost-tape {
+  display: flex;
+  gap: 4px;
+  max-width: 100%;
+  margin-bottom: 44px;
+  padding: 14px;
+  overflow: hidden;
+  border-radius: var(--r-sheet);
+  background: var(--tape);
+}
+.lost-tape .cell {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 92px;
+  height: 52px;
+  border-radius: var(--r-small);
+  background: var(--fact);
+}
+.lost-tape .gap {
+  border: 1.5px dashed var(--shell-ink-2);
+  background: transparent;
+  color: #fff;
+  font: 500 18px var(--mono);
+}
+.lost h1 {
+  font-size: 2rem;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  line-height: 1.2;
+}
+.lost p {
+  margin: 10px 0 28px;
+  color: var(--ink-2);
+}

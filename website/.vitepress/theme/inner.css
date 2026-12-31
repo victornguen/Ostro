@@ -1,0 +1,766 @@
+/* The diagrams of the inner pages: the same parts and colours, smaller and quieter than on the home page. */
+.told.note {
+  color: var(--ink-2);
+  font-size: 14.5px;
+  line-height: 1.6;
+}
+.told.note code {
+  font-size: 0.9em;
+}
+
+/* Three lanes, time runs down. */
+.lanes {
+  --columns: 14px minmax(0, 1.3fr) minmax(0, 0.8fr) minmax(0, 1.3fr);
+  display: grid;
+  gap: 6px;
+}
+.lanes-head,
+.event {
+  display: grid;
+  grid-template-columns: var(--columns);
+  align-items: center;
+}
+.lanes-head {
+  padding: 0 14px 6px;
+  text-align: center;
+}
+.lanes-head strong {
+  font-size: 15px;
+  font-weight: 600;
+}
+.lanes-head strong:first-child {
+  grid-column: 2;
+  justify-self: end;
+  width: min(100%, 170px);
+}
+.lanes-head .badge {
+  grid-area: 2 / 3;
+  justify-self: center;
+  margin-top: 4px;
+}
+.band {
+  position: relative;
+  padding: 6px 14px;
+  border-radius: var(--r-sheet);
+  background: var(--layer);
+  transition: background-color 240ms ease;
+}
+.js .band.is-now {
+  background: var(--select);
+}
+/* The lanes themselves, behind the events. */
+.band::before {
+  position: absolute;
+  inset: 0 14px 0 28px;
+  background:
+    linear-gradient(var(--rule-2) 0 0) 50% 0 / 1.5px 100% no-repeat,
+    linear-gradient(var(--rule-2) 0 0) calc(100% * 2.75 / 3.4 + 1px) 0 / 1.5px 100% no-repeat;
+  content: "";
+}
+.band > b {
+  position: absolute;
+  top: 16px;
+  left: 14px;
+  color: var(--ink-3);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
+}
+.event {
+  position: relative;
+  min-height: 44px;
+  transition: opacity 200ms ease;
+}
+.event:not(.is-shown) {
+  opacity: 0;
+}
+.event > * {
+  grid-row: 1;
+}
+.event .cell {
+  grid-column: 2;
+  justify-self: end;
+  width: min(100%, 170px);
+  z-index: 1;
+  min-height: 34px;
+  border-radius: var(--r-control);
+}
+.event .process {
+  grid-column: 4;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 30%, transparent);
+  z-index: 1;
+  text-align: center;
+}
+.event .process.is-none {
+  background: var(--sheet);
+  color: var(--ink-2);
+}
+/* An arrow from one lane to the next. It grows from where it was sent. */
+.shot {
+  position: relative;
+  z-index: 1;
+  height: 30px;
+  line-height: 18px;
+  text-align: center;
+}
+.shot::before,
+.shot::after {
+  position: absolute;
+  top: 22px;
+  background: var(--ink-2);
+  transition: transform 420ms var(--move), opacity 160ms ease 260ms;
+  content: "";
+}
+.shot::before {
+  right: 2px;
+  left: 0;
+  height: 1.75px;
+  transform-origin: left;
+}
+.shot::after {
+  top: 18.4px;
+  right: 1px;
+  width: 9px;
+  height: 9px;
+  background: none;
+  border: solid var(--ink-2);
+  border-width: 1.75px 1.75px 0 0;
+  transform: rotate(45deg);
+}
+.shot:is(.to-agent, .to-leader) {
+  grid-column: 3 / 5;
+  margin: 0 calc(100% * 0.65 / 2.1) 0 calc(100% * 0.4 / 2.1);
+}
+.shot.to-journal {
+  grid-column: 3;
+  margin-right: 50%;
+}
+.shot:is(.to-journal, .to-leader)::before {
+  right: 0;
+  left: 2px;
+  transform-origin: right;
+}
+.shot:is(.to-journal, .to-leader)::after {
+  right: auto;
+  left: 1px;
+  transform: rotate(-135deg);
+}
+.shot.to-journal::before {
+  top: 14px;
+}
+.shot.to-journal::after {
+  top: 10.4px;
+}
+.event:not(.is-shown) .shot::before {
+  transform: scaleX(0);
+}
+.event:not(.is-shown) .shot::after {
+  opacity: 0;
+}
+.shot span {
+  color: var(--ink);
+  font: 500 12.5px/18px var(--mono);
+}
+
+/* A value by reference. */
+.value-stage {
+  display: grid;
+  grid-template: "tone . storage . ttwo" auto "aone . storage . atwo" auto "leader leader leader leader leader" auto "journal journal journal journal journal" auto / minmax(0, 1fr) minmax(0, 0.62fr) minmax(0, 1fr) minmax(0, 0.62fr) minmax(0, 1fr);
+  row-gap: 42px;
+}
+.value-storage {
+  grid-area: storage;
+  align-content: center;
+}
+.value-stage small {
+  min-height: 18px;
+}
+.value-storage .ref-table {
+  margin: 6px 0;
+}
+.ref-table i {
+  transition: opacity 260ms ease;
+}
+.ref-table.is-empty i {
+  opacity: 0;
+}
+.value-task {
+  align-content: center;
+  min-height: 68px;
+}
+.value-leader {
+  grid-area: leader;
+  grid-template-columns: auto auto auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 16px;
+}
+.value-ref {
+  display: flex;
+  flex-wrap: wrap;
+  grid-column: 1 / -1;
+  align-items: center;
+  gap: 5px;
+  opacity: 0;
+  transition: opacity 260ms ease;
+}
+.value-ref.is-shown {
+  opacity: 1;
+}
+.value-ref small {
+  margin-right: 4px;
+}
+.diagram .value-ref code {
+  padding: 1px 7px;
+  border-radius: 5px;
+  background: var(--track);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+/* A batch and what waits for it. */
+.batch-stage {
+  display: grid;
+  grid-template: "client . leader . agent" auto "journal journal journal journal journal" auto / 74px minmax(0, 1fr) minmax(0, 380px) minmax(0, 1fr) 74px;
+  align-items: center;
+  row-gap: 44px;
+}
+.batch-client {
+  grid-area: client;
+}
+.batch-agent {
+  grid-area: agent;
+}
+.batch-stage > :is(.batch-client, .batch-agent) {
+  padding: 13px 8px;
+  text-align: center;
+}
+.batch-leader {
+  grid-area: leader;
+}
+.trays {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 6px;
+}
+.tray {
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  align-content: start;
+  gap: 6px;
+  min-height: 246px;
+  padding: 10px;
+  border-radius: var(--r-control);
+  background: var(--sheet);
+  box-shadow: inset 0 0 0 1px var(--rule-2);
+  transition: box-shadow 200ms ease;
+}
+.tray.is-writing {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+.tray-facts {
+  display: grid;
+  align-content: start;
+  gap: 2px;
+}
+.tray-facts span {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--ink);
+  font: 500 12px/21px var(--mono);
+  transition: opacity 240ms ease;
+}
+/* They are on the tape now. */
+.tray:is(.is-committed, .is-sent) .tray-facts span {
+  opacity: 0.4;
+}
+.tray-held {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--rule-2);
+}
+.tray-held small {
+  width: 100%;
+}
+.tray-held span {
+  padding: 1px 7px;
+  border-radius: 5px;
+  background: var(--track);
+  color: var(--ink-2);
+  font: 500 12px/18px var(--mono);
+  transition: background-color 200ms ease, color 200ms ease, opacity 200ms ease;
+}
+.tray.is-committed .tray-held span:not(.has-left) {
+  background: var(--action);
+  color: #fff;
+}
+.tray-held .has-left {
+  opacity: 0.55;
+}
+
+/* A limit and its queue. All blocks stand on one scale, so what does not fit stands past the end. */
+.limit-stage {
+  display: grid;
+  gap: 4px;
+}
+.limit-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 300px) 128px;
+  align-items: center;
+  gap: 2px 20px;
+  padding: 8px 0;
+}
+.limit-row + .limit-row {
+  border-top: 1px solid var(--rule);
+}
+.limit-name {
+  display: grid;
+}
+.limit-name strong {
+  font-size: 14.5px;
+  font-weight: 600;
+  line-height: 20px;
+}
+.diagram .limit-stage code,
+.diagram .value-task code {
+  padding: 0;
+  background: none;
+  color: inherit;
+  font-size: 13px;
+}
+.limit-name small,
+.limit-queue,
+.limit-why {
+  color: var(--ink-3);
+  font-size: 13px;
+  line-height: 18px;
+}
+.limit-stage .limit-queue {
+  margin: 14px 0 2px;
+  color: var(--ink-2);
+  font-weight: 500;
+}
+.units {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 4px;
+  min-height: 28px;
+}
+/* The capacity ends here. */
+.units::after {
+  position: absolute;
+  top: -8px;
+  bottom: -8px;
+  left: calc(100% * 4 / 6 - 0.4px);
+  border-left: 1.5px dashed var(--edge);
+  content: "";
+}
+.units i {
+  grid-row: 1;
+  height: 28px;
+  border-radius: var(--r-small);
+}
+.units .is-held {
+  background: var(--run-soft);
+  box-shadow: inset 0 0 0 1.5px var(--run);
+}
+.units .is-free {
+  box-shadow: inset 0 0 0 1.5px var(--rule-2);
+}
+.units :is(.is-asked, .is-kept, .is-over) {
+  background: var(--wait-soft);
+  box-shadow: inset 0 0 0 1.5px var(--wait);
+}
+.units .is-kept {
+  opacity: 0.55;
+}
+.limit-why {
+  grid-column: 1 / -1;
+}
+
+.limit-row.is-out .units::after {
+  content: none;
+}
+
+/* The states of a task. */
+.states-stage {
+  display: grid;
+  grid-template: "skipped skipped skipped . . . canceltext canceltext canceltext" auto "skipped skipped skipped . . . cancelling . cancelled" auto "pending . ready . assigned . running . succeeded" auto ". . retry_wait retry_wait retry_wait retry_wait retry_wait . failed" auto / auto minmax(16px, 1fr) auto minmax(20px, 1fr) auto minmax(16px, 1fr) auto minmax(16px, 1fr) auto;
+  align-items: center;
+  row-gap: 4px;
+}
+.states-cancel {
+  grid-area: canceltext;
+  color: var(--ink-3);
+  font-size: 13px;
+}
+.state {
+  display: grid;
+  gap: 4px;
+  justify-content: center;
+  padding: 9px 10px 9px 8px;
+  border-radius: var(--r-control);
+  background: var(--tone-soft);
+  color: var(--tone-ink);
+  font: 500 12px/18px var(--mono);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: box-shadow 160ms ease, opacity 180ms ease;
+}
+.state > span {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.state .mark {
+  color: currentColor;
+}
+.state .turning {
+  animation: none;
+}
+.state.is-now {
+  box-shadow: 0 0 0 2px var(--accent);
+}
+.state.is-from {
+  box-shadow: 0 0 0 1.5px var(--edge);
+}
+.has-choice .state:not(.is-now, .is-from) {
+  opacity: 0.5;
+}
+.state:is([data-node="skipped"], [data-node="cancelling"], [data-node="cancelled"]) {
+  margin-bottom: 40px;
+}
+.state:is([data-node="retry_wait"], [data-node="failed"]) {
+  margin-top: 40px;
+}
+.state[data-node="skipped"] {
+  justify-self: start;
+}
+.states-told .move-facts {
+  width: max-content;
+  max-width: 100%;
+  margin: 8px 0;
+}
+
+.states-told strong small {
+  margin-left: 6px;
+  color: var(--ink-3);
+  font-size: 14px;
+  font-weight: 400;
+}
+
+/* The one look for time. */
+.lines {
+  --name: 84px;
+  display: grid;
+  gap: 26px;
+}
+.time-line {
+  display: grid;
+  gap: 6px;
+}
+.time-line > strong {
+  margin-bottom: 4px;
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.lane {
+  display: grid;
+  grid-template-columns: var(--name) minmax(0, 1fr);
+  align-items: center;
+}
+.lane > small {
+  color: var(--ink-3);
+  font-size: 13px;
+  line-height: 18px;
+}
+.lane-way {
+  position: relative;
+  height: 28px;
+}
+.span {
+  position: absolute;
+  top: 0;
+  height: 100%;
+  overflow: hidden;
+  border-right: 2px solid var(--sheet);
+  border-radius: var(--r-small);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 28px;
+  text-align: center;
+  white-space: nowrap;
+}
+.span.is-leads {
+  background: var(--track);
+  color: var(--ink);
+}
+.span.is-nobody,
+.span.is-free,
+.span.is-none {
+  border: 1.5px dashed var(--edge);
+  color: var(--ink-3);
+  line-height: 25px;
+}
+.span.is-free {
+  border-style: solid;
+  border-color: var(--rule-2);
+}
+.span:is(.is-run, .is-made) {
+  background: var(--run-soft);
+  color: var(--run-ink);
+}
+.span.is-made {
+  border: 0;
+  box-shadow: inset 0 0 0 1.5px var(--run);
+}
+.span.is-off {
+  background: var(--off-soft);
+  color: var(--off-ink);
+}
+/* A term is a measure: two ends and a line between them. */
+.span.is-term {
+  border: solid var(--ink-2);
+  border-width: 0 1.75px;
+  border-radius: 0;
+  background: linear-gradient(var(--ink-2) 0 0) 0 50% / 100% 1.75px no-repeat;
+  color: transparent;
+}
+.renewed {
+  position: absolute;
+  top: 50%;
+  width: 9px;
+  height: 9px;
+  margin: -4.5px 0 0 -4.5px;
+  border-radius: 50%;
+  background: var(--run);
+}
+/* One stroke for each time it asks, at the scale of the line. */
+.asked {
+  position: absolute;
+  top: 10px;
+  height: 8px;
+  background: repeating-linear-gradient(90deg, var(--run) 0 1px, transparent 1px 3px);
+  opacity: 0.6;
+}
+.moments {
+  position: relative;
+  height: 44px;
+  margin-left: var(--name);
+}
+.is-lease .moments,
+.is-slot .moments {
+  height: 62px;
+}
+.moment {
+  position: absolute;
+  top: 0;
+  width: 0;
+}
+.moment::before {
+  position: absolute;
+  top: -2px;
+  left: -0.75px;
+  height: 8px;
+  border-left: 1.5px solid var(--edge);
+  content: "";
+}
+.moment.is-low::before {
+  height: 32px;
+}
+.moment span {
+  display: block;
+  width: max-content;
+  max-width: 190px;
+  padding-top: 8px;
+  color: var(--ink-2);
+  font-size: 12.5px;
+  line-height: 16px;
+  transform: translateX(var(--at));
+}
+.moment.is-low span {
+  padding-top: 32px;
+}
+.diagram .moment code {
+  padding: 0;
+  background: none;
+  color: inherit;
+  font-size: 12px;
+}
+.is-leader .moment span {
+  max-width: none;
+  white-space: pre-line;
+}
+
+/* The graph of a flow. */
+.graph-stage {
+  display: grid;
+  grid-template: "day . rate . . . ." auto "extract . total . publish . clean_up" auto / auto minmax(0, 1fr) auto minmax(0, 1fr) auto minmax(0, 1.9fr) auto;
+  row-gap: 36px;
+}
+.graph-param {
+  display: grid;
+  justify-items: center;
+}
+.graph-param small {
+  color: var(--ink-3);
+  font-size: 12px;
+  line-height: 16px;
+}
+.diagram .graph-param code {
+  padding: 2px 8px;
+  border-radius: 20px;
+  background: var(--track);
+  color: var(--ink);
+  font-size: 12.5px;
+}
+.graph-stage .part {
+  text-align: center;
+}
+.diagram .graph-stage .part code {
+  font-size: 13.5px;
+  font-weight: 500;
+}
+.without-scripts {
+  display: block;
+  margin-top: 8px;
+}
+.js .without-scripts {
+  display: none;
+}
+.wire.is-dashed path {
+  stroke-dasharray: 5 5;
+}
+.wire.is-dashed .over {
+  display: none;
+}
+
+@container (max-width: 659px) {
+  .lanes {
+    --columns: 14px minmax(0, 1.3fr) minmax(0, 0.8fr) minmax(0, 1.3fr);
+  }
+  .band {
+    margin: 0 -8px;
+    padding: 6px 8px;
+  }
+  .band::before {
+    inset: 0 8px 0 22px;
+  }
+  .band > b {
+    left: 8px;
+  }
+  .lanes-head {
+    padding: 0 0 6px;
+  }
+  .event .cell {
+    padding: 0 6px;
+  }
+  .event .cell .kind {
+    font-size: 11px;
+  }
+  .event .cell .mark {
+    display: none;
+  }
+  .event .process {
+    padding: 6px;
+  }
+  .shot span {
+    font-size: 11.5px;
+  }
+
+  .diagram .value-stage {
+    grid-template: "tone . ttwo" auto "storage storage storage" auto "aone . atwo" auto "leader leader leader" auto "journal journal journal" auto / minmax(0, 1fr) 28px minmax(0, 1fr);
+    row-gap: 36px;
+    padding-right: 28px;
+  }
+  .value-leader {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .batch-stage {
+    grid-template: "client . agent" auto "leader leader leader" auto "journal journal journal" auto / 90px 1fr 90px;
+  }
+  .tray {
+    min-height: 284px;
+    padding: 8px;
+  }
+  .tray-facts span {
+    font-size: 11px;
+    gap: 4px;
+  }
+
+  .limit-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 6px 12px;
+  }
+  .graph-param {
+    justify-self: end;
+  }
+  .limit-row .units {
+    grid-area: 2 / 1 / 3 / 3;
+  }
+  .limit-row.is-out .units {
+    display: none;
+  }
+  .span {
+    font-size: 11.5px;
+  }
+
+  .states-stage {
+    grid-template: "pending . skipped" auto "ready . retry_wait" auto "assigned . retry_wait" auto "running . retry_wait" auto "succeeded . failed" auto "canceltext canceltext canceltext" auto "cancelling . cancelled" auto / auto minmax(16px, 1fr) minmax(0, auto);
+    row-gap: 26px;
+  }
+  .state:nth-child(n) {
+    margin: 0;
+    justify-self: stretch;
+  }
+  .state[data-node="retry_wait"] {
+    align-self: stretch;
+    align-content: center;
+  }
+  .states-cancel {
+    justify-self: start;
+    margin-bottom: -20px;
+  }
+
+  .lane {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .moments {
+    margin-left: 0;
+  }
+  .moment span {
+    max-width: 84px;
+    font-size: 12px;
+  }
+  .is-lease .moments,
+  .is-slot .moments {
+    height: 78px;
+  }
+  .moment.is-low::before {
+    height: 48px;
+  }
+  .moment.is-low span {
+    max-width: 150px;
+    padding-top: 48px;
+  }
+  .diagram .is-leader .moment code {
+    font-size: 10.5px;
+  }
+  .is-pause .is-made,
+  .is-pause .is-none {
+    color: transparent;
+  }
+
+  .diagram .graph-stage {
+    grid-template: "day . extract" auto "rate . total" auto ". . publish" auto ". . clean_up" auto / auto minmax(24px, 1fr) minmax(0, 1.4fr);
+    align-items: center;
+    row-gap: 44px;
+  }
+}

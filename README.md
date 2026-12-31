@@ -19,6 +19,7 @@ of the run path imports Airflow.
 | `crates/blob` | the client of S3-compatible object storage that agents and servers use |
 | `crates/sim` | the deterministic simulator |
 | `ui` | the browser console: a React app that each server serves |
+| `website` | the documentation site, in English and Russian: `npm ci && npm run dev` in it serves it on <http://127.0.0.1:7490> |
 | `python/ostro` | the SDK, the compiler (`python -m ostro compile`), a run on one machine (`python -m ostro run`), the test kit (`ostro.testing`) and the runner |
 
 `python/analyzer`, `python/compiler`, `python/oracle`, the decision records 0002 to 0006 and `docs/evidence/step-*.md`
@@ -285,7 +286,7 @@ checks that the simulator notices.
 
 ## Where things are written down
 
-Decisions are in `docs/adr`: 0007 to 0016 describe the current design. Measurements are in `docs/evidence`, with
+Decisions are in `docs/adr`: 0007 to 0027 describe the current design. Measurements are in `docs/evidence`, with
 their raw output in `docs/evidence/raw`:
 
 | Gate | Result | Document |

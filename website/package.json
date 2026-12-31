@@ -1,0 +1,20 @@
+{
+  "name": "docs-site",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vitepress dev --port 7490",
+    "build": "vitepress build",
+    "test": "node --test parity.test.ts '.vitepress/theme/**/*.test.ts'",
+    "preview": "vitepress preview --port 7490"
+  },
+  "devDependencies": {
+    "@fontsource-variable/geist": "^5",
+    "@fontsource-variable/geist-mono": "^5",
+    "@iconify-json/simple-icons": "file:./stubs/no-brand-icons",
+    "vitepress": "1.6.4"
+  },
+  "overrides": {
+    "@iconify-json/simple-icons": "$@iconify-json/simple-icons"
+  }
+}

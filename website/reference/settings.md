@@ -1,0 +1,365 @@
+---
+title: Settings
+description: Every environment variable that the server, the agent, the runner host and the SDK read, with its default, what it accepts and what happens when it is wrong.
+---
+
+# Settings
+
+The programs of %product% are set up through environment variables. They read no configuration file.
+
+| Read by | Variables |
+| --- | --- |
+| [`ostro-server serve`](#server) | `OSTRO_DATABASE_URL`, `OSTRO_LISTEN`, `OSTRO_NO_AUTH`, `OSTRO_ADDRESS`, `OSTRO_SHARD`, `OSTRO_SNAPSHOT_SECS`, `OSTRO_HISTORY_URL`, `OSTRO_CONSOLE_*`, `OSTRO_S3_*`, `RUST_LOG` |
+| [the client commands of `ostro-server`](#several-programs) | `OSTRO_SERVERS`, `RUST_LOG`, and `OSTRO_S3_*` for `put-flow` |
+| [`ostro-agent`](#agent) | `OSTRO_AGENT`, `OSTRO_AGENT_DIR`, `OSTRO_SERVERS`, `OSTRO_POOL`, `OSTRO_CAPACITY`, `OSTRO_COMMANDS`, `OSTRO_CODE`, its timings, `OSTRO_S3_*`, `RUST_LOG` and three for a supervising program |
+| [the runner host](#runner-host) | `OSTRO_RUNNER_SOCKET`, `OSTRO_AGENT_DIR`, `OSTRO_KILL_AFTER_MS` |
+| [`python -m ostro run` and the test kit](#sdk) | `OSTRO_BIN`, `OSTRO_COMMANDS`, `TMPDIR` |
+
+`python -m ostro compile` reads none.
+
+::: warning
+There is no sign-in anywhere. Whoever reaches a server may publish, trigger, cancel and pause.
+:::
+
+An empty value is not the same as no value everywhere. Where an entry does not say that empty counts as unset, leave
+the variable out instead of setting it to nothing.
+
+## Server
+
+These are read by `ostro-server serve`.
+
+### OSTRO_DATABASE_URL
+
+The Postgres database that holds the [journal](/learn/journal), as a URL. A password may also come from a `.pgpass`
+file.
+
+- Default: none. Required.
+- Wrong: without it the server does not start: `OSTRO_DATABASE_URL is not set`. At start the server creates its schema
+  there, or brings it up to date.
+
+### OSTRO_LISTEN
+
+Where the server listens for agents and clients.
+
+- Default: `127.0.0.1:7400`.
+- Allowed: an IP address and a port, not a host name. An address that is not loopback also needs
+  [`OSTRO_NO_AUTH`](#ostro-no-auth)`=yes`.
+- Wrong: the server does not start.
+
+### OSTRO_NO_AUTH
+
+Your word that an address other than loopback may be opened, although nobody is asked who they are. It applies to
+[`OSTRO_LISTEN`](#ostro-listen) and to [`OSTRO_CONSOLE_LISTEN`](#ostro-console-listen).
+
+- Default: not set.
+- Allowed: `yes`.
+- Wrong: any other value counts as not set, and a server with such an address does not start.
+
+### OSTRO_ADDRESS
+
+The address this node records when it leads. A standby that refuses a change names it, and agents and the console go
+there.
+
+- Default: `http://` followed by `OSTRO_LISTEN`.
+- Allowed: a URL that agents and the other servers reach this node at. Set it when that is not the listen address.
+- Wrong: it is not checked. Agents are then sent to an address that does not answer.
+
+### OSTRO_SHARD
+
+The shard of the journal that this server works on. Sharding is not built: leave it alone, and give every server of one
+cluster the same value.
+
+- Default: `0`.
+- Allowed: a whole number from -32768 to 32767.
+- Wrong: the server does not start.
+
+### OSTRO_SNAPSHOT_SECS
+
+How often a standby writes a snapshot of the state, from which a node can start without folding the whole journal. A
+server that runs alone writes none.
+
+- Default: `300`.
+- Allowed: a whole number of seconds. `0` acts as `1`.
+- Wrong: the server does not start.
+
+### OSTRO_HISTORY_URL
+
+A Postgres database in which every run that ended is kept, for the console. Nothing deletes from it.
+
+- Default: not set, and then no history is kept.
+- Allowed: a URL with `://`.
+- Wrong: a value without `://`, the empty one too, stops the start. A database that is away does not: the server
+  connects when it first needs to.
+
+### OSTRO_CONSOLE_LISTEN
+
+Where the server serves the browser [console](/guides/console), on a port of its own.
+
+- Default: not set, and then there is no console.
+- Allowed: an IP address and a port, under the same rule as [`OSTRO_LISTEN`](#ostro-listen).
+- Wrong: the server does not start.
+
+### OSTRO_CONSOLE_DIR
+
+The directory of the built console app.
+
+- Default: none. Required when `OSTRO_CONSOLE_LISTEN` is set.
+- Wrong: without it, or without an `index.html` to read in it, the server does not start.
+
+### OSTRO_CONSOLE_HOSTS
+
+What a browser may have in its address bar, as `HOST:PORT` entries separated by commas. A request whose `Host` is not
+among them is refused.
+
+- Default: `localhost:PORT,127.0.0.1:PORT,[::1]:PORT`, with the console's port.
+- Allowed: names as a browser sends them. On port 80 or 443, or behind a proxy, a browser may send the host alone: name
+  it without a port then.
+- Wrong: a value that names no host stops the start: `OSTRO_CONSOLE_HOSTS names no host`.
+
+## Several programs
+
+### OSTRO_SERVERS
+
+The servers of the cluster, as URLs separated by commas, without spaces. Read by `ostro-agent` and by every
+`ostro-server` command that talks to a cluster.
+
+- Default: `http://127.0.0.1:7400`.
+- Wrong: a server that cannot be reached is passed over. When none takes the command, it fails with the last error. An
+  agent keeps trying.
+
+### RUST_LOG
+
+What `ostro-server` and `ostro-agent` log, to standard error, as a filter such as `debug` or `info,sqlx=warn`.
+
+- Default: `info,sqlx=warn,sqlx_postgres::options=error` for the server, `info` for the agent. The server's default
+  keeps a database password out of the log if a connection URL or a password file has a mistake: keep those two parts
+  when you set your own filter.
+- Wrong: a filter that cannot be read counts as not set.
+
+## Object storage
+
+Five settings, read by `ostro-server serve`, `ostro-server put-flow` and `ostro-agent`. Set all of them or none: an empty one counts as unset, and
+with only some of them the program does not start. What the store is for is on [Data](/learn/data).
+
+`put-flow` stores a flow's code and source there. The server reads source and logs there for the console. The agent
+keeps values by reference and task logs there; at its start it checks the store and does not start if the check
+fails.
+
+The agent removes these five from the environment of the runner host and so of tasks. A task still runs as the agent's
+user and, on Linux, can read them from the agent's own environment.
+
+### OSTRO_S3_ENDPOINT
+
+Where the store is.
+
+- Allowed: `http://HOST` or `http://HOST:PORT`. TLS is not built. Leave out port 80, and write any other port as a
+  plain number. Objects are addressed by path.
+- Wrong: the program does not start.
+
+### OSTRO_S3_BUCKET
+
+The bucket.
+
+- Allowed: 3 to 63 lowercase letters, digits, `-` or `.`.
+- Wrong: the program does not start. The agent also needs the bucket to have versioning enabled.
+
+### OSTRO_S3_REGION
+
+The region that requests are signed for.
+
+- Wrong: a control character in it makes every request fail; a region the store does not accept makes it refuse them.
+
+### OSTRO_S3_KEY
+
+The access key. It must be allowed to list the bucket, so that the store answers 404 for a missing object.
+
+- Wrong: the agent does not start when its check fails.
+
+### OSTRO_S3_SECRET
+
+The secret key.
+
+- Wrong: the store refuses requests, and the agent does not start.
+
+## Agent
+
+`ostro-agent --help` prints these too. See [Agents](/learn/agents).
+
+For `OSTRO_CAPACITY` and every setting that ends in `_MS`, a value that is not a whole number stops the start, the
+empty value too, and the error names the variable.
+
+### OSTRO_AGENT
+
+This agent's name. A result is accepted only from the agent an attempt was assigned to, so keep the name across
+restarts on one machine, and never give a new machine the name of a dead one.
+
+- Default: none. Required.
+- Allowed: 1 to 250 bytes, without the zero character.
+- Wrong: the agent does not start.
+
+### OSTRO_AGENT_DIR
+
+The directory for results not yet delivered, records and the runner's socket. Command tasks have their directories
+under `work` in it.
+
+- Default: none. Required.
+- Wrong: the agent does not start if it cannot make or use it. Two agents cannot share one.
+
+### OSTRO_POOL
+
+The pool whose tasks this agent takes. A flow is compiled for one pool.
+
+- Default: `default`.
+- Allowed: 1 to 250 bytes, without the zero character.
+- Wrong: the agent does not start. A pool that no flow names gets no work.
+
+### OSTRO_CAPACITY
+
+How many tasks may run on this agent at once.
+
+- Default: `16`.
+- Allowed: a whole number up to 1000. On Linux the soft limit of open files must cover it: 10 files a task plus 72,
+  and 42 more with object storage.
+- Wrong: the agent does not start. With `0` it is given no work.
+
+### OSTRO_COMMANDS
+
+The programs that a [command task](/reference/sdk#container) may run, separated by spaces: names or absolute paths, each
+as the flow writes it.
+
+- Default: none, and then no command task runs here.
+- Wrong: a relative path, or a value that is not UTF-8, stops the start. A command whose first word is not listed is
+  refused when its task arrives.
+
+Listing a shell or an interpreter lets a flow run anything.
+
+### OSTRO_CODE
+
+Lets this worker run the code that flows are published with (`compile --code`), fetched from the bucket. See
+[Published code](/guides/published-code).
+
+- Default: not set. Python tasks then run only from the modules that the runner host was started with.
+- Allowed: `yes`. It needs the `OSTRO_S3_*` settings, with keys that may read `code/`.
+- Wrong: another value stops the start, as does a store that does not answer 404 for code nobody stored.
+
+::: warning
+With `yes`, whoever may publish a flow and write in the bucket runs any Python on this machine as the agent's user.
+:::
+
+### OSTRO_AGAIN_MS
+
+How often the agent repeats a question to the leader that was not answered: whether it may start, or the renewal of a
+lease.
+
+- Default: `3000`.
+
+### OSTRO_ACCEPT_MS
+
+How long after an assignment arrives the task's process must be ready. A task whose process is not ready by then fails
+as its own; one with no known process, or of published code, is dropped at no cost.
+
+- Default: `8000`. Keep it below the 10 seconds after which the leader gives an assignment up.
+
+### OSTRO_START_MS
+
+How long a prepared task waits for the word to start, and a started one for its record to be written, before the agent
+drops it. It should cover a change of leader and a reconnect.
+
+- Default: `10000`.
+
+### OSTRO_RESEND_MS
+
+How often a result is sent again until the leader has settled it.
+
+- Default: `5000`.
+
+### OSTRO_LOG_FLUSH_MS
+
+At most how long what a task printed waits before it is sent to object storage. It is five times this long once the
+task is older than 10 minutes.
+
+- Default: `2000`.
+
+### OSTRO_KILL_AFTER_MS
+
+How long a stopped task has between the soft signal and the kill.
+
+- Default: `10000`.
+- Allowed: at most `10000`: a larger value stops the start.
+
+### OSTRO_DISK_WAIT_MS
+
+On `SIGTERM`, how long the agent waits for its writes to disk once its tasks are gone.
+
+- Default: `10000`.
+
+### OSTRO_KEEP_LOGS
+
+Without object storage, keeps what each attempt prints in a file of its own,
+`logs/{run}_{task}_{attempt}_{nonce}` under `OSTRO_AGENT_DIR`, where the four are numbers. Nothing bounds the size,
+hides secrets in it or removes it.
+
+- Default: not set. What tasks print then stays in one file, `processes`, in `OSTRO_AGENT_DIR`.
+- Allowed: `yes`, and only without `OSTRO_S3_*`.
+- Wrong: the agent does not start.
+
+### OSTRO_STOP_WITH_STDIN
+
+The end of standard input, or a failure to read it, stops the agent as `SIGTERM` does. It is for a program that starts
+an agent for one run.
+
+- Default: not set.
+- Allowed: `yes`, with a pipe that is held open. A terminal is refused. An input that is already at its end stops the
+  agent at once.
+- Wrong: the agent does not start.
+
+### OSTRO_LOCAL_STORAGE
+
+Without object storage, lets tasks pass values by reference: they are files in `objects/` under `OSTRO_AGENT_DIR`. It
+is for one worker on one machine. Nothing removes the values.
+
+- Default: not set. Without it and without object storage, a task with a value by reference is refused.
+- Allowed: `yes`, and only without `OSTRO_S3_*`.
+- Wrong: the agent does not start.
+
+## Runner host
+
+The runner host is the program that the agent starts and in which tasks run: `python -m ostro.runner MODULE...`. It gets the
+agent's environment without the storage settings. Of the settings it reads [`OSTRO_AGENT_DIR`](#ostro-agent-dir), for
+the directories of command tasks (without it, the system's temporary directory), and
+[`OSTRO_KILL_AFTER_MS`](#ostro-kill-after-ms), for how long it waits, with 30 seconds more, for a task's processes to
+end before it leaves their directory for its next start.
+
+### OSTRO_RUNNER_SOCKET
+
+The agent's socket. The agent sets it for the runner host that it starts.
+
+- Default: none. Required.
+- Wrong: the runner host ends with an error.
+
+What a command task is given, such as `OSTRO_IN` and `OSTRO_ATTEMPT`, is listed under
+[container](/reference/sdk#container).
+
+## SDK
+
+[`python -m ostro run`](/reference/cli#run) and [the test kit](/reference/testing) start a server and an agent of their
+own. These, and the tasks, get your environment without any `OSTRO_` variable except `OSTRO_COMMANDS`, and then the
+settings of this run's own worker.
+
+### OSTRO_BIN
+
+The directory that holds `ostro-server` and `ostro-agent`.
+
+- Default: not set, and the programs are looked for on `PATH`. Empty counts as not set.
+- Wrong: there is no run; the error names the program that was not found.
+
+### TMPDIR
+
+Where the run's directory is made. Python reads it, as for any temporary file.
+
+- Default: the system's temporary directory.
+- Wrong: a `TMPDIR` that cannot be used is passed over for the next directory that Python tries. There is no run if the
+  path is too long for a socket or has a comma in it. Nor is there if the directory, or one above it, belongs to another
+  user who is not root, or lets other users write in it and lacks the sticky bit that `/tmp` has.
+
+`OSTRO_COMMANDS` has [its entry above](#ostro-commands). Command tasks in a local run need it as they do on a worker.

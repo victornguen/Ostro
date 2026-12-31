@@ -1,0 +1,133 @@
+/* The console's faces, colours, corners and depths (`ui/src/styles/tokens.css`), and how the default theme's names map
+   to them. Latin and Cyrillic files only. */
+@font-face {
+  font-family: "Geist";
+  src: url("@fontsource-variable/geist/files/geist-latin-wght-normal.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2212;
+}
+@font-face {
+  font-family: "Geist";
+  src: url("@fontsource-variable/geist/files/geist-cyrillic-wght-normal.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+@font-face {
+  font-family: "Geist Mono";
+  src: url("@fontsource-variable/geist-mono/files/geist-mono-latin-wght-normal.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2212;
+}
+@font-face {
+  font-family: "Geist Mono";
+  src: url("@fontsource-variable/geist-mono/files/geist-mono-cyrillic-wght-normal.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+
+:root {
+  color-scheme: light;
+  --font: "Geist", system-ui, sans-serif;
+  --mono: "Geist Mono", ui-monospace, monospace;
+
+  --ground: light-dark(#eef1f6, #0a111e);
+  --sheet: light-dark(#ffffff, #121b2c);
+  --layer: light-dark(#f7f9fc, #19243a);
+  --track: light-dark(#e2e7ef, #1d2940);
+  --raised: light-dark(#ffffff, #2a3a57);
+  --over: light-dark(#ffffff, #1b2740);
+  --ink: light-dark(#111a28, #e8edf5);
+  --ink-2: light-dark(#455164, #b0bccd);
+  --ink-3: light-dark(#596577, #99a7bc);
+  --rule: light-dark(#e5e9ef, #223048);
+  --rule-2: light-dark(#ccd3dd, #3b4c68);
+  --edge: light-dark(#7f8a9a, #6d7e98);
+
+  --shell: #0b2a4a;
+  --shell-rule: light-dark(#0b2a4a, #1f3a5c);
+  --shell-ink: #ffffff;
+  --shell-ink-2: #b9c9dc;
+  --shell-hover: #153a61;
+  --shell-chip: #1b3d61;
+  /* The journal, and one fact on it: the same in both themes. */
+  --tape: #071d35;
+  --fact: #14375d;
+  --tape-edge: #31537c;
+
+  --action: light-dark(#1d5fd6, #2e6be6);
+  --action-hover: light-dark(#174fb6, #2460d8);
+  --accent: light-dark(#1a58c9, #8fb8ff);
+  --focus: light-dark(#0b57d0, #9cc2ff);
+  --select: light-dark(#ecf2fd, #1a2946);
+
+  --run: light-dark(#2467e3, #5b96ff);
+  --run-ink: light-dark(#1a50b4, #a9c8ff);
+  --run-soft: light-dark(#e7effd, #1a2f55);
+  --wait: light-dark(#b07000, #e0a526);
+  --wait-ink: light-dark(#7a4d00, #f3c766);
+  --wait-soft: light-dark(#fcf1da, #392c14);
+  --fail: light-dark(#d6302a, #ff7365);
+  --fail-ink: light-dark(#a81f18, #ffaba2);
+  --fail-soft: light-dark(#fdebe9, #43211f);
+  --done: light-dark(#1a8a4d, #3fbf77);
+  --done-ink: light-dark(#11633a, #84dfa9);
+  --done-soft: light-dark(#e3f4ea, #143527);
+  --off: light-dark(#6e7988, #8996a9);
+  --off-ink: light-dark(#4c5766, #b7c2d1);
+  --off-soft: light-dark(#ebeef3, #263248);
+
+  --sheet-edge: light-dark(transparent, #243350);
+  --lift: 0 1px 2px light-dark(rgb(22 42 74 / 10%), transparent), 0 6px 24px light-dark(rgb(22 42 74 / 9%), transparent);
+  --lift-chip: 0 1px 2px light-dark(rgb(22 42 74 / 18%), rgb(0 0 0 / 35%));
+  --lift-over: 0 2px 6px light-dark(rgb(22 42 74 / 10%), rgb(0 0 0 / 35%)), 0 14px 36px light-dark(rgb(22 42 74 / 20%), rgb(0 0 0 / 55%));
+
+  --r-large: 16px;
+  --r-sheet: 12px;
+  --r-control: 8px;
+  --r-small: 6px;
+  --enter: cubic-bezier(0.23, 1, 0.32, 1);
+  --move: cubic-bezier(0.77, 0, 0.175, 1);
+}
+.dark {
+  color-scheme: dark;
+}
+/* Whatever stands on the navy speaks in the dark theme's colours, by day too. */
+.on-shell {
+  color-scheme: dark;
+}
+
+:root,
+.dark {
+  --vp-font-family-base: var(--font);
+  --vp-font-family-mono: var(--mono);
+  --vp-c-bg: var(--ground);
+  --vp-c-bg-alt: var(--ground);
+  --vp-c-bg-elv: var(--over);
+  --vp-c-bg-soft: var(--sheet);
+  --vp-c-text-1: var(--ink);
+  --vp-c-text-2: var(--ink-2);
+  --vp-c-text-3: var(--ink-3);
+  --vp-c-border: var(--rule-2);
+  --vp-c-divider: var(--rule-2);
+  --vp-c-gutter: var(--rule);
+  --vp-c-brand-1: var(--accent);
+  --vp-c-brand-2: var(--accent);
+  --vp-c-brand-3: var(--action);
+  --vp-c-brand-soft: var(--select);
+  --vp-c-default-soft: light-dark(#dfe6f0, #1d2940);
+  --vp-shadow-3: var(--lift-over);
+  --vp-nav-height: 60px;
+  --vp-nav-bg-color: var(--shell);
+  --vp-nav-screen-bg-color: var(--ground);
+  --vp-local-nav-bg-color: var(--ground);
+  --vp-sidebar-width: 244px;
+  --vp-sidebar-bg-color: var(--ground);
+  --vp-code-color: var(--ink);
+  --vp-code-bg: light-dark(#e1e8f2, #1d2940);
+  --vp-code-block-bg: var(--sheet);
+  --vp-code-line-height: 1.65;
+}

@@ -129,6 +129,28 @@ jobs:
       - run: npm run check
       - run: npm run build
 
+  # The documentation site: the licences of all its lockfile installs, the test of what its diagrams show, and the
+  # built pages, which fail on a link to a page that is not there. Nothing here publishes it.
+  website:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: website
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+      - run: python3 ../scripts/check_npm_licenses.py
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+
   # The console in a real browser against the local stack: three servers, two agents, Postgres and an object store.
   console:
     runs-on: ubuntu-latest
