@@ -95,7 +95,9 @@ jobs:
           echo "UPGRADE_OLD_SERVER=$old" >> "$GITHUB_ENV"
       # Each test starts three servers and some measure a takeover: one at a time, so they do not compete for the CPU.
       # This includes the upgrade test, which runs the older server beside this build's.
+      # It takes some 13 minutes. A test that hangs must leave time for the step below, within the job's limit.
       - run: cargo test -p ostro-server --locked --no-fail-fast -- --test-threads=1
+        timeout-minutes: 30
       # A failed test of this suite keeps the directory of its servers' logs and names it; the runner's disk goes with
       # the job, so say here what the servers said.
       - name: what the servers of a failed test said

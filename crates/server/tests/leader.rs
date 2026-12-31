@@ -613,12 +613,15 @@ async fn an_agent_that_stops_reading_gets_no_more_tasks() {
     let (leader, _) = cluster.lease().await.unwrap();
     for nonce in 0.. {
         let renew = proto::Renew { token: Some(proto::Token { run: 1, task: 0, attempt: 1, nonce }), seq: nonce };
-        let sent = unread.to_core.send(FromAgent { message: Some(from_agent::Message::Renew(renew)) }).await;
+        let renew = FromAgent { message: Some(from_agent::Message::Renew(renew)) };
+        // A server that has cut the stream reads no more of it, and need not reset it while what it sent is unread:
+        // on a slow machine the send then waits for ever, with the cut long made. So a send that stalls looks too.
+        let sent = timeout(Duration::from_secs(1), unread.to_core.send(renew)).await;
         let cut = |log: String| log.lines().any(|line| line.contains("connection lost") && line.contains("unread"));
-        if sent.is_err() || (nonce % 1000 == 0 && cut(cluster.log(leader))) {
+        if matches!(sent, Ok(Err(_))) || ((sent.is_err() || nonce % 1000 == 0) && cut(cluster.log(leader))) {
             break;
         }
-        assert!(Instant::now() < deadline, "the agent that does not read was never cut off");
+        assert!(Instant::now() < deadline, "the agent that does not read was never cut off:\n{}", cluster.log(leader));
     }
     sleep(Duration::from_secs(1)).await;
     let cut_at = cluster.last_seq().await;
