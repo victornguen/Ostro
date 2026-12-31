@@ -5,6 +5,7 @@ use std::time::Duration;
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions};
 use sqlx::{AssertSqlSafe, ConnectOptions, Connection};
+use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 
 mod archive;
@@ -79,6 +80,8 @@ pub enum StoreError {
 pub struct Store {
     journal: Journal,
     shard: i16,
+    /// The `last_seq` of the latest commit, for the task that tells the others. Only a leader's store has it.
+    committed: Option<watch::Sender<i64>>,
 }
 
 #[derive(Debug, Clone)]
@@ -94,13 +97,13 @@ impl Store {
         let options =
             options.application_name(PLAIN_NAME).options([("statement_timeout", "30s"), ("lock_timeout", "10s")]);
         let pool = PgPoolOptions::new().max_connections(connections).acquire_timeout(Duration::from_secs(10));
-        Ok(Self { journal: Journal::Postgres(pool.connect_with(options).await?), shard })
+        Ok(Self { journal: Journal::Postgres(pool.connect_with(options).await?), shard, committed: None })
     }
 
     /// A journal of its own in this process's memory, gone with the last clone: they all share it. It answers as one in
     /// Postgres does, but for what is said at each call.
     pub fn memory() -> Self {
-        Self { journal: Journal::Memory(memory::Memory::default()), shard: 0 }
+        Self { journal: Journal::Memory(memory::Memory::default()), shard: 0, committed: None }
     }
 
     /// Brings the schema up to date, for as long as that takes. Other nodes lead meanwhile, of this build and of older

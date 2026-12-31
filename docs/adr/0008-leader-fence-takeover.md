@@ -12,9 +12,9 @@ Status: accepted, 2026-12-19. The point marked provisional below is not yet conf
   are never compared.
 - **A batch is one statement in one transaction** (`Store::append`). It updates the lease row only where the epoch is
   the caller's and `last_seq` equals the `prev_seq` the caller names, sets `last_seq` to `prev_seq + n` and renews
-  `expires_at`; it inserts the facts with seq `prev_seq + 1` onward, the run keys and the notification. If the update
-  changes no row, nothing is written and the caller gets `Fenced`. Seqs and `last_seq` come from the same array in
-  SQL, so no caller can commit a gap or a repeat.
+  `expires_at`; it inserts the facts with seq `prev_seq + 1` onward and the run keys. If the update changes no row,
+  nothing is written and the caller gets `Fenced`. Seqs and `last_seq` come from the same array in SQL, so no caller can
+  commit a gap or a repeat.
 - **Why the previous seq alone orders the writers.** The update takes the lease row's lock. Two batches built on the
   same `prev_seq` cannot both pass: the second reads the moved row and fails (store test
   `inv3_a_batch_is_fenced_by_epoch_and_previous_seq`). So the journal is one sequence whoever writes, and a leader's
@@ -33,9 +33,24 @@ Status: accepted, 2026-12-19. The point marked provisional below is not yet conf
   lock: a standby that asks while the lease is held neither waits nor ends anybody's session. Taking the row first would
   wait behind a stalled old leader that holds the row's lock in an open transaction, until a timeout
   (`a_takeover_ends_a_stalled_holder`).
-- **Notification inside the transaction.** `pg_notify('ostro_journal', 'shard:last_seq')` is part of the batch
-  statement, so a standby never hears of a batch that did not commit. Notifications can still be lost; standbys also
-  read the journal every second.
+- **Notification after the commit** (changed on 2026-12-31; it was part of the batch statement). Once `COMMIT` has
+  answered, a task beside the leader sends `pg_notify('ostro_journal', 'shard:last_seq')`, so a standby still never
+  hears of a batch that did not commit. Postgres has one lock for the notifications of all databases of a server, and a
+  transaction that notifies holds it from the start of its commit until the commit is on disk and on the synchronous
+  standby. Batches therefore committed one after another with everything else that notifies on the server, whatever its
+  database, and one that waited longer than its lock timeout of 1 s failed in `COMMIT`: an `Unknown`, for which the
+  leader steps down (store test `commits_with_notifications_in_another_database_do_not_hold_up_a_batch`; the wait for a
+  standby under this lock is known from how Postgres commits and was not measured). The commit of a transaction that
+  only notifies does not wait for the disk, so it holds the lock for a moment.
+  - The task has a connection of its own: each leader has one more, besides the ones a node has anyway.
+  - It gives a notification up after 500 ms of waiting for that lock, and after 2 s whatever it waits for, takes a new
+    connection and goes on a second later with the newest commit
+    (`a_notification_that_waits_too_long_is_given_up_and_a_later_one_arrives`,
+    `a_notifier_whose_connection_falls_silent_makes_a_new_one_and_says_so_once`). It logs one warning for each outage.
+  - **A lost notification only delays.** Who listens takes it as a hint to read the journal from where it is. Without
+    one a standby reads it within 100 ms, each time it is about to look at the lease; within 1 s while it does not look,
+    as in the pause after a term that ended early; and the history projector (0016) within 1 s. A takeover depends on
+    none: the new leader reads up to the `last_seq` of the lease it took.
 - **Before it decides, the leader's state is the fold of the journal up to exactly `Held.last_seq`.** A gap, a fact of
   an unknown kind or a fact that does not fold stops a follower for good: it keeps serving as a gateway and never asks
   for the lease.
@@ -50,8 +65,9 @@ Status: accepted, 2026-12-19. The point marked provisional below is not yet conf
 | --- | --- | --- |
 | Lease | 5 s, renewed by every batch | `LEASE` in `server/src/leader.rs` |
 | Idle renewal, group commit | 1 s empty batch, 10 ms | `IDLE`, `BATCH` |
-| Standby asks for the lease, reads the journal | 100 ms, 1 s | `standby.rs` |
+| Standby asks for the lease and reads the journal first; reads it in any case | 100 ms; 1 s | `standby.rs` |
 | Pause after a term under 60 s | 1 s, doubled each time, up to 64 s | `node.rs` |
+| Notification: wait for the lock, in all, pause after a lost one | 500 ms, 2 s, 1 s | `journal.rs` in the store |
 | Leader's session | `synchronous_commit = on`; statement 5 s, lock 1 s, idle in transaction 5 s | `connect_as` |
 
 The pause keeps a batch that the journal refuses from costing the cluster a takeover every lease. The leader's

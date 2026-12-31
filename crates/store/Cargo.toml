@@ -11,10 +11,13 @@ serde_json.workspace = true
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros"] }
 thiserror.workspace = true
 tokio.workspace = true
+# Only for what has nobody to return an error to.
+tracing.workspace = true
 
 [dev-dependencies]
 ostro-sim = { path = "../sim" }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres"] }
+tokio = { workspace = true, features = ["io-util", "net"] }
 # What Postgres warns of reaches only the log.
 tracing-subscriber.workspace = true
 

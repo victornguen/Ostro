@@ -4,7 +4,11 @@
 use std::time::Duration;
 
 use ostro_core::model::{Ms, RunId};
-use sqlx::postgres::{PgListener, PgPoolOptions};
+use sqlx::ConnectOptions;
+use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
+use tokio::sync::watch;
+use tokio::time::{sleep, timeout};
+use tracing::warn;
 
 use crate::{Journal, PLAIN_NAME, Store, StoreError, journal_options, millis};
 
@@ -15,6 +19,10 @@ pub const MOST_BYTES: usize = 16 * 1024 * 1024;
 const FACT_DAYS_AHEAD: i32 = 7;
 const FACT_DAYS_KEPT: i32 = 30;
 const CHANNEL: &str = "ostro_journal";
+/// How long one notification may take, a new session for it included. sqlx sets no limit, and a host may vanish.
+const TELL: Duration = Duration::from_secs(2);
+/// The pause after one that failed.
+const TELL_AGAIN: Duration = Duration::from_secs(1);
 
 /// Facts of shard `$1` after seq `$2` for which `$only` holds, in ascending seq: at most `$3`, and none that takes their
 /// payloads over `$4` bytes but the first. Beside each what `$before` selects. One statement, so that this is of the same
@@ -128,6 +136,8 @@ impl Store {
     pub async fn connect_as(url: &str, shard: i16, holder: &str) -> Result<Self, StoreError> {
         check_holder(holder)?;
         let options = journal_options(url)?;
+        let (committed, commits) = watch::channel(0);
+        tokio::spawn(tell(options.clone(), shard, commits));
         // sqlx cannot set keepalives on its side; the server's settings let Postgres drop a leader that vanished.
         let options = options.application_name(holder).options([
             // Overrides a weaker default of the database or role: effects follow a commit only once a synchronous
@@ -141,7 +151,7 @@ impl Store {
             ("tcp_keepalives_count", "3"),
         ]);
         let pool = PgPoolOptions::new().max_connections(1).acquire_timeout(Duration::from_secs(5));
-        Ok(Self { journal: Journal::Postgres(pool.connect_with(options).await?), shard })
+        Ok(Self { journal: Journal::Postgres(pool.connect_with(options).await?), shard, committed: Some(committed) })
     }
 
     /// Takes the lease if it has expired, or nobody ever held it, by the database's clock. Only on a store from
@@ -188,7 +198,8 @@ impl Store {
 
     /// Commits a batch in one transaction: the lease statement checks the epoch and that the journal still ends at
     /// `prev_seq`, moves it to `prev_seq + facts.len()` and renews the lease; then the facts with the seqs after
-    /// `prev_seq`, the run keys and the notification. An empty batch only renews. Returns the new `last_seq`.
+    /// `prev_seq` and the run keys. An empty batch only renews. Returns the new `last_seq`; the notification of it
+    /// follows by itself ([`tell`]).
     ///
     /// [`StoreError::Unknown`] means the batch may or may not be in the journal: the caller must step down and must
     /// not assume either. A caller that stops waiting for this call has to treat that the same way.
@@ -227,7 +238,7 @@ impl Store {
                             unnest($8::text[], $9::text[], $10::bigint[], $11::integer[])
                                 as k (flow, key, run, generation)
                    )
-                   select l.last_seq from lease l, pg_notify($12, l.shard || ':' || l.last_seq)";
+                   select last_seq from lease";
         let query = sqlx::query_scalar(sql)
             .bind(self.shard)
             .bind(epoch)
@@ -239,8 +250,7 @@ impl Store {
             .bind(keys.iter().map(|key| key.flow).collect::<Vec<_>>())
             .bind(keys.iter().map(|key| key.key).collect::<Vec<_>>())
             .bind(keys.iter().map(|key| key.run).collect::<Vec<_>>())
-            .bind(keys.iter().map(|key| key.generation).collect::<Vec<_>>())
-            .bind(CHANNEL);
+            .bind(keys.iter().map(|key| key.generation).collect::<Vec<_>>());
         // Until `COMMIT` is sent, a failure leaves nothing behind: the transaction cannot commit without it.
         let mut batch = pool.begin().await?;
         let last_seq: Option<i64> = query.fetch_optional(&mut *batch).await.map_err(|error| match error {
@@ -255,6 +265,9 @@ impl Store {
         // Even an error answer to `COMMIT` does not prove an abort: a session ended while it waits for the
         // synchronous standby has already committed locally.
         batch.commit().await.map_err(StoreError::Unknown)?;
+        if let Some(committed) = &self.committed {
+            committed.send_replace(last_seq);
+        }
         Ok(last_seq)
     }
 
@@ -380,6 +393,54 @@ impl Store {
         let Journal::Postgres(pool) = &self.journal else { return Ok(()) };
         sqlx::query("select drop_old_fact_partitions($1)").bind(FACT_DAYS_KEPT).execute(pool).await?;
         Ok(())
+    }
+}
+
+/// Notifies of commits, until the last clone of the leader's store is gone. Not in the batch's own transaction: Postgres
+/// has one lock for the notifications of all its databases, which a transaction keeps until its commit is on disk and on
+/// the synchronous standby, so a batch could time out behind the commit of another database. The commit of a transaction
+/// that only notifies does not wait for the disk. Nor on the leader's connection, or the next batch would wait for that
+/// lock.
+///
+/// A notification that cannot leave is lost, and that only delays: followers also read the journal by themselves.
+async fn tell(options: PgConnectOptions, shard: i16, mut commits: watch::Receiver<i64>) {
+    let options = options.application_name(PLAIN_NAME).options([
+        // The wait for that lock comes in the commit, where `statement_timeout` no longer counts. Shorter than `TELL`,
+        // so that a session given up on this side does not wait on.
+        ("lock_timeout", "500ms"),
+        ("tcp_keepalives_idle", "5"),
+        ("tcp_keepalives_interval", "1"),
+        ("tcp_keepalives_count", "3"),
+    ]);
+    let (mut session, mut failing) = (None, false);
+    // While one notification waits, the commits after it come together in the next.
+    while commits.changed().await.is_ok() {
+        let notice = format!("{shard}:{}", *commits.borrow_and_update());
+        let send = async {
+            // Taken, and given back only when it worked: the next notification does not get a session that may be dead.
+            let mut connection = match session.take() {
+                Some(connection) => connection,
+                None => options.connect().await?,
+            };
+            sqlx::query("select pg_notify($1, $2)").bind(CHANNEL).bind(notice).execute(&mut connection).await?;
+            session = Some(connection);
+            Ok::<_, sqlx::Error>(())
+        };
+        let error = match timeout(TELL, send).await {
+            Ok(Ok(())) => {
+                failing = false;
+                continue;
+            }
+            Ok(Err(error)) => error.to_string(),
+            Err(late) => late.to_string(),
+        };
+        // Once for each outage.
+        if !failing {
+            warn!("a notification of commits is lost, and followers learn of them only by reading on: {error}");
+        }
+        failing = true;
+        // A leader commits up to a hundred times a second, and each time would be a new session.
+        sleep(TELL_AGAIN).await;
     }
 }
 

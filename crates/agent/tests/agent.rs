@@ -954,15 +954,18 @@ async fn a_kill_for_an_attempt_it_does_not_hold_keeps_a_late_assignment_from_sta
 async fn a_task_that_runs_out_of_time_is_killed_and_reported_failed() {
     let mut rig = rig("timeout", &[]).await;
     let mut slow = work(60_000);
-    slow.timeout_ms = Some(300);
+    // It counts from `Start`, before the record is written: a write that takes longer than all of it leaves the task
+    // unstarted, which is another test's case. With other tests at the disk a write takes over half a second at times.
+    let limit = Duration::from_secs(2);
+    slow.timeout_ms = Some(limit.as_millis() as i64);
     let (mut task, pids, _) = rig.prepare(1, slow, "trap '' TERM; sleep 316 & wait", 2).await;
     let started = Instant::now();
     rig.start(1, &mut task).await;
     let result = rig.link.result().await;
     assert_eq!(living(&pids), Vec::<u32>::new(), "reported while these live");
     assert_eq!(failure(&result), Some((true, false)), "its timeout is the task's");
-    assert_eq!(reason(&result), "it ran out of time: 300 ms");
-    assert!(started.elapsed() >= Duration::from_millis(600), "the soft signal got no grace: {:?}", started.elapsed());
+    assert_eq!(reason(&result), "it ran out of time: 2000 ms");
+    assert!(started.elapsed() >= limit + KILL_AFTER, "the soft signal got no grace: {:?}", started.elapsed());
 }
 
 #[tokio::test]
@@ -1654,7 +1657,7 @@ async fn a_hung_disk_holds_up_no_kill_and_no_renewal() {
     }
     assert!(matches!(results[&1], Outcome::Success(_)), "{results:?}");
     assert!(
-        matches!(results[&3], Outcome::Failure(proto::Failure { retry: true, infra: false, .. })),
+        matches!(results[&3], Outcome::Failure(proto::Failure { retry: true, infra: true, .. })),
         "the timeout's failure: {results:?}"
     );
     // Both were written: a join would hang the test, and its fake leader with it, if one never was.
@@ -1663,6 +1666,28 @@ async fn a_hung_disk_holds_up_no_kill_and_no_renewal() {
         assert!(Instant::now() < deadline, "a blocked write was never done");
         sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// The timeout counts from `Start` and the task's code starts once its record is written. A write that takes longer than
+/// all of it is the disk's doing: the platform's failure, since nothing of the task ran.
+#[tokio::test]
+async fn a_task_that_ran_out_of_time_before_its_record_was_written_is_the_platforms_failure() {
+    let mut rig = rig("slowrecord", &[]).await;
+    let mut slow = work(60_000);
+    slow.timeout_ms = Some(500);
+    let (mut task, pids, _) = rig.prepare(1, slow, "sleep 349", 1).await;
+    let fifo = rig.directory.join("a/running/1_2_1_1001.part");
+    assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    rig.link.say(EPOCH, to_agent::Message::Start(token(1))).await;
+    assert!(all_dead(&pids, WAIT).await, "the timeout did not end it");
+    // The disk goes on: the record's write is done, and the result's behind it.
+    let reader = std::thread::spawn(move || std::fs::read(fifo));
+    let result = rig.link.result().await;
+    assert!(reader.is_finished(), "a result was sent before the write ahead of it was done");
+    assert_eq!(failure(&result), Some((true, true)), "charged to a task that never ran");
+    assert_eq!(reason(&result), "its record was not written before it ran out of time: 500 ms");
+    let line = timeout(WAIT, task.read.next_line()).await.expect("its connection is closed");
+    assert!(!matches!(line, Ok(Some(_))), "a task started after its time ran out: {line:?}");
 }
 
 /// Until its record is written its code has not started: it is not renewed, and it ends as a prepared attempt does

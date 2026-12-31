@@ -88,9 +88,11 @@ fn packed() -> String {
     packed.to_string()
 }
 
-/// Until so many statements on the cluster's database wait for a lock.
+/// Until so many statements on the cluster's database wait for a lock. Not the leader's notifications, which wait for
+/// their turn on the server whatever its batches wait for.
 async fn wait_for_lock(cluster: &Cluster, statements: i64) {
-    let sql = "select count(*) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'";
+    let sql = "select count(*) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'
+                 and query not like 'select pg_notify%'";
     let deadline = Instant::now() + Duration::from_secs(5);
     while cluster.count(sql).await < statements {
         assert!(Instant::now() < deadline, "too few statements wait for a lock");

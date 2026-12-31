@@ -66,9 +66,11 @@ async fn last_seq(store: &Store) -> i64 {
 }
 
 /// Returns once every one of these sessions waits for a lock, so the test knows the race is really on.
+/// Not for that of the notifications: a leader's store sends them by a session of its own, whatever its batches wait for.
 async fn waiting(observer: &sqlx::PgPool, holders: &[&str]) {
     let sql = "select count(*) from pg_stat_activity
-               where application_name = any($1) and wait_event_type = 'Lock' and datname = current_database()";
+               where application_name = any($1) and wait_event_type = 'Lock' and datname = current_database()
+                 and query not like 'select pg_notify%'";
     let all = async {
         while sqlx::query_scalar::<_, i64>(sql).bind(holders).fetch_one(observer).await.unwrap() < holders.len() as i64
         {

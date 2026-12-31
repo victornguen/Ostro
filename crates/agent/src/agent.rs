@@ -1537,12 +1537,18 @@ impl Agent {
                     warn!(?key, "its lease ran out: killing it");
                     self.die(key, None);
                 }
-                Stage::Running { started, answered: false, .. }
+                Stage::Running { started, recorded, answered: false, .. }
                     if attempt.timeout.is_some_and(|timeout| now >= *started + timeout) =>
                 {
-                    warn!(?key, "it ran out of time: killing it");
                     let limit = attempt.timeout.map_or(0, |timeout| timeout.as_millis());
-                    self.die(key, Some(failure(true, false, format!("it ran out of time: {limit} ms"))));
+                    // Unrecorded, none of its code ran: the disk had all of its time.
+                    let (infra, what) = if *recorded {
+                        (false, "it ran out of time")
+                    } else {
+                        (true, "its record was not written before it ran out of time")
+                    };
+                    warn!(?key, infra, "{what}: killing it");
+                    self.die(key, Some(failure(true, infra, format!("{what}: {limit} ms"))));
                 }
                 Stage::Running { recorded: false, credited, .. } if now >= *credited + start => {
                     info!(?key, "its record was not written within the start window: discarding it");

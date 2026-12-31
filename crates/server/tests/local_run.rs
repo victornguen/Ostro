@@ -48,8 +48,8 @@ struct Local {
     lines: Receiver<String>,
     printed: Vec<String>,
     errors: Option<JoinHandle<String>>,
-    /// The temporary directory of this run alone.
-    temp: PathBuf,
+    /// The directory of this run alone: `t`, the command's temporary directory, and `bin`, which has the two programs.
+    home: PathBuf,
     /// Pid and last command line of all that was seen running below the command.
     seen: BTreeMap<u32, String>,
 }
@@ -67,14 +67,24 @@ impl Local {
     /// `python -m` with `arguments`, the first of which is the module.
     fn start_module(python: &str, name: &str, arguments: &[&str], commands: Option<&str>) -> Self {
         // Not in the usual place, whose path is long on macOS: a socket goes in it.
-        let temp = PathBuf::from(format!("/tmp/ostro_r_{name}_{}", std::process::id()));
-        std::fs::create_dir_all(&temp).unwrap();
-        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let home = PathBuf::from(format!("/tmp/ostro_r_{name}_{}", std::process::id()));
+        let (temp, bin) = (home.join("t"), home.join("bin"));
+        for directory in [&temp, &bin] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // The core notes its pid before it is the core. One that refuses is gone in a moment, so a look at what runs
+        // hardly ever finds it.
+        let (agent, server) = (agent_binary(), env!("CARGO_BIN_EXE_ostro-server"));
+        std::os::unix::fs::symlink(agent, bin.join("ostro-agent")).unwrap();
+        let noted = format!("#!/bin/sh\necho $$ >> '{}'\nexec '{server}' \"$@\"\n", bin.join("cores").display());
+        std::fs::write(bin.join("ostro-server"), noted).unwrap();
+        std::fs::set_permissions(bin.join("ostro-server"), std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut command = Command::new(python);
         command.arg("-m").args(arguments).current_dir(python_project()).process_group(0);
         // With it the core adds a trace of its own calls to an error.
         command.env("RUST_BACKTRACE", "1");
-        command.env("OSTRO_BIN", agent_binary().parent().unwrap()).env("TMPDIR", &temp).env_remove("OSTRO_COMMANDS");
+        command.env("OSTRO_BIN", &bin).env("TMPDIR", &temp).env_remove("OSTRO_COMMANDS");
         command.envs(commands.map(|commands| ("OSTRO_COMMANDS", commands)));
         // Any of these would stop a program that is given it, or send it to a cluster.
         for name in ["S3_ENDPOINT", "SERVERS", "AGENT_DIR", "CAPACITY", "POOL", "DATABASE_URL", "KILL_AFTER_MS"] {
@@ -93,7 +103,7 @@ impl Local {
             stderr.read_to_string(&mut text).unwrap();
             text
         });
-        Self { child, lines, printed: vec![], errors: Some(errors), temp, seen: BTreeMap::new() }
+        Self { child, lines, printed: vec![], errors: Some(errors), home, seen: BTreeMap::new() }
     }
 
     /// Reads on until a line with `text` in it.
@@ -138,10 +148,19 @@ impl Local {
         assert_eq!((self.count("ostro-agent"), self.count("ostro.runner")), (1, 3), "{:#?}", self.seen);
     }
 
-    /// What of that still runs.
+    /// Every core that the command started, whether or not it was seen.
+    fn cores(&self) -> Vec<u32> {
+        let noted = std::fs::read_to_string(self.home.join("bin/cores")).unwrap_or_default();
+        noted.lines().map(|pid| pid.parse().unwrap()).collect()
+    }
+
+    /// What still runs of all that was seen, and of the cores.
     fn left(&self) -> Vec<u32> {
         let same = |(pid, command): &(&u32, &String)| command_of(**pid).as_ref() == Some(*command);
-        self.seen.iter().filter(same).map(|(pid, _)| *pid).collect()
+        let mut left: BTreeSet<u32> = self.seen.iter().filter(same).map(|(pid, _)| *pid).collect();
+        let is_core = |pid: &u32| command_of(*pid).is_some_and(|command| command.contains("ostro-server local"));
+        left.extend(self.cores().into_iter().filter(is_core));
+        left.into_iter().collect()
     }
 
     /// Ctrl-C at a terminal: SIGINT to every process of the foreground group.
@@ -171,15 +190,17 @@ impl Local {
         assert_eq!(self.left(), [0; 0], "still running after:\n{printed}\n{errors}");
         assert_eq!(self.directories(), Vec::<PathBuf>::new(), "still there after:\n{printed}\n{errors}");
         let code = status.code();
-        // Or nothing was found left of what was never seen. A refusal may come before there is a worker.
+        // Or nothing was found left of what was never seen. A refusal may come before there is a worker, but it is a
+        // core that refuses.
+        assert!(!self.cores().is_empty(), "no core was started:\n{printed}\n{errors}");
         let expected = ["ostro-server local", "ostro-agent", "ostro.runner"];
         let seen = code == Some(2) || expected.iter().all(|what| self.count(what) > 0);
-        assert!(seen && !self.seen.is_empty(), "not all of {expected:?} in {:#?}\n{printed}\n{errors}", self.seen);
+        assert!(seen, "not all of {expected:?} in {:#?}\n{printed}\n{errors}", self.seen);
         (code.unwrap_or_else(|| panic!("{status}:\n{printed}\n{errors}")), printed, errors)
     }
 
     fn directories(&self) -> Vec<PathBuf> {
-        std::fs::read_dir(&self.temp).unwrap().map(|entry| entry.unwrap().path()).collect()
+        std::fs::read_dir(self.home.join("t")).unwrap().map(|entry| entry.unwrap().path()).collect()
     }
 }
 
@@ -193,7 +214,7 @@ impl Drop for Local {
         for pid in left {
             drop(Command::new("kill").args(["-s", "KILL", &pid.to_string()]).stderr(Stdio::null()).status());
         }
-        drop(std::fs::remove_dir_all(&self.temp));
+        drop(std::fs::remove_dir_all(&self.home));
     }
 }
 

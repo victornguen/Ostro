@@ -514,7 +514,9 @@ mod linux {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::process::Stdio;
+    use std::sync::OnceLock;
 
     fn alive(pid: u32) -> bool {
         let state = std::process::Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
@@ -924,29 +926,50 @@ mod tests {
         let (_child, pids) = tree(&script, 2).await;
         let root = identify(pids[0], None).await.unwrap().unwrap();
         let grace = Duration::from_secs(3);
-        let started = Instant::now();
-        // Late in the grace, so that a grace started again would end well after the first.
-        let failed = std::sync::atomic::AtomicBool::new(false);
+        // The reads so far; when the first one after the soft signal began, which is the second; which one failed; and
+        // the state of the task three reads later.
+        let reads = AtomicU64::new(0);
+        let (asked, failed, stopped) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
+        // When the last read was done, and the longest time from one read to the next.
+        let (done, gap) = (Cell::new(Instant::now()), Cell::new(Duration::ZERO));
         let read = || async {
-            if started.elapsed() >= grace * 9 / 10 && !failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                return Err(io::Error::other("made up: too many open files"));
+            gap.set(gap.get().max(done.get().elapsed()));
+            let number = reads.fetch_add(1, Ordering::SeqCst) + 1;
+            if number >= 2 {
+                // So late in the grace that it is over when the read is tried again, a second later.
+                let asked: &Instant = asked.get_or_init(Instant::now);
+                if asked.elapsed() >= grace * 3 / 4 && failed.set(number).is_ok() {
+                    done.set(Instant::now());
+                    return Err(io::Error::other("made up: too many open files"));
+                }
             }
-            read_table().await
+            // The first read after the failure ends the wait, the second finds whom to stop, and the third comes after
+            // they were stopped. In a grace that began again none is stopped yet. Counted in reads and not in time: a
+            // read and a signal start a program each, which on a busy machine takes seconds in all.
+            if failed.get().is_some_and(|failed| number == failed + 3) {
+                let state =
+                    std::process::Command::new("ps").args(["-o", "stat=", "-p", &root.pid.to_string()]).output();
+                stopped.set(String::from_utf8(state.unwrap().stdout).unwrap()).unwrap();
+            }
+            let table = read_table().await;
+            done.set(Instant::now());
+            table
         };
         let ended = tokio::time::timeout(Duration::from_secs(20), async {
             while end_reading(std::slice::from_ref(&root), grace, read).await.is_err() {}
         });
         ended.await.unwrap();
-        let took = started.elapsed();
         let left: Vec<u32> = pids.iter().copied().filter(|pid| alive(*pid)).collect();
         signal("KILL", left.iter().map(u32::to_string)).await;
         let terms = std::fs::read_to_string(&terms).unwrap_or_default().lines().count();
         std::fs::remove_dir_all(&directory).unwrap();
         assert!(left.is_empty(), "still alive: {left:?}");
         assert_eq!(terms, 1, "the soft signal was sent {terms} times");
-        // One grace and the kill; a grace started again at the failure cannot end before 1.9 graces. The bound is
-        // close under that, to leave a machine busy with the other tests as much time as it can have.
-        assert!(took < grace * 7 / 4, "the grace was waited again: {took:?}");
+        let stopped = stopped.get().expect("it ended before the third read after the failure");
+        assert!(stopped.starts_with('T'), "the grace was waited again: the task is in state {stopped:?}");
+        // Nor was it waited without reading. Between two reads there is the pause of a second after the failed one, or
+        // at most one signal.
+        assert!(gap.get() < grace, "the grace was waited again, without a read: {:?}", gap.get());
     }
 
     /// Known gap: a task that does the usual daemon double fork (a child calls `setsid`, forks again, and exits)

@@ -68,10 +68,10 @@ impl Drop for Process {
 }
 
 /// Its database and directory are named after the test and this process, so runs of one test from two checkouts do
-/// not meet. A cluster dropped while its test passes drops its database; a failed run leaves the database and the
-/// directory for its journal and logs. To clean up after one, drop only the database the failure names (the last
-/// component of its `see ...` path) with `drop database NAME with (force)`, and remove that directory: other names
-/// may belong to runs still going on (one whose pid is a live process is).
+/// not meet. A cluster dropped while its test passes drops its database and its directory; a failed run leaves both,
+/// for its journal and logs. To clean up after one, drop only the database the failure names (the last component of
+/// its `see ...` path) with `drop database NAME with (force)`, and remove that directory: other names may belong to
+/// runs still going on (one whose pid is a live process is).
 ///
 /// The test must run on the multi-threaded runtime (`#[tokio::test(flavor = "multi_thread")]`): dropping a cluster
 /// blocks to drop its database.
@@ -210,6 +210,7 @@ impl Drop for Cluster {
         assert_eq!(flavor, tokio::runtime::RuntimeFlavor::MultiThread, "a Cluster needs a multi-threaded runtime");
         self.servers.clear();
         drop_database(&self.admin_url, &self.database);
+        drop(std::fs::remove_dir_all(&self.directory)); // a test may have done it
     }
 }
 

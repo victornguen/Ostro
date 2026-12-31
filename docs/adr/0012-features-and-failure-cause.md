@@ -31,10 +31,10 @@ an older binary cannot live with waits for a feature too (0024).
 **The first feature, `failure-cause`.** A failure an agent reports carries `infra` and `reason`.
 
 - `infra` is set by the agent only: when it failed the attempt for a reason that is not the task's (it restarted
-  under the attempt, it could not prepare the attempt or record its start, it had no random id for it). A task's own
-  failure, its timeout, a task that cannot run as declared, and a task process that ends without an answer are the
-  task's, whether or not the runner host is connected: otherwise user code could choose its budget by exiting, and a
-  task can end its own runner host first.
+  under the attempt, it could not prepare the attempt or record its start in time, it had no random id for it). A
+  task's own failure, its timeout once its start is recorded, a task that cannot run as declared, and a task process
+  that ends without an answer are the task's, whether or not the runner host is connected: otherwise user code could
+  choose its budget by exiting, and a task can end its own runner host first.
 - Code of the flow runs while an attempt is prepared, before `Start`: the runner host imports the flow's modules,
   the attempt's process resolves its entrypoint and evaluates its annotations, and at-fork hooks run. The task's
   function does not run before `Start`. So an attempt whose own process ends before `Start`, or whose identified
@@ -52,6 +52,14 @@ an older binary cannot live with waits for a feature too (0024).
   identified by then, and no refusal, is dropped at no cost: it fails against neither budget. A process that ends,
   or whose connection closes, before it is identified is the task's (above). The spool that cannot record an attempt
   fails it after `Start`, also as the platform's.
+- A spool that is slow is charged like one that fails (changed on 2026-12-31; it was the task's). The timeout counts
+  from `Start`, and the task's code starts once the attempt is recorded, so with a slow disk the timeout can run out
+  before any of that code ran. That is the platform's failure, with the reason "its record was not written before it ran
+  out of time" (`a_task_that_ran_out_of_time_before_its_record_was_written_is_the_platforms_failure`). It still counts
+  from `Start`, and not from the record, so that an attempt behind a disk that hangs is ended and reported by its
+  timeout. Once the record is written the timeout is the task's, however much of it the write took. A slow write does
+  not make the agent refuse work, as a failed one does, and the retry comes at once: a disk that stays slow can spend
+  all of the platform's budget of a task with a short timeout.
 - The agent's preparing deadline (`OSTRO_ACCEPT_MS`, 8 s from the assignment's arrival) ends before the core's
   accept deadline (10 s from its decision to assign, which comes before the commit), so by default an attempt that
   hangs while prepared spends the task's retry. The gap reopens only when the deadline is configured at or above the
