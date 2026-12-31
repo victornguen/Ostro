@@ -72,7 +72,7 @@ def load(n: int) -> int:
 
 The task above waits 10, 20 and 40 seconds.
 
-`timeout` ends an attempt that runs too long. That counts as a failure of the task, and is retried like one. One case is the platform's: the time ran out before the agent had recorded the attempt's start, so none of the task's code ran.
+`timeout` ends an attempt that runs too long. That counts as a failure of the task, and is retried like one. One case is the platform's, once `failure-cause` is enabled: the time ran out before the agent had recorded the attempt's start, so none of the task's code ran.
 
 Most failures of a task are retried this way. That includes everything a [command task](/guides/command-tasks) gets wrong in its outputs, such as an output that it did not declare. A few are not retried:
 

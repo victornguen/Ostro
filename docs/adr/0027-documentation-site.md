@@ -8,7 +8,7 @@ builds it. Whoever wants to know what it is, or to write a first flow, had no pl
 ## Decision
 
 A static site in `website/`, built by VitePress 1.6.4, in English at `/` and in Russian at `/ru/`. It is built and
-served on one's own machine (`npm ci && npm run dev`, <http://127.0.0.1:7490>). Nothing publishes it.
+served on one's own machine (`npm ci && npm run build && npm run preview`, <http://127.0.0.1:7490>). Nothing publishes it.
 
 **What it holds.** A home page, "How it works", a quick start, and four sections: Learn (the ideas, in reading order),
 Guides (one task each), Reference (every name of the SDK and of the test kit, every command, every setting, every kind
@@ -50,6 +50,11 @@ not there and when the framework rewords one of the six labels that the site tra
 - The pages say what the code did when they were written. Nothing ties a sentence to the line it describes; the
   reference pages are the first to go stale when a name or a default changes.
 - One more lockfile to keep under the licence rule.
+- `npm audit` names the framework's bundler, Vite 5 with esbuild 0.21, for its development server (`npm run dev`): a
+  page open in the same browser can ask that server for what it serves, and a development server that listens beyond
+  the machine can be made to run code. VitePress 1 has no release with a later bundler. So the scripts bind to
+  127.0.0.1, the site is read from its built pages (`preview`), which hold none of that code, and the development
+  server is for whoever edits a page, while they edit. Nothing in CI runs `npm audit`, for the console either.
 
 ## Not done
 

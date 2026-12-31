@@ -140,7 +140,8 @@ export default defineConfig({
             link.attrSet("aria-label", link.attrGet("aria-label")!.replace("Permalink to", "Ссылка на раздел"));
       });
       // A table wider than a narrow screen scrolls inside its own sheet, and the page stays still.
-      md.renderer.rules.table_open = () => '<div class="table-sheet"><table>\n';
+      // The sheet takes the focus that the default theme gives a table, so that the keyboard can scroll it.
+      md.renderer.rules.table_open = () => '<div class="table-sheet" tabindex="0"><table>\n';
       md.renderer.rules.table_close = () => "</table></div>\n";
       const fence = md.renderer.rules.fence!;
       md.renderer.rules.fence = (...args) => {

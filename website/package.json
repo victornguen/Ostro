@@ -3,10 +3,10 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vitepress dev --port 7490",
+    "dev": "vitepress dev --host 127.0.0.1 --port 7490",
     "build": "vitepress build",
     "test": "node --test parity.test.ts '.vitepress/theme/**/*.test.ts'",
-    "preview": "vitepress preview --port 7490"
+    "preview": "vitepress preview --host 127.0.0.1 --port 7490"
   },
   "devDependencies": {
     "@fontsource-variable/geist": "^5",

@@ -112,7 +112,7 @@ refused. Every parameter and the return value need an annotation (`-> None` if i
 | --- | --- | --- | --- | --- |
 | `retry` | [`Retry`](#retry) | `Retry()`, one attempt | see [Retry](#retry) | Whether a failed attempt is tried again. |
 | `limits` | list or tuple of [`Limit`](#limit) or `Limit.use(n)` | none | each limit once | Capacity that the task holds while it has a place on a worker. |
-| `timeout` | `timedelta` or `None` | `None` | 1 ms to ten years | The agent ends an attempt that runs longer, and `retry` applies. With `failure-cause` enabled its reason reads `it ran out of time: N ms`. If the time runs out before the agent has recorded the attempt's start, none of the task's code ran and the failure is the platform's. |
+| `timeout` | `timedelta` or `None` | `None` | 1 ms to ten years | The agent ends an attempt that runs longer, and `retry` applies. With `failure-cause` enabled its reason reads `it ran out of time: N ms`. If the time runs out before the agent has recorded the attempt's start, none of the task's code ran: with `failure-cause` enabled that is the platform's failure, with the reason `its record was not written before it ran out of time: N ms`; until then it uses up one of the task's own attempts. |
 | `lease` | `timedelta` | 5 minutes | 1 ms to ten years | How long an attempt goes on when no renewal of it is answered. |
 | `rule` | `"all_success"`, `"all_done"` or `"any_failed"` | `"all_success"` | those three | When the task is ready, see below. |
 | `mode` | `"warm"` or `"pod"` | `"warm"` | those two | Checked and written into the compiled flow. Nothing acts on it. |

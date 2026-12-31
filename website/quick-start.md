@@ -91,7 +91,7 @@ double#1 succeeded after 0.11 s: 6
 flaky#1 started
 flaky#1 | [chain/local-1798589756810-74300/1/flaky attempt 1] flaky(6)
 flaky#1 | Traceback (most recent call last):
-flaky#1 |   File ".../python/ostro/runner.py", line 403, in _run
+flaky#1 |   File ".../python/ostro/runner.py", line 457, in _run
 flaky#1 |     value = fn(*bound.args, **bound.kwargs)
 flaky#1 |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 flaky#1 |   File ".../examples/demo.py", line 33, in flaky

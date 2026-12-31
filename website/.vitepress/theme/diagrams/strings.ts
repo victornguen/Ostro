@@ -201,7 +201,7 @@ const en = {
     captions: [
       {
         title: "Assigned",
-        text: "The leader commits `TaskAssigned` and only then sends `Assign`. The agent has a process forked, which finds the task's function without calling it. Then the agent answers `Accepted`.",
+        text: "The leader commits `TaskAssigned` and only then sends `Assign`. The agent has a process forked and made ready, without calling the task's function. Then the agent answers `Accepted`.",
       },
       {
         title: "Accepted",
@@ -303,10 +303,10 @@ const en = {
     hint: { title: "Every change of state is a fact", text: "Point at a state, or select it, to see which facts lead into it, and from where." },
     told: {
       pending: "All tasks of a run begin here once it starts. The task waits for the tasks before it.",
-      ready: "The tasks before it ended as its rule asks, or the wait for a retry is over. `AssignmentAbandoned` brings it back when no agent accepted in time.",
+      ready: "The tasks before it ended as its rule asks, or the wait for a retry is over. `AssignmentAbandoned` brings it back when an assignment led to no start: for example, the agent did not accept in time, or it is gone.",
       assigned: "The leader chose an agent, and the task takes its slots. The fact carries the number of the attempt.",
       running: "The agent accepted. It is told to start only after this fact is committed.",
-      succeeded: "One result was accepted, and the task never leaves this state. A suspected attempt can still bring it here, until a new one is assigned.",
+      succeeded: "One result was accepted, and the task never leaves this state. It usually comes from `running`. A suspected attempt can still bring it here from `retry_wait` or `ready`, until a new one is assigned.",
       retry_wait: "The attempt failed, or was silent past its lease and the margin, and the task may try again. The fact says when.",
       failed: "The same two facts, but this time they name no next attempt. The task never leaves this state.",
       skipped: "The tasks before it ended in a way that its rule does not run on. It had no attempt. The fact says which of the two it is.",
@@ -326,8 +326,8 @@ const en = {
         ["renewed", "asks every 3 s", "renewed", "the lease would end"],
         ["renewed", "asks every 3 s", "the agent ends the task"],
       ],
-      note: "Drawn to scale for the default lease of 5 minutes, renewed every 75 seconds. The lease counts from the last renewal that was answered.",
-      alt: "Two time lines of a task with a lease of 5 minutes, renewed every 75 seconds. In the first, no server leads for two and a half minutes. The agent asks again every 3 seconds, and the new leader answers before the lease ends, so the task goes on. In the second, nobody leads for longer. The lease ends 5 minutes after the last answered renewal, and the agent ends the task.",
+      note: "Drawn to scale for the default lease of 5 minutes, renewed every 75 seconds. The lease counts from when the last answered renewal was sent.",
+      alt: "Two time lines of a task with a lease of 5 minutes, renewed every 75 seconds. In the first, no server leads for two and a half minutes. The agent asks again every 3 seconds, and the new leader answers before the lease ends, so the task goes on. In the second, nobody leads for longer. The lease ends 5 minutes after the last answered renewal was sent, and the agent ends the task.",
     },
     slot: {
       titles: ["Nobody says that the worker is dead", "An operator confirms it"],
@@ -445,7 +445,7 @@ const ru: typeof en = {
       },
       storage: {
         title: "Объектное хранилище",
-        text: "Здесь лежат значения, переданные по ссылке, вывод задач, опубликованный исходный код и упакованный код. Процесс задачи пишет и читает значения через адреса, которые агент подписывает на 15 минут. Логи загружает агент. Серверы читают логи и исходный код для консоли.",
+        text: "Здесь лежат значения, переданные по ссылке, вывод задач, опубликованный исходный код и упакованный код. Процесс задачи пишет и читает значения через URL, которые агент подписывает на 15 минут. Логи отправляет агент. Серверы читают логи и исходный код для консоли.",
       },
     },
   },
@@ -575,7 +575,7 @@ const ru: typeof en = {
     captions: [
       {
         title: "Назначена",
-        text: "Лидер фиксирует `TaskAssigned` и только затем отправляет `Assign`. Для попытки создается отдельный процесс; он находит функцию задачи, но не вызывает ее. После этого агент отвечает `Accepted`.",
+        text: "Лидер фиксирует `TaskAssigned` и только затем отправляет `Assign`. Для попытки создается и готовится отдельный процесс; функцию задачи он не вызывает. После этого агент отвечает `Accepted`.",
       },
       {
         title: "Принята",
@@ -595,7 +595,7 @@ const ru: typeof en = {
       none: "процесса нет",
       ready: "создан, ждет",
       writes: "пишет временный файл",
-      asked: "адрес на 15 минут",
+      asked: "URL на 15 минут",
       wrote: "ответ отдан",
       reads: "нужны данные",
       read: "читает строки",
@@ -611,7 +611,7 @@ const ru: typeof en = {
       },
       {
         title: "Задача спрашивает, куда писать",
-        text: "Агент подписывает адрес для одного этого объекта, на 15 минут. Задача получает адрес, а не секрет хранилища.",
+        text: "Агент подписывает URL для одного этого объекта, на 15 минут. Задача получает URL, а не секрет хранилища.",
       },
       {
         title: "Задача отправляет данные",
@@ -627,7 +627,7 @@ const ru: typeof en = {
       },
       {
         title: "Читатель получает ту самую версию",
-        text: "После старта задача просит адрес у своего агента. В адресе указана записанная версия, поэтому более поздняя запись по тому же ключу не изменит прочитанное.",
+        text: "После старта задача просит URL у своего агента. В URL указана записанная версия, поэтому более поздняя запись по тому же ключу не изменит прочитанное.",
       },
     ],
   },
@@ -652,7 +652,7 @@ const ru: typeof en = {
       },
       {
         title: "За ним следующий пакет",
-        text: "`TaskRunning` зафиксирован, и уходит `Start`. Если пакет отклонен из-за чужой эпохи, ничего из того, что его ждало, не отправится, а лидер сложит полномочия.",
+        text: "`TaskRunning` зафиксирован, и уходит `Start`. Если защита от прежнего лидера отклоняет пакет, ничего из того, что его ждало, не отправится, а лидер сложит полномочия.",
       },
     ],
   },
@@ -662,8 +662,7 @@ const ru: typeof en = {
     queue: "Готовые задачи, дольше всех ждущая — первая",
     needs: ["нужно 3", "нужно 1", "без лимита"],
     reasons: [
-      "Лимит заполнен: занято 3 из 4.",
-      "Место придержано для задачи впереди, которой нужно больше, чем свободно.",
+      ...en.limits.reasons.slice(0, 2),
       "Уходит агенту, у которого есть место.",
     ],
     note: "Одно место свободно, и `small_query` в него поместилась бы. Но `big_query` ждет дольше, и ей нужно три. Поэтому место придержано для нее: иначе легкие задачи обходили бы ее бесконечно.",
@@ -676,10 +675,10 @@ const ru: typeof en = {
     hint: { title: "Каждая смена состояния — это факт", text: "Наведите указатель на состояние или выберите его, чтобы увидеть, какие факты к нему ведут и откуда." },
     told: {
       pending: "Здесь начинают все задачи запуска, как только он начат. Задача ждет тех, что стоят перед ней.",
-      ready: "Предыдущие задачи завершились так, как требует ее правило, или закончилось ожидание повтора. `AssignmentAbandoned` возвращает задачу сюда, если агент не принял ее вовремя.",
+      ready: "Предыдущие задачи завершились так, как требует ее правило, или закончилось ожидание повтора. `AssignmentAbandoned` возвращает задачу сюда, если назначение не дошло до старта: например, агент не принял ее вовремя или его больше нет.",
       assigned: "Лидер выбрал агента, и задача занимает свои места. В факте записан номер попытки.",
       running: "Агент принял задачу. Команду на старт он получит только после фиксации этого факта.",
-      succeeded: "Принят один результат, и это состояние окончательное. Сюда же может привести попытка, которую сочли потерянной, пока не назначена новая.",
+      succeeded: "Принят один результат, и это состояние окончательное. Обычно задача приходит сюда из `running`. Попытка под подозрением может привести ее и из `retry_wait` или `ready`, пока не назначена новая.",
       retry_wait: "Попытка завершилась ошибкой или молчала дольше аренды и запаса, но задаче можно попробовать еще раз. Когда именно, сказано в факте.",
       failed: "Те же два факта, но следующей попытки в них уже нет. Это состояние окончательное.",
       skipped: "Предыдущие задачи завершились так, что по своему правилу эта не выполняется. Попыток у нее не было. Какое из двух состояний наступило, сказано в факте.",
@@ -699,8 +698,8 @@ const ru: typeof en = {
         ["продлена", "запрос каждые 3 с", "продлена", "аренда кончилась бы"],
         ["продлена", "запрос каждые 3 с", "агент завершает задачу"],
       ],
-      note: "В масштабе, для аренды по умолчанию: 5 минут, продление каждые 75 секунд. Срок считается от последнего продления, на которое пришел ответ.",
-      alt: "Две временные шкалы задачи с арендой 5 минут, которая продлевается каждые 75 секунд. На первой лидера нет две с половиной минуты. Агент повторяет запрос каждые 3 секунды, новый лидер отвечает до конца аренды, и задача продолжается. На второй лидера нет дольше. Аренда кончается через 5 минут после последнего продления с ответом, и агент завершает задачу.",
+      note: "В масштабе, для аренды по умолчанию: 5 минут, продление каждые 75 секунд. Срок считается с отправки последнего продления, на которое пришел ответ.",
+      alt: "Две временные шкалы задачи с арендой 5 минут, которая продлевается каждые 75 секунд. На первой лидера нет две с половиной минуты. Агент повторяет запрос каждые 3 секунды, новый лидер отвечает до конца аренды, и задача продолжается. На второй лидера нет дольше. Аренда кончается через 5 минут после отправки последнего продления, на которое пришел ответ, и агент завершает задачу.",
     },
     slot: {
       titles: ["Никто не сообщил, что воркера больше нет", "Оператор это подтвердил"],
@@ -710,11 +709,11 @@ const ru: typeof en = {
         [["", "не работает"], ["занято", "свободно"]],
       ],
       moments: [
-        ["продлена", "сбой", "5 мин: конец аренды", "еще 60 с: место свободно"],
-        ["продлена", "сбой", "`agent-gone`: место свободно"],
+        ["последнее продление", "воркер упал", "5 мин: конец аренды", "еще 60 с: место свободно"],
+        ["последнее продление", "воркер упал", "`agent-gone`: место свободно"],
       ],
       note: "В масштабе, для аренды по умолчанию: 5 минут. Лидер видит не то, что воркер упал, а только то, что он молчит.",
-      alt: "Две временные шкалы места в лимите, которое держит задача на упавшем воркере. На первой аренда кончается через 5 минут после последнего продления, а место освобождается еще через 60 секунд. На второй оператор выполняет agent-gone, и место освобождается сразу.",
+      alt: "Две временные шкалы места, когда воркер упал вскоре после последнего продления. На первой аренда кончается через 5 минут после этого продления, а место освобождается еще через 60 секунд. На второй оператор выполняет agent-gone, и место освобождается сразу.",
     },
     leader: {
       titles: [""],

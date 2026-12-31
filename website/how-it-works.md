@@ -55,8 +55,8 @@ What a failure costs depends on whose it was.
 
 | What happened | What it costs |
 | --- | --- |
-| The function raised an error, ran past its timeout, or its process ended without an answer or was not ready in time | One of the task's own attempts. You set their number and the wait between them. The default is a single attempt. |
-| The worker was lost, or its agent could not do its part | One of three attempts that the platform allows itself for each task. At the third such loss the task fails. |
+| The function raised an error, ran past its timeout, or its process ended without an answer, or a process that the agent knows was not ready in time (a task of published code loses nothing for that) | One of the task's own attempts. You set their number and the wait between them. The default is a single attempt. |
+| The worker was lost, or its agent could not do its part: for example, the time ran out before it had recorded the attempt's start | One of three attempts that the platform allows itself for each task. At the third such loss the task fails. |
 | The assignment was never accepted | Nothing. The task is ready again. |
 
 For failures that an agent reports about itself, the second row holds once an operator has enabled the feature `failure-cause`. Until then they count against the task's own attempts.

@@ -743,6 +743,10 @@
   .is-slot .moments {
     height: 78px;
   }
+  /* The last renewal and the death stand close together: a word on each line. */
+  .is-slot .moment:nth-child(-n + 2) span {
+    max-width: 68px;
+  }
   .moment.is-low::before {
     height: 48px;
   }

@@ -13,16 +13,17 @@ const NODES: Node[] = [
   { id: "ready", mark: "wait", facts: ["TaskReady", "AssignmentAbandoned"], from: ["pending", "retry_wait", "assigned"] },
   { id: "assigned", mark: "wait", facts: ["TaskAssigned"], from: ["ready"] },
   { id: "running", mark: "run", facts: ["TaskRunning"], from: ["assigned"] },
-  { id: "succeeded", mark: "done", facts: ["TaskSucceeded"], from: ["running"] },
+  { id: "succeeded", mark: "done", facts: ["TaskSucceeded"], from: ["running", "retry_wait", "ready"] },
   { id: "retry_wait", mark: "wait", facts: ["TaskFailed", "AttemptSuspected"], from: ["running"] },
   { id: "failed", mark: "fail", facts: ["TaskFailed", "AttemptSuspected"], from: ["running"] },
   { id: "skipped", names: ["upstream_failed", "not_taken"], mark: "off", facts: ["TaskSkipped"], from: ["pending"] },
   { id: "cancelling", mark: "off", facts: ["TaskCancelling"], from: ["assigned", "running"] },
   { id: "cancelled", mark: "off", facts: ["TaskCancelled"], from: ["cancelling", "pending", "ready", "retry_wait"] },
 ];
-// Any state that is not final can be cancelled. Those ways are told and not drawn.
-const lines = NODES.flatMap(({ id, from }) =>
-  from.filter((source) => !id.startsWith("cancel") || source === "cancelling").map((source) => ({ id: `${source}-${id}`, from: source, to: id, arrow: true })),
+// Told and not drawn: any state that is not final can be cancelled, and a suspected attempt can still succeed.
+const UNDRAWN = ["pending-cancelled", "ready-cancelled", "retry_wait-cancelled", "assigned-cancelling", "running-cancelling", "retry_wait-succeeded", "ready-succeeded"];
+const lines = NODES.flatMap(({ id, from }) => from.map((source) => ({ id: `${source}-${id}`, from: source, to: id, arrow: true }))).filter(
+  (line) => !UNDRAWN.includes(line.id),
 );
 
 const words = useWords();

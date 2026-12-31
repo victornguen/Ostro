@@ -51,7 +51,7 @@ The console asks the server for fresh data at the interval you choose. A tab in 
 
 ## Overview
 
-The Overview shows the unfinished runs, those that need attention first or the newest first. Each row gives the reason for its place in the list. Beside them are the recent attempts against the clock, the limits, the pools and their agents, and the runs that ended last.
+The Overview shows the unfinished runs, those that need attention first or the newest first. Where something holds a run up, its row says what. Beside them are the recent attempts against the clock, the limits, the pools and their agents, and the runs that ended last.
 
 With history, it also says how many runs failed in the last 24 hours and links to all failed runs.
 

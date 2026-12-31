@@ -39,14 +39,14 @@ const lease: Drawing = {
 };
 // Minutes, the last renewal at 0.2: lease 5, margin 1.
 const slot: Drawing = {
-  length: 7.6,
+  length: 8,
   lines: [
     {
-      lanes: [{ spans: [[0, 1, "run"], [1, 7.6, "off"]], renewed: [0.2] }, { spans: [[0, 6.2, "run"], [6.2, 7.6, "free"]] }],
+      lanes: [{ spans: [[0, 1, "run"], [1, 8, "off"]], renewed: [0.2] }, { spans: [[0, 6.2, "run"], [6.2, 8, "free"]] }],
       moments: [{ at: 0.2, low: true, words: "start" }, { at: 1, words: "start" }, { at: 5.2, words: "end" }, { at: 6.2, low: true, words: "end" }],
     },
     {
-      lanes: [{ spans: [[0, 1, "run"], [1, 7.6, "off"]], renewed: [0.2] }, { spans: [[0, 2.7, "run"], [2.7, 7.6, "free"]] }],
+      lanes: [{ spans: [[0, 1, "run"], [1, 8, "off"]], renewed: [0.2] }, { spans: [[0, 2.7, "run"], [2.7, 8, "free"]] }],
       moments: [{ at: 0.2, low: true, words: "start" }, { at: 1, words: "start" }, { at: 2.7, words: "start" }],
     },
   ],
