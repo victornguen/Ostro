@@ -1,3 +1,3 @@
-module ostro.dev/sdk
+module ostro.invalid/sdk
 
 go 1.25

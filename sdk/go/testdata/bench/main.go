@@ -5,7 +5,7 @@ import (
 	"context"
 	"math"
 
-	"ostro.dev/sdk"
+	"ostro.invalid/sdk"
 )
 
 type order struct {

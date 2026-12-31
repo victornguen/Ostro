@@ -96,6 +96,15 @@ jobs:
       # Each test starts three servers and some measure a takeover: one at a time, so they do not compete for the CPU.
       # This includes the upgrade test, which runs the older server beside this build's.
       - run: cargo test -p ostro-server --locked --no-fail-fast -- --test-threads=1
+      # A failed test of this suite keeps the directory of its servers' logs and names it; the runner's disk goes with
+      # the job, so say here what the servers said.
+      - name: what the servers of a failed test said
+        if: failure()
+        run: |
+          for log in /tmp/ostro_test_server_*/*.log; do
+            [ -e "$log" ] || continue
+            echo "::group::$log"; tail -n 300 "$log"; echo "::endgroup::"
+          done
       - run: cargo run --release --locked -p ostro-sim -- 20000
 
   licences:

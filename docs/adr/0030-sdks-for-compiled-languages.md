@@ -50,7 +50,8 @@ and the input named, and nothing is written. The server's check still refuses a 
 
 **Each SDK is a project of its own.** The Rust one is a Cargo workspace apart from the system's, with `serde`,
 `serde_json` and `sha2` and nothing of `crates/`; it passes the system's `deny.toml`. The Go one is a module of the
-standard library alone. `ostro.dev/sdk`, the Go module's path, is a placeholder until one is published.
+standard library alone. `ostro.invalid/sdk`, the Go module's path, is a placeholder until one is published: a name that no host can
+answer for, so that a project without the `replace` line fetches nothing from anybody.
 
 ## What this costs
 

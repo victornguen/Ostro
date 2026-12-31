@@ -6,13 +6,13 @@ on the server or the agent.
 
 ## Install
 
-The module is not published, and `ostro.dev/sdk` is a placeholder for its path. Point your `go.mod` at a checkout of
+The module is not published, and `ostro.invalid/sdk` is a placeholder for its path. Point your `go.mod` at a checkout of
 this repository:
 
 ```
-require ostro.dev/sdk v0.0.0
+require ostro.invalid/sdk v0.0.0
 
-replace ostro.dev/sdk => ../ostro/sdk/go
+replace ostro.invalid/sdk => ../ostro/sdk/go
 ```
 
 It needs Go 1.25 or later and uses the standard library only.

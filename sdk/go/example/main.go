@@ -15,7 +15,7 @@ import (
 	"fmt"
 	"time"
 
-	"ostro.dev/sdk"
+	"ostro.invalid/sdk"
 )
 
 // Order is one row of the table that extract returns. The json names are the columns.

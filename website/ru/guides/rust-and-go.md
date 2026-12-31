@@ -13,7 +13,7 @@ description: Как написать поток и его задачи цели�
 
 ## Подключить SDK
 
-Ни один из двух SDK не опубликован в реестре пакетов. Подключайте его по пути из копии репозитория. Путь модуля Go `ostro.dev/sdk` — временная заглушка. Для Rust нужна версия 1.100 или новее. Для Go нужна версия 1.25 или новее, а его SDK использует только стандартную библиотеку.
+Ни один из двух SDK не опубликован в реестре пакетов. Подключайте его по пути из копии репозитория. Путь модуля Go `ostro.invalid/sdk` — временная заглушка. Для Rust нужна версия 1.100 или новее. Для Go нужна версия 1.25 или новее, а его SDK использует только стандартную библиотеку.
 
 ::: code-group
 
@@ -26,9 +26,9 @@ serde = { version = "1", features = ["derive"] }
 
 ```text [Go]
 // go.mod
-require ostro.dev/sdk v0.0.0
+require ostro.invalid/sdk v0.0.0
 
-replace ostro.dev/sdk => ../ostro/sdk/go
+replace ostro.invalid/sdk => ../ostro/sdk/go
 ```
 
 :::
@@ -143,7 +143,7 @@ import (
 	"fmt"
 	"time"
 
-	"ostro.dev/sdk"
+	"ostro.invalid/sdk"
 )
 
 // Order is one row of the table that extract returns. The json names are the columns.

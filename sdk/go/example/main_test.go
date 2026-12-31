@@ -7,7 +7,7 @@ import (
 	"slices"
 	"testing"
 
-	"ostro.dev/sdk"
+	"ostro.invalid/sdk"
 )
 
 func TestRevenueIsAddedUpOnceThePriceServiceIsUp(t *testing.T) {

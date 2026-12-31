@@ -13,7 +13,7 @@ A project builds one program with the SDK. That program compiles the project's f
 
 ## Depend on the SDK
 
-Neither SDK is published to a registry. Depend on it by path, from a checkout of the repository. The Go module path `ostro.dev/sdk` is a placeholder. Rust needs 1.100 or later. Go needs 1.25 or later, and its SDK uses the standard library only.
+Neither SDK is published to a registry. Depend on it by path, from a checkout of the repository. The Go module path `ostro.invalid/sdk` is a placeholder. Rust needs 1.100 or later. Go needs 1.25 or later, and its SDK uses the standard library only.
 
 ::: code-group
 
@@ -26,9 +26,9 @@ serde = { version = "1", features = ["derive"] }
 
 ```text [Go]
 // go.mod
-require ostro.dev/sdk v0.0.0
+require ostro.invalid/sdk v0.0.0
 
-replace ostro.dev/sdk => ../ostro/sdk/go
+replace ostro.invalid/sdk => ../ostro/sdk/go
 ```
 
 :::
@@ -143,7 +143,7 @@ import (
 	"fmt"
 	"time"
 
-	"ostro.dev/sdk"
+	"ostro.invalid/sdk"
 )
 
 // Order is one row of the table that extract returns. The json names are the columns.
