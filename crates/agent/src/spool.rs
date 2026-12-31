@@ -147,6 +147,8 @@ impl Spool {
                 records.push(record);
             }
         }
+        // A directory lists its files in no order: by key, as the results are.
+        records.sort_unstable_by_key(|record| record.key);
         let mut cursors = Vec::new();
         for path in whole_files(&logs)?.into_iter().filter(|path| path.extension().is_some()) {
             let decode = |bytes: &[u8]| serde_json::from_slice::<Cursor>(bytes).ok();

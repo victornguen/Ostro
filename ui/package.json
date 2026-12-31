@@ -8,7 +8,7 @@
     "dev": "npm run gen && vite",
     "build": "npm run gen && vite build",
     "check": "npm run gen && tsc --noEmit && tsc -p e2e && biome check && vitest run",
-    "e2e": "playwright test"
+    "e2e": "npm run gen && playwright test"
   },
   "dependencies": {
     "@bufbuild/protobuf": "^2",

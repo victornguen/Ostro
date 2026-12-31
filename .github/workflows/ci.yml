@@ -85,7 +85,8 @@ jobs:
         run: |
           tree=$(cargo tree -p ostro-store -e normal --locked --prefix none)
           ! grep '^ostro-blob' <<< "$tree"
-      - run: cargo test --workspace --exclude ostro-server --locked
+      # Every suite runs, so that one run names all that fail and not only the first.
+      - run: cargo test --workspace --exclude ostro-server --locked --no-fail-fast
       # The upgrade test needs the older server in the profile of the test, which is the debug one. The test fails, and
       # does not skip, when CI is set and the path is not.
       - name: build the older server for the upgrade test
@@ -94,7 +95,7 @@ jobs:
           echo "UPGRADE_OLD_SERVER=$old" >> "$GITHUB_ENV"
       # Each test starts three servers and some measure a takeover: one at a time, so they do not compete for the CPU.
       # This includes the upgrade test, which runs the older server beside this build's.
-      - run: cargo test -p ostro-server --locked -- --test-threads=1
+      - run: cargo test -p ostro-server --locked --no-fail-fast -- --test-threads=1
       - run: cargo run --release --locked -p ostro-sim -- 20000
 
   licences:

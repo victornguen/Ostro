@@ -1131,10 +1131,12 @@ mod tests {
             std::fs::create_dir_all(&directory).unwrap();
             let program = directory.join("сон_сон_сон");
             // A link, not a copy: a copy still open for writing when another test forks cannot be run. The kernel
-            // takes the name from the path that is run.
+            // takes the name from the path that is run. The shell runs under any name, which the `sleep` of some
+            // systems refuses, and waits for input that does not come while the test holds the other end.
             drop(std::fs::remove_file(&program));
-            std::os::unix::fs::symlink("/bin/sleep", &program).unwrap();
-            let mut child = Command::new(&program).arg("341").process_group(0).spawn().unwrap();
+            std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
+            let mut child =
+                Command::new(&program).stdin(std::process::Stdio::piped()).process_group(0).spawn().unwrap();
             let pid = child.id().unwrap();
             let comm = format!("/proc/{pid}/comm");
             for _ in 0..500 {
@@ -1147,6 +1149,7 @@ mod tests {
                 std::str::from_utf8(&std::fs::read(&comm).unwrap()).is_err(),
                 "the test needs a name cut in a letter"
             );
+            assert!(child.try_wait().unwrap().is_none(), "the test needs a process that runs");
             let found = identify(pid, None).await.unwrap();
             if let Some(found) = &found {
                 ended_within(std::slice::from_ref(found), Duration::from_secs(5)).await;
