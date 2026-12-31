@@ -40,12 +40,14 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 use tokio_stream::wrappers::UnixListenerStream;
+use tonic::service::Routes;
 use tonic::transport::Server;
 use tonic::{Code, Status};
 use tracing::warn;
 
 use crate::gateway::Gateway;
 use crate::hub::Hub;
+use crate::identity::{self, Callers};
 use crate::node::{self, Node};
 use crate::standby::PAGE;
 use crate::{GRACE, READS, clock, wire};
@@ -381,8 +383,9 @@ pub async fn run(directory: &Path, flow: &str, request: &Path) -> anyhow::Result
     let service = ControlServer::new(gateway.clone()).max_decoding_message_size(MAX_MESSAGE_BYTES);
     let incoming = UnixListenerStream::new(socket.listen(128)?);
     let ending = async move { node::stopped(&mut ended).await };
-    let mut server =
-        tokio::spawn(Server::builder().add_service(service).serve_with_incoming_shutdown(incoming, ending));
+    // Nobody is asked: only this user reaches the socket.
+    let service = identity::asked(Callers::default(), Routes::new(service));
+    let mut server = tokio::spawn(Server::builder().add_routes(service).serve_with_incoming_shutdown(incoming, ending));
 
     // A send fails only after the printer has: what it answers says why.
     let (lines, mut printed) = printer();

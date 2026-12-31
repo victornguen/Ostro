@@ -188,7 +188,7 @@ The standbys fold the same facts, the console shows what they fold to, and after
 
 </div>
 
-- **Sign-in and roles.** Whoever reaches a server can publish, start and cancel. Traffic is not encrypted either.
+- **Sign-in and roles.** A server can ask callers for a token, but people cannot sign in, and any known caller can publish, start and cancel. Without tokens, which is the default, anyone who reaches a server can. Traffic is not encrypted.
 - **Isolation between tasks.** They run as the agent's user, with no CPU or memory limit from the system.
 - **Container images for single tasks.** A task runs in its worker's own image.
 - **SDKs for other languages.** There is one, for Python. Other languages take part as programs.

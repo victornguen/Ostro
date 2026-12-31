@@ -66,7 +66,7 @@ The limits:
 - The third case assumes that a process is gone within 30 s of the end of its lease. The agent kills it, but nothing bounds how long a machine takes to do that. See [Measurements](/internals/measurements#killing-many-attempts).
 - A process that the agent cannot read is neither ended nor confirmed dead. The next attempt still starts after the lease and 60 s, so it may run beside the old process.
 - A task that makes itself a daemon outlives its attempt, beside the next one. A test records this gap as known: `known_gap_a_daemon_of_a_task_outlives_the_end_of_the_task`.
-- There is no sign-in. Whoever reaches the control port can declare an agent dead while it runs.
+- Without `OSTRO_TOKENS`, whoever reaches the control port can declare an agent dead while it runs. With it, whoever holds any token can: there are no roles.
 
 ### 7. One result is accepted for a task
 
@@ -120,7 +120,7 @@ The recorded result of 100 leader kills and 20 failovers is in [Measurements](/i
 ## What is not promised
 
 - **A task's effects happen once.** One result is accepted, but the function may run more than once: after a failure, or when its worker is lost. Use the [idempotency key](/learn/runs-and-attempts) for effects outside.
-- **Protection from who can reach the servers.** There is no sign-in and no TLS.
+- **Protection from who can reach the servers.** There are no roles and no TLS. Without [tokens](/guides/tokens), nobody is asked who they are.
 
 ## What no check holds
 

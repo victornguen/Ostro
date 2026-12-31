@@ -5,7 +5,7 @@ description: The decision records behind the current design, each with what was 
 
 # Decisions
 
-Each decision of the design has a record in `docs/adr` in the repository. A record says what was decided, why, and what was left out. This page lists records 0007 to 0026, which describe the current design. Records 0002 to 0006 describe an earlier one, which ran Airflow's Task SDK in the workers.
+Each decision of the design has a record in `docs/adr` in the repository. A record says what was decided, why, and what was left out. This page lists records 0007 to 0026 and 0028, which describe the current design. Records 0002 to 0006 describe an earlier one, which ran Airflow's Task SDK in the workers.
 
 Some records mark single points as provisional: they are built, and not yet confirmed. Where a record and the code differ, the code is what runs.
 
@@ -18,6 +18,7 @@ Some records mark single points as provisional: they are built, and not yet conf
 | 0009 | Starting a task in three steps, and leases | A task's function starts only after the journal says that it runs. A lease bounds how long the core waits for a silent worker |
 | 0012 | New journal content behind a feature, and a failure's cause | A server first learns to read new content and an operator then enables it, so that a roll-back is safe until then. A failure says whether the task or the platform caused it |
 | 0024 | Schema changes that leave the roll-back open | A change of the database schema only adds, and an older build reads past what it does not know. One more row in the old migration table had stopped an older server from leading |
+| 0028 | Who is calling | With a file of tokens, every request has a known caller or is refused. Roles and a record of who did what both need that first |
 
 ## Agents, workers and data
 

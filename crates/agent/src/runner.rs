@@ -344,8 +344,8 @@ pub async fn supervise(
         let spawned = (|| {
             let mut command = Command::new(program);
             command.args(arguments).env(SOCKET_VARIABLE, &socket).stdin(Stdio::null());
-            // Its tasks get URLs, never the agent's storage settings.
-            for variable in crate::storage::VARIABLES {
+            // Its tasks get URLs, never the agent's storage settings, and nothing by which they could pass for it.
+            for variable in crate::storage::VARIABLES.iter().chain(&ostro_proto::TOKEN_VARIABLES) {
                 command.env_remove(variable);
             }
             command.stdout(output.try_clone()?).stderr(output.try_clone()?);

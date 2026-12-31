@@ -20,8 +20,8 @@ use tokio::time::{Duration, Instant, sleep};
 use tonic::{Code, Status};
 
 use crate::cluster::{
-    Browser, Cluster, FakeAgent, HistoryDatabase, SERVER, TestAgent, app, browser, bucket, client, enable_feature,
-    flow, history_seq, put_flow, put_flow_command, set_limit, trigger,
+    Browser, CALLERS, Cluster, FakeAgent, HistoryDatabase, SERVER, TestAgent, app, browser, bucket, client,
+    enable_feature, flow, history_seq, put_flow, put_flow_command, set_limit, trigger,
 };
 
 async fn cluster(name: &str, app: &Path) -> Option<Cluster> {
@@ -143,6 +143,9 @@ async fn a_change_sent_to_a_standbys_console_is_the_leaders() {
 #[allow(clippy::disallowed_types)] // runs the server's command line, as the test kit does
 fn command(servers: &[String], arguments: &[&str]) -> (bool, String) {
     let mut command = std::process::Command::new(SERVER);
+    for name in CALLERS {
+        command.env_remove(name);
+    }
     let output = command.args(arguments).env("OSTRO_SERVERS", servers.join(",")).output().unwrap();
     (output.status.success(), String::from_utf8_lossy(&output.stderr).into_owned())
 }
@@ -314,8 +317,8 @@ fn a_console_that_could_not_work_or_is_open_unasked_stops_the_start() {
     for (settings, why) in cases {
         // Refused before it looks for the database, which is not there.
         let mut command = std::process::Command::new(SERVER);
-        command.arg("serve").env("OSTRO_DATABASE_URL", "postgres://127.0.0.1:1/none").env_remove("OSTRO_NO_AUTH");
-        for name in ostro_blob::VARIABLES {
+        command.arg("serve").env("OSTRO_DATABASE_URL", "postgres://127.0.0.1:1/none");
+        for name in ostro_blob::VARIABLES.iter().chain(&CALLERS) {
             command.env_remove(name);
         }
         let output = command.envs(settings.iter().copied()).output().unwrap();
@@ -336,6 +339,9 @@ async fn a_port_that_is_taken_is_named_with_its_setting() {
     for (setting, other) in [("OSTRO_LISTEN", "OSTRO_CONSOLE_LISTEN"), ("OSTRO_CONSOLE_LISTEN", "OSTRO_LISTEN")] {
         let mut command = std::process::Command::new(SERVER);
         command.arg("serve").env("OSTRO_DATABASE_URL", &cluster.url).env("OSTRO_CONSOLE_DIR", &app);
+        for name in CALLERS {
+            command.env_remove(name);
+        }
         let output = command.env(setting, &taken).env(other, "127.0.0.1:0").output().unwrap();
         let error = String::from_utf8_lossy(&output.stderr).into_owned();
         assert!(!output.status.success() && error.contains(&format!("Error: {setting} {taken}")), "{error}");

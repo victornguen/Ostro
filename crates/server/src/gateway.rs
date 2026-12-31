@@ -17,7 +17,7 @@ use tonic::{Request, Response, Status, Streaming};
 use tracing::{error, info, warn};
 
 use crate::hub::{Answer, Command, Hub, Opened, Read, Reply};
-use crate::wire;
+use crate::{identity, wire};
 
 /// Messages an agent may leave unread before it is cut off.
 const UNREAD: usize = 10_000;
@@ -129,6 +129,7 @@ impl Control for Gateway {
     type AttachStream = Pin<Box<dyn Stream<Item = Result<proto::ToAgent, Status>> + Send>>;
 
     async fn attach(&self, request: Request<Streaming<proto::FromAgent>>) -> Answered<Self::AttachStream> {
+        let caller = identity::caller(&request)?;
         self.inbox().await?; // before waiting for Up
         let mut inbound = request.into_inner();
         let first = timeout(FIRST, inbound.message())
@@ -143,7 +144,7 @@ impl Control for Gateway {
         let (outbound, messages) = mpsc::channel(UNREAD);
         let Opened { session, inbox, mut stopped } =
             self.hub.open(&agent, outbound).ok_or_else(ostro_proto::standby)?;
-        info!(agent, protocol, features, "connected");
+        info!(agent, protocol, features, caller = caller.name, "connected");
         let hub = self.hub.clone();
         tokio::spawn(async move {
             // Also when this task panics or is dropped.

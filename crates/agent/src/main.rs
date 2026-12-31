@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use ostro_proto::v2 as proto;
+use ostro_proto::{OwnToken, v2 as proto};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep};
@@ -44,6 +44,12 @@ Settings, from the environment:
                                                 Kubernetes: the pod's UID, not its name)
   OSTRO_AGENT_DIR       required                results not delivered yet, records, and the runner socket
   OSTRO_SERVERS         http://127.0.0.1:7400   nodes of the control plane, separated by commas
+  OSTRO_TOKEN_FILE, OSTRO_TOKEN
+                        none                    the token by which the servers know this agent, if they ask who calls:
+                                                the file that holds it (a line end is left out), read again at every
+                                                connection, or the token itself. The file wins. Neither is given to
+                                                tasks, but a task runs as the agent's user and can read what that
+                                                user can
   OSTRO_POOL            default                 pool
   OSTRO_CAPACITY        16                      how many tasks may run at once, at most 1000
   OSTRO_COMMANDS        none                    the programs a command task may run, names or absolute paths
@@ -149,6 +155,7 @@ async fn main() -> anyhow::Result<()> {
         pool: text("OSTRO_POOL", "default"),
         capacity: u32::try_from(number("OSTRO_CAPACITY", 16)?)?,
         servers: text("OSTRO_SERVERS", "http://127.0.0.1:7400").split(',').map(str::to_owned).collect(),
+        token: OwnToken::from(|name| std::env::var(name).ok()),
         again: millis("OSTRO_AGAIN_MS", 3_000)?,
         accept: millis("OSTRO_ACCEPT_MS", ACCEPT_MS)?,
         start: millis("OSTRO_START_MS", START_MS)?,

@@ -213,7 +213,7 @@ The command's first word must be listed, as written, in the worker's
 without a retry.
 
 The program is run in a directory of the attempt's own, with nothing on standard input. It inherits the agent's
-environment, from which the storage settings are removed, and is also given these variables.
+environment, from which the storage and token settings are removed, and is also given these variables.
 
 | Variable | Holds |
 | --- | --- |

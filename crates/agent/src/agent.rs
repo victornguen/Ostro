@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use ostro_proto::OwnToken;
 use ostro_proto::v2::control_client::ControlClient;
 use ostro_proto::v2::{self as proto, FromAgent, ToAgent, from_agent, result::Outcome, to_agent};
 use serde::{Deserialize, Deserializer};
@@ -88,6 +89,8 @@ pub struct Settings {
     pub pool: String,
     pub capacity: u32,
     pub servers: Vec<String>,
+    /// What it presents to them.
+    pub token: OwnToken,
     /// How often an unanswered `AskStart` or renewal is repeated.
     pub again: Duration,
     /// The preparing deadline: an attempt whose identified process is not ready this long after its assignment
@@ -597,6 +600,7 @@ impl Agent {
     fn connect(&mut self, address: String) -> JoinHandle<Result<Attached, Option<String>>> {
         let up = self.up();
         self.told = up.capacity;
+        let token = self.settings.token.clone();
         tokio::spawn(async move {
             let (outbound, messages) = mpsc::channel(QUEUED);
             drop(outbound.try_send(FromAgent { message: Some(from_agent::Message::Up(up)) }));
@@ -609,7 +613,9 @@ impl Agent {
                     .keep_alive_while_idle(true);
                 let channel =
                     endpoint.connect().await.map_err(|error| tonic::Status::unavailable(error.to_string()))?;
-                let mut client = ControlClient::new(channel).max_decoding_message_size(ostro_proto::MAX_MESSAGE_BYTES);
+                let client =
+                    ControlClient::with_interceptor(channel, token.bearer().map_err(tonic::Status::unauthenticated)?);
+                let mut client = client.max_decoding_message_size(ostro_proto::MAX_MESSAGE_BYTES);
                 Ok::<_, tonic::Status>(client.attach(ReceiverStream::new(messages)).await?.into_inner())
             };
             match timeout(CONNECT_TIMEOUT, attach).await {
@@ -1854,6 +1860,7 @@ mod tests {
             pool: "p".into(),
             capacity: 1,
             servers: vec![],
+            token: OwnToken::None,
             again: Duration::from_secs(3),
             accept: Duration::from_secs(8),
             start: Duration::from_secs(10),

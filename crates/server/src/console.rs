@@ -1,8 +1,9 @@
 //! The console's listener: the browser app's files and the `Console` service, on a port of its own.
 //!
-//! It asks nobody who they are. What keeps a web page elsewhere in the operator's browser from using it are the rules
-//! here: the `Host` a request names must be one the console was given, so that a name somebody points at this address
-//! reaches nothing; a call must come from the page's own origin; and no answer allows another origin to read it.
+//! The service asks who calls, as on the other port; the files are for anybody. What keeps a web page elsewhere in the
+//! operator's browser from using it are the rules here: the `Host` a request names must be one the console was given, so
+//! that a name somebody points at this address reaches nothing; a call must come from the page's own origin; and no
+//! answer allows another origin to read it.
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -20,11 +21,11 @@ use axum::routing::get;
 use ostro_blob::{Fault, Storage, is_sha256, log_chunk, log_key, longer_than, sha256};
 use ostro_core::fact::RunEnd;
 use ostro_core::model::RunId;
-use ostro_proto::MAX_MESSAGE_BYTES;
 use ostro_proto::console::{self, console_server::Console, console_server::ConsoleServer, get_task_log_request::Where};
 use ostro_proto::v2::control_client::ControlClient;
 use ostro_proto::v2::control_server::Control as _;
 use ostro_proto::v2::{self as proto, Agents};
+use ostro_proto::{MAX_MESSAGE_BYTES, OwnToken};
 use ostro_store::{History, LeaderInfo, Pinned, Reach, StoreError, Wanted};
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, timeout, timeout_at};
@@ -42,6 +43,7 @@ use tracing::warn;
 use crate::clock;
 use crate::gateway::{Gateway, unexpected};
 use crate::hub::{Answer, Leads, Read, Reply};
+use crate::identity::{self, Callers, Principal, Proven};
 use crate::views::Held;
 use crate::wire::check_name;
 use crate::{logs, past};
@@ -93,7 +95,7 @@ const POLICY: HeaderValue = HeaderValue::from_static(
 /// allows another origin to read it. A page of another origin cannot ask for the first, since that header needs a
 /// preflight, which is refused. One whose name was pointed at this address can send the header, being of the same
 /// origin to the browser, but it is refused by its `Host` first.
-pub fn router(pages: impl Console, dir: PathBuf, hosts: Vec<String>) -> Router {
+pub fn router(pages: impl Console, dir: PathBuf, hosts: Vec<String>, callers: Callers) -> Router {
     let calls = ConsoleServer::new(pages).max_decoding_message_size(MAX_MESSAGE_BYTES);
     let hosts: Arc<[String]> = hosts.iter().map(|host| host.to_ascii_lowercase()).collect();
     // As HTTP's own encoding, which a browser unpacks by itself: its gRPC-web client refuses packed messages. The
@@ -103,6 +105,7 @@ pub fn router(pages: impl Console, dir: PathBuf, hosts: Vec<String>) -> Router {
     Routes::new(calls)
         .into_axum_router()
         .route_layer(middleware::from_fn(in_time))
+        .route_layer(middleware::from_fn_with_state(callers, identity::ask))
         .route_layer(GrpcWebLayer::new())
         .route_layer(middleware::from_fn(only_calls))
         .fallback(get(move |uri: Uri| file(dir.clone(), uri)))
@@ -256,12 +259,16 @@ pub struct Pages {
     unsourced: Arc<Paced>,
     /// And for a task's log that it does not give.
     unlogged: Arc<Paced>,
+    /// What this server presents to the leader.
+    own_token: OwnToken,
+    /// The log's pace for a token of its own that it cannot read.
+    untold: Arc<Paced>,
 }
 
 impl Pages {
     pub fn new(gateway: Gateway, address: String, history: Option<History>, storage: Option<Arc<Storage>>) -> Self {
         let turns = Arc::new(Semaphore::new(TURNS));
-        let (told, unread, unanswered, unshown, crowded, unsourced, unlogged) = Default::default();
+        let (told, unread, unanswered, unshown, crowded, unsourced, unlogged, untold) = Default::default();
         let past_pages = Arc::new(Semaphore::new(PAST_PAGES));
         let store_reads = Arc::new(Semaphore::new(STORE_READS));
         Self {
@@ -279,7 +286,41 @@ impl Pages {
             store_reads,
             unsourced,
             unlogged,
+            own_token: OwnToken::None,
+            untold,
         }
+    }
+
+    /// With this token for what it asks of the leader.
+    pub fn presenting(self, own_token: OwnToken) -> Self {
+        Self { own_token, ..self }
+    }
+
+    /// A request of this server's own to the leader.
+    fn own<T>(&self, message: T) -> Result<Request<T>, Status> {
+        let mut request = Request::new(message);
+        match self.own_token.bearer() {
+            Ok(bearer) => bearer.sign(request.metadata_mut()),
+            Err(why) => {
+                if let Some(times) = self.untold.happened() {
+                    warn!(times, "cannot tell the leader who this server is: {why}");
+                }
+                return Err(Status::unavailable(
+                    "this server cannot read its own token, so it did not ask the leader, and nothing was changed",
+                ));
+            }
+        }
+        Ok(request)
+    }
+
+    /// The caller's request, passed on to the leader in the caller's name. With a token of its own the server also says
+    /// that it asked nobody, or the leader would take the change for the server's.
+    fn passed_on<T>(&self, caller: &Principal, message: T) -> Result<Request<T>, Status> {
+        let mut request = self.own(message)?;
+        if caller.proven != Proven::Anonymous || !self.own_token.is_none() {
+            request.metadata_mut().insert(identity::FOR, caller.passed_on()?);
+        }
+        Ok(request)
     }
 
     fn history(&self) -> Result<&History, Status> {
@@ -444,7 +485,7 @@ impl Pages {
         let own = self.gateway.hub.leader().map(|(epoch, _)| epoch);
         let leader = leader.filter(|leader| own != Some(leader.epoch))?;
         let ask = async {
-            let request = proto::GetAgentsRequest {};
+            let request = self.own(proto::GetAgentsRequest {}).ok()?;
             ask(&leader.address, AGENTS, async |mut control| control.get_agents(request).await).await.ok()
         };
         self.told.agents(leader.epoch, ask).await
@@ -552,6 +593,11 @@ async fn ask<T>(
         Ok(Err(refused)) if ostro_proto::is_standby(&refused) => {
             Err(Status::unavailable(format!("the server at {address} does not lead any more, and nothing was changed")))
         }
+        // The person's own token was good, and they must not be told that it is not, or that they may not do this.
+        Ok(Err(refused)) if refused.metadata().contains_key(identity::OF_SERVER) => Err(Status::unavailable(format!(
+            "the leader at {address} refused this server itself, and nothing was changed: {}",
+            refused.message()
+        ))),
         Ok(Err(refused)) if refused.metadata().contains_key(REFUSED) => Err(bare(&refused)),
         _ => Err(Status::unavailable(format!(
             "the leader at {address} did not answer; the change may or may not have been made"
@@ -614,30 +660,37 @@ impl Console for Pages {
     }
 
     async fn trigger(&self, request: Request<console::TriggerRequest>) -> Answered<console::TriggerReply> {
+        let caller = identity::caller(&request)?;
         let console::TriggerRequest { flow, key, params_json } = request.into_inner();
         let request = proto::TriggerRequest { flow, key, params_json };
-        let proto::TriggerReply { run, existed } = match self.gateway.trigger(Request::new(request.clone())).await {
+        let here = self.gateway.trigger(identity::from(&caller, request.clone())).await;
+        let proto::TriggerReply { run, existed } = match here {
             Ok(reply) => reply.into_inner(),
             Err(refused) => {
-                ask(&elsewhere(&refused)?, CHANGE, async |mut control| control.trigger(request).await).await?
+                let (leader, request) = (elsewhere(&refused)?, self.passed_on(&caller, request)?);
+                ask(&leader, CHANGE, async |mut control| control.trigger(request).await).await?
             }
         };
         Ok(Response::new(console::TriggerReply { run, existed }))
     }
 
     async fn cancel(&self, request: Request<console::CancelRequest>) -> Answered<console::CancelReply> {
+        let caller = identity::caller(&request)?;
         let request = proto::CancelRequest { run: request.into_inner().run };
-        if let Err(refused) = self.gateway.cancel(Request::new(request)).await {
-            ask(&elsewhere(&refused)?, CHANGE, async |mut control| control.cancel(request).await).await?;
+        if let Err(refused) = self.gateway.cancel(identity::from(&caller, request)).await {
+            let (leader, request) = (elsewhere(&refused)?, self.passed_on(&caller, request)?);
+            ask(&leader, CHANGE, async |mut control| control.cancel(request).await).await?;
         }
         Ok(Response::new(console::CancelReply {}))
     }
 
     async fn set_paused(&self, request: Request<console::SetPausedRequest>) -> Answered<console::SetPausedReply> {
+        let caller = identity::caller(&request)?;
         let console::SetPausedRequest { flow, paused } = request.into_inner();
         let request = proto::SetPausedRequest { flow, paused };
-        if let Err(refused) = self.gateway.set_paused(Request::new(request.clone())).await {
-            ask(&elsewhere(&refused)?, CHANGE, async |mut control| control.set_paused(request).await).await?;
+        if let Err(refused) = self.gateway.set_paused(identity::from(&caller, request.clone())).await {
+            let (leader, request) = (elsewhere(&refused)?, self.passed_on(&caller, request)?);
+            ask(&leader, CHANGE, async |mut control| control.set_paused(request).await).await?;
         }
         Ok(Response::new(console::SetPausedReply {}))
     }
@@ -954,7 +1007,7 @@ mod tests {
         }
 
         fn router(&self, pages: &Pages) -> Router {
-            router(pages.clone(), self.0.join("dist"), vec![HOST.into(), "[::1]:7481".into()])
+            router(pages.clone(), self.0.join("dist"), vec![HOST.into(), "[::1]:7481".into()], Callers::default())
         }
 
         async fn ask(&self, pages: &Pages, request: axum::http::Request<Body>) -> (response::Parts, Bytes) {
@@ -1364,6 +1417,21 @@ mod tests {
         let message = format!("the server at {address} does not lead any more, and nothing was changed");
         assert_eq!((heard.code(), heard.message()), (tonic::Code::Unavailable, message.as_str()));
         assert!(heard.metadata().is_empty(), "{heard:?}");
+
+        // The leader refuses this server, or the person. Only the second is the person's to hear as it is.
+        for refusal in [Status::unauthenticated("no such"), Status::permission_denied("not in the group")] {
+            let address = answers(refusal.clone().into_http()).await;
+            let heard = cancel(&address).await;
+            assert_eq!((heard.code(), heard.message()), (refusal.code(), refusal.message()));
+            let mut of_server = refusal.clone();
+            of_server.metadata_mut().insert(identity::OF_SERVER, "1".parse().unwrap());
+            let address = answers(of_server.into_http()).await;
+            let heard = cancel(&address).await;
+            let said = refusal.message();
+            let message =
+                format!("the leader at {address} refused this server itself, and nothing was changed: {said}");
+            assert_eq!((heard.code(), heard.message()), (tonic::Code::Unavailable, message.as_str()));
+        }
 
         // Nobody listens; somebody accepts and never answers; somebody accepts and hangs up.
         let listener = async || tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2343,7 +2411,7 @@ mod tests {
         assert_eq!((refused.code(), refused.message()), (tonic::Code::Unavailable, message));
         // The browser gets it as the server's own words, in the headers.
         let app = App::new("unavailable");
-        let router = router(pages.clone(), app.0.join("dist"), vec![HOST.into()]);
+        let router = router(pages.clone(), app.0.join("dist"), vec![HOST.into()], Callers::default());
         let answer = router.oneshot(call(OVERVIEW).body(frame(&[])).unwrap()).await.unwrap();
         assert_eq!(answer.headers()["grpc-status"], "14");
         assert_eq!(answer.headers()["grpc-message"].to_str().unwrap().replace("%20", " "), message);

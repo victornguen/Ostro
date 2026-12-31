@@ -1,6 +1,6 @@
 # 0015. The browser console: a service of its own, served by every node
 
-Status: accepted, 2026-12-24.
+Status: accepted, 2026-12-24; amended by 0028, for servers that ask who calls.
 
 A page in the browser that shows what is unfinished and why, starts a run and cancels one. Each server serves the
 page and answers it. What it costs is measured in

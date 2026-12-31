@@ -663,6 +663,7 @@ async fn a_holder_name_the_database_would_refuse_stops_the_node_at_start() {
         .arg("serve")
         .env("OSTRO_DATABASE_URL", &cluster.url)
         .env("OSTRO_LISTEN", listen)
+        .env_remove("OSTRO_TOKENS")
         .env("OSTRO_NO_AUTH", "yes")
         .stderr(std::process::Stdio::piped())
         .spawn()

@@ -1,6 +1,7 @@
 # 0008. One leader, fenced writes, takeover
 
-Status: accepted, 2026-12-19. The point marked provisional below is not yet confirmed by the owner.
+Status: accepted, 2026-12-19; amended by 0028, for servers that ask who calls. The point marked provisional below is
+not yet confirmed by the owner.
 
 ## Decision
 

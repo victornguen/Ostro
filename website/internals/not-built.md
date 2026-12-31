@@ -9,8 +9,8 @@ description: What %product% does not have yet, so that you can judge whether it 
 
 ## Security
 
-- **No sign-in and no roles**, on the control port or the console. Whoever reaches them can publish, trigger, cancel, pause and act as an agent. Whoever reaches the console reads parameters, task values, source and logs. A server listens beyond the local machine only with `OSTRO_NO_AUTH=yes`.
-- **No TLS**, between clients, agents and servers, or to object storage.
+- **No sign-in for people and no roles.** A server can ask every caller for a [token from a file](/guides/tokens). There is no single sign-on, and the browser app cannot send a token. Any known caller may do anything: publish, trigger, cancel, pause and act as an agent, and on the console's port read parameters, task values, source and logs. Without `OSTRO_TOKENS`, which is the default, whoever reaches a port may do the same. A server listens beyond the local machine only with `OSTRO_TOKENS` or `OSTRO_NO_AUTH=yes`.
+- **No TLS**, between clients, agents and servers, or to object storage. Tokens cross the network unencrypted.
 - **No record of who** triggered, cancelled or paused.
 - **No separation between tasks and their agent.** Tasks run as the agent's user, so a task can write results for other running attempts, and on Linux it can read the storage keys.
 - **No signed code.** With [published code](/guides/published-code), whoever may publish runs any Python on those workers.

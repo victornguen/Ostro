@@ -9,16 +9,18 @@ The programs of %product% are set up through environment variables. They read no
 
 | Read by | Variables |
 | --- | --- |
-| [`ostro-server serve`](#server) | `OSTRO_DATABASE_URL`, `OSTRO_LISTEN`, `OSTRO_NO_AUTH`, `OSTRO_ADDRESS`, `OSTRO_SHARD`, `OSTRO_SNAPSHOT_SECS`, `OSTRO_HISTORY_URL`, `OSTRO_CONSOLE_*`, `OSTRO_S3_*`, `RUST_LOG` |
-| [the client commands of `ostro-server`](#several-programs) | `OSTRO_SERVERS`, `RUST_LOG`, and `OSTRO_S3_*` for `put-flow` |
-| [`ostro-agent`](#agent) | `OSTRO_AGENT`, `OSTRO_AGENT_DIR`, `OSTRO_SERVERS`, `OSTRO_POOL`, `OSTRO_CAPACITY`, `OSTRO_COMMANDS`, `OSTRO_CODE`, its timings, `OSTRO_S3_*`, `RUST_LOG` and three for a supervising program |
+| [`ostro-server serve`](#server) | `OSTRO_DATABASE_URL`, `OSTRO_LISTEN`, `OSTRO_NO_AUTH`, `OSTRO_TOKENS`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `OSTRO_ADDRESS`, `OSTRO_SHARD`, `OSTRO_SNAPSHOT_SECS`, `OSTRO_HISTORY_URL`, `OSTRO_CONSOLE_*`, `OSTRO_S3_*`, `RUST_LOG` |
+| [the client commands of `ostro-server`](#several-programs) | `OSTRO_SERVERS`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `RUST_LOG`, and `OSTRO_S3_*` for `put-flow` |
+| [`ostro-agent`](#agent) | `OSTRO_AGENT`, `OSTRO_AGENT_DIR`, `OSTRO_SERVERS`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `OSTRO_POOL`, `OSTRO_CAPACITY`, `OSTRO_COMMANDS`, `OSTRO_CODE`, its timings, `OSTRO_S3_*`, `RUST_LOG` and three for a supervising program |
 | [the runner host](#runner-host) | `OSTRO_RUNNER_SOCKET`, `OSTRO_AGENT_DIR`, `OSTRO_KILL_AFTER_MS` |
 | [`python -m ostro run` and the test kit](#sdk) | `OSTRO_BIN`, `OSTRO_COMMANDS`, `TMPDIR` |
 
 `python -m ostro compile` reads none.
 
 ::: warning
-There is no sign-in anywhere. Whoever reaches a server may publish, trigger, cancel and pause.
+By default nobody is asked who they are: whoever reaches a server may publish, trigger, cancel and pause. With
+[`OSTRO_TOKENS`](#ostro-tokens) a caller needs a token, and any token of the file allows all of that. See
+[Ask callers for a token](/guides/tokens).
 :::
 
 An empty value is not the same as no value everywhere. Where an entry does not say that empty counts as unset, leave
@@ -43,7 +45,7 @@ Where the server listens for agents and clients.
 
 - Default: `127.0.0.1:7400`.
 - Allowed: an IP address and a port, not a host name. An address that is not loopback also needs
-  [`OSTRO_NO_AUTH`](#ostro-no-auth)`=yes`.
+  [`OSTRO_TOKENS`](#ostro-tokens) or [`OSTRO_NO_AUTH`](#ostro-no-auth)`=yes`.
 - Wrong: the server does not start.
 
 ### OSTRO_NO_AUTH
@@ -53,7 +55,22 @@ Your word that an address other than loopback may be opened, although nobody is 
 
 - Default: not set.
 - Allowed: `yes`.
-- Wrong: any other value counts as not set, and a server with such an address does not start.
+- Wrong: any other value counts as not set, and a server with such an address then needs
+  [`OSTRO_TOKENS`](#ostro-tokens) to start. `yes` together with `OSTRO_TOKENS` is an error: the two contradict each
+  other, and the server does not start, wherever it listens.
+
+### OSTRO_TOKENS
+
+A file that says who may call, on both ports. A request without a token from the file is refused. See
+[Ask callers for a token](/guides/tokens).
+
+- Default: not set, and then nobody is asked who they are.
+- Allowed: the path of a regular file, or of a link to one, that holds a JSON list of
+  `{"sha256": "...", "name": "...", "groups": ["..."]}`. The server reads it every second and takes it when its content
+  has changed.
+- Wrong: an empty value, a file that cannot be read or is not a regular file, one that is not such a list or names
+  nobody stops the start, as does `OSTRO_NO_AUTH=yes` beside it. A later change that is wrong is not taken, and neither
+  is a read that does not return within 5 s: the server keeps the last good list and says so in its log.
 
 ### OSTRO_ADDRESS
 
@@ -126,6 +143,28 @@ The servers of the cluster, as URLs separated by commas, without spaces. Read by
 - Default: `http://127.0.0.1:7400`.
 - Wrong: a server that cannot be reached is passed over. When none takes the command, it fails with the last error. An
   agent keeps trying.
+
+### OSTRO_TOKEN_FILE
+
+The file that holds the token this program presents to a server that [asks who calls](/guides/tokens). Read by
+`ostro-agent`, by the client commands, and by `ostro-server serve`, which presents it to the leader. The agent keeps
+this setting and `OSTRO_TOKEN` from the runner host and so from tasks. A task still runs as the agent's user and can
+read what that user can, the token file among it.
+
+- Default: not set. Empty counts as not set. Without it and without `OSTRO_TOKEN`, no token is sent.
+- Allowed: the path of a file with one word of printable ASCII; a line end after it is left out. It wins over
+  `OSTRO_TOKEN`. An agent reads it again at every connection, so a token can be replaced while the agent runs.
+- Wrong: `OSTRO_TOKEN` does not stand in for a file that cannot be read. A client command fails, an agent cannot attach
+  and keeps trying, and a standby that needs it changes nothing and answers `UNAVAILABLE`.
+
+### OSTRO_TOKEN
+
+The token itself.
+
+- Default: not set. Empty counts as not set.
+- Allowed: one word of printable ASCII. It is not used when `OSTRO_TOKEN_FILE` is set.
+- Wrong: a value that is not one word fails the same way as a wrong token file. A token that the server does not know is
+  refused with `UNAUTHENTICATED`.
 
 ### RUST_LOG
 
@@ -325,7 +364,7 @@ is for one worker on one machine. Nothing removes the values.
 ## Runner host
 
 The runner host is the program that the agent starts and in which tasks run: `python -m ostro.runner MODULE...`. It gets the
-agent's environment without the storage settings. Of the settings it reads [`OSTRO_AGENT_DIR`](#ostro-agent-dir), for
+agent's environment without the storage and token settings. Of the settings it reads [`OSTRO_AGENT_DIR`](#ostro-agent-dir), for
 the directories of command tasks (without it, the system's temporary directory), and
 [`OSTRO_KILL_AFTER_MS`](#ostro-kill-after-ms), for how long it waits, with 30 seconds more, for a task's processes to
 end before it leaves their directory for its next start.

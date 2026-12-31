@@ -51,8 +51,8 @@ On `SIGTERM` or Ctrl-C the leader hands over instead. It stops taking input, com
 
 A server that cannot fold the journal, or cannot read its latest snapshot, stops following. It refuses reads and never asks for the lease until it is started again. A newer build is usually what it needs.
 
-::: warning No sign-in
-Nobody who reaches a server is asked who they are. They can act as a client or as an agent, and can declare an agent dead. A server listens on an address other than loopback only with `OSTRO_NO_AUTH=yes`.
+::: warning No roles
+By default nobody who reaches a server is asked who they are. They can act as a client or as an agent, and can declare an agent dead. With [tokens](/guides/tokens) a server refuses a request without a known one, but whoever holds one can still do all of that. A server listens on an address other than loopback only with `OSTRO_TOKENS` or `OSTRO_NO_AUTH=yes`.
 :::
 
 One gap is known. A leader whose machine is suspended may not count that time on its own clock. When it wakes it can send messages with its old epoch before it learns that it lost the lease. Its first write is still refused.

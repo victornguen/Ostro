@@ -33,6 +33,9 @@ use tower::Layer as _;
 /// The server built from these sources.
 pub const SERVER: &str = env!("CARGO_BIN_EXE_ostro-server");
 
+/// Who calls and who may: each test's to say, not that of whoever runs it.
+pub const CALLERS: [&str; 4] = ["OSTRO_TOKENS", "OSTRO_TOKEN", "OSTRO_TOKEN_FILE", "OSTRO_NO_AUTH"];
+
 pub struct Process(Child);
 
 impl Process {
@@ -84,7 +87,8 @@ pub struct Cluster {
     ports: Vec<u16>,
     /// Where each server's console listens, if `OSTRO_CONSOLE_DIR` is among the settings.
     consoles: Vec<u16>,
-    env: Vec<(String, String)>,
+    /// What each server is started with. A test may change it between two of them.
+    pub env: Vec<(String, String)>,
     pub servers: Vec<Process>,
 }
 
@@ -133,7 +137,7 @@ impl Cluster {
         let mut command = Command::new(binary);
         // One of whoever runs the tests would have every cluster write to one history.
         command.env_remove("OSTRO_HISTORY_URL");
-        for name in ostro_blob::VARIABLES {
+        for name in ostro_blob::VARIABLES.iter().chain(&CALLERS) {
             command.env_remove(name);
         }
         command.arg("serve").env("OSTRO_DATABASE_URL", &self.url).envs(self.env.iter().cloned());
@@ -531,7 +535,7 @@ pub fn bucket(store: &(String, String, String), name: &str) -> (String, Vec<(&'s
 pub fn put_flow_command(cluster: &Cluster, file: &Path, storage: &[(&str, String)]) -> std::process::Output {
     let mut command = Command::new(SERVER);
     command.arg("put-flow").arg(file).env("OSTRO_SERVERS", cluster.addresses().join(","));
-    for name in ostro_blob::VARIABLES {
+    for name in ostro_blob::VARIABLES.iter().chain(&CALLERS) {
         command.env_remove(name);
     }
     command.envs(storage.iter().map(|(name, value)| (name, value))).output().unwrap()
@@ -1360,6 +1364,9 @@ impl RealAgent {
         command.env("OSTRO_AGENT", name).env("OSTRO_AGENT_DIR", &directory);
         command.env("OSTRO_SERVERS", cluster.addresses().join(",")).env("OSTRO_POOL", pool);
         command.env("OSTRO_CAPACITY", capacity.to_string()).env("OSTRO_KILL_AFTER_MS", grace.as_millis().to_string());
+        for name in CALLERS {
+            command.env_remove(name);
+        }
         command.envs(env.iter().map(|(name, value)| (name, value)));
         command.stdin(Stdio::null()).stdout(output.try_clone().unwrap()).stderr(output);
         // From this process's environment too, which the agent inherits.

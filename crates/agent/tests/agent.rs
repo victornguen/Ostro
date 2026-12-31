@@ -34,6 +34,8 @@ const KILL_AFTER: Duration = Duration::from_millis(300);
 // The fake leader.
 
 struct Link {
+    /// What the agent presented as its own.
+    authorization: Option<String>,
     up: proto::Up,
     from: Streaming<FromAgent>,
     to: mpsc::Sender<Result<ToAgent, Status>>,
@@ -129,12 +131,13 @@ impl Control for Fake {
             return Err(refusal);
         }
         drop(self.open.clone().wait_for(|open| *open).await.map(|_| ()));
+        let authorization = request.metadata().get("authorization").map(|value| value.to_str().unwrap().to_owned());
         let mut from = request.into_inner();
         let Some(FromAgent { message: Some(from_agent::Message::Up(up)) }) = from.message().await? else {
             return Err(Status::invalid_argument("the first message must be Up"));
         };
         let (to, messages) = mpsc::channel(1024);
-        drop(self.links.send(Link { up, from, to }));
+        drop(self.links.send(Link { authorization, up, from, to }));
         Ok(Response::new(Box::pin(ReceiverStream::new(messages))))
     }
 
@@ -239,9 +242,8 @@ impl Agent {
             agent.env_remove(variable);
         }
         // What an agent runs, and what it keeps and stops on, is each test's to say, not that of whoever runs it.
-        for variable in
-            ["OSTRO_COMMANDS", "OSTRO_CODE", "OSTRO_KEEP_LOGS", "OSTRO_STOP_WITH_STDIN", "OSTRO_LOCAL_STORAGE"]
-        {
+        let own = ["OSTRO_COMMANDS", "OSTRO_CODE", "OSTRO_KEEP_LOGS", "OSTRO_STOP_WITH_STDIN", "OSTRO_LOCAL_STORAGE"];
+        for variable in own.iter().chain(&ostro_proto::TOKEN_VARIABLES) {
             agent.env_remove(variable);
         }
         agent.envs(env.iter().copied()).stdin(stdin).stderr(log);
@@ -2060,6 +2062,32 @@ async fn the_runner_host_gets_none_of_the_storage_settings() {
     assert!(seen.contains("OSTRO_RUNNER_SOCKET="), "not the host's environment: {seen}");
     let leaked: Vec<&str> = seen.lines().filter(|l| l.contains("OSTRO_S3_") || l.contains(store.2.as_str())).collect();
     assert!(leaked.is_empty(), "the host got storage settings: {:?}", leaked.iter().map(|l| l.split('=').next()));
+}
+
+/// The token by which the servers know the agent is not one for tasks: with it they could pass for the agent.
+#[tokio::test]
+async fn the_runner_host_does_not_get_the_agents_token() {
+    let directory = directory("hosttoken");
+    let mut leader = Leader::start().await;
+    let (dumped, file) = (directory.join("env"), directory.join("token"));
+    std::fs::write(&file, "from-the-file\n").unwrap();
+    let command = format!("env > {}.part && mv {0}.part {0}; sleep 344", dumped.display());
+    let env = [("OSTRO_TOKEN", "given-alone"), ("OSTRO_TOKEN_FILE", file.to_str().unwrap())];
+    let agent = Agent::start(&directory, &[&leader.address], &env, &["sh", "-c", &command]);
+    let link = leader.link().await;
+    let deadline = Instant::now() + WAIT;
+    let seen = loop {
+        if let Ok(seen) = std::fs::read_to_string(&dumped) {
+            break seen;
+        }
+        assert!(Instant::now() < deadline, "the runner host did not start: {}", agent.directory.display());
+        sleep(Duration::from_millis(20)).await;
+    };
+    drop(agent);
+    drop(std::fs::remove_dir_all(directory));
+    assert_eq!(link.authorization.as_deref(), Some("Bearer from-the-file"));
+    assert!(seen.contains("OSTRO_RUNNER_SOCKET="), "not the host's environment: {seen}");
+    assert!(!seen.contains("OSTRO_TOKEN") && !seen.contains("given-alone"), "the host got the agent's token");
 }
 
 /// A stand-in for the store, for what the local one cannot be made to do: it answers the agent's start-up checks, and

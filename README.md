@@ -220,9 +220,10 @@ the name in that module. A command task runs only inside a flow.
 
 A page in the browser that shows which runs are unfinished and why, starts a run and cancels one. A server serves it
 when `OSTRO_CONSOLE_LISTEN` is set, a standby too. It has no sign-in: whoever reaches it may trigger, cancel and pause,
-so an address other than loopback also needs `OSTRO_NO_AUTH=yes` (`docs/adr/0015-console.md`). With the local stack of
-`compose.yaml` up, the three servers' consoles are at <http://localhost:7481>, <http://localhost:7482> and
-<http://localhost:7483>.
+so an address other than loopback also needs `OSTRO_NO_AUTH=yes` (`docs/adr/0015-console.md`). With `OSTRO_TOKENS`
+instead, a file of who may call, each call needs a token (`docs/adr/0028-who-is-calling.md`), which the page cannot send
+yet: it is refused what it asks for. With the local stack of `compose.yaml` up, the three servers' consoles are at
+<http://localhost:7481>, <http://localhost:7482> and <http://localhost:7483>.
 
 With `OSTRO_HISTORY_URL` set to a Postgres database, the servers keep every run that ended there. The console's Runs
 page then lists them, and a run whose tasks a server no longer has opens from them (`docs/adr/0016-run-history.md`).

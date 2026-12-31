@@ -4,6 +4,7 @@ mod clock;
 mod console;
 mod gateway;
 mod hub;
+mod identity;
 mod leader;
 mod local;
 mod logs;
@@ -24,14 +25,18 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, bail, ensure};
 use ostro_blob::{MOST_CODE_BYTES, Storage, code_digest, code_key, is_sha256, longer_than, sha256};
 use ostro_core::ir::Kind;
-use ostro_proto::MAX_MESSAGE_BYTES;
 use ostro_proto::v2::control_client::ControlClient;
 use ostro_proto::v2::control_server::ControlServer;
 use ostro_proto::v2::{self as proto};
+use ostro_proto::{Bearer, MAX_MESSAGE_BYTES, OwnToken};
 use ostro_store::{History, Store};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
-use tonic::transport::{Channel, Server};
+use tonic::service::Routes;
+use tonic::service::interceptor::InterceptedService;
+use tonic::transport::{Channel, Endpoint, Server};
+
+use crate::identity::Callers;
 
 /// How long a hand-off, and then requests in flight, may take after a signal to stop.
 const GRACE: Duration = Duration::from_secs(5);
@@ -44,12 +49,20 @@ const LOGGED: &str = "info,sqlx=warn,sqlx_postgres::options=error";
 const USAGE: &str = r#"usage:
   ostro-server serve                    needs OSTRO_DATABASE_URL; OSTRO_LISTEN (127.0.0.1:7400), OSTRO_SHARD (0),
                                         OSTRO_ADDRESS (http:// and the listen address), OSTRO_SNAPSHOT_SECS (300)
-                                        other addresses need OSTRO_NO_AUTH=yes: nobody is asked who they are
+                                        other addresses need OSTRO_TOKENS, or OSTRO_NO_AUTH=yes: nobody is asked who
+                                        they are. The two contradict each other
+                                        OSTRO_TOKENS, a regular file of who may call, on both ports: a JSON list of
+                                        {"sha256": SHA-256 of a token in hex, "name": "...", "groups": ["..."]}, read
+                                        again every second. The digest is of the token without a line end:
+                                        printf %s "$TOKEN" | sha256sum (or shasum -a 256)
+                                        The servers' own tokens are in the group system:servers, the agents' in
+                                        system:agents. Tokens cross the network unencrypted
+                                        OSTRO_TOKEN_FILE or OSTRO_TOKEN, the token this server presents to the leader
                                         OSTRO_HISTORY_URL, a Postgres database for the runs that ended (unset: none
                                         are kept). It only grows. On a server of its own it leaves scheduling as it
                                         is; on the journal's it shares the disk and the load
                                         and for the browser console, on a port of its own (unset: none):
-                                        OSTRO_CONSOLE_LISTEN, an address under the same rule: whoever reaches it
+                                        OSTRO_CONSOLE_LISTEN, an address under the same rule: whoever it lets in
                                         may read, trigger, cancel and pause; OSTRO_CONSOLE_DIR, the built app;
                                         OSTRO_CONSOLE_HOSTS (localhost:PORT,127.0.0.1:PORT,[::1]:PORT), what a
                                         browser may have in its address bar, HOST:PORT separated by commas.
@@ -84,10 +97,18 @@ const USAGE: &str = r#"usage:
   ostro-server agent-gone AGENT
   ostro-server enable-feature NAME          once every node runs a binary that knows it; cannot be undone
   ostro-server leader
-The others talk to the nodes in OSTRO_SERVERS (http://127.0.0.1:7400), separated by commas."#;
+The others talk to the nodes in OSTRO_SERVERS (http://127.0.0.1:7400), separated by commas. To those that ask who
+calls they present the token in the file OSTRO_TOKEN_FILE, without the line end, or else the one in OSTRO_TOKEN."#;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let result = runtime.block_on(run());
+    // A disk that does not answer must not keep a process that is done: its supervisor waits for the end.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result
+}
+
+async fn run() -> anyhow::Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| LOGGED.into());
     tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -114,8 +135,20 @@ fn check_flow(file: &str) -> anyhow::Result<()> {
 
 async fn serve() -> anyhow::Result<()> {
     let url = std::env::var("OSTRO_DATABASE_URL").context("OSTRO_DATABASE_URL is not set")?;
-    let listen = address(&setting("OSTRO_LISTEN", "127.0.0.1:7400")).context("OSTRO_LISTEN")?;
-    let console = console_settings()?;
+    let callers = callers().await?;
+    let listen = address(&setting("OSTRO_LISTEN", "127.0.0.1:7400"), &callers).context("OSTRO_LISTEN")?;
+    let console = console_settings(&callers)?;
+    let open = [Some(listen), console.as_ref().map(|(listen, ..)| *listen)];
+    if callers.are_asked() && open.into_iter().flatten().any(|listen| !listen.ip().is_loopback()) {
+        tracing::warn!("tokens cross the network unencrypted: this server has no TLS, and listens beyond this machine");
+    }
+    let own_token = own_token();
+    if !own_token.is_none() && !callers.are_asked() {
+        tracing::warn!(
+            "this server has a token of its own and no OSTRO_TOKENS: it passes on to the leader changes of callers it \
+             did not ask who they are, and a leader that asks refuses them"
+        );
+    }
     let storage = storage()?.map(Arc::new);
     let shard: i16 = setting("OSTRO_SHARD", "0").parse().context("OSTRO_SHARD")?;
     // Connects to nothing yet: a history database that is away must not keep a server from starting.
@@ -165,13 +198,16 @@ async fn serve() -> anyhow::Result<()> {
     let mut builder = Server::builder()
         .http2_keepalive_interval(Some(Duration::from_secs(10)))
         .http2_keepalive_timeout(Some(Duration::from_secs(10)));
-    let control = builder.add_service(service).serve_with_shutdown(listen, end_of(ended.clone()));
+    let service = identity::asked(callers.clone(), Routes::new(service));
+    let control = builder.add_routes(service).serve_with_shutdown(listen, end_of(ended.clone()));
     let control = async { control.await.with_context(|| format!("OSTRO_LISTEN {listen}")) };
     let console = async {
         // Without a console this waits for nothing, and the other server goes on alone.
         let Some((listen, dir, hosts)) = console else { return Ok(()) };
-        tracing::info!(%listen, ?hosts, "the console is open to whoever reaches it");
-        let router = console::router(console::Pages::new(gateway, address, history, storage), dir, hosts);
+        let whom = if callers.are_asked() { "who has a token" } else { "whoever reaches it" };
+        tracing::info!(%listen, ?hosts, "the console is open to {whom}");
+        let pages = console::Pages::new(gateway, address, history, storage).presenting(own_token);
+        let router = console::router(pages, dir, hosts, callers);
         // tonic's server closes a connection over HTTP/1.1 that has been idle for 30 s, so none stays open for good.
         let server = builder.clone().accept_http1(true).add_routes(router.into());
         let served = server.serve_with_shutdown(listen, end_of(ended)).await;
@@ -201,19 +237,38 @@ async fn serve() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// How callers are told apart. An empty `OSTRO_TOKENS` is a file that is not there, and not a wish to ask nobody.
+async fn callers() -> anyhow::Result<Callers> {
+    let Some(file) = std::env::var_os("OSTRO_TOKENS") else { return Ok(Callers::default()) };
+    ensure!(!asks_nobody(), "OSTRO_TOKENS and OSTRO_NO_AUTH=yes contradict each other: set one of them");
+    // Without the file's name, which may be a token that was put there by mistake.
+    Callers::from_file(file.into()).await.context("OSTRO_TOKENS")
+}
+
+fn asks_nobody() -> bool {
+    setting("OSTRO_NO_AUTH", "") == "yes"
+}
+
 /// An address to listen on.
-fn address(listen: &str) -> anyhow::Result<SocketAddr> {
+fn address(listen: &str, callers: &Callers) -> anyhow::Result<SocketAddr> {
     let listen: SocketAddr = listen.parse()?;
-    if !listen.ip().is_loopback() && setting("OSTRO_NO_AUTH", "") != "yes" {
-        bail!("there is no authentication yet, so {listen} needs OSTRO_NO_AUTH=yes");
-    }
+    ensure!(
+        listen.ip().is_loopback() || callers.are_asked() || asks_nobody(),
+        "others than this machine reach {listen}, so it needs OSTRO_NO_AUTH=yes, which leaves it open to all of them, \
+         or OSTRO_TOKENS, a file of who may call"
+    );
     Ok(listen)
 }
 
+/// What this process presents to a server.
+fn own_token() -> OwnToken {
+    OwnToken::from(|name| std::env::var(name).ok())
+}
+
 /// Where the console listens, the app's directory, and the hosts a browser may name. `None`: no console.
-fn console_settings() -> anyhow::Result<Option<(SocketAddr, PathBuf, Vec<String>)>> {
+fn console_settings(callers: &Callers) -> anyhow::Result<Option<(SocketAddr, PathBuf, Vec<String>)>> {
     let Some(listen) = std::env::var_os("OSTRO_CONSOLE_LISTEN") else { return Ok(None) };
-    let listen = address(&listen.to_string_lossy()).context("OSTRO_CONSOLE_LISTEN")?;
+    let listen = address(&listen.to_string_lossy(), callers).context("OSTRO_CONSOLE_LISTEN")?;
     let dir = PathBuf::from(std::env::var_os("OSTRO_CONSOLE_DIR").context("OSTRO_CONSOLE_DIR is not set")?);
     if console::read(&dir, "/index.html").is_none() {
         bail!("OSTRO_CONSOLE_DIR: there is no index.html to read in {}", dir.display());
@@ -347,11 +402,13 @@ async fn control(command: &str, arguments: &[&str]) -> anyhow::Result<()> {
         publish_source(file, &ir_json).await?;
         arguments = vec![&ir_json];
     }
+    let bearer = own_token().bearer().map_err(anyhow::Error::msg)?;
     let servers = setting("OSTRO_SERVERS", "http://127.0.0.1:7400");
     let (mut last, mut older) = (None, false);
     for server in servers.split(',') {
-        let client = match ControlClient::connect(server.to_owned()).await {
-            Ok(client) => client,
+        let connect = async { Endpoint::from_shared(server.to_owned())?.connect().await };
+        let client = match connect.await {
+            Ok(channel) => ControlClient::with_interceptor(channel, bearer.clone()),
             Err(error) => {
                 last = Some(anyhow::Error::from(error).context(server.to_owned()));
                 continue;
@@ -373,7 +430,11 @@ async fn control(command: &str, arguments: &[&str]) -> anyhow::Result<()> {
 }
 
 #[expect(clippy::print_stdout, reason = "this is a command line")]
-async fn ask(mut client: ControlClient<Channel>, command: &str, arguments: &[&str]) -> anyhow::Result<()> {
+async fn ask(
+    mut client: ControlClient<InterceptedService<Channel, Bearer>>,
+    command: &str,
+    arguments: &[&str],
+) -> anyhow::Result<()> {
     match (command, arguments) {
         // The description itself, not its file.
         ("put-flow", [ir_json]) => {
@@ -422,13 +483,22 @@ async fn ask(mut client: ControlClient<Channel>, command: &str, arguments: &[&st
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+pub mod tests {
     use std::sync::Mutex;
 
     use super::*;
 
+    /// What was logged.
     #[derive(Clone, Default)]
-    struct Log(Arc<Mutex<Vec<u8>>>);
+    pub struct Log(pub Arc<Mutex<Vec<u8>>>);
+
+    impl Log {
+        pub fn subscriber(&self, filter: &str) -> impl tracing::Subscriber + Send + Sync + use<> {
+            let writer = self.clone();
+            let filter = tracing_subscriber::EnvFilter::new(filter);
+            tracing_subscriber::fmt().with_env_filter(filter).with_writer(move || writer.clone()).finish()
+        }
+    }
 
     impl std::io::Write for Log {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -443,10 +513,7 @@ mod tests {
     /// What sqlx says of a database URL whose `password` is misspelt, under this filter.
     fn said(filter: &str) -> String {
         let log = Log::default();
-        let writer = log.clone();
-        let filter = tracing_subscriber::EnvFilter::new(filter);
-        let subscriber = tracing_subscriber::fmt().with_env_filter(filter).with_writer(move || writer.clone()).finish();
-        tracing::subscriber::with_default(subscriber, || {
+        tracing::subscriber::with_default(log.subscriber(filter), || {
             History::new("postgres://someone@db.test/d?passwort=made-up", 0).unwrap();
         });
         let bytes = log.0.lock().unwrap().clone();

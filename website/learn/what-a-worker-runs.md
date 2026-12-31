@@ -5,7 +5,7 @@ description: The three things a worker may run, who allows each, and why publish
 
 # What a worker runs
 
-A published flow says what to run. There is no sign-in yet, so whoever reaches the servers can publish one. The workers hold your credentials and your network. By default a flow does not decide what a worker is able to run. The operator of the worker does.
+A published flow says what to run. By default the servers ask nobody who they are, so whoever reaches them can publish one; with [tokens](/guides/tokens), whoever holds one can. The workers hold your credentials and your network. By default a flow does not decide what a worker is able to run. The operator of the worker does.
 
 | A worker runs | Who allows it | By default |
 | --- | --- | --- |
@@ -66,6 +66,6 @@ With the setting off, tasks of such a flow [wait for a worker that has it](/lear
 Without it, whoever starts the worker decides what Python runs there. With it, whoever can publish a flow and write to the bucket runs any Python on the worker, as the agent's user. A task can read the bucket's keys on Linux, so whoever has run one task can write to the bucket.
 :::
 
-That is why the setting is off by default, and why each worker has its own. Turn it on only where everyone who can reach the server may do anything that the worker can. A sign-in for publishing and signed code are not built.
+That is why the setting is off by default, and why each worker has its own. Turn it on only where everyone who may call the server may do anything that the worker can: that is everyone who reaches it, or with tokens everyone who holds one. Roles, which would limit who publishes, and signed code are not built.
 
 [Publish code with a flow](/guides/published-code) has the steps.
