@@ -69,6 +69,7 @@ const SECTIONS: { en: string; ru: string; pages: Entry[] }[] = [
       ["guides/published-code", "Publish code with a flow", "Опубликовать код вместе с потоком"],
       ["guides/console", "Use the console", "Работа с консолью"],
       ["guides/tokens", "Ask callers for a token", "Требовать токен"],
+      ["guides/sign-in", "Connect your sign-in", "Подключить вход компании"],
       ["guides/pause-a-schedule", "Pause a schedule", "Приостановить расписание"],
     ],
   },

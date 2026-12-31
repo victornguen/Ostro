@@ -9,10 +9,12 @@ mod leader;
 mod local;
 mod logs;
 mod node;
+mod oidc;
 mod past;
 mod projector;
 mod standby;
 mod views;
+mod webhook;
 mod wire;
 
 use std::collections::HashSet;
@@ -36,7 +38,9 @@ use tonic::service::Routes;
 use tonic::service::interceptor::InterceptedService;
 use tonic::transport::{Channel, Endpoint, Server};
 
-use crate::identity::Callers;
+use crate::identity::{Callers, SignIn};
+use crate::oidc::Oidc;
+use crate::webhook::Webhook;
 
 /// How long a hand-off, and then requests in flight, may take after a signal to stop.
 const GRACE: Duration = Duration::from_secs(5);
@@ -49,8 +53,8 @@ const LOGGED: &str = "info,sqlx=warn,sqlx_postgres::options=error";
 const USAGE: &str = r#"usage:
   ostro-server serve                    needs OSTRO_DATABASE_URL; OSTRO_LISTEN (127.0.0.1:7400), OSTRO_SHARD (0),
                                         OSTRO_ADDRESS (http:// and the listen address), OSTRO_SNAPSHOT_SECS (300)
-                                        other addresses need OSTRO_TOKENS, or OSTRO_NO_AUTH=yes: nobody is asked who
-                                        they are. The two contradict each other
+                                        other addresses need OSTRO_TOKENS or OSTRO_AUTH, or OSTRO_NO_AUTH=yes:
+                                        nobody is asked who they are. It contradicts the other two
                                         OSTRO_TOKENS, a regular file of who may call, on both ports: a JSON list of
                                         {"sha256": SHA-256 of a token in hex, "name": "...", "groups": ["..."]}, read
                                         again every second. The digest is of the token without a line end:
@@ -58,6 +62,27 @@ const USAGE: &str = r#"usage:
                                         The servers' own tokens are in the group system:servers, the agents' in
                                         system:agents. Tokens cross the network unencrypted
                                         OSTRO_TOKEN_FILE or OSTRO_TOKEN, the token this server presents to the leader
+                                        OSTRO_AUTH (none), who says whose a token is that OSTRO_TOKENS does not have:
+                                        oidc, an OpenID Connect provider that signed it; or webhook, another service.
+                                        The servers' own tokens are always in OSTRO_TOKENS
+                                        for oidc: OSTRO_OIDC_ISSUER, its `iss`, where discovery is asked too;
+                                        OSTRO_OIDC_JWKS_URL, where its keys are, instead of discovery;
+                                        OSTRO_OIDC_AUDIENCES and OSTRO_OIDC_CLIENTS, one or both, separated by
+                                        commas: what its `aud` and `azp` may be, and with both it must pass both;
+                                        OSTRO_OIDC_NAME_CLAIMS (preferred_username,sub), the first that is there
+                                        names the caller, `email` only if the token says email_verified: true;
+                                        OSTRO_OIDC_UNVERIFIED_EMAIL=yes lifts that, for a provider that does not say
+                                        it although it controls every address;
+                                        OSTRO_OIDC_GROUPS_CLAIM (groups), or a path as realm_access.roles;
+                                        OSTRO_OIDC_LEEWAY_S (60), between the clocks;
+                                        OSTRO_OIDC_INSECURE_HTTP=yes allows http://
+                                        for webhook: OSTRO_AUTH_WEBHOOK, the URL that is sent {"token": "..."} and
+                                        answers {"authenticated": true, "name": "...", "groups": ["..."],
+                                        "expires_s": 60} or {"authenticated": false};
+                                        OSTRO_AUTH_WEBHOOK_TOKEN_FILE, a file of the token to present there;
+                                        OSTRO_AUTH_WEBHOOK_INSECURE_HTTP=yes allows http://
+                                        OSTRO_CA_FILE, a PEM file of certificate authorities to trust besides the
+                                        system's, for every HTTPS request of a server
                                         OSTRO_HISTORY_URL, a Postgres database for the runs that ended (unset: none
                                         are kept). It only grows. On a server of its own it leaves scheduling as it
                                         is; on the journal's it shares the disk and the load
@@ -145,8 +170,8 @@ async fn serve() -> anyhow::Result<()> {
     let own_token = own_token();
     if !own_token.is_none() && !callers.are_asked() {
         tracing::warn!(
-            "this server has a token of its own and no OSTRO_TOKENS: it passes on to the leader changes of callers it \
-             did not ask who they are, and a leader that asks refuses them"
+            "this server has a token of its own and neither OSTRO_TOKENS nor OSTRO_AUTH: it passes on to the leader \
+             changes of callers it did not ask who they are, and a leader that asks refuses them"
         );
     }
     let storage = storage()?.map(Arc::new);
@@ -239,10 +264,62 @@ async fn serve() -> anyhow::Result<()> {
 
 /// How callers are told apart. An empty `OSTRO_TOKENS` is a file that is not there, and not a wish to ask nobody.
 async fn callers() -> anyhow::Result<Callers> {
-    let Some(file) = std::env::var_os("OSTRO_TOKENS") else { return Ok(Callers::default()) };
-    ensure!(!asks_nobody(), "OSTRO_TOKENS and OSTRO_NO_AUTH=yes contradict each other: set one of them");
-    // Without the file's name, which may be a token that was put there by mistake.
-    Callers::from_file(file.into()).await.context("OSTRO_TOKENS")
+    let get = |name: &str| std::env::var_os(name).map(|value| value.to_string_lossy().into_owned());
+    // Set, and nothing or misspelt, it is no wish to ask nobody either.
+    let way = get("OSTRO_AUTH").unwrap_or_else(|| "none".into());
+    ensure!(["none", "oidc", "webhook"].contains(&&*way), "OSTRO_AUTH is one of none, oidc or webhook");
+    let file = std::env::var_os("OSTRO_TOKENS");
+    ensure!(
+        file.is_none() || !asks_nobody(),
+        "OSTRO_TOKENS and OSTRO_NO_AUTH=yes contradict each other: set one of them"
+    );
+    ensure!(
+        way == "none" || !asks_nobody(),
+        "OSTRO_AUTH={way} and OSTRO_NO_AUTH=yes contradict each other: set one of them"
+    );
+    let callers = match file {
+        None => Callers::default(),
+        // Without the file's name, which may be a token that was put there by mistake.
+        Some(file) => Callers::from_file(file.into()).await.context("OSTRO_TOKENS")?,
+    };
+    let others =
+        [("oidc", &Oidc::SETTINGS[..]), ("webhook", &Webhook::SETTINGS)].into_iter().filter(|(of, _)| *of != way);
+    let unused: Vec<_> =
+        others.flat_map(|(_, names)| names).copied().filter(|name| std::env::var_os(name).is_some()).collect();
+    if !unused.is_empty() {
+        tracing::warn!("set and not used, as OSTRO_AUTH is {way}: {}", unused.join(", "));
+    }
+    if way == "none" {
+        return Ok(callers);
+    }
+    if !callers.are_asked() {
+        let seen = if way == "webhook" { ", and those that they present are sent to the sign-in service" } else { "" };
+        tracing::warn!(
+            "OSTRO_AUTH={way} without OSTRO_TOKENS: no token proves a server or an agent, so a standby can pass no change \
+             on to the leader{seen}"
+        );
+    }
+    let bundle = std::env::var_os("OSTRO_CA_FILE").map(PathBuf::from);
+    let http = ostro_http::Client::new(bundle.as_deref()).context("OSTRO_CA_FILE")?;
+    let roots = http.system_roots();
+    if roots.taken == 0 && bundle.is_none() {
+        tracing::warn!(
+            "no root certificate is trusted, so no https:// request succeeds: the system has none, and OSTRO_CA_FILE is \
+             not set"
+        );
+    } else {
+        tracing::info!(certificates = roots.taken, "the system's root certificates are trusted");
+    }
+    if let Some(first) = roots.faults.first() {
+        tracing::warn!(
+            faults = roots.faults.len(),
+            "some of the system's root certificates could not be read: {first}"
+        );
+    }
+    Ok(callers.or_by(match &*way {
+        "oidc" => SignIn::Oidc(Oidc::from(get, http)?),
+        _ => SignIn::Webhook(Webhook::from(get, http).await?),
+    }))
 }
 
 fn asks_nobody() -> bool {
@@ -255,7 +332,7 @@ fn address(listen: &str, callers: &Callers) -> anyhow::Result<SocketAddr> {
     ensure!(
         listen.ip().is_loopback() || callers.are_asked() || asks_nobody(),
         "others than this machine reach {listen}, so it needs OSTRO_NO_AUTH=yes, which leaves it open to all of them, \
-         or OSTRO_TOKENS, a file of who may call"
+         OSTRO_TOKENS, a file of who may call, or OSTRO_AUTH, a way to sign in"
     );
     Ok(listen)
 }
@@ -487,6 +564,36 @@ pub mod tests {
     use std::sync::Mutex;
 
     use super::*;
+
+    /// The URL of a service on this machine that answers each request, given whole, with a status and a body.
+    pub async fn service<F>(answer: impl Fn(String) -> F + Clone + Send + 'static) -> String
+    where
+        F: Future<Output = (u16, String)> + Send,
+    {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let answer = answer.clone();
+                tokio::spawn(async move {
+                    let (mut request, mut whole) = (Vec::new(), false);
+                    while !whole && stream.read_buf(&mut request).await.is_ok_and(|read| read > 0) {
+                        let text = String::from_utf8_lossy(&request);
+                        whole = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+                            let length = head.lines().find_map(|line| line.strip_prefix("content-length: "));
+                            body.len() >= length.map_or(0, |length| length.parse().unwrap())
+                        });
+                    }
+                    let (status, body) = answer(String::from_utf8(request).unwrap()).await;
+                    let head = format!("HTTP/1.1 {status} So\r\ncontent-length: {}\r\n\r\n", body.len());
+                    drop(stream.write_all((head + &body).as_bytes()).await); // it may have been given up
+                });
+            }
+        });
+        url
+    }
 
     /// What was logged.
     #[derive(Clone, Default)]

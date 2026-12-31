@@ -9,7 +9,7 @@ The programs of %product% are set up through environment variables. They read no
 
 | Read by | Variables |
 | --- | --- |
-| [`ostro-server serve`](#server) | `OSTRO_DATABASE_URL`, `OSTRO_LISTEN`, `OSTRO_NO_AUTH`, `OSTRO_TOKENS`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `OSTRO_ADDRESS`, `OSTRO_SHARD`, `OSTRO_SNAPSHOT_SECS`, `OSTRO_HISTORY_URL`, `OSTRO_CONSOLE_*`, `OSTRO_S3_*`, `RUST_LOG` |
+| [`ostro-server serve`](#server) | `OSTRO_DATABASE_URL`, `OSTRO_LISTEN`, `OSTRO_NO_AUTH`, `OSTRO_TOKENS`, `OSTRO_AUTH`, `OSTRO_OIDC_*`, `OSTRO_AUTH_WEBHOOK*`, `OSTRO_CA_FILE`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `OSTRO_ADDRESS`, `OSTRO_SHARD`, `OSTRO_SNAPSHOT_SECS`, `OSTRO_HISTORY_URL`, `OSTRO_CONSOLE_*`, `OSTRO_S3_*`, `RUST_LOG` |
 | [the client commands of `ostro-server`](#several-programs) | `OSTRO_SERVERS`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `RUST_LOG`, and `OSTRO_S3_*` for `put-flow` |
 | [`ostro-agent`](#agent) | `OSTRO_AGENT`, `OSTRO_AGENT_DIR`, `OSTRO_SERVERS`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `OSTRO_POOL`, `OSTRO_CAPACITY`, `OSTRO_COMMANDS`, `OSTRO_CODE`, its timings, `OSTRO_S3_*`, `RUST_LOG` and three for a supervising program |
 | [the runner host](#runner-host) | `OSTRO_RUNNER_SOCKET`, `OSTRO_AGENT_DIR`, `OSTRO_KILL_AFTER_MS` |
@@ -19,8 +19,8 @@ The programs of %product% are set up through environment variables. They read no
 
 ::: warning
 By default nobody is asked who they are: whoever reaches a server may publish, trigger, cancel and pause. With
-[`OSTRO_TOKENS`](#ostro-tokens) a caller needs a token, and any token of the file allows all of that. See
-[Ask callers for a token](/guides/tokens).
+[`OSTRO_TOKENS`](#ostro-tokens) or [`OSTRO_AUTH`](#ostro-auth) a caller needs a token, and every caller who is let in
+may do all of that. See [Ask callers for a token](/guides/tokens) and [Connect your sign-in](/guides/sign-in).
 :::
 
 An empty value is not the same as no value everywhere. Where an entry does not say that empty counts as unset, leave
@@ -45,7 +45,8 @@ Where the server listens for agents and clients.
 
 - Default: `127.0.0.1:7400`.
 - Allowed: an IP address and a port, not a host name. An address that is not loopback also needs
-  [`OSTRO_TOKENS`](#ostro-tokens) or [`OSTRO_NO_AUTH`](#ostro-no-auth)`=yes`.
+  [`OSTRO_TOKENS`](#ostro-tokens), [`OSTRO_AUTH`](#ostro-auth) set to `oidc` or `webhook`, or
+  [`OSTRO_NO_AUTH`](#ostro-no-auth)`=yes`.
 - Wrong: the server does not start.
 
 ### OSTRO_NO_AUTH
@@ -56,15 +57,16 @@ Your word that an address other than loopback may be opened, although nobody is 
 - Default: not set.
 - Allowed: `yes`.
 - Wrong: any other value counts as not set, and a server with such an address then needs
-  [`OSTRO_TOKENS`](#ostro-tokens) to start. `yes` together with `OSTRO_TOKENS` is an error: the two contradict each
-  other, and the server does not start, wherever it listens.
+  [`OSTRO_TOKENS`](#ostro-tokens) or [`OSTRO_AUTH`](#ostro-auth) to start. `yes` together with `OSTRO_TOKENS`, or with
+  `OSTRO_AUTH` set to `oidc` or `webhook`, is an error: they contradict each other, and the server does not start,
+  wherever it listens.
 
 ### OSTRO_TOKENS
 
-A file that says who may call, on both ports. A request without a token from the file is refused. See
-[Ask callers for a token](/guides/tokens).
+A file that says who may call, on both ports. A request without a token from the file is refused, unless
+[`OSTRO_AUTH`](#ostro-auth) vouches for its token. See [Ask callers for a token](/guides/tokens).
 
-- Default: not set, and then nobody is asked who they are.
+- Default: not set. Without it and without `OSTRO_AUTH`, nobody is asked who they are.
 - Allowed: the path of a regular file, or of a link to one, that holds a JSON list of
   `{"sha256": "...", "name": "...", "groups": ["..."]}`. The server reads it every second and takes it when its content
   has changed.
@@ -133,6 +135,125 @@ among them is refused.
   it without a port then.
 - Wrong: a value that names no host stops the start: `OSTRO_CONSOLE_HOSTS names no host`.
 
+## Sign-in
+
+Read by `ostro-server serve`. See [Connect your sign-in](/guides/sign-in). A setting of the way that `OSTRO_AUTH` did
+not choose does nothing, and the server warns with its name. For a setting that takes `yes`, any other value counts as
+not set.
+
+### OSTRO_AUTH
+
+Who else says whose a token is that `OSTRO_TOKENS` does not have.
+
+- Default: `none`.
+- Allowed: `none`, `oidc`, `webhook`.
+- Wrong: any other value stops the start, the empty one too. So does `oidc` or `webhook` with `OSTRO_NO_AUTH=yes`.
+
+### OSTRO_CA_FILE
+
+Certificate authorities that a server trusts besides those of the system, for the HTTPS requests to a provider or a
+webhook. `SSL_CERT_FILE` and `SSL_CERT_DIR` replace the system's.
+
+- Default: not set.
+- Allowed: the path of a PEM file with at least one certificate. It is read at start, and only when `OSTRO_AUTH` is
+  `oidc` or `webhook`.
+- Wrong: a file that is missing, is not PEM or has no certificate stops the start.
+
+### OSTRO_OIDC_ISSUER
+
+The `iss` of the provider's tokens. Discovery is asked under it.
+
+- Default: none. Required for `oidc`.
+- Allowed: an `https://` address, the same text as `iss`, character by character.
+- Wrong: missing or `http://` stops the start. Another text than discovery names: the keys are not taken, the log says
+  so at each try, and nobody signs in with the provider.
+
+### OSTRO_OIDC_JWKS_URL
+
+Where the provider's keys are. With it, discovery is not asked.
+
+- Default: not set, and discovery gives the address.
+- Allowed: an `https://` address.
+- Wrong: `http://` stops the start. An address that does not answer is tried again, and the log warns.
+
+### OSTRO_OIDC_AUDIENCES
+
+Names separated by commas. The `aud` of a token must have one.
+
+- Default: not set. One of this and `OSTRO_OIDC_CLIENTS` is required for `oidc`.
+- Wrong: set without a name in it, or neither of the two set, stops the start.
+
+### OSTRO_OIDC_CLIENTS
+
+Names separated by commas. The `azp` of a token must be one. With both lists set, a token must pass both.
+
+- Default: not set.
+- Wrong: set without a name in it stops the start.
+
+### OSTRO_OIDC_NAME_CLAIMS
+
+Claims separated by commas. The first that is a string with something in it names the caller, with ASCII letters in
+lower case.
+
+- Default: `preferred_username,sub`.
+- Allowed: claim names. `email` counts only in a token whose `email_verified` is `true`.
+- Wrong: set without a name in it stops the start. Claims that the tokens lack get their bearers refused.
+
+### OSTRO_OIDC_UNVERIFIED_EMAIL
+
+Lets `email` name a caller without `email_verified`, for a provider that controls every address.
+
+- Default: not set.
+- Allowed: `yes`.
+- Wrong: another value counts as not set.
+
+### OSTRO_OIDC_GROUPS_CLAIM
+
+The claim that holds the groups, or a path to it with dots, such as `realm_access.roles`.
+
+- Default: `groups`.
+- Wrong: a blank value stops the start. A claim that a token lacks gives no groups.
+
+### OSTRO_OIDC_LEEWAY_S
+
+How far the clocks of the server and the provider may differ, for `exp` and `nbf`.
+
+- Default: `60`.
+- Allowed: a whole number of seconds from 0 to 600.
+- Wrong: the server does not start.
+
+### OSTRO_OIDC_INSECURE_HTTP
+
+Allows `http://` for the issuer and the keys, for a test on one machine only.
+
+- Default: not set.
+- Allowed: `yes`.
+- Wrong: another value counts as not set, and an `http://` address then stops the start.
+
+### OSTRO_AUTH_WEBHOOK
+
+The address that is sent each token that the file does not have.
+
+- Default: none. Required for `webhook`.
+- Allowed: an `https://` address.
+- Wrong: missing or `http://` stops the start. A service that fails gets the call refused with `UNAVAILABLE`.
+
+### OSTRO_AUTH_WEBHOOK_TOKEN_FILE
+
+The token that the server presents to the webhook. The file is read for each question.
+
+- Default: not set, and no token is sent.
+- Allowed: a regular file with one word of printable ASCII.
+- Wrong: at start it stops the start. Later, calls that need the webhook get `UNAVAILABLE`, and the log warns.
+
+### OSTRO_AUTH_WEBHOOK_INSECURE_HTTP
+
+Allows `http://` for the webhook, for a test on one machine only.
+
+- Default: not set.
+- Allowed: `yes`.
+- Wrong: another value counts as not set, and an `http://` address then stops the start.
+
 ## Several programs
 
 ### OSTRO_SERVERS
@@ -146,7 +267,7 @@ The servers of the cluster, as URLs separated by commas, without spaces. Read by
 
 ### OSTRO_TOKEN_FILE
 
-The file that holds the token this program presents to a server that [asks who calls](/guides/tokens). Read by
+The file that holds the token this program presents to a server that [asks who calls](/guides/tokens). It may be a token of the file or one of your [sign-in](/guides/sign-in). Read by
 `ostro-agent`, by the client commands, and by `ostro-server serve`, which presents it to the leader. The agent keeps
 this setting and `OSTRO_TOKEN` from the runner host and so from tasks. A task still runs as the agent's user and can
 read what that user can, the token file among it.

@@ -8,7 +8,7 @@ description: Compile a flow, publish it to a cluster, trigger a run, follow it a
 This guide takes a flow from a Python module to a run on a cluster. It assumes that the servers and agents are up. To get a cluster on your own machine, see [Run the local stack](/guides/local-stack).
 
 ::: warning
-By default the servers ask nobody who they are, and whoever reaches the control port can publish, trigger and cancel. A cluster can [ask for a token](/guides/tokens): then set `OSTRO_TOKEN_FILE` or `OSTRO_TOKEN` for these commands. Any token of the file allows every command. %product% is an early prototype, not usable yet.
+By default the servers ask nobody who they are, and whoever reaches the control port can publish, trigger and cancel. A cluster can ask who calls, by [a file of tokens](/guides/tokens) or [your sign-in](/guides/sign-in): then set `OSTRO_TOKEN_FILE` or `OSTRO_TOKEN` for these commands. Every caller who is let in may use every command. %product% is an early prototype, not usable yet.
 :::
 
 ## Point the command line at the cluster

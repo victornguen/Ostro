@@ -1,0 +1,1148 @@
+//! Sign-in by tokens that an OpenID Connect provider signed.
+
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use anyhow::{Context, bail, ensure};
+use jsonwebtoken::dangerous::insecure_decode_claims;
+use jsonwebtoken::errors::ErrorKind;
+use jsonwebtoken::jwk::{AlgorithmParameters, EllipticCurve, Jwk, KeyAlgorithm, PublicKeyUse};
+use jsonwebtoken::{Algorithm, DecodingKey, DecodingKeyKind, Header, Validation, decode, decode_header};
+use ostro_http::Client;
+use serde::Deserialize;
+use serde_json::{Map, Value as Json};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::{Instant, sleep};
+use tonic::Status;
+use tracing::{info, warn};
+
+use crate::identity::{Outsider, encrypted, is_name};
+
+/// How often the keys are fetched, whatever is asked.
+const EVERY: Duration = Duration::from_secs(600);
+/// How long after a fetch for a key that was not held the next one is made for such a reason. Anybody can name a key.
+const AGAIN: Duration = Duration::from_secs(60);
+/// How long after a fetch that failed the next one is, at first. It doubles up to [`AGAIN`].
+const RETRY: Duration = Duration::from_secs(1);
+/// How many keys are held. Anybody can send a token for which each with one name is tried.
+const MOST_KEYS: usize = 100;
+/// The shortest RSA key that counts, in bytes: 2048 bits.
+const SHORTEST_RSA: usize = 256;
+/// The most that the clocks may be said to differ, in seconds. A token is good for that long after it expired.
+const MOST_LEEWAY: u32 = 600;
+/// How much is logged of the issuer that discovery names, in characters.
+const MOST_SHOWN: usize = 200;
+
+/// The setting that allows plain HTTP, and what comes of it.
+const PLAIN: &str = "OSTRO_OIDC_INSECURE_HTTP";
+const WHY: &str = "whoever can alter that answer can sign tokens";
+
+const UNSIGNED: &str = "no such token is known here, and it is no signed token (JWT) with an algorithm that is accepted: \
+                        RS256, RS384, RS512, PS256, PS384, PS512, ES256 or ES384";
+
+/// Those of an RSA key. One of an elliptic curve has its curve's alone.
+const RSA: [Algorithm; 6] =
+    [Algorithm::RS256, Algorithm::RS384, Algorithm::RS512, Algorithm::PS256, Algorithm::PS384, Algorithm::PS512];
+
+/// What a token must say, and where it says who it is of.
+#[derive(Clone)]
+struct Rules {
+    issuer: String,
+    audiences: Vec<String>,
+    clients: Vec<String>,
+    names: Vec<String>,
+    /// Whether an address that the provider does not call verified may name a caller.
+    unverified_email: bool,
+    groups: String,
+    leeway: f64,
+}
+
+/// One of the provider's keys.
+struct Key {
+    id: Option<String>,
+    /// Those that its type, and the provider, have it for.
+    algorithms: Vec<Algorithm>,
+    public: DecodingKey,
+}
+
+/// Why a token is not taken.
+#[derive(Debug, PartialEq)]
+enum Refused {
+    /// None is held.
+    NoKeys,
+    /// It names a key that is not held.
+    UnknownKey,
+    For(String),
+}
+
+fn refused<T>(why: impl Into<String>) -> Result<T, Refused> {
+    Err(Refused::For(why.into()))
+}
+
+/// The keys of a set that can sign a token, if any. One that cannot, or that is not understood, is left out alone.
+fn keys(set: &[u8]) -> anyhow::Result<Vec<Key>> {
+    #[derive(Deserialize)]
+    struct Set {
+        keys: Vec<Json>,
+    }
+    // Without the reason, which may repeat all of it.
+    let set: Set = serde_json::from_slice(set).ok().context("they are no set of keys (JWKS)")?;
+    let mut keys: Vec<_> = set.keys.into_iter().filter_map(Key::from).collect();
+    if keys.len() > MOST_KEYS {
+        warn!("the sign-in provider has {} keys that can sign a token, and the first {MOST_KEYS} are held", keys.len());
+        keys.truncate(MOST_KEYS);
+    }
+    Ok(keys)
+}
+
+impl Key {
+    fn from(key: Json) -> Option<Self> {
+        let key: Jwk = serde_json::from_value(key).ok()?;
+        if key.common.public_key_use.as_ref().is_some_and(|use_of| *use_of != PublicKeyUse::Signature) {
+            return None;
+        }
+        // The key's type decides, and never the token alone: a public key is no shared secret.
+        let mut algorithms = match &key.algorithm {
+            AlgorithmParameters::RSA(_) => RSA.to_vec(),
+            AlgorithmParameters::EllipticCurve(curve) if curve.curve == EllipticCurve::P256 => vec![Algorithm::ES256],
+            AlgorithmParameters::EllipticCurve(curve) if curve.curve == EllipticCurve::P384 => vec![Algorithm::ES384],
+            _ => return None,
+        };
+        algorithms.retain(|one| key.common.key_algorithm.is_none_or(|only| only == KeyAlgorithm::from(*one)));
+        // Together they may be as long as two of the right length.
+        if let AlgorithmParameters::EllipticCurve(point) = &key.algorithm
+            && point.x.len() != point.y.len()
+        {
+            return None;
+        }
+        let public = DecodingKey::from_jwk(&key).ok()?;
+        let whole = match (public.kind(), &algorithms[..]) {
+            (_, []) => false,
+            (DecodingKeyKind::RsaModulusExponent { n, .. }, _) => {
+                n.iter().skip_while(|byte| **byte == 0).count() >= SHORTEST_RSA
+            }
+            // The byte that says that both halves of the point follow, and they.
+            (DecodingKeyKind::SecretOrDer(point), [Algorithm::ES256]) => point.len() == 1 + 2 * 32,
+            (DecodingKeyKind::SecretOrDer(point), _) => point.len() == 1 + 2 * 48,
+        };
+        whole.then_some(Self { id: key.common.key_id, algorithms, public })
+    }
+}
+
+impl Rules {
+    /// Whose `token` this is, if one of `keys` signed it and it says what it must at `now`.
+    fn check(&self, token: &str, keys: &[Key], now: f64) -> Result<Outsider, Refused> {
+        let unsigned = |_| Refused::For(UNSIGNED.into());
+        let header = decode_header(token).map_err(unsigned)?;
+        if !RSA.contains(&header.alg) && ![Algorithm::ES256, Algorithm::ES384].contains(&header.alg) {
+            return refused(UNSIGNED);
+        }
+        // Before the signature, of the same bytes: another provider's token is not worth a fetch of the keys, and its
+        // bearer is told what is wrong with it.
+        let stated: Map<String, Json> = insecure_decode_claims(token).map_err(unsigned)?;
+        if stated.get("iss").and_then(Json::as_str) != Some(&self.issuer) {
+            return refused(format!("the token is not from the issuer {:?}", self.issuer));
+        }
+        let keys = self.named(&header, keys)?;
+
+        // Nothing but the signature: its checks of the claims take a list of issuers, and have no clock but the
+        // system's.
+        let mut signature = Validation::new(header.alg);
+        signature.required_spec_claims.clear();
+        (signature.validate_exp, signature.validate_aud) = (false, false);
+        let checked = first_that_fits(&keys, |key| decode::<Map<String, Json>>(token, &key.public, &signature));
+        let claims = match checked.ok_or(Refused::UnknownKey)? {
+            Ok(token) => token.claims,
+            Err(error) if *error.kind() == ErrorKind::InvalidSignature => {
+                return refused("the token's signature is not of the key that it names");
+            }
+            Err(error) => return Err(unsigned(error)),
+        };
+
+        let Some(expires) = claims.get("exp").and_then(Json::as_f64) else {
+            return refused("the token does not say when it expires (`exp`)");
+        };
+        if now >= expires + self.leeway {
+            return refused("the token has expired");
+        }
+        match claims.get("nbf").map(Json::as_f64) {
+            Some(None) => return refused("the token's `nbf` is not a time"),
+            Some(Some(begins)) if begins > now + self.leeway => return refused("the token is not valid yet (`nbf`)"),
+            _ => {}
+        }
+        let holds = |names: &[String], one: &Json| one.as_str().is_some_and(|one| names.iter().any(|name| name == one));
+        if !self.audiences.is_empty() {
+            let of = claims.get("aud").map(several).unwrap_or_default();
+            if !of.iter().any(|one| holds(&self.audiences, one)) {
+                return refused("the token is not for this application: its `aud` has none of OSTRO_OIDC_AUDIENCES");
+            }
+        }
+        if !self.clients.is_empty() && !claims.get("azp").is_some_and(|one| holds(&self.clients, one)) {
+            return refused("the token is not for this application: its `azp` is none of OSTRO_OIDC_CLIENTS");
+        }
+
+        Ok((self.name(&claims)?, self.groups(&claims)))
+    }
+
+    /// The first claim that can name the caller. Where people set their own address, one that nobody verified would let
+    /// them take another's name.
+    fn name(&self, claims: &Map<String, Json>) -> Result<String, Refused> {
+        let verified = self.unverified_email || claims.get("email_verified") == Some(&Json::Bool(true));
+        let mut unverified = "";
+        for claim in &self.names {
+            match claims.get(claim).and_then(Json::as_str).filter(|name| is_name(name)) {
+                Some(_) if claim == "email" && !verified => unverified = ": its e-mail address is not verified",
+                // ASCII alone: the lower case of another letter may be a letter of somebody else's name.
+                Some(name) => return Ok(name.to_ascii_lowercase()),
+                None => {}
+            }
+        }
+        refused(format!("none of OSTRO_OIDC_NAME_CLAIMS names the caller in this token{unverified}"))
+    }
+
+    /// The keys that a token names and that are for its algorithm. A provider may have several with one name.
+    fn named<'a>(&self, header: &Header, keys: &'a [Key]) -> Result<Vec<&'a Key>, Refused> {
+        let mut named: Vec<_> = match &header.kid {
+            Some(id) => keys.iter().filter(|key| key.id.as_ref() == Some(id)).collect(),
+            None if keys.len() == 1 => vec![&keys[0]],
+            None => return refused("the token does not name its key (`kid`), and the provider has several"),
+        };
+        if named.is_empty() {
+            return Err(Refused::UnknownKey);
+        }
+        named.retain(|key| key.algorithms.contains(&header.alg));
+        if named.is_empty() {
+            return refused("the token's algorithm is not one of the key that it names");
+        }
+        Ok(named)
+    }
+
+    fn groups(&self, claims: &Map<String, Json>) -> Vec<String> {
+        // The whole of it first: a claim's name may have dots of its own, as a URL has.
+        let value = claims.get(&self.groups).or_else(|| {
+            let mut steps = self.groups.split('.');
+            let first = claims.get(steps.next()?)?;
+            steps.try_fold(first, |value, step| value.get(step))
+        });
+        let groups = value.map(several).unwrap_or_default().iter().filter_map(Json::as_str);
+        let groups = groups.map(|group| group.strip_prefix('/').unwrap_or(group));
+        groups.filter(|group| !group.is_empty()).map(str::to_owned).collect()
+    }
+}
+
+/// What `check` gives for the first of `keys` that it takes, or else its last error. `None`: there is no key.
+fn first_that_fits<K, T, E>(keys: &[K], check: impl FnMut(&K) -> Result<T, E>) -> Option<Result<T, E>> {
+    let mut last = None;
+    for checked in keys.iter().map(check) {
+        let fits = checked.is_ok();
+        last = Some(checked);
+        if fits {
+            break;
+        }
+    }
+    last
+}
+
+/// The members of a list, or the one value that is there without one.
+fn several(value: &Json) -> &[Json] {
+    value.as_array().map_or(std::slice::from_ref(value), Vec::as_slice)
+}
+
+/// Where the provider's keys are.
+// ponytail: one provider; a second needs a list of them, each with rules of its own. A webhook covers it meanwhile.
+struct Provider {
+    http: Client,
+    issuer: String,
+    /// `None`: discovery says it.
+    keys: Option<String>,
+    /// Whether it may be asked over plain HTTP.
+    plain: bool,
+}
+
+impl Provider {
+    async fn keys(&self) -> anyhow::Result<Vec<Key>> {
+        let url = match &self.keys {
+            Some(url) => url.clone(),
+            None => self.discovered().await.context("discovery")?,
+        };
+        keys(&self.answer(&url).await.context("the keys")?).context("the keys")
+    }
+
+    async fn discovered(&self) -> anyhow::Result<String> {
+        #[derive(Deserialize)]
+        struct Discovery {
+            issuer: String,
+            jwks_uri: String,
+        }
+        let url = format!("{}/.well-known/openid-configuration", self.issuer.trim_end_matches('/'));
+        let Discovery { issuer, jwks_uri } =
+            serde_json::from_slice(&self.answer(&url).await?).ok().context("it names no issuer and keys")?;
+        // Its tokens would have that name, so none would be taken.
+        if issuer != self.issuer {
+            let shown: String = issuer.chars().take(MOST_SHOWN).collect();
+            bail!("it is of the issuer {shown:?}, and OSTRO_OIDC_ISSUER is {:?}", self.issuer);
+        }
+        encrypted("its jwks_uri", &jwks_uri, self.plain, PLAIN, WHY)?;
+        Ok(jwks_uri)
+    }
+
+    async fn answer(&self, url: &str) -> anyhow::Result<Vec<u8>> {
+        let answer = self.http.get(url, &[("accept", "application/json")]).await?;
+        ensure!(answer.status == 200, "it answered {}", answer.status);
+        Ok(answer.body)
+    }
+}
+
+/// The names in the setting `name`, separated by commas. One that is set and has none is a mistake: left out without
+/// a word, it could take a check with it.
+fn names(get: &impl Fn(&str) -> Option<String>, name: &str) -> anyhow::Result<Option<Vec<String>>> {
+    let Some(value) = get(name) else { return Ok(None) };
+    let names = value.split(',').map(str::trim).filter(|one| !one.is_empty());
+    let names: Vec<_> = names.map(str::to_owned).collect();
+    ensure!(!names.is_empty(), "{name} is set and names nothing");
+    Ok(Some(names))
+}
+
+/// Seconds since 1970, as a token has them.
+fn now() -> f64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs_f64()
+}
+
+/// Asks whose a token is, by the provider's keys, which a task of its own fetches while there is somebody to ask.
+pub struct Oidc {
+    rules: Rules,
+    /// None before the first came, and while the provider has none that can be used.
+    held: watch::Receiver<Vec<Key>>,
+    /// Asks for the keys to be fetched again. What is sent is dropped when they were, or when it is too soon.
+    wanted: mpsc::Sender<oneshot::Sender<()>>,
+}
+
+impl Oidc {
+    /// Each setting of this way to sign in.
+    pub const SETTINGS: [&str; 9] = [
+        "OSTRO_OIDC_ISSUER",
+        "OSTRO_OIDC_JWKS_URL",
+        "OSTRO_OIDC_AUDIENCES",
+        "OSTRO_OIDC_CLIENTS",
+        "OSTRO_OIDC_NAME_CLAIMS",
+        "OSTRO_OIDC_UNVERIFIED_EMAIL",
+        "OSTRO_OIDC_GROUPS_CLAIM",
+        "OSTRO_OIDC_LEEWAY_S",
+        "OSTRO_OIDC_INSECURE_HTTP",
+    ];
+
+    /// By the settings `get` gives. The provider is not waited for: the server has other callers and other work.
+    pub fn from(get: impl Fn(&str) -> Option<String>, http: Client) -> anyhow::Result<Self> {
+        let plain = get(PLAIN).is_some_and(|plain| plain == "yes");
+        let issuer = get("OSTRO_OIDC_ISSUER").context("OSTRO_AUTH=oidc needs OSTRO_OIDC_ISSUER")?;
+        encrypted("OSTRO_OIDC_ISSUER", &issuer, plain, PLAIN, WHY)?;
+        let keys = get("OSTRO_OIDC_JWKS_URL");
+        if let Some(url) = &keys {
+            encrypted("OSTRO_OIDC_JWKS_URL", url, plain, PLAIN, WHY)?;
+        }
+        let audiences = names(&get, "OSTRO_OIDC_AUDIENCES")?.unwrap_or_default();
+        let clients = names(&get, "OSTRO_OIDC_CLIENTS")?.unwrap_or_default();
+        ensure!(
+            !audiences.is_empty() || !clients.is_empty(),
+            "OSTRO_AUTH=oidc needs OSTRO_OIDC_AUDIENCES or OSTRO_OIDC_CLIENTS: without either, a token that the \
+             provider gave to any other application would sign in here"
+        );
+        let usual = || ["preferred_username", "sub"].map(str::to_owned).into();
+        let groups = get("OSTRO_OIDC_GROUPS_CLAIM").unwrap_or_else(|| "groups".into());
+        ensure!(!groups.trim().is_empty(), "OSTRO_OIDC_GROUPS_CLAIM is set and names nothing");
+        let leeway = get("OSTRO_OIDC_LEEWAY_S").map_or(Ok(60), |leeway| leeway.parse::<u32>());
+        let leeway = leeway.context("OSTRO_OIDC_LEEWAY_S is not a number of seconds")?;
+        ensure!(
+            leeway <= MOST_LEEWAY,
+            "OSTRO_OIDC_LEEWAY_S is more than {MOST_LEEWAY}: a token would be good for so many seconds after it expired"
+        );
+        let rules = Rules {
+            issuer: issuer.clone(),
+            audiences,
+            clients,
+            names: names(&get, "OSTRO_OIDC_NAME_CLAIMS")?.unwrap_or_else(usual),
+            unverified_email: get("OSTRO_OIDC_UNVERIFIED_EMAIL").is_some_and(|lifted| lifted == "yes"),
+            groups,
+            leeway: leeway.into(),
+        };
+        let provider = Arc::new(Provider { http, issuer, keys, plain });
+        Ok(Self::new(rules, move || {
+            let provider = provider.clone();
+            async move { provider.keys().await }
+        }))
+    }
+
+    fn new<F>(rules: Rules, fetch: impl Fn() -> F + Send + 'static) -> Self
+    where
+        F: Future<Output = anyhow::Result<Vec<Key>>> + Send + 'static,
+    {
+        let (sender, held) = watch::channel(vec![]);
+        let (wanted, asked) = mpsc::channel(1);
+        tokio::spawn(keep(fetch, sender, asked));
+        Self { rules, held, wanted }
+    }
+
+    pub async fn caller(&self, token: &[u8]) -> Result<Outsider, Status> {
+        let checked = match self.check(token) {
+            Err(Refused::UnknownKey) => {
+                // The provider may have a new one.
+                let (done, fetched) = oneshot::channel();
+                if self.wanted.send(done).await.is_ok() {
+                    drop(fetched.await); // it says nothing but that it is over
+                }
+                self.check(token)
+            }
+            checked => checked,
+        };
+        checked.map_err(|refused| {
+            Status::unauthenticated(match refused {
+                Refused::NoKeys => "the sign-in provider's keys are not available".into(),
+                Refused::UnknownKey => "the token is signed with a key that the sign-in provider does not have".into(),
+                Refused::For(why) => why,
+            })
+        })
+    }
+
+    fn check(&self, token: &[u8]) -> Result<Outsider, Refused> {
+        let token = std::str::from_utf8(token).map_err(|_| Refused::For(UNSIGNED.into()))?;
+        match &self.held.borrow()[..] {
+            [] => Err(Refused::NoKeys),
+            keys => self.rules.check(token, keys, now()),
+        }
+    }
+}
+
+/// Fetches the keys: at first, every ten minutes, soon after a fetch that failed, and when `wanted` asks for it and has
+/// not lately. Whoever asks during a fetch waits for its end. Ends when nobody can ask any more.
+async fn keep<F>(fetch: impl Fn() -> F, held: watch::Sender<Vec<Key>>, mut wanted: mpsc::Receiver<oneshot::Sender<()>>)
+where
+    F: Future<Output = anyhow::Result<Vec<Key>>>,
+{
+    let (mut retry, mut failing) = (RETRY, true);
+    let (mut asked, mut waiting) = (None::<Instant>, None);
+    loop {
+        let failed = match fetch().await {
+            Ok(keys) => {
+                if keys.is_empty() {
+                    warn!(
+                        "the sign-in provider has no key that can sign a token: nobody signs in with one until it publishes \
+                         a key that can be used, and the next look is in {retry:?}"
+                    );
+                } else if failing {
+                    info!(keys = keys.len(), "the sign-in provider's keys are here");
+                }
+                // Its word, also when it takes back what it gave: a key may have been stolen.
+                let none = keys.is_empty();
+                held.send_replace(keys);
+                none
+            }
+            Err(error) => {
+                let kept =
+                    if held.borrow().is_empty() { "nobody signs in" } else { "those it gave before still count" };
+                warn!("cannot fetch the sign-in provider's keys, {kept}, and the next try is in {retry:?}: {error:#}");
+                true
+            }
+        };
+        failing = failed;
+        let next = if failed { retry } else { EVERY };
+        retry = if failed { (2 * retry).min(AGAIN) } else { RETRY };
+        drop(waiting);
+        let next = sleep(next);
+        tokio::pin!(next);
+        waiting = loop {
+            tokio::select! {
+                () = &mut next => break None,
+                one = wanted.recv() => {
+                    let Some(one) = one else { return };
+                    // Dropped otherwise, which tells that there is nothing new.
+                    if asked.is_none_or(|asked| asked.elapsed() >= AGAIN) {
+                        asked = Some(Instant::now());
+                        break Some(one);
+                    }
+                }
+            }
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use jsonwebtoken::{EncodingKey, encode};
+    use rsa::Generate as _;
+    use rsa::pkcs1::EncodeRsaPrivateKey as _;
+    use serde_json::json;
+
+    use super::*;
+
+    const NOW: f64 = 1_800_000_000.0;
+    const ISSUER: &str = "https://sso.example.com/realms/main";
+
+    /// A key of a provider of the test's own.
+    #[derive(Clone)]
+    struct Signer {
+        id: &'static str,
+        algorithm: Algorithm,
+        private: EncodingKey,
+    }
+
+    impl Signer {
+        fn new(id: &'static str) -> Self {
+            Self::of(id, Algorithm::ES256, &rcgen::PKCS_ECDSA_P256_SHA256)
+        }
+
+        fn of(id: &'static str, algorithm: Algorithm, curve: &'static rcgen::SignatureAlgorithm) -> Self {
+            let key = rcgen::KeyPair::generate_for(curve).unwrap();
+            Self { id, algorithm, private: EncodingKey::from_ec_der(&key.serialize_der()) }
+        }
+
+        /// Of 2048 bits.
+        fn rsa(id: &'static str) -> Self {
+            let key = rsa::PrivateKey::generate();
+            let private = EncodingKey::from_rsa_der(key.to_pkcs1_der().unwrap().as_bytes());
+            Self { id, algorithm: Algorithm::RS256, private }
+        }
+
+        /// As the provider publishes it.
+        fn public(&self) -> Json {
+            let mut key = serde_json::to_value(Jwk::from_encoding_key(&self.private, self.algorithm).unwrap()).unwrap();
+            key["kid"] = self.id.into();
+            key["use"] = "sig".into();
+            key.as_object_mut().unwrap().remove("alg");
+            key
+        }
+
+        fn sign(&self, claims: &Json) -> String {
+            let header = Header { kid: Some(self.id.into()), ..Header::new(self.algorithm) };
+            encode(&header, claims, &self.private).unwrap()
+        }
+    }
+
+    fn set(of: &[Json]) -> Vec<Key> {
+        keys(json!({"keys": of}).to_string().as_bytes()).unwrap()
+    }
+
+    fn rules() -> Rules {
+        Rules {
+            issuer: ISSUER.into(),
+            audiences: vec![],
+            clients: vec!["mobile".into(), "console".into()],
+            names: ["preferred_username", "sub"].map(str::to_owned).into(),
+            unverified_email: false,
+            groups: "groups".into(),
+            leeway: 60.0,
+        }
+    }
+
+    fn claims() -> Json {
+        json!({
+            "iss": ISSUER, "exp": NOW + 300.0, "aud": "account", "azp": "console",
+            "preferred_username": "Zo\u{eb}", "groups": ["data-eng"], "sub": "SECRET", "email_verified": false,
+        })
+    }
+
+    fn with(name: &str, value: impl Into<Json>) -> Json {
+        let mut claims = claims();
+        claims[name] = value.into();
+        claims
+    }
+
+    fn without(name: &str) -> Json {
+        let mut claims = claims();
+        claims.as_object_mut().unwrap().remove(name).unwrap();
+        claims
+    }
+
+    /// Why this is not taken, which has nothing of what the token says.
+    fn why(outcome: Result<Outsider, Refused>) -> String {
+        let Err(Refused::For(why)) = outcome else { panic!("{outcome:?}") };
+        assert!(!why.contains("SECRET"), "{why}");
+        why
+    }
+
+    #[test]
+    fn a_token_of_the_provider_gives_its_name_and_groups() {
+        let signer = Signer::new("k");
+        let keys = set(&[signer.public()]);
+        let who = rules().check(&signer.sign(&claims()), &keys, NOW);
+        assert_eq!(who, Ok(("zo\u{eb}".into(), vec!["data-eng".into()])));
+    }
+
+    #[test]
+    fn a_token_is_refused_by_the_check_that_it_fails() {
+        let signer = Signer::new("k");
+        let keys = set(&[signer.public()]);
+        let refused = |rules: &Rules, claims: &Json| why(rules.check(&signer.sign(claims), &keys, NOW));
+        let taken = |rules: &Rules, claims: &Json| rules.check(&signer.sign(claims), &keys, NOW).unwrap();
+        let ours = rules();
+
+        for wrong in [
+            with("iss", "https://sso.example.com/realms/SECRET"),
+            with("iss", format!("{ISSUER}/")),
+            with("iss", vec![ISSUER]),
+            without("iss"),
+        ] {
+            assert!(refused(&ours, &wrong).contains(&format!("issuer {ISSUER:?}")));
+        }
+
+        for expired in [NOW - 60.0, NOW - 1e6, -1.0] {
+            assert!(refused(&ours, &with("exp", expired)).contains("expired"), "{expired}");
+        }
+        taken(&ours, &with("exp", NOW - 59.0));
+        taken(&ours, &with("exp", NOW - 59.5));
+        for none in [without("exp"), with("exp", "SECRET"), with("exp", Json::Null)] {
+            assert!(refused(&ours, &none).contains("`exp`"));
+        }
+        assert!(refused(&ours, &with("nbf", NOW + 61.0)).contains("not valid yet"));
+        assert!(refused(&ours, &with("nbf", "SECRET")).contains("`nbf`"));
+        taken(&ours, &with("nbf", NOW + 60.0));
+        // A deployment may allow more, and none.
+        taken(&Rules { leeway: 600.0, ..rules() }, &with("exp", NOW - 599.0));
+        assert!(refused(&Rules { leeway: 0.0, ..rules() }, &with("exp", NOW)).contains("expired"));
+
+        for wrong in [with("azp", "SECRET"), with("azp", vec!["console"]), without("azp")] {
+            assert!(refused(&ours, &wrong).contains("OSTRO_OIDC_CLIENTS"));
+        }
+        taken(&ours, &with("azp", "mobile"));
+        // With no word of clients that of another one does not count.
+        let audience = Rules { audiences: vec!["ostro".into(), "ostro-api".into()], clients: vec![], ..rules() };
+        for right in [json!("ostro"), json!("ostro-api"), json!(["account", "ostro"])] {
+            taken(&audience, &with("aud", right));
+        }
+        for wrong in
+            [json!("SECRET"), json!(["SECRET"]), json!([]), json!({"ostro": 1}), json!([["ostro"]]), json!(null)]
+        {
+            assert!(refused(&audience, &with("aud", wrong)).contains("OSTRO_OIDC_AUDIENCES"));
+        }
+        assert!(refused(&audience, &without("aud")).contains("OSTRO_OIDC_AUDIENCES"));
+        // Both, where both are set.
+        let both = Rules { audiences: vec!["ostro".into()], ..rules() };
+        taken(&both, &with("aud", "ostro"));
+        assert!(refused(&both, &claims()).contains("OSTRO_OIDC_AUDIENCES"));
+        let mut other = with("aud", "ostro");
+        other["azp"] = "SECRET".into();
+        assert!(refused(&both, &other).contains("OSTRO_OIDC_CLIENTS"));
+    }
+
+    #[test]
+    fn a_token_is_refused_whose_signature_is_not_of_a_key_of_the_provider() {
+        let (signer, other) = (Signer::new("k"), Signer::new("other"));
+        let keys = set(&[signer.public(), other.public()]);
+        let check = |token: &str| rules().check(token, &keys, NOW);
+        let good = signer.sign(&claims());
+
+        // Another key's under this one's name, and other claims under the signature.
+        let forged = Signer { id: "k", ..other.clone() }.sign(&claims());
+        assert!(why(check(&forged)).contains("signature"));
+        let parts: Vec<_> = good.split('.').collect();
+        let changed = signer.sign(&with("preferred_username", "SECRET"));
+        let changed: Vec<_> = changed.split('.').collect();
+        assert!(why(check(&[parts[0], changed[1], parts[2]].join("."))).contains("signature"));
+        assert!(why(check(&[parts[0], parts[1], ""].join("."))).contains("signature"));
+
+        let unsigned = |header: Json| {
+            let encoded =
+                encode(&Header::new(Algorithm::HS256), &header, &EncodingKey::from_secret(b"x").unwrap()).unwrap();
+            let header = encoded.split('.').nth(1).unwrap().to_owned();
+            [&*header, parts[1], ""].join(".")
+        };
+        for none in ["none", "None", "SECRET"] {
+            let token = unsigned(json!({"alg": none, "kid": "k"}));
+            assert!(why(check(&token)).contains("algorithm"), "{none}");
+        }
+        // The public key, which anybody has, as the secret of a symmetric signature.
+        let DecodingKeyKind::SecretOrDer(public) = keys[0].public.kind() else { panic!() };
+        let header = Header { kid: Some("k".into()), ..Header::new(Algorithm::HS256) };
+        let shared = encode(&header, &claims(), &EncodingKey::from_secret(public).unwrap()).unwrap();
+        assert!(why(check(&shared)).contains("algorithm"));
+        // An algorithm of keys of another type, and one that the provider does not have this key for.
+        let token = unsigned(json!({"alg": "RS256", "kid": "k"}));
+        assert!(why(check(&token)).contains("algorithm"));
+        let mut only = signer.public();
+        only["alg"] = "ES384".into();
+        assert!(set(&[only]).is_empty());
+
+        for wrong in ["", "SECRET", "SECRET.SECRET", "SECRET.SECRET.SECRET", "a.b.c.d", &format!("{good}.")] {
+            assert!(why(check(wrong)).contains("signed token"), "{wrong}");
+        }
+        // Something that a reader must understand, and this one does not.
+        let critical =
+            Header { crit: Some(vec!["SECRET".into()]), kid: Some("k".into()), ..Header::new(Algorithm::ES256) };
+        assert!(why(check(&encode(&critical, &claims(), &signer.private).unwrap())).contains("signed token"));
+
+        assert_eq!(check(&Signer::new("SECRET").sign(&claims())), Err(Refused::UnknownKey));
+        // Of another provider, whose keys are not worth a fetch.
+        let foreign = Signer::new("SECRET").sign(&with("iss", "https://other.example.com"));
+        assert!(why(check(&foreign)).contains("issuer"));
+    }
+
+    #[test]
+    fn a_token_that_names_no_key_is_tried_against_the_only_one() {
+        let (signer, other) = (Signer::new("k"), Signer::new("other"));
+        let unnamed = |signer: &Signer| encode(&Header::new(Algorithm::ES256), &claims(), &signer.private).unwrap();
+        let one = set(&[signer.public()]);
+        rules().check(&unnamed(&signer), &one, NOW).unwrap();
+        assert!(why(rules().check(&unnamed(&other), &one, NOW)).contains("signature"));
+        let two = set(&[signer.public(), other.public()]);
+        assert!(why(rules().check(&unnamed(&signer), &two, NOW)).contains("`kid`"));
+    }
+
+    /// As while a provider replaces its key and leaves the name.
+    #[test]
+    fn a_token_is_of_any_of_the_keys_with_the_name_that_it_gives() {
+        let (first, second) = (Signer::new("k"), Signer::new("k"));
+        let mut far = Signer::of("k", Algorithm::ES384, &rcgen::PKCS_ECDSA_P384_SHA384);
+        let keys = set(&[far.public(), first.public(), second.public()]);
+        for signer in [&first, &second, &far] {
+            rules().check(&signer.sign(&claims()), &keys, NOW).unwrap();
+        }
+        assert!(why(rules().check(&Signer::new("k").sign(&claims()), &keys, NOW)).contains("signature"));
+        far.id = "other";
+        assert_eq!(rules().check(&far.sign(&claims()), &keys, NOW), Err(Refused::UnknownKey));
+    }
+
+    #[test]
+    fn no_key_is_tried_after_the_first_that_fits() {
+        let try_all = |keys: &[u8]| {
+            let mut tried = vec![];
+            let found = first_that_fits(keys, |key| {
+                tried.push(*key);
+                if *key > 10 { Ok(*key) } else { Err(*key) }
+            });
+            (found, tried)
+        };
+        assert_eq!(try_all(&[1, 2, 11, 3, 12]), (Some(Ok(11)), vec![1, 2, 11]));
+        assert_eq!(try_all(&[11, 1]), (Some(Ok(11)), vec![11]));
+        assert_eq!(try_all(&[1, 2]), (Some(Err(2)), vec![1, 2]));
+        assert_eq!(try_all(&[]), (None, vec![]));
+    }
+
+    /// Also what the log says: no other test may come to that line, as one without a subscriber would turn it off.
+    #[test]
+    fn no_more_than_so_many_keys_are_held_and_those_that_cannot_be_used_do_not_count() {
+        let signer = Signer::new("k");
+        let key = |number: usize| {
+            let mut key = signer.public();
+            key["kid"] = number.to_string().into();
+            key
+        };
+        let log = crate::tests::Log::default();
+        let _guard = tracing::subscriber::set_default(log.subscriber("info"));
+        let said = || String::from_utf8(std::mem::take(&mut *log.0.lock().unwrap())).unwrap();
+        let mut all = vec![json!("k"); 50];
+        all.extend((0..MOST_KEYS).map(key));
+        assert_eq!((set(&all).len(), &*said()), (MOST_KEYS, ""));
+        all.extend((0..7).map(|more| key(MOST_KEYS + more)));
+        let held = set(&all);
+        assert_eq!((held.len(), held[0].id.as_deref(), held[99].id.as_deref()), (MOST_KEYS, Some("0"), Some("99")));
+        let said = said();
+        assert_eq!(said.lines().count(), 1, "{said}");
+        assert!(said.contains("WARN") && said.contains("107") && said.contains("100"), "{said}");
+    }
+
+    #[test]
+    fn each_algorithm_that_is_accepted_is_checked_with_its_own() {
+        let mut signers = vec![Signer::new("256"), Signer::of("384", Algorithm::ES384, &rcgen::PKCS_ECDSA_P384_SHA384)];
+        let rsa = Signer::rsa("rsa");
+        signers.extend(RSA.map(|algorithm| Signer { algorithm, ..rsa.clone() }));
+        let keys = set(&[signers[0].public(), signers[1].public(), rsa.public()]);
+        for signer in &signers {
+            let token = signer.sign(&claims());
+            rules().check(&token, &keys, NOW).unwrap();
+            // The same signature under another name of an algorithm.
+            for other in &signers {
+                let parts: Vec<_> = token.split('.').collect();
+                let header = other.sign(&claims());
+                let swapped = [header.split('.').next().unwrap(), parts[1], parts[2]].join(".");
+                let taken = rules().check(&swapped, &keys, NOW).is_ok();
+                assert_eq!(taken, signer.algorithm == other.algorithm, "{:?} {:?}", signer.algorithm, other.algorithm);
+            }
+        }
+        let mut only = rsa.public();
+        only["alg"] = "PS256".into();
+        let only = set(&[only]);
+        for signer in &signers[2..] {
+            let taken = rules().check(&signer.sign(&claims()), &only, NOW).is_ok();
+            assert_eq!(taken, signer.algorithm == Algorithm::PS256, "{:?}", signer.algorithm);
+        }
+    }
+
+    #[test]
+    fn a_key_that_cannot_sign_a_token_is_left_out_and_not_the_others() {
+        let signer = Signer::new("k");
+        let mut encrypts = signer.public();
+        encrypts["use"] = "enc".into();
+        let rsa = Signer::rsa("rsa").public();
+        let (mut wraps, mut short, mut padded) = (rsa.clone(), rsa.clone(), rsa.clone());
+        wraps["alg"] = "RSA-OAEP".into();
+        short["n"] = rsa["n"].as_str().unwrap()[..340].into();
+        // 84 bytes of zeros before 180 others.
+        padded["n"] = ("A".repeat(112) + &rsa["n"].as_str().unwrap()[..240]).into();
+        let odd = [
+            encrypts,
+            wraps,
+            short,
+            padded,
+            json!({"kty": "oct", "k": "c2VjcmV0", "kid": "shared", "alg": "HS256"}),
+            json!({"kty": "OKP", "crv": "Ed25519", "x": "AAAA"}),
+            json!({"kty": "EC", "crv": "P-521", "x": "AAAA", "y": "AAAA"}),
+            json!({"kty": "EC", "crv": "P-256", "x": "AAAA", "y": "AAAA"}),
+            // Of 31 bytes and of 33, which are as many as two of 32.
+            json!({"kty": "EC", "crv": "P-256", "x": "A".repeat(42), "y": "A".repeat(44)}),
+            json!({"kty": "RSA", "n": "!", "e": "AQAB"}),
+            json!({"kty": 1}),
+            json!("k"),
+        ];
+        let kept = set(&[&odd[..], &[signer.public()]].concat());
+        assert_eq!(kept.iter().map(|key| key.id.as_deref()).collect::<Vec<_>>(), [Some("k")]);
+        assert!(set(&odd).is_empty() && set(&[]).is_empty());
+        for no_set in [json!({}), json!([]), json!("SECRET"), json!({"keys": "SECRET"}), json!({"keys": null})] {
+            let said = keys(no_set.to_string().as_bytes()).err().unwrap();
+            assert!(!format!("{said:#}").contains("SECRET"), "{said:#}");
+        }
+    }
+
+    #[test]
+    fn the_name_is_of_the_first_claim_that_has_one() {
+        let signer = Signer::new("k");
+        let keys = set(&[signer.public()]);
+        let name = |rules: &Rules, claims: &Json| rules.check(&signer.sign(claims), &keys, NOW).map(|(name, _)| name);
+        let mut claims = with("sub", "Z-1");
+        for (first, expected) in
+            [(json!("Zo\u{eb}"), "zo\u{eb}"), (json!(""), "z-1"), (json!(" "), "z-1"), (json!(7), "z-1")]
+        {
+            claims["preferred_username"] = first;
+            assert_eq!(name(&rules(), &claims).unwrap(), expected);
+        }
+        // The lower case of other letters may be a letter of another name: this one's, the sign of a unit, is a "k".
+        for (first, expected) in [("MI\u{212a}E", "mi\u{212a}e"), ("ZO\u{cb}", "zo\u{cb}")] {
+            claims["preferred_username"] = first.into();
+            assert_eq!(name(&rules(), &claims).unwrap(), expected);
+        }
+        let only = Rules { names: vec!["login".into()], ..rules() };
+        let said = why(only.check(&signer.sign(&claims), &keys, NOW));
+        assert!(said.contains("OSTRO_OIDC_NAME_CLAIMS") && !said.contains("e-mail"), "{said}");
+    }
+
+    /// Where people set their own address, one that nobody verified would let them take another's name.
+    #[test]
+    fn an_email_names_a_caller_only_if_it_is_verified_or_need_not_be() {
+        let signer = Signer::new("k");
+        let keys = set(&[signer.public()]);
+        let listed = |names: &[&str], unverified_email| Rules {
+            names: names.iter().copied().map(str::to_owned).collect(),
+            unverified_email,
+            ..rules()
+        };
+        let check = |rules: &Rules, claims: &Json| rules.check(&signer.sign(claims), &keys, NOW).map(|(name, _)| name);
+        let mut claims = with("email", "Zoe@Example.com");
+        claims["sub"] = "z-1".into();
+        let (both, alone) = (listed(&["email", "sub"], false), listed(&["email"], false));
+
+        claims["email_verified"] = true.into();
+        assert_eq!(check(&both, &claims).unwrap(), "zoe@example.com");
+        assert_eq!(check(&alone, &claims).unwrap(), "zoe@example.com");
+        // Of no address it says nothing about the setting.
+        let mut without_one = claims.clone();
+        without_one["email"] = "".into();
+        without_one["email_verified"] = false.into();
+        assert!(!why(alone.check(&signer.sign(&without_one), &keys, NOW)).contains("not verified"));
+
+        for unverified in [Some(json!(false)), Some(json!("true")), Some(json!(1)), Some(json!(null)), None] {
+            match unverified.clone() {
+                Some(value) => claims["email_verified"] = value,
+                None => drop(claims.as_object_mut().unwrap().remove("email_verified")),
+            }
+            assert_eq!(check(&both, &claims).unwrap(), "z-1", "{unverified:?}");
+            let said = why(alone.check(&signer.sign(&claims), &keys, NOW));
+            assert!(
+                said.contains("OSTRO_OIDC_NAME_CLAIMS") && said.contains("e-mail address is not verified"),
+                "{said}"
+            );
+            for names in [&["email", "sub"][..], &["email"]] {
+                assert_eq!(check(&listed(names, true), &claims).unwrap(), "zoe@example.com", "{unverified:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn groups_are_a_list_or_one_at_a_path() {
+        let signer = Signer::new("k");
+        let keys = set(&[signer.public()]);
+        let groups = |path: &str, claims: &Json| {
+            let rules = Rules { groups: path.into(), ..rules() };
+            rules.check(&signer.sign(claims), &keys, NOW).unwrap().1
+        };
+        for (value, expected) in [
+            (json!(["data-eng", "/platform-admins"]), &["data-eng", "platform-admins"][..]),
+            (json!("/data-eng"), &["data-eng"]),
+            (json!(["/a/b", "//a", "", "/", 7, null, ["x"]]), &["a/b", "/a"]),
+            (json!([]), &[]),
+            (json!(""), &[]),
+            (json!(null), &[]),
+            (json!({"data-eng": true}), &[]),
+        ] {
+            assert_eq!(groups("groups", &with("groups", value.clone())), expected, "{value}");
+        }
+        assert_eq!(groups("groups", &without("groups")), [""; 0]);
+        let nested = with("realm_access", json!({"roles": ["data-eng"]}));
+        assert_eq!(groups("realm_access.roles", &nested), ["data-eng"]);
+        for elsewhere in ["realm_access", "realm_access.roles.x", "realm_access.other", "other.roles"] {
+            assert_eq!(groups(elsewhere, &nested), [""; 0], "{elsewhere}");
+        }
+        // The whole name of a claim comes first: some providers name theirs by a URL.
+        let named = with("https://example.com/groups", json!(["data-eng"]));
+        assert_eq!(groups("https://example.com/groups", &named), ["data-eng"]);
+    }
+
+    /// A provider without a network: what it answers now, and when it was asked.
+    #[derive(Clone, Default)]
+    struct Provider(Arc<Mutex<State>>);
+
+    #[derive(Default)]
+    struct State {
+        keys: Option<Vec<Json>>,
+        asked: Vec<Instant>,
+    }
+
+    impl Provider {
+        /// What each answer takes.
+        const TAKES: Duration = Duration::from_millis(500);
+
+        fn has(&self, signers: &[&Signer]) {
+            self.0.lock().unwrap().keys = Some(signers.iter().map(|signer| signer.public()).collect());
+        }
+
+        fn is_down(&self) {
+            self.0.lock().unwrap().keys = None;
+        }
+
+        fn asked(&self) -> usize {
+            self.0.lock().unwrap().asked.len()
+        }
+
+        fn oidc(&self) -> Oidc {
+            let provider = self.clone();
+            Oidc::new(rules(), move || {
+                provider.0.lock().unwrap().asked.push(Instant::now());
+                let provider = provider.clone();
+                async move {
+                    sleep(Self::TAKES).await;
+                    let keys = provider.0.lock().unwrap().keys.clone();
+                    Ok(set(&keys.context("down")?))
+                }
+            })
+        }
+    }
+
+    /// Of now, as [`Oidc::caller`] reads the clock.
+    fn token(signer: &Signer) -> String {
+        signer.sign(&with("exp", now() + 300.0))
+    }
+
+    async fn said(oidc: &Oidc, token: &str) -> String {
+        match oidc.caller(token.as_bytes()).await {
+            Ok((name, _)) => name,
+            Err(refused) => {
+                assert_eq!(refused.code(), tonic::Code::Unauthenticated);
+                refused.message().to_owned()
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_key_that_is_not_held_is_fetched_once_a_minute_at_most() {
+        let (first, second, third) = (Signer::new("1"), Signer::new("2"), Signer::new("3"));
+        let provider = Provider::default();
+        provider.has(&[&first]);
+        let oidc = provider.oidc();
+        sleep(2 * Provider::TAKES).await;
+        assert_eq!((&*said(&oidc, &token(&first)).await, provider.asked()), ("zo\u{eb}", 1));
+
+        // Many who come with the new key at once are all let in by one fetch.
+        provider.has(&[&first, &second]);
+        let new = token(&second);
+        let (a, b, c) = tokio::join!(said(&oidc, &new), said(&oidc, &new), said(&oidc, &new));
+        assert_eq!(([&*a, &b, &c], provider.asked()), (["zo\u{eb}"; 3], 2));
+
+        provider.has(&[&first, &second, &third]);
+        for _ in 0..50 {
+            assert!(said(&oidc, &token(&third)).await.contains("key"));
+            sleep(Duration::from_secs(1)).await;
+        }
+        assert_eq!(provider.asked(), 2);
+        sleep(Duration::from_secs(10)).await;
+        assert_eq!((&*said(&oidc, &token(&third)).await, provider.asked()), ("zo\u{eb}", 3));
+
+        // One that fails leaves the keys that are held, and counts.
+        provider.is_down();
+        sleep(AGAIN).await;
+        let unknown = token(&Signer::new("4"));
+        assert!(said(&oidc, &unknown).await.contains("key"));
+        assert!(said(&oidc, &unknown).await.contains("key"));
+        assert_eq!((&*said(&oidc, &token(&first)).await, provider.asked()), ("zo\u{eb}", 4));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keys_are_fetched_every_ten_minutes_and_those_that_are_gone_no_longer_count() {
+        let (first, second) = (Signer::new("1"), Signer::new("2"));
+        let provider = Provider::default();
+        provider.has(&[&first]);
+        let oidc = provider.oidc();
+        sleep(EVERY / 2).await;
+        provider.has(&[&second]);
+        assert_eq!((&*said(&oidc, &token(&first)).await, provider.asked()), ("zo\u{eb}", 1));
+        sleep(EVERY / 2 + 4 * Provider::TAKES).await;
+        assert_eq!((&*said(&oidc, &token(&second)).await, provider.asked()), ("zo\u{eb}", 2));
+        assert!(said(&oidc, &token(&first)).await.contains("key"));
+        // Nobody asks any more.
+        drop(oidc);
+        sleep(Duration::from_secs(1)).await;
+        assert_eq!(tokio::runtime::Handle::current().metrics().num_alive_tasks(), 0);
+    }
+
+    /// As when a key was stolen and the provider has no other yet. Also what the log says: no other test may come to that
+    /// line, as one without a subscriber would turn it off.
+    #[tokio::test(start_paused = true)]
+    async fn a_provider_that_takes_its_keys_back_is_obeyed() {
+        const NONE: &str = "the sign-in provider's keys are not available";
+        let signer = Signer::new("k");
+        let provider = Provider::default();
+        let log = crate::tests::Log::default();
+        let _guard = tracing::subscriber::set_default(log.subscriber("info"));
+        provider.has(&[&signer]);
+        let oidc = provider.oidc();
+        sleep(2 * Provider::TAKES).await;
+        assert_eq!(said(&oidc, &token(&signer)).await, "zo\u{eb}");
+        provider.has(&[]);
+        sleep(EVERY + Provider::TAKES).await;
+        assert_eq!((&*said(&oidc, &token(&signer)).await, provider.asked()), (NONE, 2));
+        let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let warned = logged.lines().find(|line| line.contains("WARN")).unwrap();
+        assert!(warned.contains("until it publishes a key that can be used"), "{warned}");
+        // Asked again soon. No answer does not bring the old ones back, and a key does.
+        provider.is_down();
+        sleep(Duration::from_secs(5)).await;
+        assert!(provider.asked() >= 4, "{}", provider.asked());
+        assert_eq!(said(&oidc, &token(&signer)).await, NONE);
+        provider.has(&[&signer]);
+        sleep(AGAIN).await;
+        assert_eq!(said(&oidc, &token(&signer)).await, "zo\u{eb}");
+    }
+
+    #[tokio::test]
+    async fn what_discovery_says_is_held_to_the_settings() {
+        let (said, key) = (Arc::new(Mutex::new(Json::Null)), Signer::new("k").public());
+        let url = crate::tests::service({
+            let said = said.clone();
+            move |request| {
+                let discovery = said.lock().unwrap().to_string();
+                let keys = json!({"keys": [key]}).to_string();
+                let asked = request.starts_with("GET /.well-known/openid-configuration ");
+                async move { (200, if asked { discovery } else { keys }) }
+            }
+        })
+        .await;
+        let fetch = async |answer: Json, plain: bool| {
+            *said.lock().unwrap() = answer;
+            let http = Client::new(None).unwrap();
+            let provider = super::Provider { http, issuer: url.clone(), keys: None, plain };
+            provider.keys().await.map(|keys| keys.len()).map_err(|error| format!("{error:#}"))
+        };
+        let good = json!({"issuer": url, "jwks_uri": format!("{url}/keys")});
+        assert_eq!(fetch(good.clone(), true).await, Ok(1));
+        // Whoever can alter the answer with the keys can sign tokens, however they were found.
+        let refused = fetch(good.clone(), false).await.unwrap_err();
+        assert!(refused.contains("jwks_uri is not encrypted") && refused.contains(PLAIN), "{refused}");
+        let mut other = good;
+        other["issuer"] = "x".repeat(100_000).into();
+        let refused = fetch(other, true).await.unwrap_err();
+        assert!(refused.contains("OSTRO_OIDC_ISSUER") && refused.contains(&url), "{refused}");
+        assert_eq!(refused.matches('x').count(), 200);
+        for odd in [json!({}), json!("SECRET"), json!({"issuer": url, "jwks_uri": ["SECRET"]})] {
+            let refused = fetch(odd, true).await.unwrap_err();
+            assert!(refused.contains("discovery") && !refused.contains("SECRET"), "{refused}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_keys_nobody_is_let_in_and_the_provider_is_asked_ever_less_often() {
+        let signer = Signer::new("k");
+        let provider = Provider::default();
+        let oidc = provider.oidc();
+        for _ in 0..300 {
+            assert_eq!(said(&oidc, &token(&signer)).await, "the sign-in provider's keys are not available");
+            sleep(Duration::from_secs(1)).await;
+        }
+        let asked = provider.0.lock().unwrap().asked.clone();
+        let pauses: Vec<_> = asked.windows(2).map(|two| (two[1] - two[0] - Provider::TAKES).as_secs()).collect();
+        assert_eq!(pauses, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+        provider.has(&[&signer]);
+        sleep(AGAIN + 2 * Provider::TAKES).await;
+        assert_eq!(said(&oidc, &token(&signer)).await, "zo\u{eb}");
+    }
+
+    /// The settings, of which these are in place of the ones that work, or none in place of one that is empty here.
+    async fn settings(changed: &[(&str, &str)]) -> Result<Rules, String> {
+        let get = |name: &str| {
+            let changed = changed.iter().find(|(known, _)| *known == name).map(|(_, value)| *value);
+            let usual = match name {
+                "OSTRO_OIDC_ISSUER" => Some(ISSUER),
+                "OSTRO_OIDC_CLIENTS" => Some("console"),
+                _ => None,
+            };
+            changed.or(usual).filter(|value| *value != "UNSET").map(str::to_owned)
+        };
+        let oidc = Oidc::from(get, Client::new(None).unwrap().within(Duration::from_millis(1)));
+        oidc.map(|oidc| oidc.rules.clone()).map_err(|error| format!("{error:#}"))
+    }
+
+    #[tokio::test]
+    async fn settings_that_are_wrong_stop_the_start() {
+        let rules = settings(&[]).await.unwrap();
+        assert_eq!((&*rules.groups, rules.leeway), ("groups", 60.0));
+        assert_eq!(
+            (&rules.names[..], rules.unverified_email),
+            (&["preferred_username".into(), "sub".into()][..], false)
+        );
+        for (value, lifted) in [("yes", true), ("", false), ("true", false), ("YES", false)] {
+            let rules = settings(&[("OSTRO_OIDC_UNVERIFIED_EMAIL", value)]).await.unwrap();
+            assert_eq!(rules.unverified_email, lifted, "{value:?}");
+        }
+        assert_eq!((rules.audiences.len(), &rules.clients[..]), (0, &["console".to_owned()][..]));
+        let rules = settings(&[("OSTRO_OIDC_AUDIENCES", " a, b ,"), ("OSTRO_OIDC_LEEWAY_S", "0")]).await.unwrap();
+        assert_eq!((&rules.audiences[..], rules.leeway), (&["a".to_owned(), "b".to_owned()][..], 0.0));
+
+        assert_eq!(settings(&[("OSTRO_OIDC_LEEWAY_S", "600")]).await.unwrap().leeway, 600.0);
+
+        let neither = settings(&[("OSTRO_OIDC_CLIENTS", "UNSET")]).await.err().unwrap();
+        assert!(neither.contains("OSTRO_OIDC_AUDIENCES") && neither.contains("OSTRO_OIDC_CLIENTS"), "{neither}");
+        for (name, wrong) in [
+            ("OSTRO_OIDC_ISSUER", "UNSET"),
+            ("OSTRO_OIDC_ISSUER", ""),
+            ("OSTRO_OIDC_ISSUER", "sso.example.com"),
+            ("OSTRO_OIDC_ISSUER", "http://sso.example.com"),
+            ("OSTRO_OIDC_JWKS_URL", ""),
+            ("OSTRO_OIDC_JWKS_URL", "http://sso.example.com/keys"),
+            // Set to nothing, one of two would leave the other check alone without a word.
+            ("OSTRO_OIDC_AUDIENCES", ""),
+            ("OSTRO_OIDC_CLIENTS", " , "),
+            ("OSTRO_OIDC_NAME_CLAIMS", ""),
+            ("OSTRO_OIDC_GROUPS_CLAIM", ""),
+            ("OSTRO_OIDC_LEEWAY_S", ""),
+            ("OSTRO_OIDC_LEEWAY_S", "-1"),
+            ("OSTRO_OIDC_LEEWAY_S", "1m"),
+            ("OSTRO_OIDC_LEEWAY_S", "601"),
+            ("OSTRO_OIDC_LEEWAY_S", "60000"),
+        ] {
+            let said = settings(&[(name, wrong)]).await.err().unwrap_or_else(|| panic!("{name}={wrong}"));
+            assert!(said.contains(name), "{name}={wrong}: {said}");
+            assert_eq!(said.contains("can sign tokens"), wrong.starts_with("http://"), "{said}");
+        }
+        for plain in [("OSTRO_OIDC_ISSUER", "http://127.0.0.1:1"), ("OSTRO_OIDC_JWKS_URL", "http://127.0.0.1:1/keys")] {
+            settings(&[plain, ("OSTRO_OIDC_INSECURE_HTTP", "yes")]).await.unwrap();
+            assert!(settings(&[plain, ("OSTRO_OIDC_INSECURE_HTTP", "true")]).await.is_err());
+        }
+    }
+}

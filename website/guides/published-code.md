@@ -8,7 +8,7 @@ description: Let workers run the Python code that is published with a flow, inst
 By default a worker runs only the code that its runner host loaded. A worker whose operator allows it also runs code that is published with a flow. A changed task then reaches the worker with the next publish, with no new image and no restart.
 
 ::: warning
-Whoever may publish and write in the bucket then runs any Python as the agent's user. There are no roles: whoever may call the servers may publish, and without [tokens](/guides/tokens) that is whoever reaches them. This is off by default. Read [what you accept](#know-what-you-accept) before you turn it on.
+Whoever may publish and write in the bucket then runs any Python as the agent's user. There are no roles: whoever may call the servers may publish, and where they ask nobody who they are, that is whoever reaches them. This is off by default. Read [what you accept](#know-what-you-accept) before you turn it on.
 :::
 
 ## Allow it on a worker
@@ -97,7 +97,7 @@ A disk that hangs while the agent looks at the file or writes it holds up that c
 
 With `OSTRO_CODE=yes`, the one who decides what Python runs on the worker is no longer the one who starts the worker. It is whoever may publish.
 
-- There are no roles. Without [tokens](/guides/tokens), whoever reaches the control port can publish. With them, whoever holds any token of the file can, an agent's token too.
+- There are no roles. Where the servers ask nobody, whoever reaches the control port can publish. Where they ask who calls, everyone whom they let in can: a [token of the file](/guides/tokens), an agent's too, or a token that [your sign-in](/guides/sign-in) accepts.
 - Publishing code also needs write access to the bucket. That comes with the first task: a task runs as the agent's user and, on Linux, can read the bucket's keys in the agent's environment.
 - A task cannot put other code in the place of an existing version, because the digest is checked. It can store code of its own.
 - A task that replaces the file on the worker between the check and the import is not stopped.

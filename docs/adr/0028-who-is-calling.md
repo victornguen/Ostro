@@ -1,7 +1,8 @@
 # 0028. Who is calling
 
 Status: accepted, 2026-12-31. Amends 0008 and 0015, which say that nobody who reaches a server is asked who they are:
-that stays true of a server without `OSTRO_TOKENS`.
+that stays true of a server without `OSTRO_TOKENS`. Amended by 0029, which adds two ways to sign in, by `OSTRO_AUTH`:
+what is said below of a server with the file holds for one with either of them.
 
 A server took every request from whoever reached its port. A client could act as an agent, declare an agent dead or
 publish a flow, and nothing could say afterwards who had done it. Roles and a record of who did what both need one thing
@@ -111,8 +112,8 @@ line that says that an agent connected has the caller's name. A request that is 
 
 ## Not done
 
-- Signing in: OpenID Connect, a check by another service over HTTP, and a session for the browser. Each is one more way
-  to prove a principal, beside the token.
+- Signing in: OpenID Connect and a check by another service over HTTP, which 0029 adds, and a session for the browser.
+  Each is one more way to prove a principal, beside the token.
 - Roles, that is, what a group may do, and tying an agent's name and pool to its token.
 - A record of who did what. The principal reaches the handlers, and no fact of the journal has it.
 - TLS. Until then, tokens belong on a network that nobody else listens to, or behind a proxy that encrypts.

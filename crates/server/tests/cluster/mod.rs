@@ -34,7 +34,26 @@ use tower::Layer as _;
 pub const SERVER: &str = env!("CARGO_BIN_EXE_ostro-server");
 
 /// Who calls and who may: each test's to say, not that of whoever runs it.
-pub const CALLERS: [&str; 4] = ["OSTRO_TOKENS", "OSTRO_TOKEN", "OSTRO_TOKEN_FILE", "OSTRO_NO_AUTH"];
+pub const CALLERS: [&str; 18] = [
+    "OSTRO_TOKENS",
+    "OSTRO_TOKEN",
+    "OSTRO_TOKEN_FILE",
+    "OSTRO_NO_AUTH",
+    "OSTRO_AUTH",
+    "OSTRO_OIDC_ISSUER",
+    "OSTRO_OIDC_JWKS_URL",
+    "OSTRO_OIDC_AUDIENCES",
+    "OSTRO_OIDC_CLIENTS",
+    "OSTRO_OIDC_NAME_CLAIMS",
+    "OSTRO_OIDC_UNVERIFIED_EMAIL",
+    "OSTRO_OIDC_GROUPS_CLAIM",
+    "OSTRO_OIDC_LEEWAY_S",
+    "OSTRO_OIDC_INSECURE_HTTP",
+    "OSTRO_CA_FILE",
+    "OSTRO_AUTH_WEBHOOK",
+    "OSTRO_AUTH_WEBHOOK_INSECURE_HTTP",
+    "OSTRO_AUTH_WEBHOOK_TOKEN_FILE",
+];
 
 pub struct Process(Child);
 

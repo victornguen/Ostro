@@ -2,9 +2,10 @@
 //!
 //! What a caller may do is not decided here. Whoever is known may call anything.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
@@ -23,6 +24,12 @@ use tonic::service::Routes;
 use tonic::{Request, Status};
 use tracing::{debug, info, warn};
 
+use crate::oidc::Oidc;
+use crate::webhook::Webhook;
+
+/// What the names of the groups begin with that give rights between the system's own parts. Only the file of tokens
+/// puts a caller in one.
+const SYSTEM: &str = "system:";
 /// The group of the servers themselves. A caller in it may make a request for somebody else ([`FOR`]).
 pub const SERVERS: &str = "system:servers";
 /// The group of the agents. Nothing asks for it yet: an agent needs a token, and any will do.
@@ -50,7 +57,8 @@ pub enum Proven {
     Token,
     /// By the word of the server `by`, to which it was `proven`.
     OnBehalfOf { by: String, proven: Box<Proven> },
-    /// In a way that a newer server knows and this one does not: its word for it, alone or with more about it.
+    /// In another way, by the word for it, alone or with more about it: of [`SignIn`], or one that a newer server knows
+    /// and this one does not.
     #[serde(untagged)]
     Other(Json),
 }
@@ -146,9 +154,63 @@ pub fn from<T>(caller: &Principal, message: T) -> Request<T> {
     request
 }
 
+/// Whom a token is of, by the word of something outside the cluster: a name, and groups.
+pub type Outsider = (String, Vec<String>);
+
+/// What is taken of an [`Outsider`], and how many of the groups are not. It is small, whatever was said.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Taken {
+    pub name: String,
+    pub groups: Vec<String>,
+    pub left_out: usize,
+}
+
+/// What is taken of what `word` says, or why nothing is, without what it was.
+pub fn taken(word: &str, (name, groups): Outsider) -> Result<Taken, String> {
+    if !is_plain(&name) {
+        return Err(format!(
+            "the name that {word} gives this caller is not taken: it is blank, begins or ends with white space, has a \
+             character that is not seen, or is longer than {LONGEST_NAME} bytes"
+        ));
+    }
+    let given = groups.len();
+    if given > MOST_GROUPS {
+        return Err(format!("{word} gives this caller more than {MOST_GROUPS} groups, which are not taken"));
+    }
+    let groups: Vec<_> = groups.into_iter().filter(|group| is_plain(group) && !group.starts_with(SYSTEM)).collect();
+    Ok(Taken { name, left_out: given - groups.len(), groups })
+}
+
+/// Asks something outside the cluster whose a token is.
+pub enum SignIn {
+    Oidc(Oidc),
+    Webhook(Webhook),
+}
+
+/// An error unless what is asked at `url`, which `name` names, is encrypted or need not be, as `plain` says by the
+/// setting `by`. `why` says what comes of plain HTTP.
+pub fn encrypted(name: &str, url: &str, plain: bool, by: &str, why: &str) -> anyhow::Result<()> {
+    let https = ostro_http::is_https(url).with_context(|| name.to_owned())?;
+    ensure!(https || plain, "{name} is not encrypted, and {why}: it must begin with https://, or {by} be `yes`");
+    Ok(())
+}
+
+/// How many callers are remembered as warned about.
+const MOST_WARNED: usize = 10_000;
+/// The longest name of a caller or a group that is taken from outside, in bytes.
+const LONGEST_NAME: usize = 256;
+/// The most groups of one caller.
+const MOST_GROUPS: usize = 256;
+
 /// How this server tells who calls it. By default it does not: every caller is `anonymous`.
 #[derive(Clone, Default)]
-pub struct Callers(Option<watch::Receiver<Known>>);
+pub struct Callers {
+    file: Option<watch::Receiver<Known>>,
+    /// Asked for a token that the file does not have.
+    sign_in: Option<Arc<SignIn>>,
+    /// The names of those whose groups were not all taken, and that was said.
+    warned: Arc<Mutex<HashSet<String>>>,
+}
 
 impl Callers {
     /// By the file of tokens at `path`, which a task of its own reads again while somebody asks.
@@ -157,19 +219,55 @@ impl Callers {
         let text = timeout(READ, read()).await.context(UNREAD)??;
         let (sender, known) = watch::channel(parse(&text)?);
         tokio::spawn(read_again(read, text, sender));
-        Ok(Self(Some(known)))
+        Ok(Self { file: Some(known), ..Self::default() })
+    }
+
+    /// And, for a token that is not in the file, by `sign_in`.
+    #[must_use]
+    pub fn or_by(self, sign_in: SignIn) -> Self {
+        Self { sign_in: Some(sign_in.into()), ..self }
     }
 
     pub fn are_asked(&self) -> bool {
-        self.0.is_some()
+        self.file.is_some() || self.sign_in.is_some()
+    }
+
+    /// Who presents the token of these headers.
+    async fn presenter(&self, headers: &HeaderMap) -> Result<Principal, Status> {
+        let token = token(headers)?;
+        let known = self.file.as_ref().and_then(|file| file.borrow().get(&sha256(token)).cloned());
+        let (word, who) = match (known, self.sign_in.as_deref()) {
+            (Some(known), _) => return Ok(known),
+            (None, None) => return Err(Status::unauthenticated("no such token is known here")),
+            (None, Some(SignIn::Oidc(oidc))) => {
+                ("oidc", taken("oidc", oidc.caller(token).await?).map_err(Status::unauthenticated)?)
+            }
+            (None, Some(SignIn::Webhook(webhook))) => ("webhook", webhook.caller(token).await?),
+        };
+        Ok(self.outsider(word, who))
+    }
+
+    /// The caller of whom something outside the cluster, known by `word`, says this.
+    fn outsider(&self, word: &str, Taken { name, groups, left_out }: Taken) -> Principal {
+        if left_out > 0 {
+            let mut warned = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
+            if warned.len() < MOST_WARNED && warned.insert(name.clone()) {
+                // Without what they were: that is the other side's text.
+                warn!(
+                    caller = name,
+                    left_out,
+                    "groups are not taken from {word}: only OSTRO_TOKENS gives one that begins with `{SYSTEM}`, and one \
+                     that would not be taken as a caller's name is none"
+                );
+            }
+        }
+        Principal { name, groups, proven: Proven::Other(word.into()) }
     }
 
     /// Whose request this is, by its headers. No refusal repeats what was sent as a token.
-    fn principal(&self, headers: &HeaderMap) -> Result<Principal, Status> {
-        let caller = match &self.0 {
-            None => Principal::anonymous(),
-            Some(known) => of_token(&known.borrow(), headers).map_err(of_server)?,
-        };
+    async fn principal(&self, headers: &HeaderMap) -> Result<Principal, Status> {
+        let caller =
+            if self.are_asked() { self.presenter(headers).await.map_err(of_server)? } else { Principal::anonymous() };
         let mut told = headers.get_all(FOR).iter();
         let Some(person) = told.next() else { return Ok(caller) };
         let person = told.next().is_none().then_some(person);
@@ -182,7 +280,8 @@ impl Callers {
         // Refused rather than ignored: whoever sends it takes it to count.
         if !self.are_asked() {
             return Err(of_server(Status::permission_denied(format!(
-                "{FOR} counts only at a server that asks who calls, and the one that refuses it has no OSTRO_TOKENS"
+                "{FOR} counts only at a server that asks who calls, and the one that refuses it has neither OSTRO_TOKENS \
+                 nor OSTRO_AUTH"
             ))));
         }
         if !caller.may_speak_for_others() {
@@ -194,7 +293,8 @@ impl Callers {
         };
         if nobody {
             return Err(Status::unauthenticated(format!(
-                "the server {:?} passed this on and asked nobody who was calling: it has no OSTRO_TOKENS",
+                "the server {:?} passed this on and asked nobody who was calling: it has neither OSTRO_TOKENS nor \
+                 OSTRO_AUTH",
                 caller.name
             )));
         }
@@ -215,7 +315,7 @@ pub fn asked(callers: Callers, service: Routes) -> Routes {
 /// The layer in front of every service: a call is known to be somebody's, or refused before its body is read.
 pub async fn ask(State(callers): State<Callers>, mut request: HttpRequest, next: Next) -> HttpResponse {
     let rpc = request.uri().path();
-    match callers.principal(request.headers()) {
+    match callers.principal(request.headers()).await {
         Ok(caller) => {
             if let Proven::OnBehalfOf { by, proven } = &caller.proven {
                 debug!(rpc, caller = caller.name, groups = ?caller.groups, by, ?proven, "on behalf of somebody else");
@@ -234,7 +334,8 @@ pub async fn ask(State(callers): State<Callers>, mut request: HttpRequest, next:
 /// nobody the token.
 type Known = HashMap<String, Principal>;
 
-fn of_token(known: &Known, headers: &HeaderMap) -> Result<Principal, Status> {
+/// The token that a caller presents.
+fn token(headers: &HeaderMap) -> Result<&[u8], Status> {
     let mut sent = headers.get_all(AUTHORIZATION).iter();
     let Some(value) = sent.next() else {
         return Err(Status::unauthenticated(
@@ -243,17 +344,15 @@ fn of_token(known: &Known, headers: &HeaderMap) -> Result<Principal, Status> {
         ));
     };
     let token = value.as_bytes().split_at_checked(7).filter(|_| sent.next().is_none());
-    let Some((_, token)) = token.filter(|(scheme, token)| scheme.eq_ignore_ascii_case(b"bearer ") && !token.is_empty())
-    else {
-        return Err(Status::unauthenticated("the authorization is not one `Bearer TOKEN`"));
-    };
-    known.get(&sha256(token)).cloned().ok_or_else(|| Status::unauthenticated("no such token is known here"))
+    let token = token.filter(|(scheme, token)| scheme.eq_ignore_ascii_case(b"bearer ") && !token.is_empty());
+    let token = token.map(|(_, token)| token);
+    token.ok_or_else(|| Status::unauthenticated("the authorization is not one `Bearer TOKEN`"))
 }
 
 const UNREAD: &str = "the disk did not give it within 5 s";
 
 /// The file's text. Only a regular file has one: a pipe would wait for whoever writes to it, and give each text once.
-async fn read(path: PathBuf) -> anyhow::Result<Vec<u8>> {
+pub async fn read(path: PathBuf) -> anyhow::Result<Vec<u8>> {
     ensure!(tokio::fs::metadata(&path).await?.is_file(), "it is not a regular file");
     Ok(tokio::fs::read(&path).await?)
 }
@@ -297,9 +396,19 @@ where
     }
 }
 
-/// Whether this can be a caller's name, in the file or by a server's word.
-fn is_name(name: &str) -> bool {
+/// Whether this can be a caller's name, whoever says it.
+pub fn is_name(name: &str) -> bool {
     !name.trim().is_empty()
+}
+
+/// Whether a name from outside is one that a reader sees whole, and as it is, wherever it is written.
+fn is_plain(name: &str) -> bool {
+    // Those that take no room, and those that turn the direction of the text around them.
+    let unseen = |one: char| {
+        one.is_control()
+            || matches!(one, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+    };
+    is_name(name) && name.trim() == name && name.len() <= LONGEST_NAME && !name.contains(unseen)
 }
 
 #[derive(Deserialize)]
@@ -421,7 +530,7 @@ mod tests {
         let file = File::new("lookup", &[entry("right", "somebody", &["data-eng"])]);
         let callers = file.callers().await;
         for sent in ["Bearer right", "bearer right", "BEARER right"] {
-            let caller = callers.principal(&headers(&[("authorization", sent)])).unwrap();
+            let caller = callers.principal(&headers(&[("authorization", sent)])).await.unwrap();
             assert_eq!((&*caller.name, &caller.groups[..]), ("somebody", &["data-eng".to_owned()][..]), "{sent}");
             assert_eq!(caller.proven, Proven::Token);
         }
@@ -443,13 +552,13 @@ mod tests {
             for value in sent {
                 all.append(AUTHORIZATION, value.parse().unwrap());
             }
-            let refused = callers.principal(&all).unwrap_err();
+            let refused = callers.principal(&all).await.unwrap_err();
             assert_eq!(refused.code(), tonic::Code::Unauthenticated, "{sent:?}");
             assert!(!refused.message().contains("right") && !refused.message().contains("wrong"), "{refused}");
         }
         // One that asks nobody does not look at what is sent either.
         for sent in [&[][..], &[("authorization", "Bearer right")]] {
-            assert_eq!(Callers::default().principal(&headers(sent)).unwrap(), Principal::anonymous());
+            assert_eq!(Callers::default().principal(&headers(sent)).await.unwrap(), Principal::anonymous());
         }
     }
 
@@ -480,7 +589,10 @@ mod tests {
             change();
             sleep(2 * LOOK).await;
             let sent = |token| headers(&[("authorization", &format!("Bearer {token}"))]);
-            let known = ["a", "b", "c"].map(|token| callers.principal(&sent(token)).is_ok());
+            let mut known = [false; 3];
+            for (known, token) in known.iter_mut().zip(["a", "b", "c"]) {
+                *known = callers.principal(&sent(token)).await.is_ok();
+            }
             sleep(3 * LOOK).await;
             (known, said())
         };
@@ -564,8 +676,8 @@ mod tests {
     }
 
     /// The code of a refusal, and whether it is of the server that passed the request on.
-    fn refusal(callers: &Callers, headers: &HeaderMap) -> (tonic::Code, bool) {
-        let refused = callers.principal(headers).unwrap_err();
+    async fn refusal(callers: &Callers, headers: &HeaderMap) -> (tonic::Code, bool) {
+        let refused = callers.principal(headers).await.unwrap_err();
         (refused.code(), refused.metadata().contains_key(OF_SERVER))
     }
 
@@ -578,22 +690,22 @@ mod tests {
         let told = person(Proven::Token).passed_on().unwrap();
         let told = told.to_str().unwrap();
 
-        assert_eq!(callers.principal(&sent("server", &[])).unwrap().name, "node");
-        assert_eq!(callers.principal(&sent("client", &[])).unwrap().name, "client");
-        let passed = callers.principal(&sent("server", &[told])).unwrap();
+        assert_eq!(callers.principal(&sent("server", &[])).await.unwrap().name, "node");
+        assert_eq!(callers.principal(&sent("client", &[])).await.unwrap().name, "client");
+        let passed = callers.principal(&sent("server", &[told])).await.unwrap();
         let proven = Proven::OnBehalfOf { by: "node".into(), proven: Proven::Token.into() };
         assert_eq!(passed, person(proven));
         for told in [told, "", "{}"] {
-            assert_eq!(refusal(&callers, &sent("client", &[told])), (PermissionDenied, true), "{told}");
+            assert_eq!(refusal(&callers, &sent("client", &[told])).await, (PermissionDenied, true), "{told}");
             // Where nobody is asked, nobody is a server.
-            assert_eq!(refusal(&open, &sent("server", &[told])), (PermissionDenied, true), "{told}");
+            assert_eq!(refusal(&open, &sent("server", &[told])).await, (PermissionDenied, true), "{told}");
             // An unknown caller is told no more than that.
-            assert_eq!(refusal(&callers, &sent("nobody", &[told])), (Unauthenticated, true), "{told}");
+            assert_eq!(refusal(&callers, &sent("nobody", &[told])).await, (Unauthenticated, true), "{told}");
         }
         // A server that cannot be understood does not get to act as itself instead.
         let blank = r#"{"name": " ", "groups": [], "proven": "token"}"#;
         for wrong in [&[told, told][..], &[""], &["somebody"], &[blank], &[r#"{"name": "a", "groups": []}"#]] {
-            assert_eq!(refusal(&callers, &sent("server", wrong)), (InvalidArgument, false), "{wrong:?}");
+            assert_eq!(refusal(&callers, &sent("server", wrong)).await, (InvalidArgument, false), "{wrong:?}");
         }
     }
 
@@ -605,12 +717,12 @@ mod tests {
         for nobody in [Principal::anonymous(), person(Proven::Anonymous), person(twice)] {
             let told = nobody.passed_on().unwrap();
             let sent = sent("server", &[told.to_str().unwrap()]);
-            let refused = callers.principal(&sent).unwrap_err();
+            let refused = callers.principal(&sent).await.unwrap_err();
             assert_eq!(refused.code(), tonic::Code::Unauthenticated);
             assert!(refused.message().contains("\"node\"") && refused.message().contains("asked nobody"), "{refused}");
             // It is what is true of the person, and not of the server's token.
             assert!(!refused.metadata().contains_key(OF_SERVER));
-            assert_eq!(open.principal(&sent).unwrap(), Principal::anonymous());
+            assert_eq!(open.principal(&sent).await.unwrap(), Principal::anonymous());
         }
     }
 
@@ -624,6 +736,57 @@ mod tests {
         assert!(!Principal { groups: vec![], ..person(Proven::Token) }.may_speak_for_others());
     }
 
+    /// The name and the groups come from outside, and end in logs, on pages and in what gives rights.
+    ///
+    /// Also what the log says: no other test may come to that line, as above.
+    #[test]
+    fn what_is_said_of_a_caller_outside_is_taken_only_if_it_can_be_a_name() {
+        let callers = Callers::default();
+        let of = |name: &str, groups: &[String]| {
+            taken("oidc", (name.into(), groups.into())).map(|taken| callers.outsider("oidc", taken))
+        };
+        let refused = |outcome: Result<Principal, String>| {
+            let refused = outcome.unwrap_err();
+            assert!(!refused.contains("zoe"), "{refused}");
+        };
+        for name in ["zoe", "Zo\u{eb} \u{3a9}", "zoe@example.com", "mi\u{212a}e", &"x".repeat(256)] {
+            let caller = of(name, &[]).unwrap();
+            assert_eq!((&*caller.name, caller.proven), (name, Proven::Other("oidc".into())));
+        }
+        let mut wrong =
+            ["", " ", " zoe", "zoe ", "\u{a0}zoe", "zoe\n", "z\noe", "zoe\0", "zoe\u{1b}[31m", "zoe\u{85}x"]
+                .map(str::to_owned)
+                .to_vec();
+        for (first, last) in [('\u{200b}', '\u{200f}'), ('\u{202a}', '\u{202e}'), ('\u{2060}', '\u{2069}')] {
+            wrong.extend((first..=last).map(|unseen| format!("zoe{unseen}x")));
+        }
+        wrong.extend(["zoe\u{feff}x".into(), "x".repeat(257), "\u{eb}".repeat(129)]);
+        for name in &wrong {
+            refused(of(name, &[]));
+        }
+        let many: Vec<_> = (0..257).map(|number| format!("g{number}")).collect();
+        assert_eq!(of("zoe", &many[1..]).unwrap().groups, many[1..]);
+        refused(of("zoe", &many));
+
+        // One that cannot be taken is left out alone, and that is said once, without what it was.
+        let log = crate::tests::Log::default();
+        let _guard = tracing::subscriber::set_default(log.subscriber("info"));
+        wrong.extend([SERVERS.into(), AGENTS.into(), "system:SECRET".into()]);
+        let left_out = wrong.len();
+        wrong.extend(["data-eng".into(), "/system:servers".into()]);
+        for _ in 0..2 {
+            let caller = of("zoe", &wrong).unwrap();
+            assert_eq!(caller.groups, ["data-eng", "/system:servers"]);
+            assert!(!caller.may_speak_for_others());
+        }
+        let said = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(said.lines().count(), 1, "{said}");
+        for what in ["WARN", "are not taken", "oidc", "zoe", &format!("left_out={left_out}")] {
+            assert!(said.contains(what), "without {what}: {said}");
+        }
+        assert!(!said.contains("SECRET") && !said.contains("servers"), "{said}");
+    }
+
     /// As from a newer server while the servers are replaced one by one.
     #[tokio::test]
     async fn a_proof_that_this_server_does_not_know_is_taken_with_its_word() {
@@ -631,11 +794,11 @@ mod tests {
         let callers = file.callers().await;
         for word in [serde_json::json!("oidc"), serde_json::json!({"oidc": {"issuer": "https://sso.example.com"}})] {
             let told = serde_json::json!({"name": "a", "groups": [], "proven": word}).to_string();
-            let caller = callers.principal(&sent("server", &[&told])).unwrap();
+            let caller = callers.principal(&sent("server", &[&told])).await.unwrap();
             assert_eq!(caller.proven, Proven::OnBehalfOf { by: "node".into(), proven: Proven::Other(word).into() });
             // The next server is told the same word.
             let told = caller.passed_on().unwrap();
-            let next = callers.principal(&sent("server", &[told.to_str().unwrap()])).unwrap();
+            let next = callers.principal(&sent("server", &[told.to_str().unwrap()])).await.unwrap();
             assert_eq!(next.proven, Proven::OnBehalfOf { by: "node".into(), proven: caller.proven.into() });
         }
     }
@@ -674,13 +837,13 @@ mod tests {
             json!({"on_behalf_of": {"by": "a", "proven": null}}),
         ] {
             let told = json!({"name": "a", "groups": [], "proven": wrong}).to_string();
-            let refused = refusal_or_caller(&callers, &told);
+            let refused = refusal_or_caller(&callers, &told).await;
             assert_eq!(refused, Err(tonic::Code::InvalidArgument), "{wrong}");
         }
     }
 
-    fn refusal_or_caller(callers: &Callers, told: &str) -> Result<Principal, tonic::Code> {
-        callers.principal(&sent("server", &[told])).map_err(|refused| refused.code())
+    async fn refusal_or_caller(callers: &Callers, told: &str) -> Result<Principal, tonic::Code> {
+        callers.principal(&sent("server", &[told])).await.map_err(|refused| refused.code())
     }
 
     /// The operator is sent to what is missing: the file at one, the group at the other.
@@ -690,8 +853,8 @@ mod tests {
         let (callers, open) = (file.callers().await, Callers::default());
         let told = person(Proven::Token).passed_on().unwrap();
         let sent = sent("client", &[told.to_str().unwrap()]);
-        let of = |callers: &Callers| callers.principal(&sent).unwrap_err().message().to_owned();
-        let (group, unasked) = (of(&callers), of(&open));
+        let of = async |callers: &Callers| callers.principal(&sent).await.unwrap_err().message().to_owned();
+        let (group, unasked) = (of(&callers).await, of(&open).await);
         assert!(group.contains("\"client\"") && group.contains(SERVERS) && !group.contains("OSTRO_TOKENS"), "{group}");
         assert!(unasked.contains("OSTRO_TOKENS") && !unasked.contains(SERVERS), "{unasked}");
     }

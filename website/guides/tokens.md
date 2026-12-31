@@ -7,6 +7,8 @@ description: Make a server refuse requests that carry no known token, give each 
 
 By default a server asks nobody who they are. With `OSTRO_TOKENS` set, a request on the control port or the console port needs a token that the server knows. A request without one is refused before its body is read.
 
+The file suits agents, servers and automation. For people there is another way beside it: [connect your sign-in](/guides/sign-in).
+
 ::: warning
 There are no roles: any known caller may do anything. An agent's token can publish a flow, and any token can attach as an agent of any name. There is no TLS: tokens cross the network unencrypted. Use them on a network that nobody else listens to, or behind a proxy that encrypts. %product% is an early prototype, not usable yet.
 :::
@@ -17,7 +19,7 @@ You get a name for every caller. The server logs each refused request as a warni
 
 You do not get:
 
-- sign-in for people, such as single sign-on;
+- sign-in for people by the file alone: [connect your sign-in](/guides/sign-in) for that;
 - a token in the browser app: with `OSTRO_TOKENS` the console page loads and its calls are refused;
 - roles, or a tie between a token and an agent's name or pool;
 - a record of who did what.
@@ -87,7 +89,7 @@ An agent keeps both settings from the runner host, and so from tasks. A task sti
 Do it in this order. The browser console stops working at the last step.
 
 1. Make the tokens and write the file.
-2. Give every client, agent and server its token, and restart the agents and the servers. A server without `OSTRO_TOKENS` ignores tokens, so nothing changes yet. Each server warns once that it has a token of its own and no `OSTRO_TOKENS`; this is expected.
+2. Give every client, agent and server its token, and restart the agents and the servers. A server without `OSTRO_TOKENS` ignores tokens, so nothing changes yet. Each server warns once that it has a token of its own and neither `OSTRO_TOKENS` nor `OSTRO_AUTH`; this is expected.
 3. Restart the servers with `OSTRO_TOKENS`. Remove `OSTRO_NO_AUTH` at the same time: with both, a server does not start. A server that listens beyond this machine then warns once that tokens cross the network unencrypted; this is expected.
 
 During step 3 some servers have the file and some do not:
@@ -122,10 +124,10 @@ The browser app cannot send a token, so with tokens this serves only programs th
 | `UNAUTHENTICATED`, `no token: …` | the program sends no token | set `OSTRO_TOKEN_FILE` or `OSTRO_TOKEN` |
 | `UNAUTHENTICATED`, `no such token is known here` | the file has no digest of this token, or the digest was made with a line end | make the digest again with `printf %s`, and check that the server read the file |
 | `OSTRO_TOKEN_FILE: …`, or `a token is one word of printable ASCII` | the program's token cannot be read, or is not one word | fix the setting or the file |
-| `UNAUTHENTICATED`, `… asked nobody who was calling: it has no OSTRO_TOKENS` | the standby has a token of its own and no file | give the standby `OSTRO_TOKENS` |
+| `UNAUTHENTICATED`, `… asked nobody who was calling: it has neither OSTRO_TOKENS nor OSTRO_AUTH` | the standby has a token of its own and asks nobody | give the standby the settings of the other servers |
 | `PERMISSION_DENIED`, `x-ostro-for is for servers alone, …` | a caller that is not a server sent `x-ostro-for` | do not send it |
 | `UNAVAILABLE`, `the leader at … refused this server itself, …` | the leader does not know the standby's token, the standby has none, or it is not in `system:servers`. The person's token is not at fault | correct the standby's token or its entry in the leader's file |
-| `UNAVAILABLE`, `… counts only at a server that asks who calls, and the one that refuses it has no OSTRO_TOKENS` | the leader has no file yet | give the leader `OSTRO_TOKENS` |
+| `UNAVAILABLE`, `… counts only at a server that asks who calls, and the one that refuses it has neither OSTRO_TOKENS nor OSTRO_AUTH` | the leader asks nobody yet | give the leader `OSTRO_TOKENS` |
 | `UNAVAILABLE`, `this server cannot read its own token, …` | the standby's own token setting is wrong | fix `OSTRO_TOKEN_FILE` or `OSTRO_TOKEN` of that server |
 | the server does not start: `OSTRO_TOKENS and OSTRO_NO_AUTH=yes contradict each other: …` | both are set | remove one |
 | the server does not start: `Error: OSTRO_TOKENS`, with the reason under `Caused by` | the file cannot be read or is wrong | correct what the reason names |

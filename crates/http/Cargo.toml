@@ -1,0 +1,26 @@
+[package]
+name = "ostro-http"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["client", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+# `ring` alone: the default features bring a second library of ciphers, whose licence is not on the list.
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8.5"
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+
+[dev-dependencies]
+# The certificates of the tests' own servers.
+rcgen = { version = "0.14.12", default-features = false, features = ["pem", "ring"] }
+tokio = { workspace = true, features = ["io-util"] }
+
+[lints]
+workspace = true

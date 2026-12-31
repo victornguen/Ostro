@@ -11,6 +11,7 @@ publish = false
 [workspace.dependencies]
 ostro-blob = { path = "crates/blob" }
 ostro-core = { path = "crates/core" }
+ostro-http = { path = "crates/http" }
 ostro-proto = { path = "crates/proto" }
 ostro-store = { path = "crates/store" }
 anyhow = "1.0.104"

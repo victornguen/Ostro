@@ -1,4 +1,4 @@
-//! Who calls a server: the tokens of `OSTRO_TOKENS`, asked of real processes.
+//! Who calls a server, asked of real processes: the tokens of `OSTRO_TOKENS`, and the ways to sign in of `OSTRO_AUTH`.
 #![allow(clippy::unwrap_used, clippy::panic, clippy::disallowed_types)] // starts the binaries, as the test kit does
 
 mod cluster;
@@ -6,12 +6,19 @@ mod cluster;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
+use jsonwebtoken::jwk::Jwk;
+use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use ostro_blob::sha256;
 use ostro_core::fact::{Fact, RunEnd};
 use ostro_proto::console::{self, GetOverviewRequest};
 use ostro_proto::v2::{self as proto, FromAgent};
 use serde_json::{Value as Json, json};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant, sleep};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Request, Status};
@@ -567,4 +574,385 @@ fn a_file_of_tokens_that_is_wrong_stops_the_start_with_the_reason() {
     // A token where the file's name belongs.
     let said = start(Path::new(&digest));
     assert!(said.contains("OSTRO_TOKENS") && !said.contains(&digest), "{said}");
+}
+
+/// A service outside the cluster, which answers over HTTP. Down once it is dropped.
+struct Service {
+    address: String,
+    /// The head and the body of each request.
+    asked: Arc<Mutex<Vec<(String, String)>>>,
+    serving: JoinHandle<()>,
+}
+
+impl Service {
+    /// `answer` is given the path and the body.
+    async fn start(answer: impl Fn(&str, &str) -> (u16, Json) + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (answer, heard) = (Arc::new(answer), asked.clone());
+        let serving = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (answer, heard) = (answer.clone(), heard.clone());
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let (head, body) = loop {
+                        if stream.read_buf(&mut request).await.unwrap() == 0 {
+                            return;
+                        }
+                        let text = String::from_utf8(request.clone()).unwrap();
+                        let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+                        let length = head.lines().find_map(|line| line.strip_prefix("content-length: "));
+                        if body.len() >= length.map_or(0, |length| length.parse().unwrap()) {
+                            break (head.to_owned(), body.to_owned());
+                        }
+                    };
+                    let (status, body) = answer(head.split(' ').nth(1).unwrap(), &body);
+                    heard.lock().unwrap().push((head, request_body(&request)));
+                    let body = body.to_string();
+                    let head = format!("HTTP/1.1 {status} So\r\ncontent-length: {}\r\n\r\n", body.len());
+                    drop(stream.write_all((head + &body).as_bytes()).await);
+                });
+            }
+        });
+        Self { address, asked, serving }
+    }
+
+    /// How many requests have this in the head or the body.
+    fn times(&self, what: &str) -> usize {
+        self.asked.lock().unwrap().iter().filter(|(head, body)| head.contains(what) || body.contains(what)).count()
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.serving.abort();
+    }
+}
+
+fn request_body(request: &[u8]) -> String {
+    std::str::from_utf8(request).unwrap().split_once("\r\n\r\n").unwrap().1.to_owned()
+}
+
+/// A key of a sign-in provider, made for the test.
+#[derive(Clone)]
+struct Signer {
+    id: &'static str,
+    private: EncodingKey,
+}
+
+impl Signer {
+    fn new(id: &'static str) -> Self {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        Self { id, private: EncodingKey::from_ec_der(&key.serialize_der()) }
+    }
+
+    fn public(&self) -> Json {
+        let mut key = serde_json::to_value(Jwk::from_encoding_key(&self.private, Algorithm::ES256).unwrap()).unwrap();
+        key["kid"] = self.id.into();
+        key
+    }
+
+    /// A token that ends in so many seconds, for a person of these groups.
+    fn token(&self, issuer: &str, ends: i64, groups: &[&str]) -> String {
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+        let claims = json!({
+            "iss": issuer, "exp": now.checked_add_signed(ends).unwrap(), "aud": "account", "azp": "console",
+            "preferred_username": PERSON.to_ascii_uppercase(), "groups": groups,
+        });
+        let header = Header { kid: Some(self.id.into()), ..Header::new(Algorithm::ES256) };
+        encode(&header, &claims, &self.private).unwrap()
+    }
+}
+
+/// A sign-in provider with these keys, and its issuer.
+async fn provider(keys: &Arc<Mutex<Vec<Signer>>>) -> (Service, String) {
+    let keys = keys.clone();
+    let issuer = Arc::new(Mutex::new(String::new()));
+    let service = Service::start({
+        let issuer = issuer.clone();
+        move |path, _| match path {
+            "/realms/main/.well-known/openid-configuration" => {
+                let issuer = issuer.lock().unwrap().clone();
+                let keys = format!("{issuer}/certs");
+                (200, json!({"issuer": issuer, "jwks_uri": keys, "token_endpoint": "elsewhere"}))
+            }
+            "/realms/main/certs" => {
+                let keys: Vec<_> = keys.lock().unwrap().iter().map(Signer::public).collect();
+                (200, json!({"keys": keys}))
+            }
+            _ => (404, json!({})),
+        }
+    })
+    .await;
+    let named = format!("{}/realms/main", service.address);
+    issuer.lock().unwrap().clone_from(&named);
+    (service, named)
+}
+
+/// What this server answers to `token` once it is up and has the provider's keys.
+async fn let_in(address: &str, token: &str) -> Result<(), Status> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let answer = client(address).leader(from(token, proto::LeaderRequest {})).await.map(drop);
+        let early = |refused: &Status| {
+            matches!(refused.code(), Code::Unavailable | Code::Unknown) && !refused.message().contains("sign-in")
+                || refused.message().contains("keys are not available")
+        };
+        if !answer.as_ref().is_err_and(early) || Instant::now() > deadline {
+            return answer;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Asks to change something for somebody else, as only a server may.
+async fn speaks_for_another(address: &str, token: &str) -> Result<(), Status> {
+    let mut request = from(token, proto::SetLimitRequest { name: "for another".into(), capacity: 1 });
+    let person = r#"{"name": "somebody", "groups": [], "proven": "token"}"#;
+    request.metadata_mut().insert("x-ostro-for", person.parse().unwrap());
+    client(address).set_limit(request).await.map(drop)
+}
+
+/// How many warnings of this server say that groups were not taken.
+fn not_taken(log: &str) -> usize {
+    log.lines().filter(|line| line.contains("WARN") && line.contains("are not taken") && line.contains(PERSON)).count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_that_the_provider_signed_lets_a_client_in_beside_those_of_the_file() {
+    let keys = Arc::new(Mutex::new(vec![Signer::new("first")]));
+    let (provider, issuer) = provider(&keys).await;
+    let env = [
+        ("OSTRO_AUTH", "oidc"),
+        ("OSTRO_OIDC_ISSUER", &*issuer),
+        ("OSTRO_OIDC_CLIENTS", "mobile,console"),
+        ("OSTRO_OIDC_INSECURE_HTTP", "yes"),
+    ];
+    let tokens = Tokens::new("oidc");
+    let Some(cluster) = tokens.cluster("oidc", &env).await else { return };
+    let first = keys.lock().unwrap()[0].clone();
+    let good = first.token(&issuer, 300, &["data-eng"]);
+    for address in cluster.addresses() {
+        let_in(&address, &good).await.unwrap();
+    }
+    assert_eq!((provider.times("openid-configuration"), provider.times("/certs")), (3, 3));
+    done(&cluster, &good, &["set-limit", "by a person", "1"]).await;
+    done(&cluster, tokens.of("publisher"), &["set-limit", "by the file", "1"]).await;
+
+    let expired = first.token(&issuer, -120, &["data-eng"]);
+    let foreign = first.token("https://sso.example.com/realms/main", 300, &["data-eng"]);
+    for (token, why) in [(&expired, "expired"), (&foreign, &*issuer), (&random(), "signed token")] {
+        let (succeeded, said) = command(&cluster, &[("OSTRO_TOKEN", token)], &["set-limit", "refused", "1"]);
+        assert!(!succeeded && said.contains(why) && !said.contains(token.as_str()), "{said}");
+    }
+
+    // A new key of the provider is looked for when somebody comes with it.
+    let second = Signer::new("second");
+    let new = second.token(&issuer, 300, &[]);
+    keys.lock().unwrap().push(second);
+    for address in cluster.addresses() {
+        let_in(&address, &new).await.unwrap();
+        refused(let_in(&address, &Signer::new("third").token(&issuer, 300, &[])).await, Code::Unauthenticated);
+    }
+    assert_eq!(provider.times("/certs"), 6);
+
+    // The name of the servers' group, in either spelling, makes no server of a person.
+    let (leader, _) = cluster.lease().await.unwrap();
+    let address = &cluster.addresses()[leader];
+    let posing = first.token(&issuer, 300, &["system:servers", "/system:servers", "data-eng"]);
+    for _ in 0..2 {
+        refused(speaks_for_another(address, &posing).await, Code::PermissionDenied);
+    }
+    assert_eq!(not_taken(&cluster.log(leader)), 1, "{}", cluster.log(leader));
+
+    // With the provider gone, those whose keys are held still come in.
+    drop(provider);
+    let_in(address, &good).await.unwrap();
+    assert_eq!(limits(&cluster.journal().await), ["by a person", "by the file"]);
+    tokens.unsaid(&cluster);
+    let log = cluster.log(0) + &cluster.log(1) + &cluster.log(2);
+    assert!([&good, &expired, &foreign, &new, &posing].iter().all(|token| !log.contains(token.as_str())), "{log}");
+    std::fs::remove_dir_all(&cluster.directory).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_leader_hears_from_a_standby_who_signed_in_and_how() {
+    let app = app("signed");
+    let keys = Arc::new(Mutex::new(vec![Signer::new("k")]));
+    // Discovery is not asked where a setting says where the keys are, so the issuer may be out of reach.
+    let (provider, reached) = provider(&keys).await;
+    let (issuer, keys_url) = ("https://sso.example.com/realms/main", format!("{reached}/certs"));
+    let env = [
+        ("OSTRO_AUTH", "oidc"),
+        ("OSTRO_OIDC_ISSUER", issuer),
+        ("OSTRO_OIDC_JWKS_URL", &*keys_url),
+        ("OSTRO_OIDC_AUDIENCES", "ostro,account"),
+        ("OSTRO_OIDC_INSECURE_HTTP", "yes"),
+        ("OSTRO_CONSOLE_DIR", app.to_str().unwrap()),
+        ("RUST_LOG", "info,ostro_server::identity=debug"),
+    ];
+    let tokens = Tokens::new("signed");
+    let Some(cluster) = tokens.cluster("signed", &env).await else {
+        std::fs::remove_dir_all(&app).unwrap();
+        return;
+    };
+    let file = cluster.directory.join("f.json");
+    std::fs::write(&file, flow("f", &[("a", &[])], None)).unwrap();
+    done(&cluster, tokens.of("publisher"), &["put-flow", file.to_str().unwrap()]).await;
+    let (leader, _) = cluster.lease().await.unwrap();
+    let standby = (leader + 1) % 3;
+    let person = keys.lock().unwrap()[0].token(issuer, 300, &["/data-eng", "system:servers", "/system:servers"]);
+    let_in(&cluster.addresses()[standby], &person).await.unwrap();
+
+    triggered(&cluster.consoles()[standby], Some(&person)).await.unwrap();
+    assert_eq!(runs(&cluster.journal().await), 1);
+    let log = cluster.log(leader);
+    let told = log.lines().find(|line| line.contains("on behalf of") && line.contains("Control/Trigger"));
+    let told = told.unwrap_or_else(|| panic!("the leader was not told: {log}"));
+    for what in [&*format!("{PERSON:?}"), &format!("{SERVER_NAME:?}"), r#"["data-eng"]"#, "oidc"] {
+        assert!(told.contains(what), "without {what}: {told}");
+    }
+    assert_eq!((provider.times("openid-configuration"), provider.times("/certs")), (0, 3));
+    std::fs::remove_dir_all(&cluster.directory).unwrap();
+    std::fs::remove_dir_all(&app).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_service_is_asked_whose_a_token_is_and_nobody_is_let_in_without_its_answer() {
+    let [short, long, nobody, odd] = [(); 4].map(|()| random());
+    let service = Service::start({
+        let [short, long, nobody] = [&short, &long, &nobody].map(Clone::clone);
+        move |_, body| {
+            let token = serde_json::from_str::<Json>(body).unwrap()["token"].as_str().unwrap().to_owned();
+            let somebody = json!({"authenticated": true, "name": PERSON, "groups": ["data-eng", "system:servers"]});
+            let mut lasting = somebody.clone();
+            lasting["expires_s"] = 60.into();
+            match token {
+                token if token == short => (200, somebody),
+                token if token == long => (200, lasting),
+                token if token == nobody => (200, json!({"authenticated": false})),
+                _ => (500, somebody),
+            }
+        }
+    })
+    .await;
+    let tokens = Tokens::new("webhook");
+    let own = random();
+    let own_file = tokens.file.with_extension("own");
+    std::fs::write(&own_file, format!("{own}\n")).unwrap();
+    let url = format!("{}/whose", service.address);
+    let env = [
+        ("OSTRO_AUTH", "webhook"),
+        ("OSTRO_AUTH_WEBHOOK", &*url),
+        ("OSTRO_AUTH_WEBHOOK_INSECURE_HTTP", "yes"),
+        ("OSTRO_AUTH_WEBHOOK_TOKEN_FILE", own_file.to_str().unwrap()),
+    ];
+    let Some(cluster) = tokens.cluster("webhook", &env).await else {
+        std::fs::remove_file(&own_file).unwrap();
+        return;
+    };
+    done(&cluster, tokens.of("publisher"), &["set-limit", "by the file", "1"]).await;
+    let (leader, _) = cluster.lease().await.unwrap();
+    let address = &cluster.addresses()[leader];
+
+    for _ in 0..2 {
+        let_in(address, &short).await.unwrap();
+        let_in(address, &long).await.unwrap();
+        let status = refused(let_in(address, &nobody).await, Code::Unauthenticated);
+        assert!(status.message().contains("sign-in service"), "{status}");
+    }
+    // Its word counts for as long as it says, and a refusal for a moment.
+    assert_eq!([&short, &long, &nobody].map(|token| service.times(token)), [2, 1, 1]);
+    assert_eq!(service.times("POST /whose HTTP/1.1"), 4);
+    assert_eq!(service.times(&format!("authorization: Bearer {own}")), 4);
+    assert_eq!(service.times(tokens.of("publisher")), 0, "a token of the file left the server");
+    refused(speaks_for_another(address, &long).await, Code::PermissionDenied);
+    assert_eq!(not_taken(&cluster.log(leader)), 1);
+
+    let unanswered = async |token: &str| {
+        let status = refused(let_in(address, token).await, Code::Unavailable);
+        assert_eq!(status.message(), "the sign-in service did not answer");
+    };
+    unanswered(&odd).await;
+    drop(service);
+    unanswered(&short).await;
+    let_in(address, &long).await.unwrap();
+    let_in(address, tokens.of("publisher")).await.unwrap();
+    assert_eq!(limits(&cluster.journal().await), ["by the file"]);
+    tokens.unsaid(&cluster);
+    let log = cluster.log(leader);
+    assert!(log.contains("OSTRO_AUTH_WEBHOOK: it answered 500"), "{log}");
+    assert!([&short, &long, &nobody, &odd, &own].iter().all(|token| !log.contains(token.as_str())), "{log}");
+    std::fs::remove_file(&own_file).unwrap();
+    std::fs::remove_dir_all(&cluster.directory).unwrap();
+}
+
+/// How many lines of `log` warn of this.
+fn warnings(log: &str, of: &str) -> usize {
+    log.lines().filter(|line| line.contains("WARN") && line.contains(of)).count()
+}
+
+#[test]
+fn what_is_odd_about_the_ways_to_sign_in_is_said_at_the_start() {
+    let oidc = [
+        ("OSTRO_OIDC_ISSUER", "https://sso.example.com/realms/main"),
+        ("OSTRO_OIDC_CLIENTS", "console"),
+        ("OSTRO_AUTH", "oidc"),
+    ];
+    let webhook = [("OSTRO_AUTH_WEBHOOK", "https://sign-in.example.com/SECRET"), ("OSTRO_AUTH", "webhook")];
+    let tokens = Tokens::new("odd");
+    let file = [("OSTRO_TOKENS", tokens.file.to_str().unwrap())];
+    // These stand in for the root certificates of the system.
+    let roots = |file| [("SSL_CERT_DIR", ""), ("SSL_CERT_FILE", file)];
+    let (alone, unused) = ("without OSTRO_TOKENS", "not used, as OSTRO_AUTH is ");
+    let (rootless, unread) = ("no root certificate is trusted", "could not be read");
+
+    let said = not_started(&[&webhook[..1], &oidc, &roots("/dev/null")].concat());
+    let told = [alone, &format!("{unused}oidc: OSTRO_AUTH_WEBHOOK"), rootless, unread].map(|of| warnings(&said, of));
+    assert_eq!(told, [1, 1, 1, 0], "{said}");
+    assert!(said.contains("OSTRO_CA_FILE") && !said.contains("are sent to") && !said.contains("SECRET"), "{said}");
+
+    let said = not_started(&[&oidc[..2], &webhook, &roots("/nowhere/roots.pem")].concat());
+    let names = format!("{unused}webhook: OSTRO_OIDC_ISSUER, OSTRO_OIDC_CLIENTS");
+    assert_eq!([alone, "are sent to", &names, rootless, unread].map(|of| warnings(&said, of)), [1; 5], "{said}");
+    assert!(said.contains("/nowhere/roots.pem"), "{said}");
+
+    let said = not_started(&[&webhook[..1], &file].concat());
+    assert_eq!([alone, &format!("{unused}none: OSTRO_AUTH_WEBHOOK")].map(|of| warnings(&said, of)), [0, 1], "{said}");
+    let said = not_started(&[&oidc[..], &file].concat());
+    assert_eq!([alone, unused].map(|of| warnings(&said, of)), [0; 2], "{said}");
+    assert!(said.contains("root certificate"), "{said}");
+}
+
+#[test]
+fn a_wrong_way_to_sign_in_stops_the_start_with_the_reason() {
+    let issuer = ("OSTRO_OIDC_ISSUER", "https://sso.example.com/realms/main");
+    let clients = ("OSTRO_OIDC_CLIENTS", "console");
+    let oidc = ("OSTRO_AUTH", "oidc");
+    let webhook = [("OSTRO_AUTH", "webhook"), ("OSTRO_AUTH_WEBHOOK", "https://sign-in.example.com")];
+    for way in ["", "OIDC", "ldap"] {
+        let said = not_started(&[("OSTRO_AUTH", way)]);
+        assert!(said.contains("OSTRO_AUTH") && said.contains("none, oidc or webhook"), "{said}");
+    }
+    let said = not_started(&[oidc, issuer]);
+    assert!(said.contains("OSTRO_OIDC_AUDIENCES") && said.contains("OSTRO_OIDC_CLIENTS"), "{said}");
+    let said = not_started(&[oidc, clients, ("OSTRO_OIDC_ISSUER", "http://sso.example.com/realms/main")]);
+    assert!(said.contains("OSTRO_OIDC_INSECURE_HTTP") && said.contains("sign tokens"), "{said}");
+    let said = not_started(&[webhook[0], ("OSTRO_AUTH_WEBHOOK", "http://sign-in.example.com")]);
+    assert!(said.contains("OSTRO_AUTH_WEBHOOK_INSECURE_HTTP"), "{said}");
+    for way in [&[oidc, issuer, clients][..], &webhook] {
+        let and = |more| not_started(&[way, &[more]].concat());
+        let said = and(("OSTRO_NO_AUTH", "yes"));
+        assert!(said.contains("OSTRO_AUTH=") && said.contains("OSTRO_NO_AUTH=yes contradict"), "{said}");
+        let said = and(("OSTRO_CA_FILE", "/nowhere/ca.pem"));
+        assert!(said.contains("OSTRO_CA_FILE") && said.contains("No such file"), "{said}");
+        // Whoever signs in may come from beyond this machine: what stops this one is the database that is not there.
+        let said = and(("OSTRO_LISTEN", "0.0.0.0:0"));
+        assert!(said.contains("unencrypted") && !said.contains("OSTRO_LISTEN"), "{said}");
+    }
+    // Neither a name nor a file of nobody: as without the setting.
+    let said = not_started(&[("OSTRO_AUTH", "none"), ("OSTRO_LISTEN", "0.0.0.0:0")]);
+    assert!(said.contains("OSTRO_NO_AUTH=yes") && said.contains("OSTRO_AUTH"), "{said}");
 }

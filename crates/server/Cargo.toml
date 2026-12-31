@@ -8,8 +8,11 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+# With the ciphers of RustCrypto: it has no others but a library whose licence is not on the list.
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto"] }
 ostro-blob.workspace = true
 ostro-core.workspace = true
+ostro-http.workspace = true
 ostro-proto.workspace = true
 ostro-store.workspace = true
 serde.workspace = true
@@ -30,6 +33,9 @@ flate2 = "1.1.11"
 hyper-util = { version = "0.1.22", features = ["client-legacy", "http1", "http2", "tokio"] }
 # The object store of the test kit.
 ostro-blob = { workspace = true, features = ["testing"] }
+# The keys of the tests' sign-in provider.
+rcgen = { version = "0.14.12", default-features = false, features = ["ring"] }
+rsa = "0.10.0"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "postgres"] }
 # The test kit's stand-in for a database service address.
 tokio = { workspace = true, features = ["net", "io-util", "test-util"] }
