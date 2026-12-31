@@ -1,13 +1,14 @@
 //! End to end: flows written with the Python SDK and compiled by it (`python/tests/flows/end_to_end.py`), run by three
 //! servers and the real agent, whose runner host runs their tasks. Needs `TEST_DATABASE_URL` and `OSTRO_TEST_PYTHON`.
-//! `WARM_RUNS` (runs of 50 tasks) turns on a smoke measurement of warm starts, which otherwise does nothing. Values by
-//! reference also need the local store: `OSTRO_TEST_S3`, `OSTRO_TEST_S3_KEY` and `OSTRO_TEST_S3_SECRET`.
+//! `WARM_RUNS` (runs of 50 tasks) turns on a smoke measurement of warm starts, which otherwise does nothing, and
+//! `CODE_RUNS` (runs of one task each way) one of what published code costs. Values by reference and published code
+//! also need the local store: `OSTRO_TEST_S3`, `OSTRO_TEST_S3_KEY` and `OSTRO_TEST_S3_SECRET`.
 #![allow(clippy::unwrap_used, clippy::panic, clippy::print_stdout, clippy::disallowed_types)]
 
 mod cluster;
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -15,14 +16,17 @@ use ostro_blob::testing::{self, store};
 use ostro_core::fact::{Cause, Fact, Ref, RunEnd, Value};
 use ostro_core::ir::Flow;
 use ostro_proto::console::get_task_log_request::Where;
-use ostro_proto::console::{GetSourceRequest, GetTaskLogRequest, TaskLog};
+use ostro_proto::console::{
+    FeatureMissing, GetOverviewRequest, GetSourceRequest, GetTaskLogRequest, Rank, Remark, TaskLog, remark::Why,
+};
 use ostro_proto::v2::CancelRequest;
 use serde_json::{Value as Json, json};
 use tokio::time::{Instant, sleep};
 
 use crate::cluster::{
     Browser, Cluster, RealAgent, Stamp, app, ask, browser, bucket, clock_offset, compile, enable_feature, ends,
-    percentiles, put_flow, put_flow_command, runs_the_runner, set_limit, skip, test_python, trigger_with,
+    percentiles, put_flow, put_flow_command, python_project, runs_the_runner, set_limit, skip, test_python, trigger,
+    trigger_with,
 };
 
 const MODULE: &str = "tests.flows.end_to_end";
@@ -822,4 +826,223 @@ async fn a_command_task_fails_with_its_commands_status_and_ends_with_its_run() {
     assert!(left.is_empty(), "left running: {left:?}, see {directory}");
     std::fs::remove_file(&pids).unwrap();
     std::fs::remove_dir_all(&cluster.directory).unwrap();
+}
+
+// Published code.
+
+/// A flow of one task and the helper beside it that it imports, whose word the task returns. The limit is what holds a
+/// run back across a publish.
+const SHIPPED: &str = r#"from datetime import timedelta
+
+from shipped_words import WORD
+
+from ostro import Limit, flow, task
+
+
+@task(timeout=timedelta(seconds=60), limits=[Limit("shipped-gate", 1)])
+def say() -> str:
+    return WORD
+
+
+@flow(namespace="test")
+def shipped() -> None:
+    say()
+"#;
+
+fn write_shipped(directory: &Path, word: &str) {
+    std::fs::create_dir_all(directory).unwrap();
+    std::fs::write(directory.join("shipped_flow.py"), SHIPPED).unwrap();
+    std::fs::write(directory.join("shipped_words.py"), format!("WORD = {word:?}\n")).unwrap();
+}
+
+/// Compiles the flow of the files in `source` for `pool` into `out`: with those files packed, or for an `image` that
+/// has them. Returns the description's path.
+fn compile_shipped(python: &str, source: &Path, image: Option<&str>, pool: &str, out: &Path) -> PathBuf {
+    let mut command = Command::new(python);
+    command.args(["-m", "ostro", "compile", "shipped_flow", "--pool", pool, "--out"]).arg(out);
+    match image {
+        Some(image) => command.args(["--image", image]).env("PYTHONPATH", source),
+        None => command.arg("--code").arg(source),
+    };
+    let compiled = command.current_dir(python_project()).output().unwrap();
+    let said = String::from_utf8_lossy(&compiled.stderr);
+    assert!(compiled.status.success() && said.is_empty(), "{said}");
+    out.join("shipped.json")
+}
+
+fn publish(cluster: &Cluster, file: &Path, storage: &[(&str, String)]) {
+    let output = put_flow_command(cluster, file, storage);
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success() && said.is_empty(), "{said}");
+}
+
+/// The flow version the run is pinned to.
+fn pinned(journal: &[(i64, Fact)], run: i64) -> String {
+    let created = journal.iter().find_map(|(_, fact)| match fact {
+        Fact::RunCreated { run: id, version, .. } if *id == run => Some(version.clone()),
+        _ => None,
+    });
+    created.unwrap()
+}
+
+/// Every assignment of the run's tasks: its place in the journal, and the agent.
+fn assignments(journal: &[(i64, Fact)], run: i64) -> Vec<(i64, &str)> {
+    let assigned = journal.iter().filter_map(|(seq, fact)| match fact {
+        Fact::TaskAssigned { token, agent, .. } if token.run == run => Some((*seq, agent.as_str())),
+        _ => None,
+    });
+    assigned.collect()
+}
+
+/// The run succeeds with `word` from its one task, at the first attempt, which only agent `on` was given.
+async fn says(cluster: &Cluster, agent: &mut RealAgent, run: i64, on: &str, word: &str) -> Vec<(i64, Fact)> {
+    let (end, journal) = finished(cluster, agent, run, Duration::from_secs(60)).await;
+    let directory = cluster.directory.display();
+    assert_eq!(end, RunEnd::Succeeded, "see {directory}:\n{}\n{}", agent.log(), agent.output());
+    let flow = journal.iter().find_map(|(_, fact)| match fact {
+        Fact::FlowRegistered { flow, .. } if flow.version() == pinned(&journal, run) => Some(flow),
+        _ => None,
+    });
+    assert_eq!(results(&journal, flow.unwrap(), run)["say"], (1, json!(word)), "see {directory}");
+    let given: Vec<&str> = assignments(&journal, run).into_iter().map(|(_, agent)| agent).collect();
+    assert_eq!(given, [on], "see {directory}");
+    journal
+}
+
+/// The whole way: `compile --code`, `put-flow`, a leader, an agent that fetches the code, and the task's result. Both
+/// agents' runner hosts could import modules of the same names that say something else. A changed helper published
+/// again is what new runs say, with no agent restarted, and a run from before the publish still says what it did.
+#[tokio::test(flavor = "multi_thread")]
+async fn published_code_runs_from_compile_to_result_on_the_agent_that_allows_it() {
+    let Some(store) = store() else { return };
+    let Some(python) = test_python() else { return };
+    // Here, so that a skip leaves no bucket and no directory behind.
+    if std::env::var_os("TEST_DATABASE_URL").is_none() {
+        return skip("TEST_DATABASE_URL is not set");
+    }
+    let (_, storage) = bucket(&store, "e2e-code");
+    let app = app("py_code");
+    let mut servers = vec![("OSTRO_CONSOLE_DIR", app.to_str().unwrap())];
+    servers.extend(storage.iter().map(|(name, value)| (*name, value.as_str())));
+    let Some(cluster) = Cluster::start("py_code", &servers).await else { return };
+    let addresses = cluster.addresses();
+    // Beside them are the agents' directories, each named as its agent.
+    let (source, out, host) =
+        (cluster.directory.join("src"), cluster.directory.join("ir"), cluster.directory.join("host"));
+    write_shipped(&source, "of version one");
+    write_shipped(&host, "of the host");
+    let hosts = ("PYTHONPATH", host.to_str().unwrap().to_owned());
+    let mut own = Command::new(&python);
+    own.args(["-c", "import shipped_flow; print(shipped_flow.WORD)"]).current_dir(python_project());
+    let told = own.env(hosts.0, &hosts.1).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&told.stdout), "of the host\n", "{}", String::from_utf8_lossy(&told.stderr));
+    // Also waits for a leader.
+    set_limit(&addresses, "shipped-gate", 1).await;
+    publish(&cluster, &compile_shipped(&python, &source, None, POOL, &out), &storage);
+
+    // The hosts load `MODULE` alone, as a library: one that had loaded a module of the flow would refuse its code.
+    let env = std::slice::from_ref(&hosts);
+    // `bare`, the agent without the setting, has to sort before `code`: among equally loaded agents the leader takes the
+    // first by name, so one that did not ask each agent for the feature would give `bare` the work.
+    let mut bare = RealAgent::start_as(&cluster, "bare", &python, MODULE, POOL, 2, GRACE, env);
+    let first = trigger(&addresses, "shipped", "one").await.run;
+    let missing = FeatureMissing { pool: POOL.into(), feature: "code".into(), connected: 1 };
+    let why = Some(Remark { why: Some(Why::FeatureMissing(missing)) });
+    let mut console = browser(&cluster.consoles()[0], false);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let answer = console.get_overview(GetOverviewRequest {}).await.map(tonic::Response::into_inner);
+        let told = answer.as_ref().is_ok_and(|overview| {
+            overview.runs.iter().any(|row| row.run == first && row.remark == why && row.rank == Rank::Ready as u32)
+        });
+        if told {
+            break;
+        }
+        bare.check_alive();
+        assert!(Instant::now() < deadline, "the console does not say which feature is missing: {answer:?}");
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(assignments(&cluster.journal().await, first), []);
+
+    let mut env = storage.clone();
+    env.extend([hosts.clone(), ("OSTRO_CODE", "yes".into())]);
+    let mut coded = RealAgent::start_as(&cluster, "code", &python, MODULE, POOL, 2, GRACE, &env);
+    says(&cluster, &mut coded, first, "code", "of version one").await;
+
+    // A run of the first version, held back until the second is published.
+    set_limit(&addresses, "shipped-gate", 0).await;
+    let held = trigger(&addresses, "shipped", "held").await.run;
+    write_shipped(&source, "of version two");
+    publish(&cluster, &compile_shipped(&python, &source, None, POOL, &out), &storage);
+    let new = trigger(&addresses, "shipped", "new").await.run;
+    set_limit(&addresses, "shipped-gate", 1).await;
+    says(&cluster, &mut coded, held, "code", "of version one").await;
+    let journal = says(&cluster, &mut coded, new, "code", "of version two").await;
+    assert_eq!(pinned(&journal, held), pinned(&journal, first));
+    assert_ne!(pinned(&journal, new), pinned(&journal, first));
+    let second = journal.iter().find_map(|(seq, fact)| match fact {
+        Fact::FlowRegistered { flow, .. } if flow.version() == pinned(&journal, new) => Some(*seq),
+        _ => None,
+    });
+    let (assigned, _) = assignments(&journal, held)[0];
+    assert!(assigned > second.unwrap(), "the held run went out before the second version was there");
+    bare.check_alive();
+    coded.check_alive();
+
+    let runs: u32 = std::env::var("CODE_RUNS").map_or(0, |text| text.parse().unwrap());
+    if runs > 0 {
+        let loaded = compile_shipped(&python, &source, Some("test"), "loaded", &cluster.directory.join("ir_loaded"));
+        let mut ir: Json = serde_json::from_str(&std::fs::read_to_string(&loaded).unwrap()).unwrap();
+        ir["id"] = json!("loaded");
+        put_flow(&addresses, ir.to_string()).await;
+        let mut env = storage.clone();
+        env.push(("PYTHONPATH", source.to_str().unwrap().to_owned()));
+        let mut host_loaded =
+            RealAgent::start_as(&cluster, "loaded", &python, "shipped_flow", "loaded", 2, GRACE, &env);
+        measure_published_code(
+            &cluster,
+            runs,
+            [("shipped", "code", &mut coded), ("loaded", "loaded", &mut host_loaded)],
+        )
+        .await;
+        let left = host_loaded.stop();
+        assert!(left.is_empty(), "left running: {left:?}");
+    }
+
+    for agent in [bare, coded] {
+        let left = agent.stop();
+        assert!(left.is_empty(), "left running: {left:?}, see {}", cluster.directory.display());
+    }
+    std::fs::remove_dir_all(&cluster.directory).unwrap();
+    std::fs::remove_dir_all(&app).unwrap();
+}
+
+/// From the trigger to the task's result, `runs` times each way, one run at a time and the two ways in turn: from the
+/// journal's `RunCreated` to its `TaskSucceeded`, both on the database's clock. A first run each way is not counted.
+async fn measure_published_code(cluster: &Cluster, runs: u32, mut ways: [(&str, &str, &mut RealAgent); 2]) {
+    let addresses = cluster.addresses();
+    let mut taken = [vec![], vec![]];
+    for number in 0..=runs {
+        for ((flow, on, agent), taken) in ways.iter_mut().zip(&mut taken) {
+            let run = trigger(&addresses, flow, &format!("measured{number}")).await.run;
+            let journal = says(cluster, agent, run, on, "of version two").await;
+            let at = |wanted: &dyn Fn(&Fact) -> Option<i64>| journal.iter().find_map(|(_, fact)| wanted(fact)).unwrap();
+            let created = at(&|fact| match fact {
+                Fact::RunCreated { at, run: id, .. } if *id == run => Some(*at),
+                _ => None,
+            });
+            let succeeded = at(&|fact| match fact {
+                Fact::TaskSucceeded { at, token, .. } if token.run == run => Some(*at),
+                _ => None,
+            });
+            if number > 0 {
+                taken.push((succeeded - created) as f64);
+            }
+        }
+    }
+    let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
+    println!("{profile} build; ms from RunCreated to TaskSucceeded, {runs} runs each way");
+    for ((flow, ..), taken) in ways.iter().zip(taken) {
+        println!("{flow}: {taken:?}; {}", percentiles(taken.clone()));
+    }
 }

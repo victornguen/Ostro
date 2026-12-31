@@ -99,6 +99,35 @@ renews leases, in the time a task takes to be prepared, and shared by attempts t
 check each time and nothing is remembered between two. Not measured: a processor without instructions for SHA-256, a
 file that has to come from the disk, and the fetch itself.
 
+From the trigger to the task's result, the journal's `RunCreated` to its `TaskSucceeded`, for a flow of one task whose
+module imports a helper of one line: packed code whose file the worker already has, and the same modules compiled with
+`--image` and loaded by the runner host. The second has an agent and a pool of its own and another flow id, as a host
+that has loaded the flow's modules refuses its packed code. One run at a time, the two ways in turn, ten runs each after
+one that is not counted. The two sets taken last:
+
+| Build | Packed code: median, slowest | Loaded by the host: median, slowest |
+| --- | --- | --- |
+| release | 198 ms, 683 ms | 178 ms, 460 ms |
+| debug | 238 ms, 564 ms | 230 ms, 742 ms |
+
+The same Apple M4 Pro (14 cores, 24 GiB) with macOS 27.3.1 and Python 3.12.13, Postgres 17.12 and RustFS 1.0.1 in
+containers on it, a load average of 4.7 to 6.2. The machine was in use: just before and after these runs the disk was
+moving 140 to 264 MB/s, reads and writes together. In each of the two sets the medians differ by less than the runs of
+one way do among themselves.
+
+**The figures do not hold still from set to set.** Seven sets were taken that day. All their runs are in
+`docs/evidence/raw/published-code-starts.txt`, which also says how the first three were taken with an earlier form of
+the test. Over the seven, the medians run from 181 to 528 ms for packed code and from 158.5 to 424 ms for the loaded
+modules. Two others, taken with the same test as the table's, gave 528 against 424 ms in a release build and 343 against
+323 ms in a debug build. Packed code had the higher median in all seven, by 8 to 104 ms.
+
+A median here is the mean of the two middle values of ten; the `p50` that the test prints is the lower of the two. The
+command is `CODE_RUNS=10 cargo test -p ostro-server --release --locked --test python -- --test-threads=1 --nocapture
+published_code`, without `--release` for the debug build, with `TEST_DATABASE_URL`, `OSTRO_TEST_PYTHON`,
+`OSTRO_TEST_S3`, `OSTRO_TEST_S3_KEY` and `OSTRO_TEST_S3_SECRET` set: without them the test skips and measures nothing.
+Not measured: a cold bucket or the fetch itself, more than one machine, modules of any size or with imports besides the
+SDK, runs under way together.
+
 ## Limits
 
 - The files stay until the agent starts again: at most 8 MiB for each version that ran on the worker since.
@@ -116,7 +145,7 @@ file that has to come from the disk, and the fetch itself.
 - **A disk that hangs while a file is looked at or written holds that digest until it answers, or the agent starts
   again**, and eight of them end packed code on that worker. Their attempts are dropped at the preparing deadline, and the log does not
   say that it was the disk. A task that puts a pipe in the file's place at the right moment does the same.
-- An import for each attempt, where a loaded module is there already. What it takes was not measured.
+- An import for each attempt, where a loaded module is there already. What it takes by itself was not measured.
 - The local stack (`compose.yaml`) does not set `OSTRO_CODE`: its workers still run the flows of a mounted directory.
 
 ## Checked by
@@ -125,5 +154,12 @@ In `crates/agent/tests/agent.rs`: the tests from `code_is_fetched_once_and_each_
 of the file. The last, `packed_flows_run_from_the_bucket_with_the_real_runner_host`, runs two versions of a flow that
 the compiler packed, on a host that could import a third from its own path. What a store that refuses the agent's keys
 and a disk that takes nothing do is in `crates/agent/src/code.rs`. That the store is asked at start is also in
-`crates/agent/src/storage.rs`. Not run: Linux, a hung disk, a link too slow for the largest code, and the whole way
-with a real leader, from `put-flow` to the result.
+`crates/agent/src/storage.rs`.
+
+The whole way, with real servers and two real agents, is
+`published_code_runs_from_compile_to_result_on_the_agent_that_allows_it` in `crates/server/tests/python.rs`: from
+`compile --code` and `put-flow` to the result on the one agent that has the setting, while the console says before that
+which feature is missing; then a changed module published under the running agents, and a run from before the publish
+that still gives the first version's result. That test and the agent's suite also pass on Linux, in a container on the
+same machine. Not run: a hung disk, a link too slow for the largest code, and
+agents on other machines than the servers.
