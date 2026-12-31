@@ -59,9 +59,10 @@ are pinned by commit, as in CI. The site itself still asks no other host for any
 - One more lockfile to keep under the licence rule.
 - `npm audit` names the framework's bundler, Vite 5 with esbuild 0.21, for its development server (`npm run dev`): a
   page open in the same browser can ask that server for what it serves, and a development server that listens beyond
-  the machine can be made to run code. VitePress 1 has no release with a later bundler. So the scripts bind to
-  127.0.0.1, the site is read from its built pages (`preview`), which hold none of that code, and the development
-  server is for whoever edits a page, while they edit. Nothing in CI runs `npm audit`, for the console either.
+  the machine can be made to run code. VitePress 1 has no release with a later bundler. So the development
+  server binds to 127.0.0.1 and is for whoever edits a page, while they edit, and the site is read from its built pages
+  (`preview`), which hold none of that code. The preview takes no address to bind to: it listens on every interface of
+  the machine, and serves those pages and nothing else. Nothing in CI runs `npm audit`, for the console either.
 
 ## Not done
 
