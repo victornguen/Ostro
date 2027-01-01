@@ -109,7 +109,7 @@ A server that finds no certificate at all warns: `no root certificate is trusted
 
 ## Present a token
 
-A person gets a token from the provider with the provider's own tools. %product% does not fetch or renew tokens. Give it to the command line as any other token:
+For the command line, a person gets a token from the provider with the provider's own tools. The command line does not fetch or renew tokens. Give it to the command line as any other token:
 
 ```sh
 export OSTRO_TOKEN_FILE=my-token
@@ -117,6 +117,8 @@ ostro-server leader
 ```
 
 The command line reads the file at each command. When the token expires, write a new one to the file.
+
+People can also [sign in from a browser](/guides/browser-sign-in), and then the server gets the token from the provider itself.
 
 ## Ask a webhook
 
@@ -176,7 +178,7 @@ A token of a provider is good until it expires: nothing asks the provider whethe
 
 ## What is not built yet
 
-- The console's page sends no token, so a person cannot sign in from a browser.
+- The console's pages have no sign-in page: see [Sign in from a browser](/guides/browser-sign-in) for what works today.
 - A role counts for [all flows](/guides/roles#what-is-not-built).
 - There is one provider. A webhook can check the tokens of several.
 - Groups that only the provider's userinfo endpoint has are not read.

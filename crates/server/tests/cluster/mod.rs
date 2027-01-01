@@ -12,14 +12,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD};
 use hyper_util::client::legacy::{Client, connect::HttpConnector};
 use hyper_util::rt::TokioExecutor;
+use jsonwebtoken::jwk::Jwk;
+use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use ostro_blob::sha256;
 use ostro_core::fact::{self, Cause, Fact, RunEnd};
 use ostro_proto::console::console_client::ConsoleClient;
 use ostro_proto::v2::control_client::ControlClient;
 use ostro_proto::v2::{self as proto, FromAgent, ToAgent, from_agent, to_agent};
 use serde_json::{Value as Json, json};
+use sha2::{Digest as _, Sha256};
 use sqlx::PgPool;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
@@ -38,7 +43,7 @@ use tower::Layer as _;
 pub const SERVER: &str = env!("CARGO_BIN_EXE_ostro-server");
 
 /// Who calls and who may: each test's to say, not that of whoever runs it.
-pub const CALLERS: [&str; 23] = [
+pub const CALLERS: [&str; 32] = [
     "OSTRO_ADMINS",
     "OSTRO_TOKENS",
     "OSTRO_TOKEN",
@@ -54,6 +59,15 @@ pub const CALLERS: [&str; 23] = [
     "OSTRO_OIDC_GROUPS_CLAIM",
     "OSTRO_OIDC_LEEWAY_S",
     "OSTRO_OIDC_INSECURE_HTTP",
+    "OSTRO_OIDC_CLIENT_ID",
+    "OSTRO_OIDC_CLIENT_SECRET_FILE",
+    "OSTRO_OIDC_SCOPES",
+    "OSTRO_OIDC_AUTH_URL",
+    "OSTRO_OIDC_TOKEN_URL",
+    "OSTRO_SESSION_KEY_FILE",
+    "OSTRO_SESSION_HOURS",
+    "OSTRO_CONSOLE_URL",
+    "OSTRO_CONSOLE_INSECURE_HTTP",
     "OSTRO_CA_FILE",
     "OSTRO_AUTH_WEBHOOK",
     "OSTRO_AUTH_WEBHOOK_INSECURE_HTTP",
@@ -115,7 +129,8 @@ pub struct Cluster {
     ports: Vec<u16>,
     /// Where each server's console listens, if `OSTRO_CONSOLE_DIR` is among the settings.
     consoles: Vec<u16>,
-    /// What each server is started with. A test may change it between two of them.
+    /// What each server is started with, `{console}` standing for the host and the port of its own console. A test may
+    /// change it between two of them.
     pub env: Vec<(String, String)>,
     pub servers: Vec<Process>,
 }
@@ -123,10 +138,7 @@ pub struct Cluster {
 impl Cluster {
     /// A database of its own, and three servers on it. `None`, after saying so, without `TEST_DATABASE_URL`.
     pub async fn start(name: &str, env: &[(&str, &str)]) -> Option<Self> {
-        let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
-            skip("TEST_DATABASE_URL is not set");
-            return None;
-        };
+        let admin_url = admin_url()?;
         Some(Self::start_on(&admin_url, SERVER, name, env).await)
     }
 
@@ -168,7 +180,9 @@ impl Cluster {
         for name in ostro_blob::VARIABLES.iter().chain(&CALLERS) {
             command.env_remove(name);
         }
-        command.arg("serve").env("OSTRO_DATABASE_URL", &self.url).envs(self.env.iter().cloned());
+        let console = format!("127.0.0.1:{}", self.consoles[number]);
+        let env = self.env.iter().map(|(name, value)| (name, value.replace("{console}", &console)));
+        command.arg("serve").env("OSTRO_DATABASE_URL", &self.url).envs(env);
         command.env("OSTRO_LISTEN", format!("127.0.0.1:{}", self.ports[number]));
         if self.env.iter().any(|(name, _)| name == "OSTRO_CONSOLE_DIR") {
             command.env("OSTRO_CONSOLE_LISTEN", format!("127.0.0.1:{}", self.consoles[number]));
@@ -283,10 +297,7 @@ pub struct HistoryDatabase {
 impl HistoryDatabase {
     /// `None`, after saying so, without `TEST_DATABASE_URL`.
     pub async fn make(name: &str) -> Option<Self> {
-        let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
-            skip("TEST_DATABASE_URL is not set");
-            return None;
-        };
+        let admin_url = admin_url()?;
         let database = format!("ostro_test_server_{name}_history_{}", std::process::id());
         let url = make_database(&admin_url, &database).await;
         Some(Self { db: PgPool::connect(&url).await.unwrap(), url, admin_url, database })
@@ -549,12 +560,14 @@ pub fn browser(console: &str, http2: bool) -> Browser {
     ConsoleClient::with_origin(web(console, http2), console.parse().unwrap())
 }
 
-/// What carries a call of that app, whichever it is.
+/// What carries a call of that app, whichever it is. A request that names an origin keeps it.
 pub fn web(console: &str, http2: bool) -> InterceptedService<Web, Origin> {
     let web = GrpcWebClientLayer::new().layer(Client::builder(TokioExecutor::new()).http2_only(http2).build_http());
     let origin: tonic::metadata::AsciiMetadataValue = console.parse().unwrap();
     let own: Origin = Box::new(move |mut request| {
-        request.metadata_mut().insert("origin", origin.clone());
+        if !request.metadata().contains_key("origin") {
+            request.metadata_mut().insert("origin", origin.clone());
+        }
         Ok(request)
     });
     InterceptedService::new(web, own)
@@ -715,6 +728,15 @@ pub struct Service {
 impl Service {
     /// `answer` is given the path and the body.
     pub async fn start(answer: impl Fn(&str, &str) -> (u16, Json) + Send + Sync + 'static) -> Self {
+        Self::start_whole(move |head, body| {
+            let (status, body) = answer(head.split(' ').nth(1).unwrap(), body);
+            (status, String::new(), body)
+        })
+        .await
+    }
+
+    /// `answer` is given the whole head and the body, and may add lines to the head of the answer.
+    pub async fn start_whole(answer: impl Fn(&str, &str) -> (u16, String, Json) + Send + Sync + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let asked = Arc::new(Mutex::new(Vec::new()));
@@ -736,10 +758,10 @@ impl Service {
                             break (head.to_owned(), body.to_owned());
                         }
                     };
-                    let (status, body) = answer(head.split(' ').nth(1).unwrap(), &body);
+                    let (status, more, body) = answer(&head, &body);
                     heard.lock().unwrap().push((head, request_body(&request)));
                     let body = body.to_string();
-                    let head = format!("HTTP/1.1 {status} So\r\ncontent-length: {}\r\n\r\n", body.len());
+                    let head = format!("HTTP/1.1 {status} So\r\n{more}content-length: {}\r\n\r\n", body.len());
                     drop(stream.write_all((head + &body).as_bytes()).await);
                 });
             }
@@ -756,6 +778,141 @@ impl Service {
 impl Drop for Service {
     fn drop(&mut self) {
         self.serving.abort();
+    }
+}
+
+/// A key of a sign-in provider, made for the test.
+#[derive(Clone)]
+pub struct Signer {
+    pub id: &'static str,
+    private: EncodingKey,
+}
+
+impl Signer {
+    pub fn new(id: &'static str) -> Self {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        Self { id, private: EncodingKey::from_ec_der(&key.serialize_der()) }
+    }
+
+    fn public(&self) -> Json {
+        let mut key = serde_json::to_value(Jwk::from_encoding_key(&self.private, Algorithm::ES256).unwrap()).unwrap();
+        key["kid"] = self.id.into();
+        key
+    }
+
+    /// A token that ends in so many seconds, for a person of these groups.
+    pub fn token(&self, issuer: &str, ends: i64, groups: &[&str]) -> String {
+        self.sign(&json!({
+            "iss": issuer, "exp": seconds().checked_add_signed(ends).unwrap(), "aud": "account", "azp": "console",
+            "preferred_username": PERSON.to_ascii_uppercase(), "groups": groups,
+        }))
+    }
+
+    pub fn sign(&self, claims: &Json) -> String {
+        let header = Header { kid: Some(self.id.into()), ..Header::new(Algorithm::ES256) };
+        encode(&header, claims, &self.private).unwrap()
+    }
+}
+
+/// Seconds since 1970.
+pub fn seconds() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::SystemTime::UNIX_EPOCH).unwrap().as_secs()
+}
+
+/// The client of the provider that the tests' consoles are, and its secret, which has what a form would change.
+pub const CLIENT: (&str, &str) = ("console", "s%+:/&=x");
+
+/// A sign-in provider of the test's own: discovery, its keys, and the code flow, which lets in whoever asks.
+pub struct Provider {
+    pub service: Service,
+    pub issuer: String,
+    /// What the next ID tokens say in place of the usual. A null takes a claim away.
+    pub claims: Arc<Mutex<Json>>,
+    /// Every code, ID token and access token that it gave.
+    pub gave: Arc<Mutex<Vec<String>>>,
+}
+
+fn fields(form: &str) -> HashMap<String, String> {
+    form_urlencoded::parse(form.as_bytes()).into_owned().collect()
+}
+
+impl Provider {
+    pub async fn start(keys: &Arc<Mutex<Vec<Signer>>>) -> Self {
+        let (keys, issuer) = (keys.clone(), Arc::new(Mutex::new(String::new())));
+        let claims = Arc::new(Mutex::new(json!({})));
+        let gave = Arc::new(Mutex::new(vec![]));
+        // What was asked with, by the code that was given for it. A code is good once.
+        let codes = Mutex::new(HashMap::<String, HashMap<String, String>>::new());
+        let service = Service::start_whole({
+            let (named, claims, gave) = (issuer.clone(), claims.clone(), gave.clone());
+            move |head, body| {
+                let issuer = named.lock().unwrap().clone();
+                let target = head.split(' ').nth(1).unwrap();
+                let (path, query) = target.split_once('?').unwrap_or((target, ""));
+                let plain = |status, body| (status, String::new(), body);
+                match path {
+                    "/realms/main/.well-known/openid-configuration" => plain(
+                        200,
+                        json!({
+                            "issuer": issuer, "jwks_uri": format!("{issuer}/certs"),
+                            "authorization_endpoint": format!("{issuer}/auth"), "token_endpoint": format!("{issuer}/token"),
+                            "token_endpoint_auth_methods_supported": ["client_secret_post", "client_secret_basic"],
+                        }),
+                    ),
+                    "/realms/main/certs" => {
+                        let keys: Vec<_> = keys.lock().unwrap().iter().map(Signer::public).collect();
+                        plain(200, json!({"keys": keys}))
+                    }
+                    "/realms/main/auth" => {
+                        let asked = fields(query);
+                        for (name, value) in
+                            [("response_type", "code"), ("client_id", CLIENT.0), ("code_challenge_method", "S256")]
+                        {
+                            assert_eq!(asked[name], value, "{query}");
+                        }
+                        assert!(asked["scope"].split(' ').any(|scope| scope == "openid"), "{query}");
+                        let code = random();
+                        gave.lock().unwrap().push(code.clone());
+                        let to = format!("{}?code={code}&state={}", asked["redirect_uri"], asked["state"]);
+                        codes.lock().unwrap().insert(code, asked);
+                        (302, format!("location: {to}\r\n"), json!({}))
+                    }
+                    "/realms/main/token" => {
+                        let given = fields(body);
+                        // Each is encoded as in a form before the two are put together (RFC 6749, 2.3.1).
+                        let basic = BASE64_STANDARD.encode(format!("{}:s%25%2B%3A%2F%26%3Dx", CLIENT.0));
+                        if !head.contains(&format!("authorization: Basic {basic}")) || given.contains_key("client_secret") {
+                            return plain(401, json!({"error": "invalid_client"}));
+                        }
+                        let asked = codes.lock().unwrap().remove(&given["code"]);
+                        let proof = BASE64_URL_SAFE_NO_PAD.encode(Sha256::digest(&given["code_verifier"]));
+                        let asked = asked.filter(|asked| {
+                            given["grant_type"] == "authorization_code"
+                                && asked["code_challenge"] == proof
+                                && asked["redirect_uri"] == given["redirect_uri"]
+                        });
+                        let Some(asked) = asked else { return plain(400, json!({"error": "invalid_grant"})) };
+                        let mut said = json!({
+                            "iss": issuer, "exp": seconds() + 300, "aud": CLIENT.0, "azp": CLIENT.0,
+                            "preferred_username": PERSON.to_ascii_uppercase(), "groups": ["/data-eng", "system:servers"],
+                            "nonce": asked["nonce"],
+                        });
+                        for (name, value) in claims.lock().unwrap().as_object().unwrap() {
+                            said[name] = value.clone();
+                        }
+                        said.as_object_mut().unwrap().retain(|_, value| !value.is_null());
+                        let (token, access) = (keys.lock().unwrap()[0].sign(&said), random());
+                        gave.lock().unwrap().extend([token.clone(), access.clone()]);
+                        plain(200, json!({"id_token": token, "access_token": access, "token_type": "Bearer"}))
+                    }
+                    _ => plain(404, json!({})),
+                }
+            }
+        })
+        .await;
+        let named = format!("{}/realms/main", service.address);
+        issuer.lock().unwrap().clone_from(&named);
+        Self { service, issuer: named, claims, gave }
     }
 }
 
@@ -1487,6 +1644,15 @@ pub fn python_project() -> PathBuf {
 pub fn skip(why: &str) {
     assert!(std::env::var_os("CI").is_none(), "SKIPPED: {why} (and CI is set, so the suite fails)");
     eprintln!("SKIPPED: {why}");
+}
+
+/// The Postgres of the tests. `None`, after saying so, without `TEST_DATABASE_URL`.
+pub fn admin_url() -> Option<String> {
+    let url = std::env::var("TEST_DATABASE_URL").ok();
+    if url.is_none() {
+        skip("TEST_DATABASE_URL is not set");
+    }
+    url
 }
 
 /// The interpreter named by `OSTRO_TEST_PYTHON`. `None`, after saying so, without it.

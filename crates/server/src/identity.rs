@@ -21,11 +21,12 @@ use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 use tonic::metadata::{AsciiMetadataValue, MetadataValue};
 use tonic::service::Routes;
-use tonic::{Request, Status};
+use tonic::{Code, Request, Status};
 use tracing::{debug, info, warn};
 
-use crate::access::Access;
-use crate::oidc::Oidc;
+use crate::access::{self, Access};
+use crate::oidc::{Oidc, Web};
+use crate::signin::{self, Browsers, Session, Who};
 use crate::webhook::Webhook;
 
 /// What the names of the groups begin with that give rights between the system's own parts. Only the file of tokens
@@ -231,6 +232,8 @@ pub struct Callers {
     warned: Arc<Mutex<HashSet<String>>>,
     /// What those may do who are asked. Without it they may do nothing.
     access: Access,
+    /// By what a browser's session is known, which counts only on a port that has it: the console's.
+    browsers: Option<Arc<Browsers>>,
 }
 
 impl Callers {
@@ -254,12 +257,37 @@ impl Callers {
         Self { access, ..self }
     }
 
+    /// And, for a request without a token, by the session of a browser.
+    #[must_use]
+    pub fn with_browsers(self, browsers: Option<Browsers>) -> Self {
+        Self { browsers: browsers.map(Arc::new), ..self }
+    }
+
+    pub fn browsers(&self) -> Option<&Browsers> {
+        self.browsers.as_deref()
+    }
+
+    /// The provider, if people sign in at the console through it.
+    pub fn web(&self) -> Option<(&Oidc, &Web)> {
+        match self.sign_in.as_deref() {
+            Some(SignIn::Oidc(oidc)) => oidc.web().map(|web| (oidc, web)),
+            _ => None,
+        }
+    }
+
+    pub fn have_a_file(&self) -> bool {
+        self.file.is_some()
+    }
+
     pub fn are_asked(&self) -> bool {
         self.file.is_some() || self.sign_in.is_some()
     }
 
     /// Who presents the token of these headers.
     async fn presenter(&self, headers: &HeaderMap) -> Result<Principal, Status> {
+        if let Some(session) = self.session(headers)? {
+            return self.of_session(session);
+        }
         let token = token(headers)?;
         let known = self.file.as_ref().and_then(|file| file.borrow().get(&sha256(token)).cloned());
         let (word, who) = match (known, self.sign_in.as_deref()) {
@@ -271,6 +299,34 @@ impl Callers {
             (None, Some(SignIn::Webhook(webhook))) => ("webhook", webhook.caller(token).await?),
         };
         Ok(self.outsider(word, who))
+    }
+
+    /// The session by which the caller is known, if it is by one: a token that is sent as well decides alone.
+    pub fn session(&self, headers: &HeaderMap) -> Result<Option<Session>, Status> {
+        match &self.browsers {
+            Some(browsers) if !headers.contains_key(AUTHORIZATION) => browsers.session(headers, signin::now()),
+            _ => Ok(None),
+        }
+    }
+
+    /// Who is signed in by this session now. A way to sign in that was switched off ends its sessions.
+    fn of_session(&self, session: Session) -> Result<Principal, Status> {
+        let ended = || Status::unauthenticated("the session no longer counts: sign in again");
+        match session.who {
+            Who::Token { sha256 } => self.person(&sha256).map_err(|_| ended()),
+            Who::Oidc { name, groups } => {
+                let taken = taken("oidc", (name, groups)).ok().filter(|taken| taken.left_out == 0);
+                let taken = taken.filter(|_| self.web().is_some()).ok_or_else(ended)?;
+                Ok(Principal { name: taken.name, groups: taken.groups, proven: Proven::Other("oidc".into()) })
+            }
+        }
+    }
+
+    /// Whose the token of this digest is by the file now, if it is a person's or an automation's. One of the system's
+    /// own parts could speak for others, and a browser never may.
+    pub fn person(&self, digest: &str) -> Result<Principal, NoPerson> {
+        let known = self.file.as_ref().and_then(|file| file.borrow().get(digest).cloned()).ok_or(NoPerson::Unknown)?;
+        if known.groups.iter().any(|group| group.starts_with(SYSTEM)) { Err(NoPerson::Program) } else { Ok(known) }
     }
 
     /// The caller of whom something outside the cluster, known by `word`, says this.
@@ -328,6 +384,13 @@ impl Callers {
     }
 }
 
+/// Why a token of the file opens no session.
+#[derive(Debug)]
+pub enum NoPerson {
+    Unknown,
+    Program,
+}
+
 fn of_server(mut refusal: Status) -> Status {
     refusal.metadata_mut().insert(OF_SERVER, MetadataValue::from_static("1"));
     refusal
@@ -354,7 +417,18 @@ pub async fn ask(State(callers): State<Callers>, mut request: HttpRequest, next:
                 return refusal.into_http();
             }
             request.extensions_mut().insert(caller);
-            request.extensions_mut().insert(callers.access);
+            request.extensions_mut().insert(callers.access.clone());
+            request.extensions_mut().insert(callers);
+            next.run(request).await
+        }
+        // A session that has ended is nobody's, and the page has to hear how to begin another.
+        Err(refusal) if access::needs_no_caller(rpc) && refusal.code() == Code::Unauthenticated => {
+            // Else this would be the one call at which tokens can be tried unseen.
+            if request.headers().contains_key(AUTHORIZATION) {
+                warn!(rpc, "took a caller for nobody: {}", refusal.message());
+            }
+            request.extensions_mut().insert(callers.access.clone());
+            request.extensions_mut().insert(callers);
             next.run(request).await
         }
         Err(refusal) => {
@@ -453,8 +527,8 @@ struct Entry {
     groups: Vec<String>,
 }
 
-/// The principals of a file's text, by digest. An error names an entry by its place and repeats nothing of the text:
-/// a token may have been written there by mistake.
+/// The principals of a file's text, by digest. An error names an entry by its place and repeats nothing of the text,
+/// as a token may have been written there by mistake, but for the name of an entry that is whole.
 fn parse(text: &[u8]) -> anyhow::Result<Known> {
     const FORM: &str = r#"{"sha256": "64 hex digits", "name": "...", "groups": ["..."]}"#;
     let entries: Vec<Json> = serde_json::from_slice(text).map_err(|error| {
@@ -469,6 +543,11 @@ fn parse(text: &[u8]) -> anyhow::Result<Known> {
         let digest = sha256.to_ascii_lowercase();
         ensure!(is_sha256(&digest), "entry {place}: its sha256 is not 64 hex digits");
         ensure!(is_name(&name), "entry {place} has no name");
+        ensure!(
+            digest != ostro_blob::sha256(b""),
+            "entry {place}, {name:?}: its sha256 was made of an empty text, so there is no such token: the variable with \
+             the token was probably not set then"
+        );
         if principals.insert(digest, Principal { name, groups, proven: Proven::Token }).is_some() {
             bail!("entry {place} has the sha256 of an entry before it");
         }
@@ -552,10 +631,40 @@ mod tests {
             (with("name", "".into()), "entry 2 has no name"),
             (with("name", " ".into()), "entry 2 has no name"),
             (with("sha256", good["sha256"].clone()), "entry 2 has the sha256 of an entry before it"),
+            (with("sha256", sha256(b"").into()), "entry 2, \"b\": its sha256 was made of an empty text"),
+            (with("sha256", sha256(b"").to_uppercase().into()), "entry 2, \"b\": its sha256 was made of an empty text"),
         ] {
             let said = format!("{:#}", parse(text.as_bytes()).unwrap_err());
             assert!(said.contains(why), "{text}: {said}");
             assert!(!said.contains("SECRET") && !said.contains(&digest[1..]), "{said}");
+        }
+    }
+
+    /// No file says this, as it is refused when it is read. The form does not rest on that.
+    #[tokio::test]
+    async fn an_empty_token_opens_no_session_even_if_it_were_somebodys() {
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt as _;
+        let of = |name: &str| Principal { name: name.into(), groups: vec![], proven: Proven::Token };
+        let known = [(sha256(b""), of("nobody")), (sha256(b"right"), of("somebody"))].into();
+        let key = crate::tests::Secret::new("empty", &[7; 32]);
+        let get = |name: &str| match name {
+            "OSTRO_SESSION_KEY_FILE" => Some(key.path().to_owned()),
+            "OSTRO_CONSOLE_URL" => Some("https://ostro.example.com".into()),
+            _ => None,
+        };
+        let browsers = Browsers::from(get, &["ostro.example.com".into()]).await.unwrap();
+        let callers = Callers { file: Some(watch::channel(known).1), ..Callers::default() };
+        let routes = signin::routes(callers.with_browsers(Some(browsers)));
+        for (token, status) in
+            [("right", StatusCode::NO_CONTENT), ("", StatusCode::UNAUTHORIZED), (" \n", StatusCode::UNAUTHORIZED)]
+        {
+            let request = Request::post("/auth/token").header("origin", "https://ostro.example.com");
+            let body = axum::body::Body::from(serde_json::json!({"token": token}).to_string());
+            let request = request.body(body).unwrap();
+            let answer = routes.clone().oneshot(request).await.unwrap();
+            assert_eq!(answer.status(), status, "{token:?}");
+            assert_eq!(answer.headers().contains_key("set-cookie"), status == StatusCode::NO_CONTENT);
         }
     }
 

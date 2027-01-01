@@ -192,7 +192,18 @@ impl Client {
         headers: &[(&str, &str)],
         body: &serde_json::Value,
     ) -> Result<Answer, Fault> {
-        self.ask(Method::POST, url, headers, Some(body.to_string())).await
+        self.ask(Method::POST, url, headers, Some(("application/json", body.to_string()))).await
+    }
+
+    /// Like [`Client::get`], with these fields sent as an HTML form sends them.
+    pub async fn post_form(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        fields: &[(&str, &str)],
+    ) -> Result<Answer, Fault> {
+        let body = form_urlencoded::Serializer::new(String::new()).extend_pairs(fields).finish();
+        self.ask(Method::POST, url, headers, Some(("application/x-www-form-urlencoded", body))).await
     }
 
     async fn ask(
@@ -200,19 +211,20 @@ impl Client {
         method: Method,
         url: &str,
         headers: &[(&str, &str)],
-        body: Option<String>,
+        body: Option<(&str, String)>,
     ) -> Result<Answer, Fault> {
         let Target { tls, host, port, authority, path } = target(url)?;
         let mut request = Request::builder().method(method).uri(path).header(HOST, authority);
-        if body.is_some() {
-            request = request.header(CONTENT_TYPE, "application/json");
+        if let Some((kind, _)) = &body {
+            request = request.header(CONTENT_TYPE, *kind);
         }
+        let body = body.map(|(_, body)| body).unwrap_or_default();
         for (name, value) in headers {
             const NO_HEADER: Fault = Fault::Unsendable("a header has what no header may have");
             let name: HeaderName = name.parse().map_err(|_| NO_HEADER)?;
             request = request.header(name, HeaderValue::from_str(value).map_err(|_| NO_HEADER)?);
         }
-        let request = request.body(Full::new(Bytes::from(body.unwrap_or_default()))).map_err(broken)?;
+        let request = request.body(Full::new(Bytes::from(body))).map_err(broken)?;
         let exchange = async {
             let stream = TcpStream::connect((host.as_str(), port)).await.map_err(broken)?;
             if !tls {

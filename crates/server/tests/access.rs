@@ -38,6 +38,9 @@ fn calls() -> Vec<String> {
     calls.collect()
 }
 
+/// What a caller needs no permission for.
+const FREE: [&str; 3] = ["v2.Control/Leader", "v2.Control/GetMyAccess", "console.v1.Console/WhoAmI"];
+
 /// Makes the call of this path at a server, with these messages, which are all empty: no call changes anything for one.
 async fn call(
     cluster: &Cluster,
@@ -127,7 +130,7 @@ async fn a_caller_without_a_role_is_refused_every_call_before_its_body_is_read()
     let nobody = tokens.of("nobody");
     for server in [leader, (leader + 1) % 3] {
         for path in calls() {
-            if ["/ostro.v2.Control/Leader", "/ostro.v2.Control/GetMyAccess"].contains(&&*path) {
+            if FREE.contains(&path.trim_start_matches("/ostro.")) {
                 empty_call(&cluster, server, &path, nobody).await.unwrap();
                 continue;
             }
@@ -146,7 +149,7 @@ async fn a_caller_without_a_role_is_refused_every_call_before_its_body_is_read()
         assert!(refusals.clone().any(|line| line.contains("Console/GetSource") && line.contains("read-data")), "{log}");
         refusals.count()
     };
-    assert_eq!([leader, (leader + 1) % 3].map(refusals), [calls().len() - 2; 2]);
+    assert_eq!([leader, (leader + 1) % 3].map(refusals), [calls().len() - FREE.len(); 2]);
     // A call that no server has is not passed to anything either.
     let unknown = empty_call(&cluster, leader, "/ostro.v2.Control/DropEverything", nobody).await;
     refused(unknown, Code::Unimplemented);
@@ -213,12 +216,12 @@ async fn a_role_of_one_permission_allows_its_calls_and_no_others() {
     let (leader, _) = cluster.lease().await.unwrap();
     let calls = calls();
     let listed: usize = PERMITTED.iter().map(|(_, calls)| calls.len()).sum();
-    assert_eq!(listed + 3, calls.len(), "a call is not listed here, or no longer there");
+    assert_eq!(listed + FREE.len() + 1, calls.len(), "a call is not listed here, or no longer there");
     for (permission, permitted) in PERMITTED {
         for path in &calls {
             let answer = empty_call(&cluster, leader, path, tokens.of(permission)).await;
             let name = path.trim_start_matches("/ostro.");
-            let expected = permitted.contains(&name) || ["v2.Control/Leader", "v2.Control/GetMyAccess"].contains(&name);
+            let expected = permitted.contains(&name) || FREE.contains(&name);
             assert_eq!(allowed(&answer), expected, "{path} with {permission}: {answer:?}");
         }
     }
@@ -871,7 +874,7 @@ async fn a_service_decides_every_call_that_needs_a_permission() {
                     }
                 }
                 // To show what a caller may do is another matter.
-                let shows = |one: &Json| one["call"] == "" && path.ends_with("/GetMyAccess");
+                let shows = |one: &Json| one["call"] == "" && FREE[1..].contains(&name);
                 assert!(policy.questions().iter().all(shows), "{path}");
                 continue;
             };

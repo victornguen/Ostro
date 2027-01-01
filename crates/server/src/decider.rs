@@ -540,8 +540,8 @@ mod tests {
                     .await
                     .unwrap();
             }
-            for call in ["Leader", "GetMyAccess"] {
-                access.allow(&format!("/ostro.v2.Control/{call}"), &alice()).await.unwrap();
+            for call in ["v2.Control/Leader", "v2.Control/GetMyAccess", "console.v1.Console/WhoAmI"] {
+                access.allow(&format!("/ostro.{call}"), &alice()).await.unwrap();
             }
             let (attach, agents) = ("/ostro.v2.Control/Attach", "/ostro.v2.Control/GetAgents");
             let worker = caller("a", &["system:agents"], Proven::Token);

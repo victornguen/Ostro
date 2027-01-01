@@ -8,7 +8,7 @@ description: What each page of the browser console shows, why a task waits, and 
 The console is a page in the browser that shows which runs are unfinished and why. From it you trigger a run, cancel one and pause a schedule.
 
 ::: warning
-By default the console asks nobody who they are. Whoever reaches it may trigger, cancel and pause, and reads what tasks were given, returned and printed. Nothing is redacted. If the server asks who calls, by [a file of tokens](/guides/tokens) or [your sign-in](/guides/sign-in), the console's calls need a token, and the browser app cannot send one yet: the page loads and its calls are refused. %product% is an early prototype, not usable yet.
+By default the console asks nobody who they are. Whoever reaches it may trigger, cancel and pause, and reads what tasks were given, returned and printed. Nothing is redacted. If the server asks who calls, by [a file of tokens](/guides/tokens) or [your sign-in](/guides/sign-in), the console's calls need a session or a token. The pages load, and their calls are refused until you [sign in](/guides/browser-sign-in). %product% is an early prototype, not usable yet.
 :::
 
 ## Open it
@@ -19,7 +19,7 @@ On your own cluster, a server serves the console when `OSTRO_CONSOLE_LISTEN` is 
 
 | Setting | What it is |
 | --- | --- |
-| `OSTRO_CONSOLE_LISTEN` | the address. Another address than loopback also needs `OSTRO_NO_AUTH=yes`, or `OSTRO_TOKENS` or `OSTRO_AUTH`, behind which the browser app does not work yet |
+| `OSTRO_CONSOLE_LISTEN` | the address. Another address than loopback also needs `OSTRO_NO_AUTH=yes`, or `OSTRO_TOKENS` or `OSTRO_AUTH`, behind which a person has to [sign in](/guides/browser-sign-in) |
 | `OSTRO_CONSOLE_DIR` | the built app, required with `OSTRO_CONSOLE_LISTEN`: without it the server does not start. Build it with `(cd ui && npm ci && npm run build)`, which needs Node |
 | `OSTRO_CONSOLE_HOSTS` | the hosts that a browser may name, as `HOST:PORT` separated by commas. Set it for a mapped port or a proxy. Behind a proxy, or on port 80 or 443, a browser may send the host alone: name it as it is sent, without a port |
 
@@ -122,7 +122,7 @@ Beside a task that waits, the console says why in one sentence:
 
 ## What the console does not do
 
-- It cannot sign you in or send a token, it has no pages for [roles](/guides/roles) and hides nothing by them, and it keeps no record of who triggered or cancelled.
+- It has no sign-in page, no sign-out button and does not say who is signed in: see [Sign in from a browser](/guides/browser-sign-in). It has no pages for [roles](/guides/roles) and hides nothing by them, and it keeps no record of who triggered or cancelled.
 - It does not publish flows or set limits. Use the [command line](/guides/publish-and-run).
 - The Pools and Limits pages show the present only, with no history.
 - It asks for data at intervals. No server pushes changes to it.

@@ -15,6 +15,7 @@ mod oidc;
 mod outside;
 mod past;
 mod projector;
+mod signin;
 mod standby;
 mod views;
 mod webhook;
@@ -45,7 +46,8 @@ use tonic::transport::{Channel, Endpoint, Server};
 use crate::access::Access;
 use crate::decider::Decider;
 use crate::identity::{Callers, SignIn};
-use crate::oidc::Oidc;
+use crate::oidc::{Oidc, Web};
+use crate::signin::Browsers;
 use crate::webhook::Webhook;
 
 /// How long a hand-off, and then requests in flight, may take after a signal to stop.
@@ -82,6 +84,14 @@ const USAGE: &str = r#"usage:
                                         OSTRO_OIDC_GROUPS_CLAIM (groups), or a path as realm_access.roles;
                                         OSTRO_OIDC_LEEWAY_S (60), between the clocks;
                                         OSTRO_OIDC_INSECURE_HTTP=yes allows http://
+                                        and for people who sign in at the console with it: OSTRO_OIDC_CLIENT_ID, the
+                                        console's own client there, which needs OSTRO_SESSION_KEY_FILE below and
+                                        whose tokens OSTRO_OIDC_CLIENTS need not allow;
+                                        OSTRO_OIDC_CLIENT_SECRET_FILE, a file of its secret (unset: it has none);
+                                        OSTRO_OIDC_SCOPES (openid profile email), separated by spaces;
+                                        OSTRO_OIDC_AUTH_URL and OSTRO_OIDC_TOKEN_URL, the two endpoints, instead of
+                                        discovery. With both the secret goes in the header: leave one to discovery
+                                        for a provider that takes it only in the body
                                         for webhook: OSTRO_AUTH_WEBHOOK, the URL that is sent {"token": "..."} and
                                         answers {"authenticated": true, "name": "...", "groups": ["..."],
                                         "expires_s": 60} or {"authenticated": false};
@@ -113,6 +123,15 @@ const USAGE: &str = r#"usage:
                                         browser may have in its address bar, HOST:PORT separated by commas.
                                         On port 80 or 443, or behind a proxy, a browser may send the host alone:
                                         name it as it is sent, without a port
+                                        People sign in there with OSTRO_OIDC_CLIENT_ID or a token of OSTRO_TOKENS if
+                                        there is OSTRO_SESSION_KEY_FILE, a regular file of 32 random bytes or more
+                                        that signs their sessions, the same for every server, read at the start:
+                                        head -c 32 /dev/urandom > FILE. It needs OSTRO_CONSOLE_URL, the console's
+                                        address in a browser, https:// and one of OSTRO_CONSOLE_HOSTS, both without
+                                        a port that is the default (:443, :80); the provider has to know it with
+                                        /auth/callback after it;
+                                        OSTRO_CONSOLE_INSECURE_HTTP=yes allows http:// beyond this machine;
+                                        OSTRO_SESSION_HOURS (8), 1 to 168, how long a session lasts
                                         and OSTRO_S3_ENDPOINT, _BUCKET, _REGION, _KEY, _SECRET (all or none): where
                                         the console reads the tasks' source and logs
   ostro-server check-flow IR_JSON_FILE ...   needs no server
@@ -204,6 +223,7 @@ async fn serve() -> anyhow::Result<()> {
     }
     let listen = address(&setting("OSTRO_LISTEN", "127.0.0.1:7400"), &callers).context("OSTRO_LISTEN")?;
     let console = console_settings(&callers)?;
+    let browsers = browsers(&callers, console.as_ref().map(|(.., hosts)| &hosts[..])).await?;
     let open = [Some(listen), console.as_ref().map(|(listen, ..)| *listen)];
     if callers.are_asked() && open.into_iter().flatten().any(|listen| !listen.ip().is_loopback()) {
         tracing::warn!("tokens cross the network unencrypted: this server has no TLS, and listens beyond this machine");
@@ -283,10 +303,14 @@ async fn serve() -> anyhow::Result<()> {
     let console = async {
         // Without a console this waits for nothing, and the other server goes on alone.
         let Some((listen, dir, hosts)) = console else { return Ok(()) };
-        let whom = if callers.are_asked() { "who has a token" } else { "whoever reaches it" };
+        let whom = match &browsers {
+            Some(_) => "who signs in or has a token",
+            None if callers.are_asked() => "who has a token",
+            None => "whoever reaches it",
+        };
         tracing::info!(%listen, ?hosts, "the console is open to {whom}");
         let pages = console::Pages::new(gateway, address, history, storage).presenting(own_token);
-        let router = console::router(pages, dir, hosts, callers);
+        let router = console::router(pages, dir, hosts, callers.with_browsers(browsers));
         // tonic's server closes a connection over HTTP/1.1 that has been idle for 30 s, so none stays open for good.
         let server = builder.clone().accept_http1(true).add_routes(router.into());
         let served = server.serve_with_shutdown(listen, end_of(ended)).await;
@@ -404,10 +428,38 @@ async fn callers() -> anyhow::Result<(Callers, Option<Client>)> {
     }
     let http = client()?;
     let sign_in = match &*way {
-        "oidc" => SignIn::Oidc(Oidc::from(given, http.clone())?),
+        "oidc" => SignIn::Oidc(Oidc::from(given, http.clone()).await?),
         _ => SignIn::Webhook(Webhook::from(given, http.clone()).await?),
     };
-    Ok((callers.or_by(sign_in), Some(http)))
+    let callers = callers.or_by(sign_in);
+    if way == "oidc" && callers.web().is_none() {
+        warn_unused(Web::SETTINGS.into_iter(), &format!("{} is not set", oidc::CLIENT));
+    }
+    Ok((callers, Some(http)))
+}
+
+/// What signs people in at a console that answers to `hosts`, if the settings say so and there is anybody it could be.
+/// `None` for `hosts`: no console.
+async fn browsers(callers: &Callers, hosts: Option<&[String]>) -> anyhow::Result<Option<Browsers>> {
+    let without = match hosts {
+        _ if given(signin::KEY_FILE).is_none() => {
+            ensure!(
+                callers.web().is_none(),
+                "{} signs people in at the console and needs {}, a file of a key for their sessions",
+                oidc::CLIENT,
+                signin::KEY_FILE
+            );
+            format!("{} is not set", signin::KEY_FILE)
+        }
+        _ if !callers.are_asked() => "this server asks nobody who calls".into(),
+        None => "OSTRO_CONSOLE_LISTEN is not set".into(),
+        Some(_) if callers.web().is_none() && !callers.have_a_file() => {
+            format!("nobody can sign in at the console without {} or OSTRO_TOKENS", oidc::CLIENT)
+        }
+        Some(hosts) => return Ok(Some(Browsers::from(given, hosts).await?)),
+    };
+    warn_unused(Browsers::SETTINGS.into_iter(), &without);
+    Ok(None)
 }
 
 fn asks_nobody() -> bool {
@@ -727,6 +779,30 @@ pub mod tests {
             }
         });
         url
+    }
+
+    /// A file with a secret, which nobody else may read. Removed when dropped.
+    pub struct Secret(PathBuf);
+
+    impl Secret {
+        pub fn new(name: &str, secret: &[u8]) -> Self {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            let file = Self(std::env::temp_dir().join(format!("ostro_secret_{name}_{}", std::process::id())));
+            let mut open = std::fs::OpenOptions::new();
+            open.write(true).create(true).truncate(true).mode(0o600).open(&file.0).unwrap().write_all(secret).unwrap();
+            file
+        }
+
+        pub fn path(&self) -> &str {
+            self.0.to_str().unwrap()
+        }
+    }
+
+    impl Drop for Secret {
+        fn drop(&mut self) {
+            drop(std::fs::remove_file(&self.0));
+        }
     }
 
     /// What was logged.

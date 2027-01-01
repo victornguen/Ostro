@@ -95,7 +95,7 @@ No answer refuses the call, as `UNAVAILABLE`. If calls went through while the se
 
 ## When nothing is asked
 
-- `leader` and `whoami`, which need no permission. `whoami` asks its six questions only to show.
+- `leader` and `whoami`, which need no permission. `whoami` asks its six questions only to show. The console's [`WhoAmI` call](/guides/browser-sign-in#the-whoami-call) is the same: it needs no permission, and asks them to show a caller who is known.
 - An agent that attaches. It takes a token of the file in `system:agents` and nothing else.
 - A server that asks the leader for its agents, with its token of the file in `system:servers`.
 - Whoever `OSTRO_ADMINS` names. They may do everything.
@@ -115,7 +115,7 @@ The leader's answer is the one that counts. A rule that looks at `service` must 
 
 ## What whoami and access show
 
-With `OSTRO_AUTHZ=webhook`, `whoami` has no roles: the line `permissions` is what the service answers to the six questions. The questions are asked one after another, so a slow service can keep `whoami` waiting for up to 18 seconds. If one gets no answer, `whoami` fails. For a subject of `OSTRO_ADMINS` it shows the role `admin` and all six, without a question.
+With `OSTRO_AUTHZ=webhook`, `whoami` has no roles: the line `permissions` is what the service answers to the six questions. The questions are asked one after another, so a slow service can keep `whoami` waiting for up to 18 seconds. If one gets no answer, `whoami` fails. For a subject of `OSTRO_ADMINS` it shows the role `admin` and all six, without a question. The console's `WhoAmI` call asks, waits and fails in the same way.
 
 `whoami` and `access` end with the line `decided by`, which says `webhook` or `roles`.
 

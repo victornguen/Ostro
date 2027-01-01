@@ -64,6 +64,11 @@ service Console {
   rpc Cancel(CancelRequest) returns (CancelReply);
   // As Control.SetPaused, refusals included. A leader of a build before this call answers UNIMPLEMENTED.
   rpc SetPaused(SetPausedRequest) returns (SetPausedReply);
+  // Who the caller is, what it may do, and how a person can sign in. The one call that needs no caller: without one, or
+  // with a token or a session that does not count, it answers with an empty name and the ways to sign in. UNAVAILABLE for
+  // somebody who is known, while the server cannot tell what they may do, as Control.GetMyAccess. A server of a build
+  // before this call answers UNIMPLEMENTED, or UNAUTHENTICATED if it asks who calls.
+  rpc WhoAmI(WhoAmIRequest) returns (WhoAmIReply);
 }
 
 message GetOverviewRequest {}
@@ -96,6 +101,34 @@ message SetPausedRequest {
   bool paused = 2;
 }
 message SetPausedReply {}
+
+message WhoAmIRequest {}
+
+message WhoAmIReply {
+  // Empty: nobody is signed in, or this server asks nobody who calls.
+  string name = 1;
+  repeated string groups = 2;
+  // How the name was proven: `oidc`, `webhook` or `token`. Empty as `name` is.
+  string proven = 3;
+  // As in Control.GetMyAccess. Nobody has any, but at a server that asks nobody everybody has every permission.
+  repeated string roles = 4;
+  repeated string permissions = 5;
+  string decided_by = 6;
+  // Whether this server asks who calls.
+  bool asked = 7;
+  // How a person can sign in at this console, if at all. Where there is none and callers are asked, a browser cannot be
+  // let in.
+  repeated WayIn ways = 8;
+  // When the session ends. Absent if the caller is not known by one.
+  optional int64 expires_ms = 9;
+}
+
+message WayIn {
+  // `provider`: open `path` in the browser, with the path to come back to in its parameter `next`. `token`: send
+  // {"token": "..."} to `path` in a POST. A way that the page does not know is to be left out.
+  string way = 1;
+  string path = 2;
+}
 
 // Where an answer comes from and how fresh it is. Part of every page, so the console can always say both.
 message Head {

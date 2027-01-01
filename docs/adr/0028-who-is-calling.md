@@ -4,6 +4,7 @@ Status: accepted, 2026-12-31. Amends 0008 and 0015, which say that nobody who re
 that stays true of a server without `OSTRO_TOKENS`. Amended by 0029, which adds two ways to sign in, by `OSTRO_AUTH`:
 what is said below of a server with the file holds for one with either of them.
 Amended by 0031, which says what a caller may do: a known caller has only the rights that a role gives.
+Amended by 0033, with which a session in the browser counts at the console too.
 
 A server took every request from whoever reached its port. A client could act as an agent, declare an agent dead or
 publish a flow, and nothing could say afterwards who had done it. Roles and a record of who did what both need one thing
@@ -31,6 +32,8 @@ and a caller sends `authorization: Bearer TOKEN`. No token, another scheme, two 
   bytes (`openssl rand -hex 32`) and not from words. The digest is also what is looked up, so the time that a lookup
   takes tells nothing of the token. The token is what a client sends, so without the line end that a file of it may
   have. This makes its digest: `printf %s "$TOKEN" | sha256sum`, or `shasum -a 256` where there is no `sha256sum`.
+  With `TOKEN` not set it makes the digest of nothing: an entry with that digest is a wrong file, so it stops the
+  start, also of a server that started with it before this was checked (0033).
 - **It is read again every second**, by a task of its own, and taken when its content is another. So a token is given or
   withdrawn without a restart. The time and the size of the file say nothing here: one token in place of another leaves
   the size as it was, and what copies or unpacks files may put back the time. No request waits for the disk.

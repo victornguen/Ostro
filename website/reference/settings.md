@@ -9,7 +9,7 @@ The programs of %product% are set up through environment variables. They read no
 
 | Read by | Variables |
 | --- | --- |
-| [`ostro-server serve`](#server) | `OSTRO_DATABASE_URL`, `OSTRO_LISTEN`, `OSTRO_NO_AUTH`, `OSTRO_TOKENS`, `OSTRO_AUTH`, `OSTRO_OIDC_*`, `OSTRO_AUTH_WEBHOOK*`, `OSTRO_CA_FILE`, `OSTRO_ADMINS`, `OSTRO_AUTHZ`, `OSTRO_AUTHZ_WEBHOOK*`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `OSTRO_ADDRESS`, `OSTRO_SHARD`, `OSTRO_SNAPSHOT_SECS`, `OSTRO_HISTORY_URL`, `OSTRO_CONSOLE_*`, `OSTRO_S3_*`, `RUST_LOG` |
+| [`ostro-server serve`](#server) | `OSTRO_DATABASE_URL`, `OSTRO_LISTEN`, `OSTRO_NO_AUTH`, `OSTRO_TOKENS`, `OSTRO_AUTH`, `OSTRO_OIDC_*`, `OSTRO_AUTH_WEBHOOK*`, `OSTRO_CA_FILE`, `OSTRO_ADMINS`, `OSTRO_AUTHZ`, `OSTRO_AUTHZ_WEBHOOK*`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `OSTRO_ADDRESS`, `OSTRO_SHARD`, `OSTRO_SNAPSHOT_SECS`, `OSTRO_HISTORY_URL`, `OSTRO_CONSOLE_*`, `OSTRO_SESSION_*`, `OSTRO_S3_*`, `RUST_LOG` |
 | [the client commands of `ostro-server`](#several-programs) | `OSTRO_SERVERS`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `RUST_LOG`, and `OSTRO_S3_*` for `put-flow` |
 | [`ostro-agent`](#agent) | `OSTRO_AGENT`, `OSTRO_AGENT_DIR`, `OSTRO_SERVERS`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `OSTRO_POOL`, `OSTRO_CAPACITY`, `OSTRO_COMMANDS`, `OSTRO_CODE`, its timings, `OSTRO_S3_*`, `RUST_LOG` and three for a supervising program |
 | [the runner host](#runner-host) | `OSTRO_RUNNER_SOCKET`, `OSTRO_AGENT_DIR`, `OSTRO_KILL_AFTER_MS` |
@@ -72,7 +72,7 @@ A file that says who may call, on both ports. A request without a token from the
   `{"sha256": "...", "name": "...", "groups": ["..."]}`. The server reads it every second and takes it when its content
   has changed.
 - Wrong: an empty value, a file that cannot be read or is not a regular file, one that is not such a list or names
-  nobody stops the start, as does `OSTRO_NO_AUTH=yes` beside it. A later change that is wrong is not taken, and neither
+  nobody, or has the digest of an empty text, stops the start, as does `OSTRO_NO_AUTH=yes` beside it. A later change that is wrong is not taken, and neither
   is a read that does not return within 5 s: the server keeps the last good list and says so in its log.
 
 ### OSTRO_ADMINS
@@ -179,7 +179,8 @@ among them is refused.
 
 - Default: `localhost:PORT,127.0.0.1:PORT,[::1]:PORT`, with the console's port.
 - Allowed: names as a browser sends them. On port 80 or 443, or behind a proxy, a browser may send the host alone: name
-  it without a port then.
+  it without a port then. With a [browser sign-in](/guides/browser-sign-in), the host of `OSTRO_CONSOLE_URL` must be one
+  of them, without the port if that is the default of its scheme.
 - Wrong: a value that names no host stops the start: `OSTRO_CONSOLE_HOSTS names no host`.
 
 ## Sign-in
@@ -271,7 +272,7 @@ How far the clocks of the server and the provider may differ, for `exp` and `nbf
 
 ### OSTRO_OIDC_INSECURE_HTTP
 
-Allows `http://` for the issuer and the keys, for a test on one machine only.
+Allows `http://` for the issuer, the keys and the two endpoints of a browser sign-in, for a test on one machine only.
 
 - Default: not set.
 - Allowed: `yes`.
@@ -300,6 +301,91 @@ Allows `http://` for the webhook, for a test on one machine only.
 - Default: not set.
 - Allowed: `yes`.
 - Wrong: another value counts as not set, and an `http://` address then stops the start.
+
+## Browser sign-in
+
+Read by `ostro-server serve`. See [Sign in from a browser](/guides/browser-sign-in). Without `OSTRO_SESSION_KEY_FILE`
+nobody signs in at the console. A setting of this section that has nothing to act on does nothing, and the server warns
+with its name.
+
+### OSTRO_SESSION_KEY_FILE
+
+The key that signs the sessions of the console. Give every server the same file. Whoever has the key can be anybody at
+the console.
+
+- Default: not set.
+- Allowed: a regular file of 32 bytes or more, taken as they are. It is read at start.
+- Wrong: a file that cannot be read or is too short stops the start. So does `OSTRO_OIDC_CLIENT_ID` without this setting.
+
+### OSTRO_CONSOLE_URL
+
+The address of the console in a browser. The provider has to know it with `/auth/callback` after it.
+
+- Default: none. Required with `OSTRO_SESSION_KEY_FILE`.
+- Allowed: `https://HOST` or `https://HOST:PORT`, without a path. `http://` for `localhost`, `127.0.0.1` or `[::1]`: use
+  `https://` for anything but a laptop. A default port that is written out, `:443` or `:80`, is dropped. The host, with
+  the port if one is left, must be in `OSTRO_CONSOLE_HOSTS`.
+- Wrong: the server does not start.
+
+### OSTRO_CONSOLE_INSECURE_HTTP
+
+Allows `http://` in `OSTRO_CONSOLE_URL` for a host other than this machine, for a test only: whoever is on the way can
+take a session and use it, or put a person into another's. The server warns. The cookies are then not `Secure` and have
+no `__Host-` name.
+
+- Default: not set.
+- Allowed: `yes`.
+- Wrong: another value counts as not set, and such an `http://` address then stops the start.
+
+### OSTRO_SESSION_HOURS
+
+How long a session lasts from the sign-in. Use does not prolong it.
+
+- Default: `8`.
+- Allowed: a whole number from 1 to 168.
+- Wrong: the server does not start.
+
+### OSTRO_OIDC_CLIENT_ID
+
+The console's own client at the provider. With it, people sign in at the console with the provider.
+
+- Default: not set.
+- Allowed: the client's name. It needs `OSTRO_AUTH=oidc` and `OSTRO_SESSION_KEY_FILE`.
+- Wrong: a blank value or no key stops the start. With another `OSTRO_AUTH` the server warns and does not use it.
+
+### OSTRO_OIDC_CLIENT_SECRET_FILE
+
+The secret of that client. The file is read at start and at each sign-in.
+
+- Default: not set, for a public client.
+- Allowed: a regular file with one word of printable ASCII.
+- Wrong: at start it stops the start. Later, sign-ins with the provider fail, and the log warns.
+
+### OSTRO_OIDC_SCOPES
+
+The scopes that the console asks the provider for, separated by spaces.
+
+- Default: `openid profile email`.
+- Allowed: the provider's scopes. `openid` is added if it is missing.
+- Wrong: the server does not check them. The provider refuses the sign-in.
+
+### OSTRO_OIDC_AUTH_URL
+
+Where the browser is sent to sign in, instead of what discovery names.
+
+- Default: not set, and discovery gives it.
+- Allowed: an `https://` address without `#`. `OSTRO_OIDC_INSECURE_HTTP=yes` allows `http://`.
+- Wrong: the server does not start.
+
+### OSTRO_OIDC_TOKEN_URL
+
+Where the server changes the code for the ID token, instead of what discovery names. With both this and
+`OSTRO_OIDC_AUTH_URL`, discovery is not asked for the sign-in, and the client's secret goes in a header. For a provider
+that takes it only in the body, leave one of the two unset.
+
+- Default: not set, and discovery gives it.
+- Allowed: an `https://` address without `#`. `OSTRO_OIDC_INSECURE_HTTP=yes` allows `http://`.
+- Wrong: the server does not start.
 
 ## Several programs
 

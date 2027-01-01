@@ -223,11 +223,13 @@ A page in the browser that shows which runs are unfinished and why, starts a run
 when `OSTRO_CONSOLE_LISTEN` is set, a standby too. It has no sign-in: whoever reaches it may trigger, cancel and pause,
 so an address other than loopback also needs `OSTRO_NO_AUTH=yes` (`docs/adr/0015-console.md`). With `OSTRO_TOKENS`
 instead, a file of who may call, or `OSTRO_AUTH`, a provider or a service that says whose a token is, each call needs a
-token (`docs/adr/0028-who-is-calling.md`, `docs/adr/0029-sign-in-modules.md`), which the page cannot send yet: it is
-refused what it asks for. A caller may then do what a role gives it, and `OSTRO_ADMINS` names the first administrators
-(`docs/adr/0031-who-may-do-what.md`), or a service of your own decides (`docs/adr/0032-a-service-that-decides.md`). With
-the local stack of `compose.yaml` up, the three servers' consoles are at
-<http://localhost:7481>, <http://localhost:7482> and <http://localhost:7483>.
+token (`docs/adr/0028-who-is-calling.md`, `docs/adr/0029-sign-in-modules.md`) or, from a browser, a session. With
+`OSTRO_SESSION_KEY_FILE` the server opens one, through the provider or by a token of the file
+(`docs/adr/0033-browser-sign-in.md`); the page does not offer that yet, and is refused what it asks for until somebody
+has signed in, which through the provider is done at `/auth/login`. A caller may then do what a role gives it, and
+`OSTRO_ADMINS` names the first administrators (`docs/adr/0031-who-may-do-what.md`), or a service of your own decides
+(`docs/adr/0032-a-service-that-decides.md`). With the local stack of `compose.yaml` up, the three servers' consoles are
+at <http://localhost:7481>, <http://localhost:7482> and <http://localhost:7483>.
 
 With `OSTRO_HISTORY_URL` set to a Postgres database, the servers keep every run that ended there. The console's Runs
 page then lists them, and a run whose tasks a server no longer has opens from them (`docs/adr/0016-run-history.md`).
@@ -292,7 +294,7 @@ checks that the simulator notices.
 
 ## Where things are written down
 
-Decisions are in `docs/adr`: 0007 to 0032 describe the current design. Measurements are in `docs/evidence`, with
+Decisions are in `docs/adr`: 0007 to 0033 describe the current design. Measurements are in `docs/evidence`, with
 their raw output in `docs/evidence/raw`:
 
 | Gate | Result | Document |

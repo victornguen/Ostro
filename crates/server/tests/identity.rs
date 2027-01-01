@@ -6,10 +6,7 @@ mod cluster;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
 
-use jsonwebtoken::jwk::Jwk;
-use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use ostro_blob::sha256;
 use ostro_core::fact::{Fact, RunEnd};
 use ostro_proto::console::{self, GetOverviewRequest};
@@ -20,8 +17,8 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Request, Status};
 
 use crate::cluster::{
-    ADMINS, Browser, CALLERS, Cluster, PERSON, RealAgent, SERVER, SERVER_NAME, Service, Tokens, app, browser, client,
-    command, compile, done, ends, flow, from, not_started, random, refused, test_python,
+    ADMINS, Browser, CALLERS, Cluster, PERSON, Provider, RealAgent, SERVER, SERVER_NAME, Service, Signer, Tokens, app,
+    browser, client, command, compile, done, ends, flow, from, not_started, random, refused, test_python,
 };
 
 fn limits(journal: &[(i64, Fact)]) -> Vec<String> {
@@ -444,7 +441,10 @@ fn a_file_of_tokens_that_is_wrong_stops_the_start_with_the_reason() {
     let digest = sha256(b"x");
     let start = |file: &Path| not_started(&[("OSTRO_TOKENS", file.to_str().unwrap())]);
     let twice = json!([{"sha256": digest, "name": "a", "groups": []}, {"sha256": digest, "name": "b", "groups": []}]);
-    for (text, why) in [("not json", "line 1"), ("[]", "names nobody"), (&*twice.to_string(), "entry 2")] {
+    let empty = json!([{"sha256": sha256(b""), "name": "night job", "groups": []}]).to_string();
+    for (text, why) in
+        [("not json", "line 1"), ("[]", "names nobody"), (&*twice.to_string(), "entry 2"), (&*empty, "\"night job\"")]
+    {
         std::fs::write(&tokens.file, text).unwrap();
         let said = start(&tokens.file);
         assert!(said.contains("OSTRO_TOKENS") && said.contains(why) && !said.contains(&digest), "{said}");
@@ -463,62 +463,6 @@ fn a_file_of_tokens_that_is_wrong_stops_the_start_with_the_reason() {
     // A token where the file's name belongs.
     let said = start(Path::new(&digest));
     assert!(said.contains("OSTRO_TOKENS") && !said.contains(&digest), "{said}");
-}
-
-/// A key of a sign-in provider, made for the test.
-#[derive(Clone)]
-struct Signer {
-    id: &'static str,
-    private: EncodingKey,
-}
-
-impl Signer {
-    fn new(id: &'static str) -> Self {
-        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
-        Self { id, private: EncodingKey::from_ec_der(&key.serialize_der()) }
-    }
-
-    fn public(&self) -> Json {
-        let mut key = serde_json::to_value(Jwk::from_encoding_key(&self.private, Algorithm::ES256).unwrap()).unwrap();
-        key["kid"] = self.id.into();
-        key
-    }
-
-    /// A token that ends in so many seconds, for a person of these groups.
-    fn token(&self, issuer: &str, ends: i64, groups: &[&str]) -> String {
-        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
-        let claims = json!({
-            "iss": issuer, "exp": now.checked_add_signed(ends).unwrap(), "aud": "account", "azp": "console",
-            "preferred_username": PERSON.to_ascii_uppercase(), "groups": groups,
-        });
-        let header = Header { kid: Some(self.id.into()), ..Header::new(Algorithm::ES256) };
-        encode(&header, &claims, &self.private).unwrap()
-    }
-}
-
-/// A sign-in provider with these keys, and its issuer.
-async fn provider(keys: &Arc<Mutex<Vec<Signer>>>) -> (Service, String) {
-    let keys = keys.clone();
-    let issuer = Arc::new(Mutex::new(String::new()));
-    let service = Service::start({
-        let issuer = issuer.clone();
-        move |path, _| match path {
-            "/realms/main/.well-known/openid-configuration" => {
-                let issuer = issuer.lock().unwrap().clone();
-                let keys = format!("{issuer}/certs");
-                (200, json!({"issuer": issuer, "jwks_uri": keys, "token_endpoint": "elsewhere"}))
-            }
-            "/realms/main/certs" => {
-                let keys: Vec<_> = keys.lock().unwrap().iter().map(Signer::public).collect();
-                (200, json!({"keys": keys}))
-            }
-            _ => (404, json!({})),
-        }
-    })
-    .await;
-    let named = format!("{}/realms/main", service.address);
-    issuer.lock().unwrap().clone_from(&named);
-    (service, named)
 }
 
 /// What this server answers to `token` once it is up and has the provider's keys.
@@ -553,7 +497,7 @@ fn not_taken(log: &str) -> usize {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_token_that_the_provider_signed_lets_a_client_in_beside_those_of_the_file() {
     let keys = Arc::new(Mutex::new(vec![Signer::new("first")]));
-    let (provider, issuer) = provider(&keys).await;
+    let Provider { service: provider, issuer, .. } = Provider::start(&keys).await;
     let env = [
         ("OSTRO_AUTH", "oidc"),
         ("OSTRO_OIDC_ISSUER", &*issuer),
@@ -612,7 +556,7 @@ async fn the_leader_hears_from_a_standby_who_signed_in_and_how() {
     let app = app("signed");
     let keys = Arc::new(Mutex::new(vec![Signer::new("k")]));
     // Discovery is not asked where a setting says where the keys are, so the issuer may be out of reach.
-    let (provider, reached) = provider(&keys).await;
+    let Provider { service: provider, issuer: reached, .. } = Provider::start(&keys).await;
     let (issuer, keys_url) = ("https://sso.example.com/realms/main", format!("{reached}/certs"));
     let env = [
         ("OSTRO_AUTH", "oidc"),

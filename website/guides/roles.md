@@ -10,7 +10,7 @@ A server that asks who calls, by [a file of tokens](/guides/tokens) or [a sign-i
 A server that asks nobody checks nothing: everyone who reaches it may do everything. A [local run](/reference/cli#local) checks nothing either.
 
 ::: warning Before you upgrade a server that already asks who calls
-Older builds let every known caller do everything. With `OSTRO_TOKENS` or `OSTRO_AUTH` set, after the upgrade nobody may do anything that needs a permission until `OSTRO_ADMINS` or grants exist. No agent can attach unless its token is in the group `system:agents`. Set `OSTRO_ADMINS` and the group before you replace the servers: an older build ignores both. Make the grants after: an older build does not have the commands. While old and new builds run together, and after a roll-back, a leader of the older build lets every known caller do everything.
+Older builds let every known caller do everything. With `OSTRO_TOKENS` or `OSTRO_AUTH` set, after the upgrade nobody may do anything that needs a permission until `OSTRO_ADMINS` or grants exist. No agent can attach unless its token is in the group `system:agents`. Set `OSTRO_ADMINS` and the group before you replace the servers: an older build ignores both. Make the grants after: an older build does not have the commands. While old and new builds run together, and after a roll-back, a leader of the older build lets every known caller do everything. A newer build also does not start with a file of tokens that has the [digest of an empty text](/guides/tokens#make-a-token): remove such an entry first.
 :::
 
 ## Permissions
@@ -26,7 +26,7 @@ There are six. Find the command that was refused:
 | `publish` | `put-flow`, `deactivate` | `PutFlow`, `Deactivate` |
 | `admin` | `put-role`, `delete-role`, `grant`, `revoke`, `access`, `enable-feature` | `PutRole`, `DeleteRole`, `Grant`, `Revoke`, `GetAccess`, `EnableFeature`, `GetState` |
 
-`leader` and `whoami` need no permission.
+`leader` and `whoami` need no permission. Neither does the console's [`WhoAmI` call](/guides/browser-sign-in#the-whoami-call), which is also answered to somebody who is not signed in.
 
 ::: warning read shows parameters and failure texts
 `read` covers the page of a run in the console, which shows the run's parameters, and the text of a task's failure, of which at most 1,000 bytes are kept. Keep secrets out of both. Task values, source and logs need `read-data`. `GetState`, the whole state of a server, needs `admin`.
@@ -222,7 +222,7 @@ A server that knows of a change and cannot read it refuses whatever needs a perm
 - There are no limits by flow. A role counts for all flows: whoever has `run` may run every one, and whoever has `read` sees all of them.
 - A service of your own can decide in place of the roles: see [A service that decides](/guides/policy-service). It has no limits by flow either.
 - There is no record of who did what, beyond the lines in the logs.
-- The console's page sends no token, has no pages for roles and hides nothing from a person by their rights.
+- The console has no pages for roles and hides nothing from a person by their rights. It also has no [sign-in page](/guides/browser-sign-in).
 - An agent's token is not tied to a name or a pool.
 
 Three more things to know. A server's token can speak for anybody, so it is worth an administrator's. Names are compared byte by byte: a letter that Unicode writes in two ways makes two names, so grant to the name that `whoami` shows. A subject with a comma cannot stand in `OSTRO_ADMINS`, which is separated by commas: grant it the role `admin` instead.

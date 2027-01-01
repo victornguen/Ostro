@@ -1,7 +1,7 @@
 # 0029. Sign-in modules
 
 Status: accepted, 2026-12-31. Amends 0028, where a token of the file was the only way to be known.
-Amended by 0031, which says what a caller may do.
+Amended by 0031, which says what a caller may do, and by 0033, with which people sign in in the browser.
 
 With 0028 a caller is known by a token that somebody wrote into a file. That suits agents, servers and automation. It
 does not suit people: a company has a place where they sign in already, and expects a program to take its word. Which
@@ -192,8 +192,7 @@ between `aws-lc` and RustCrypto, so it is RustCrypto.
 
 ## Not done
 
-- The browser's sign-in: the console's page still sends no token. Until then a person signs in by presenting one that
-  they got elsewhere, as `OSTRO_TOKEN` of the command line.
+- The browser's sign-in, which 0033 adds.
 - Several providers side by side.
 - Groups that only the provider's userinfo endpoint has.
 - Certificates that a client presents, here or to the service of a webhook.

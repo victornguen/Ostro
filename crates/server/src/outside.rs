@@ -2,7 +2,7 @@
 //! questions may be open there, how long one may take, and what is remembered of the answers.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -130,6 +130,16 @@ pub struct NoWord {
     pub first: bool,
 }
 
+/// The one word in `file`, which the setting `name` names. An error repeats neither: a secret may have been put in the
+/// place of its file's name.
+pub async fn word_of(name: &'static str, file: &Path) -> anyhow::Result<String> {
+    let text = timeout(WITHIN, read(file.to_owned())).await.context(name)?.context(name)?;
+    let word = str::from_utf8(&text).unwrap_or_default().trim();
+    let whole = !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_graphic());
+    ensure!(whole, "{name}: a token is one word of printable ASCII");
+    Ok(word.to_owned())
+}
+
 /// A service that is asked.
 pub struct Outside<W: 'static> {
     about: &'static About<W>,
@@ -167,11 +177,7 @@ impl<W: Clone> Outside<W> {
     async fn authorization(&self) -> anyhow::Result<Option<String>> {
         let [_, name, _] = self.about.settings;
         let Some(file) = &self.own_token else { return Ok(None) };
-        let text = timeout(WITHIN, read(file.clone())).await.context(name)?.context(name)?;
-        let token = str::from_utf8(&text).unwrap_or_default().trim();
-        let whole = !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic());
-        ensure!(whole, "{name}: a token is one word of printable ASCII");
-        Ok(Some(format!("Bearer {token}")))
+        Ok(Some(format!("Bearer {}", word_of(name, file).await?)))
     }
 
     fn recall(&self, key: &str) -> Option<W> {

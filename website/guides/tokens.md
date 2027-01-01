@@ -20,7 +20,7 @@ You get a name for every caller. The server logs each refused request as a warni
 You do not get:
 
 - sign-in for people by the file alone: [connect your sign-in](/guides/sign-in) for that;
-- a token in the browser app: with `OSTRO_TOKENS` the console page loads and its calls are refused;
+- a sign-in page in the console: a person can [sign in from a browser](/guides/browser-sign-in) with a provider, and no page takes a token;
 - a tie between a token and an agent's name or pool;
 - a record of who did what.
 
@@ -38,6 +38,10 @@ printf %s "$TOKEN" | sha256sum
 Where there is no `sha256sum`, use `shasum -a 256`. The first word of the output is the digest.
 
 The digest must be of the token alone, without a line end. A program drops the line end of its token file before it sends the token. `printf %s` adds none. `echo`, or a digest of a file that ends in a line end, gives a digest that matches nothing.
+
+::: warning Check that TOKEN is set before you make a digest
+When the variable is not set, the command still prints a digest: that of an empty text. A server does not take a file that has it. It does not start with such a file, also after an upgrade of a server that did. A running server keeps the list it had. The reason names the entry: `its sha256 was made of an empty text, so there is no such token: …`.
+:::
 
 ## Write the file
 
@@ -87,7 +91,7 @@ An agent keeps both settings from the runner host, and so from tasks. A task sti
 
 ## Turn it on in a running cluster
 
-Do it in this order. The browser console stops working at the last step.
+Do it in this order. The browser console stops working at the last step, unless people can [sign in from a browser](/guides/browser-sign-in) with a provider.
 
 1. Make the tokens and write the file.
 2. Give every client, agent and server its token, and restart the agents and the servers. A server without `OSTRO_TOKENS` ignores tokens, so nothing changes yet. Each server warns once that it has a token of its own and neither `OSTRO_TOKENS` nor `OSTRO_AUTH`; this is expected.
@@ -116,7 +120,7 @@ A standby's console passes a change on to the leader. It does so in the caller's
 
 So each server needs a token of its own, and the file of every server must list it in `system:servers`. A server's token is worth every person's: whoever holds it can act in any name. Guard it.
 
-The browser app cannot send a token, so with tokens this serves only programs that call the console's port.
+In a browser this works for a person who has [signed in](/guides/browser-sign-in). A program that calls the console's port sends its token.
 
 ## When something is refused
 
@@ -133,6 +137,7 @@ The browser app cannot send a token, so with tokens this serves only programs th
 | `UNAVAILABLE`, `this server cannot read its own token, …` | the standby's own token setting is wrong | fix `OSTRO_TOKEN_FILE` or `OSTRO_TOKEN` of that server |
 | the server does not start: `OSTRO_TOKENS and OSTRO_NO_AUTH=yes contradict each other: …` | both are set | remove one |
 | the server does not start: `Error: OSTRO_TOKENS`, with the reason under `Caused by` | the file cannot be read or is wrong | correct what the reason names |
+| `entry …: its sha256 was made of an empty text, …`, at start or in the log | the variable with the token was not set when the digest was made | make a token and its digest again, or remove the entry |
 | the log says `OSTRO_TOKENS is not taken, …` | a later change of the file is wrong | correct the file |
 
 The settings are listed in [Settings](/reference/settings#ostro-tokens). The record behind this is `docs/adr/0028-who-is-calling.md`.

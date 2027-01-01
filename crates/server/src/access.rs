@@ -61,9 +61,11 @@ impl Permission {
     }
 }
 
-/// What a call asks of its caller, who is known in any case.
+/// What a call asks of its caller, who is known in any case but one.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Needs {
+    /// Not even to be known: it is how a page finds out that nobody is signed in.
+    NoCaller,
     Nothing,
     /// To be a worker, which no role makes of anybody.
     Worker,
@@ -76,6 +78,7 @@ enum Needs {
 fn needs(path: &str) -> Option<Needs> {
     let (service, call) = path.strip_prefix('/')?.split_once('/')?;
     let permission = match (service, call) {
+        ("ostro.console.v1.Console", "WhoAmI") => return Some(Needs::NoCaller),
         ("ostro.v2.Control", "Leader" | "GetMyAccess") => return Some(Needs::Nothing),
         ("ostro.v2.Control", "Attach") => return Some(Needs::Worker),
         // A standby's console shows the leader's agents.
@@ -98,6 +101,11 @@ fn needs(path: &str) -> Option<Needs> {
         _ => return None,
     };
     Some(Needs::Permission(permission))
+}
+
+/// Whether the call at this path is answered to somebody who is not known, too.
+pub fn needs_no_caller(path: &str) -> bool {
+    needs(path) == Some(Needs::NoCaller)
 }
 
 const ADMIN: &str = "admin";
@@ -280,7 +288,7 @@ impl Access {
     /// caller has it.
     fn undecided(&self, path: &str, caller: &Principal) -> Option<Permission> {
         let permission = match needs(path)? {
-            Needs::Nothing | Needs::Worker => return None,
+            Needs::NoCaller | Needs::Nothing | Needs::Worker => return None,
             Needs::OrServer(_) if caller.has_token_in(SERVERS) => return None,
             Needs::OrServer(permission) | Needs::Permission(permission) => permission,
         };
@@ -355,7 +363,7 @@ impl Access {
         let call = path.rsplit('/').next().unwrap_or_default();
         let (needed, refusal) = match needs(path) {
             None => ("", Status::unimplemented("this server has no such call")),
-            Some(Needs::Nothing) => return Ok(()),
+            Some(Needs::NoCaller | Needs::Nothing) => return Ok(()),
             Some(Needs::Worker) if caller.has_token_in(AGENTS) => return Ok(()),
             Some(Needs::OrServer(_)) if caller.has_token_in(SERVERS) => return Ok(()),
             Some(Needs::Worker) => {
@@ -527,6 +535,7 @@ pub mod tests {
         };
         // The exceptions, which no role gives. A new one is to be added here by hand.
         assert_eq!(that_need(Needs::Nothing), ["v2.Control/Leader", "v2.Control/GetMyAccess"]);
+        assert_eq!(that_need(Needs::NoCaller), ["console./WhoAmI"]);
         assert_eq!(that_need(Needs::Worker), ["v2.Control/Attach"]);
         assert_eq!(that_need(Needs::OrServer(Read)), ["v2.Control/GetAgents"]);
         for permission in Permission::ALL {
@@ -737,7 +746,9 @@ pub mod tests {
         // Of what a server asks in its own name, that is all: a role is another matter.
         let node = caller("node", &["system:servers"], Proven::Token);
         let asked = calls().into_iter().filter(|call| may(call, &node)).collect::<Vec<_>>();
-        assert_eq!(asked, ["GetAgents", "Leader", "GetMyAccess"].map(|call| format!("/ostro.v2.Control/{call}")));
+        let expected =
+            ["v2.Control/GetAgents", "v2.Control/Leader", "v2.Control/GetMyAccess", "console.v1.Console/WhoAmI"];
+        assert_eq!(asked, expected.map(|call| format!("/ostro.{call}")));
     }
 
     #[test]

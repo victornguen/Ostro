@@ -1,9 +1,9 @@
 //! The console's listener: the browser app's files and the `Console` service, on a port of its own.
 //!
-//! The service asks who calls, as on the other port; the files are for anybody. What keeps a web page elsewhere in the
-//! operator's browser from using it are the rules here: the `Host` a request names must be one the console was given, so
-//! that a name somebody points at this address reaches nothing; a call must come from the page's own origin; and no
-//! answer allows another origin to read it.
+//! The service asks who calls, as on the other port; the files are for anybody, and so are the routes of `signin.rs`, by
+//! which a person signs in. What keeps a web page elsewhere in the operator's browser from using it are the rules here:
+//! the `Host` a request names must be one the console was given, so that a name somebody points at this address reaches
+//! nothing; a call must come from the page's own origin; and no answer allows another origin to read it.
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -40,13 +40,14 @@ use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::{NotForContentType, Predicate as _, SizeAbove};
 use tracing::warn;
 
+use crate::access;
 use crate::clock;
 use crate::gateway::{Gateway, unexpected};
 use crate::hub::{Answer, Leads, Read, Reply};
 use crate::identity::{self, Callers, Principal, Proven};
 use crate::views::Held;
 use crate::wire::check_name;
-use crate::{logs, past};
+use crate::{logs, past, signin};
 
 /// Pages this listener asks of the node at once. The node answers them in its main loop.
 const TURNS: usize = 2;
@@ -55,7 +56,7 @@ const TURN: Duration = Duration::from_secs(5);
 /// How long the lease row may take to read.
 const LEASE_READ: Duration = Duration::from_secs(1);
 /// How long a request may take in all, its body included: one that never ends must not be waited for.
-const REQUEST: Duration = Duration::from_secs(30);
+pub const REQUEST: Duration = Duration::from_secs(30);
 /// How long the leader may take to tell its agents, and how long what it said, or that it said nothing, is kept.
 const AGENTS: Duration = Duration::from_secs(1);
 /// How long the leader may take over a change passed on to it.
@@ -101,6 +102,7 @@ pub fn router(pages: impl Console, dir: PathBuf, hosts: Vec<String>, callers: Ca
     // As HTTP's own encoding, which a browser unpacks by itself: its gRPC-web client refuses packed messages. The
     // fonts are packed already. A large overview is packed on every call, so quickly rather than well.
     let packed = SizeAbove::default().and(NotForContentType::const_new("font/"));
+    let signing_in = signin::routes(callers.clone());
     // Each layer is outside of those before it.
     Routes::new(calls)
         .into_axum_router()
@@ -108,6 +110,7 @@ pub fn router(pages: impl Console, dir: PathBuf, hosts: Vec<String>, callers: Ca
         .route_layer(middleware::from_fn_with_state(callers, identity::ask))
         .route_layer(GrpcWebLayer::new())
         .route_layer(middleware::from_fn(only_calls))
+        .merge(signing_in)
         .fallback(get(move |uri: Uri| file(dir.clone(), uri)))
         .layer(CompressionLayer::new().quality(CompressionLevel::Fastest).compress_when(packed))
         .layer(middleware::from_fn_with_state(hosts, guard))
@@ -695,6 +698,32 @@ impl Console for Pages {
         Ok(Response::new(console::SetPausedReply {}))
     }
 
+    async fn who_am_i(&self, request: Request<console::WhoAmIRequest>) -> Answered<console::WhoAmIReply> {
+        let (access, caller) = (access::known(&request)?, identity::caller(&request).ok());
+        let (metadata, extensions, _) = request.into_parts();
+        let callers: &Callers = extensions.get().ok_or_else(|| Status::internal("nobody asked who calls"))?;
+        let mut mine = match &caller {
+            Some(caller) => access.shown(caller).await?,
+            None => proto::MyAccess { decided_by: access.decided_by().into(), ..Default::default() },
+        };
+        if !callers.are_asked() {
+            (mine.name, mine.proven) = Default::default(); // it is the word for nobody, and not a name
+        }
+        // One that does not count is no caller's.
+        let session = caller.and_then(|_| callers.session(&metadata.into_headers()).ok().flatten());
+        Ok(Response::new(console::WhoAmIReply {
+            name: mine.name,
+            groups: mine.groups,
+            proven: mine.proven,
+            roles: mine.roles,
+            permissions: mine.permissions,
+            decided_by: mine.decided_by,
+            asked: callers.are_asked(),
+            ways: signin::ways(callers),
+            expires_ms: session.map(|session| i64::try_from(session.exp.saturating_mul(1000)).unwrap_or(i64::MAX)),
+        }))
+    }
+
     async fn list_ended_runs(&self, request: Request<console::ListEndedRunsRequest>) -> Answered<console::EndedRuns> {
         let history = self.history()?;
         let console::ListEndedRunsRequest { flow, states, key_start, before_ms, before_run } = request.into_inner();
@@ -953,6 +982,11 @@ mod tests {
         }
 
         async fn set_paused(&self, _: Request<console::SetPausedRequest>) -> Answered<console::SetPausedReply> {
+            self.called();
+            Ok(Response::new(Default::default()))
+        }
+
+        async fn who_am_i(&self, _: Request<console::WhoAmIRequest>) -> Answered<console::WhoAmIReply> {
             self.called();
             Ok(Response::new(Default::default()))
         }

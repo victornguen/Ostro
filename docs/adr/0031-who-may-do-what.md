@@ -2,6 +2,7 @@
 
 Status: accepted, 2026-12-31. Amends 0028 and 0029, where whoever is known may call anything.
 Amended by 0032, with which a service can decide in place of the roles.
+Amended by 0033, whose call `WhoAmI` needs no permission and no caller.
 
 With 0028 and 0029 each call has a known caller, and every known caller had the same rights. A token made for one
 schedule could publish a flow, and a person who was to look at runs could declare an agent dead.

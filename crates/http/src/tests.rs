@@ -199,6 +199,23 @@ async fn a_post_carries_its_json_and_headers() {
     assert!(matches!(fault, Fault::Unsendable(_)) && !fault.to_string().contains("SECRET"), "{fault}");
 }
 
+#[tokio::test]
+async fn a_form_is_sent_as_forms_are() {
+    let (port, mut requests) = serve(None, &ok("")).await;
+    let url = format!("http://127.0.0.1:{port}/token");
+    let fields =
+        [("grant_type", "authorization_code"), ("redirect_uri", "https://a.example.com/b?c=d&e"), ("x", "\u{eb} +")];
+    client().post_form(&url, &[("authorization", "Basic x")], &fields).await.unwrap();
+    let request = requests.recv().await.unwrap();
+    let (head, body) = request.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("POST /token HTTP/1.1\r\n"), "{head}");
+    for header in ["authorization: Basic x", "content-type: application/x-www-form-urlencoded"] {
+        assert!(head.lines().any(|line| line == header), "{head}");
+    }
+    let sent = "grant_type=authorization_code&redirect_uri=https%3A%2F%2Fa.example.com%2Fb%3Fc%3Dd%26e&x=%C3%AB+%2B";
+    assert_eq!(body, sent);
+}
+
 #[test]
 fn a_url_is_one_of_http_or_https_with_a_host_and_nothing_secret() {
     assert!(is_https("https://sso.example.com/realms/main").unwrap());

@@ -1,9 +1,13 @@
 //! Sign-in by tokens that an OpenID Connect provider signed.
 
+use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, anyhow, bail, ensure};
+use base64::Engine as _;
+use base64::prelude::BASE64_STANDARD as BASE64;
 use jsonwebtoken::dangerous::insecure_decode_claims;
 use jsonwebtoken::errors::ErrorKind;
 use jsonwebtoken::jwk::{AlgorithmParameters, EllipticCurve, Jwk, KeyAlgorithm, PublicKeyUse};
@@ -11,12 +15,13 @@ use jsonwebtoken::{Algorithm, DecodingKey, DecodingKeyKind, Header, Validation, 
 use ostro_http::Client;
 use serde::Deserialize;
 use serde_json::{Map, Value as Json};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Mutex, Semaphore, mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep};
 use tonic::Status;
 use tracing::{info, warn};
 
 use crate::identity::{Outsider, encrypted, is_name};
+use crate::outside::word_of;
 
 /// How often the keys are fetched, whatever is asked.
 const EVERY: Duration = Duration::from_secs(600);
@@ -36,6 +41,19 @@ const MOST_SHOWN: usize = 200;
 /// The setting that allows plain HTTP, and what comes of it.
 const PLAIN: &str = "OSTRO_OIDC_INSECURE_HTTP";
 const WHY: &str = "whoever can alter that answer can sign tokens";
+
+/// Those of the console's own client at the provider.
+pub const CLIENT: &str = "OSTRO_OIDC_CLIENT_ID";
+const SECRET: &str = "OSTRO_OIDC_CLIENT_SECRET_FILE";
+const SCOPES: &str = "OSTRO_OIDC_SCOPES";
+const AUTH_URL: &str = "OSTRO_OIDC_AUTH_URL";
+const TOKEN_URL: &str = "OSTRO_OIDC_TOKEN_URL";
+/// The scope without which a provider gives no ID token.
+const OPENID: &str = "openid";
+/// How long after discovery failed for a sign-in it is asked again for one.
+const PAUSE: Duration = Duration::from_secs(5);
+/// How many codes are exchanged at a time. Anybody can come with one.
+const MOST_EXCHANGES: usize = 64;
 
 const UNSIGNED: &str = "no such token is known here, and it is no signed token (JWT) with an algorithm that is accepted: \
                         RS256, RS384, RS512, PS256, PS384, PS512, ES256 or ES384";
@@ -73,6 +91,16 @@ enum Refused {
     /// It names a key that is not held.
     UnknownKey,
     For(String),
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NoKeys => "the sign-in provider's keys are not available",
+            Self::UnknownKey => "the token is signed with a key that the sign-in provider does not have",
+            Self::For(why) => why,
+        })
+    }
 }
 
 fn refused<T>(why: impl Into<String>) -> Result<T, Refused> {
@@ -132,6 +160,43 @@ impl Key {
 impl Rules {
     /// Whose `token` this is, if one of `keys` signed it and it says what it must at `now`.
     fn check(&self, token: &str, keys: &[Key], now: f64) -> Result<Outsider, Refused> {
+        let claims = self.claims(token, keys, now)?;
+        let holds = |names: &[String], one: &Json| one.as_str().is_some_and(|one| names.iter().any(|name| name == one));
+        if !self.audiences.is_empty() {
+            let of = claims.get("aud").map(several).unwrap_or_default();
+            if !of.iter().any(|one| holds(&self.audiences, one)) {
+                return refused("the token is not for this application: its `aud` has none of OSTRO_OIDC_AUDIENCES");
+            }
+        }
+        if !self.clients.is_empty() && !claims.get("azp").is_some_and(|one| holds(&self.clients, one)) {
+            return refused("the token is not for this application: its `azp` is none of OSTRO_OIDC_CLIENTS");
+        }
+        self.whose(&claims)
+    }
+
+    /// Whom the provider signed in, by the ID token that it gave the client `client` for the sign-in of this `nonce`.
+    fn check_id(&self, token: &str, keys: &[Key], now: f64, client: &str, nonce: &str) -> Result<Outsider, Refused> {
+        let claims = self.claims(token, keys, now)?;
+        if !claims.get("aud").map(several).unwrap_or_default().iter().any(|one| one == client) {
+            return refused("the ID token is not for this console: its `aud` does not have OSTRO_OIDC_CLIENT_ID");
+        }
+        if claims.get("azp").is_some_and(|one| one != client) {
+            return refused("the ID token is not for this console: its `azp` is not OSTRO_OIDC_CLIENT_ID");
+        }
+        // Else one that was given for another sign-in could be put in the place of this one's.
+        if claims.get("nonce").is_none_or(|one| one != nonce) {
+            return refused("the ID token is not of this sign-in: its `nonce` is another");
+        }
+        self.whose(&claims)
+    }
+
+    fn whose(&self, claims: &Map<String, Json>) -> Result<Outsider, Refused> {
+        Ok((self.name(claims)?, self.groups(claims)))
+    }
+
+    /// What `token` says, if one of `keys` signed it, it is from the issuer and good at `now`. Whom it is for is not
+    /// looked at.
+    fn claims(&self, token: &str, keys: &[Key], now: f64) -> Result<Map<String, Json>, Refused> {
         let unsigned = |_| Refused::For(UNSIGNED.into());
         let header = decode_header(token).map_err(unsigned)?;
         if !RSA.contains(&header.alg) && ![Algorithm::ES256, Algorithm::ES384].contains(&header.alg) {
@@ -170,18 +235,7 @@ impl Rules {
             Some(Some(begins)) if begins > now + self.leeway => return refused("the token is not valid yet (`nbf`)"),
             _ => {}
         }
-        let holds = |names: &[String], one: &Json| one.as_str().is_some_and(|one| names.iter().any(|name| name == one));
-        if !self.audiences.is_empty() {
-            let of = claims.get("aud").map(several).unwrap_or_default();
-            if !of.iter().any(|one| holds(&self.audiences, one)) {
-                return refused("the token is not for this application: its `aud` has none of OSTRO_OIDC_AUDIENCES");
-            }
-        }
-        if !self.clients.is_empty() && !claims.get("azp").is_some_and(|one| holds(&self.clients, one)) {
-            return refused("the token is not for this application: its `azp` is none of OSTRO_OIDC_CLIENTS");
-        }
-
-        Ok((self.name(&claims)?, self.groups(&claims)))
+        Ok(claims)
     }
 
     /// The first claim that can name the caller. Where people set their own address, one that nobody verified would let
@@ -269,21 +323,22 @@ impl Provider {
     }
 
     async fn discovered(&self) -> anyhow::Result<String> {
-        #[derive(Deserialize)]
-        struct Discovery {
-            issuer: String,
-            jwks_uri: String,
-        }
+        let keys = named(&self.discovery().await?, "jwks_uri")?;
+        encrypted("its jwks_uri", &keys, self.plain, PLAIN, WHY)?;
+        Ok(keys)
+    }
+
+    /// What the provider says of itself.
+    async fn discovery(&self) -> anyhow::Result<Map<String, Json>> {
         let url = format!("{}/.well-known/openid-configuration", self.issuer.trim_end_matches('/'));
-        let Discovery { issuer, jwks_uri } =
-            serde_json::from_slice(&self.answer(&url).await?).ok().context("it names no issuer and keys")?;
+        let said = serde_json::from_slice(&self.answer(&url).await?).ok().context("it is no JSON object")?;
+        let issuer = named(&said, "issuer")?;
         // Its tokens would have that name, so none would be taken.
         if issuer != self.issuer {
             let shown: String = issuer.chars().take(MOST_SHOWN).collect();
             bail!("it is of the issuer {shown:?}, and OSTRO_OIDC_ISSUER is {:?}", self.issuer);
         }
-        encrypted("its jwks_uri", &jwks_uri, self.plain, PLAIN, WHY)?;
-        Ok(jwks_uri)
+        Ok(said)
     }
 
     async fn answer(&self, url: &str) -> anyhow::Result<Vec<u8>> {
@@ -291,6 +346,204 @@ impl Provider {
         ensure!(answer.status == 200, "it answered {}", answer.status);
         Ok(answer.body)
     }
+}
+
+/// What discovery has under this name.
+fn named(said: &Map<String, Json>, name: &str) -> anyhow::Result<String> {
+    Ok(said.get(name).and_then(Json::as_str).with_context(|| format!("it names no {name}"))?.to_owned())
+}
+
+/// Where the provider signs people in for a client, and how the client says there who it is.
+#[derive(Clone, Debug)]
+struct Endpoints {
+    auth: String,
+    token: String,
+    /// Whether the secret goes in a header, and not in the form.
+    basic: bool,
+}
+
+/// Why a sign-in at the provider lets nobody in. Neither repeats what the provider said.
+#[derive(Debug)]
+pub enum NotSignedIn {
+    /// It may do so later.
+    Silent(anyhow::Error),
+    Refused(String),
+}
+
+/// The console as a client of the provider: people sign in by its code flow (RFC 6749, 4.1, with the proof of RFC 7636).
+pub struct Web {
+    provider: Arc<Provider>,
+    client: String,
+    /// The file of its secret. `None`: it has none, and the proof has to do.
+    secret: Option<PathBuf>,
+    scopes: String,
+    /// `None`: discovery says it.
+    auth: Option<String>,
+    token: Option<String>,
+    /// What discovery said last, or why it said nothing. One asks it while others wait for the answer.
+    found: Mutex<Option<(Instant, Result<Endpoints, String>)>>,
+    /// Of the codes that are exchanged at a time.
+    places: Semaphore,
+}
+
+impl Web {
+    /// The settings that are for this alone, without [`CLIENT`], which begins it.
+    pub const SETTINGS: [&str; 4] = [SECRET, SCOPES, AUTH_URL, TOKEN_URL];
+
+    /// By the settings `get` gives. `None`: nobody signs in at the console through the provider.
+    async fn from(get: impl Fn(&str) -> Option<String>, provider: Arc<Provider>) -> anyhow::Result<Option<Self>> {
+        let Some(client) = get(CLIENT) else { return Ok(None) };
+        ensure!(!client.trim().is_empty(), "{CLIENT} is set and names nothing");
+        let secret = get(SECRET).map(PathBuf::from);
+        let given = get(SCOPES).unwrap_or_else(|| "openid profile email".into());
+        let mut scopes: Vec<_> = given.split_whitespace().collect();
+        if !scopes.contains(&OPENID) {
+            scopes.insert(0, OPENID);
+        }
+        let (auth, token) = (get(AUTH_URL), get(TOKEN_URL));
+        for (name, url) in [(AUTH_URL, &auth), (TOKEN_URL, &token)] {
+            if let Some(url) = url {
+                endpoint(name, url, provider.plain)?;
+            }
+        }
+        let (scopes, found, places) = (scopes.join(" "), Mutex::default(), Semaphore::new(MOST_EXCHANGES));
+        let web = Self { provider, client, secret, scopes, auth, token, found, places };
+        // It is read again for every sign-in. This is for whoever starts the server.
+        web.secret().await?;
+        Ok(Some(web))
+    }
+
+    async fn secret(&self) -> anyhow::Result<Option<String>> {
+        match &self.secret {
+            Some(file) => Ok(Some(word_of(SECRET, file).await?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn endpoints(&self) -> anyhow::Result<Endpoints> {
+        if let (Some(auth), Some(token)) = (self.auth.clone(), self.token.clone()) {
+            return Ok(Endpoints { auth, token, basic: true });
+        }
+        let mut found = self.found.lock().await;
+        let lately = found.as_ref().filter(|(since, said)| since.elapsed() < if said.is_ok() { EVERY } else { PAUSE });
+        let said = match lately {
+            Some((_, said)) => said.clone(),
+            None => {
+                let said = self.discovered().await.map_err(|error| format!("{error:#}"));
+                found.insert((Instant::now(), said)).1.clone()
+            }
+        };
+        said.map_err(anyhow::Error::msg).context("discovery")
+    }
+
+    async fn discovered(&self) -> anyhow::Result<Endpoints> {
+        let said = self.provider.discovery().await?;
+        let of = |set: &Option<String>, name: &str| match set {
+            Some(url) => Ok(url.clone()),
+            None => {
+                let url = named(&said, name)?;
+                endpoint(&format!("its {name}"), &url, self.provider.plain)?;
+                Ok::<_, anyhow::Error>(url)
+            }
+        };
+        let (auth, token) = (of(&self.auth, "authorization_endpoint")?, of(&self.token, "token_endpoint")?);
+        // It may leave them out, and then takes this one (OpenID Connect Discovery, 3).
+        let ways = said.get("token_endpoint_auth_methods_supported").and_then(Json::as_array);
+        let basic = ways.is_none_or(|ways| ways.iter().any(|way| way == "client_secret_basic"));
+        Ok(Endpoints { auth, token, basic })
+    }
+
+    /// Where the browser goes to sign in, and comes `back` from with a code.
+    pub async fn begin(&self, back: &str, state: &str, nonce: &str, challenge: &str) -> anyhow::Result<String> {
+        let auth = self.endpoints().await?.auth;
+        let mut query = form_urlencoded::Serializer::new(String::new());
+        query.extend_pairs([
+            ("response_type", "code"),
+            ("client_id", &self.client),
+            ("redirect_uri", back),
+            ("scope", &self.scopes),
+            ("state", state),
+            ("nonce", nonce),
+            ("code_challenge", challenge),
+            ("code_challenge_method", "S256"),
+        ]);
+        let joint = if auth.contains('?') { '&' } else { '?' };
+        Ok(format!("{auth}{joint}{}", query.finish()))
+    }
+
+    /// The ID token that the provider gives for this code, unchecked.
+    async fn exchange(&self, back: &str, code: &str, verifier: &str) -> Result<String, NotSignedIn> {
+        let silent = NotSignedIn::Silent;
+        let Ok(_place) = self.places.try_acquire() else {
+            return Err(silent(anyhow!("{MOST_EXCHANGES} sign-ins are waiting for it already")));
+        };
+        let to = self.endpoints().await.map_err(silent)?;
+        let secret = self.secret().await.map_err(silent)?;
+        let mut form = vec![
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", back),
+            ("code_verifier", verifier),
+        ];
+        let mut headers = vec![("accept", "application/json")];
+        let basic;
+        match &secret {
+            Some(secret) if to.basic => {
+                // Each as in a form first: a colon would end the client's name (RFC 6749, 2.3.1).
+                let encoded = |text: &str| form_urlencoded::byte_serialize(text.as_bytes()).collect::<String>();
+                basic = format!("Basic {}", BASE64.encode(format!("{}:{}", encoded(&self.client), encoded(secret))));
+                headers.push(("authorization", &basic));
+            }
+            Some(secret) => form.extend([("client_id", &*self.client), ("client_secret", secret)]),
+            None => form.push(("client_id", &self.client)),
+        }
+        let answer = self.provider.http.post_form(&to.token, &headers, &form).await;
+        let answer = answer.context("the token endpoint").map_err(silent)?;
+        let said: Json = serde_json::from_slice(&answer.body).unwrap_or_default();
+        let refused = |why: String| Err(NotSignedIn::Refused(why));
+        match answer.status {
+            200 => match said.get("id_token").and_then(Json::as_str) {
+                Some(token) => Ok(token.to_owned()),
+                None => refused("the sign-in provider gave no ID token".into()),
+            },
+            status @ 500.. => Err(silent(anyhow!("the token endpoint answered {status}"))),
+            status => {
+                let code = said.get("error").and_then(Json::as_str).and_then(known_error);
+                let code = code.map(|code| format!(" ({code})")).unwrap_or_default();
+                refused(format!("the sign-in provider's token endpoint answered {status}{code}"))
+            }
+        }
+    }
+}
+
+/// An error unless this is where a person, or a code, can be sent.
+fn endpoint(name: &str, url: &str, plain: bool) -> anyhow::Result<()> {
+    encrypted(name, url, plain, PLAIN, "whoever is on its way can sign in as somebody else")?;
+    // What is added to it would be a part of that.
+    ensure!(!url.contains('#'), "{name} has a fragment (`#`)");
+    Ok(())
+}
+
+/// The code of an error, if it is one that the standards name. Any other is the provider's own text.
+pub fn known_error(code: &str) -> Option<&'static str> {
+    const KNOWN: [&str; 15] = [
+        "access_denied",
+        "invalid_client",
+        "invalid_grant",
+        "invalid_request",
+        "invalid_scope",
+        "server_error",
+        "temporarily_unavailable",
+        "unauthorized_client",
+        "unsupported_grant_type",
+        "unsupported_response_type",
+        "interaction_required",
+        "login_required",
+        "account_selection_required",
+        "consent_required",
+        "request_not_supported",
+    ];
+    KNOWN.into_iter().find(|known| *known == code)
 }
 
 /// The names in the setting `name`, separated by commas. One that is set and has none is a mistake: left out without
@@ -315,11 +568,13 @@ pub struct Oidc {
     held: watch::Receiver<Vec<Key>>,
     /// Asks for the keys to be fetched again. What is sent is dropped when they were, or when it is too soon.
     wanted: mpsc::Sender<oneshot::Sender<()>>,
+    /// By what people sign in at the console, if they do.
+    web: Option<Box<Web>>,
 }
 
 impl Oidc {
     /// Each setting of this way to sign in.
-    pub const SETTINGS: [&str; 9] = [
+    pub const SETTINGS: [&str; 14] = [
         "OSTRO_OIDC_ISSUER",
         "OSTRO_OIDC_JWKS_URL",
         "OSTRO_OIDC_AUDIENCES",
@@ -328,11 +583,16 @@ impl Oidc {
         "OSTRO_OIDC_UNVERIFIED_EMAIL",
         "OSTRO_OIDC_GROUPS_CLAIM",
         "OSTRO_OIDC_LEEWAY_S",
-        "OSTRO_OIDC_INSECURE_HTTP",
+        PLAIN,
+        CLIENT,
+        SECRET,
+        SCOPES,
+        AUTH_URL,
+        TOKEN_URL,
     ];
 
     /// By the settings `get` gives. The provider is not waited for: the server has other callers and other work.
-    pub fn from(get: impl Fn(&str) -> Option<String>, http: Client) -> anyhow::Result<Self> {
+    pub async fn from(get: impl Fn(&str) -> Option<String>, http: Client) -> anyhow::Result<Self> {
         let plain = get(PLAIN).is_some_and(|plain| plain == "yes");
         let issuer = get("OSTRO_OIDC_ISSUER").context("OSTRO_AUTH=oidc needs OSTRO_OIDC_ISSUER")?;
         encrypted("OSTRO_OIDC_ISSUER", &issuer, plain, PLAIN, WHY)?;
@@ -366,10 +626,12 @@ impl Oidc {
             leeway: leeway.into(),
         };
         let provider = Arc::new(Provider { http, issuer, keys, plain });
-        Ok(Self::new(rules, move || {
+        let web = Web::from(&get, provider.clone()).await?;
+        let keyed = Self::new(rules, move || {
             let provider = provider.clone();
             async move { provider.keys().await }
-        }))
+        });
+        Ok(Self { web: web.map(Box::new), ..keyed })
     }
 
     fn new<F>(rules: Rules, fetch: impl Fn() -> F + Send + 'static) -> Self
@@ -379,36 +641,56 @@ impl Oidc {
         let (sender, held) = watch::channel(vec![]);
         let (wanted, asked) = mpsc::channel(1);
         tokio::spawn(keep(fetch, sender, asked));
-        Self { rules, held, wanted }
+        Self { rules, held, wanted, web: None }
+    }
+
+    pub fn web(&self) -> Option<&Web> {
+        self.web.as_deref()
     }
 
     pub async fn caller(&self, token: &[u8]) -> Result<Outsider, Status> {
-        let checked = match self.check(token) {
-            Err(Refused::UnknownKey) => {
-                // The provider may have a new one.
-                let (done, fetched) = oneshot::channel();
-                if self.wanted.send(done).await.is_ok() {
-                    drop(fetched.await); // it says nothing but that it is over
-                }
-                self.check(token)
-            }
-            checked => checked,
-        };
-        checked.map_err(|refused| {
-            Status::unauthenticated(match refused {
-                Refused::NoKeys => "the sign-in provider's keys are not available".into(),
-                Refused::UnknownKey => "the token is signed with a key that the sign-in provider does not have".into(),
-                Refused::For(why) => why,
-            })
+        let checked = self.with_keys(token, |token, keys| self.rules.check(token, keys, now())).await;
+        checked.map_err(|refused| Status::unauthenticated(refused.to_string()))
+    }
+
+    /// Whom the provider signs in by this code. `back` and the rest are of the sign-in that it ends.
+    pub async fn sign_in(
+        &self,
+        web: &Web,
+        back: &str,
+        code: &str,
+        verifier: &str,
+        nonce: &str,
+    ) -> Result<Outsider, NotSignedIn> {
+        let token = web.exchange(back, code, verifier).await?;
+        let check = |token: &str, keys: &[Key]| self.rules.check_id(token, keys, now(), &web.client, nonce);
+        self.with_keys(token.as_bytes(), check).await.map_err(|refused| match refused {
+            Refused::NoKeys => NotSignedIn::Silent(anyhow!("{refused}")),
+            refused => NotSignedIn::Refused(refused.to_string()),
         })
     }
 
-    fn check(&self, token: &[u8]) -> Result<Outsider, Refused> {
+    /// What `check` says with the keys that are held, and with newer ones if it names one that is not.
+    async fn with_keys(
+        &self,
+        token: &[u8],
+        check: impl Fn(&str, &[Key]) -> Result<Outsider, Refused>,
+    ) -> Result<Outsider, Refused> {
         let token = std::str::from_utf8(token).map_err(|_| Refused::For(UNSIGNED.into()))?;
-        match &self.held.borrow()[..] {
+        let check = || match &self.held.borrow()[..] {
             [] => Err(Refused::NoKeys),
-            keys => self.rules.check(token, keys, now()),
+            keys => check(token, keys),
+        };
+        let checked = check();
+        if checked != Err(Refused::UnknownKey) {
+            return checked;
         }
+        // The provider may have a new one.
+        let (done, fetched) = oneshot::channel();
+        if self.wanted.send(done).await.is_ok() {
+            drop(fetched.await); // it says nothing but that it is over
+        }
+        check()
     }
 }
 
@@ -686,6 +968,47 @@ mod tests {
         assert!(why(rules().check(&unnamed(&other), &one, NOW)).contains("signature"));
         let two = set(&[signer.public(), other.public()]);
         assert!(why(rules().check(&unnamed(&signer), &two, NOW)).contains("`kid`"));
+    }
+
+    /// Its rule is its own: neither the audiences nor the clients of a bearer's token count, nor does it widen them.
+    #[test]
+    fn an_id_token_is_for_the_client_that_asked_and_of_the_sign_in_that_it_ends() {
+        let signer = Signer::new("k");
+        let keys = set(&[signer.public()]);
+        let rules = Rules { audiences: vec!["ostro".into()], clients: vec!["mobile".into()], ..rules() };
+        let with = |changed: Json| {
+            let mut claims = claims();
+            claims["aud"] = "console".into();
+            claims["nonce"] = "n".into();
+            for (name, value) in changed.as_object().unwrap() {
+                claims[name] = value.clone();
+            }
+            claims.as_object_mut().unwrap().retain(|_, value| !value.is_null());
+            signer.sign(&claims)
+        };
+        let check = |changed: Json| rules.check_id(&with(changed), &keys, NOW, "console", "n");
+        for right in [json!({}), json!({"azp": null}), json!({"aud": ["other", "console"]})] {
+            assert_eq!(check(right.clone()), Ok(("zo\u{eb}".into(), vec!["data-eng".into()])), "{right}");
+        }
+        assert!(why(rules.check(&with(json!({})), &keys, NOW)).contains("OSTRO_OIDC_AUDIENCES"));
+        for (wrong, said) in [
+            (json!({"aud": "SECRET"}), "`aud`"),
+            (json!({"aud": "ostro"}), "`aud`"),
+            (json!({"aud": []}), "`aud`"),
+            (json!({"aud": null}), "`aud`"),
+            (json!({"aud": [["console"]]}), "`aud`"),
+            (json!({"azp": "mobile"}), "`azp`"),
+            (json!({"azp": ["console"]}), "`azp`"),
+            (json!({"nonce": "SECRET"}), "`nonce`"),
+            (json!({"nonce": ["n"]}), "`nonce`"),
+            (json!({"nonce": null}), "`nonce`"),
+            (json!({"iss": "https://SECRET.example.com"}), "issuer"),
+            (json!({"exp": NOW - 60.0}), "expired"),
+        ] {
+            assert!(why(check(wrong.clone())).contains(said), "{wrong}");
+        }
+        let forged = Signer { id: "k", ..Signer::new("other") }.sign(&claims());
+        assert!(why(rules.check_id(&forged, &keys, NOW, "console", "n")).contains("signature"));
     }
 
     /// As while a provider replaces its key and leaves the name.
@@ -1066,6 +1389,154 @@ mod tests {
         }
     }
 
+    /// A provider of the code flow: where it is, what it says of itself, and what it was sent. It answers each code so.
+    async fn code_flow(status: u16, answer: &'static str) -> (String, Arc<Mutex<Json>>, Arc<Mutex<Vec<String>>>) {
+        let (said, asked) = (Arc::new(Mutex::new(Json::Null)), Arc::new(Mutex::new(vec![])));
+        let url = crate::tests::service({
+            let (said, asked) = (said.clone(), asked.clone());
+            move |request| {
+                let discovery = request.starts_with("GET /.well-known/");
+                let answered =
+                    if discovery { (200, said.lock().unwrap().to_string()) } else { (status, answer.to_owned()) };
+                asked.lock().unwrap().push(request);
+                async move { answered }
+            }
+        })
+        .await;
+        *said.lock().unwrap() = json!({
+            "issuer": url, "jwks_uri": format!("{url}/keys"), "authorization_endpoint": "http://sso.example.com/auth?a=b",
+            "token_endpoint": format!("{url}/token"),
+        });
+        (url, said, asked)
+    }
+
+    /// The client of these settings at the provider at `url`, whose keys are elsewhere, so that nothing but the sign-in
+    /// asks it anything.
+    async fn web(url: &str, more: &[(&str, &str)]) -> Web {
+        let usual = [
+            ("OSTRO_OIDC_ISSUER", url),
+            ("OSTRO_OIDC_JWKS_URL", "http://127.0.0.1:1/keys"),
+            ("OSTRO_OIDC_INSECURE_HTTP", "yes"),
+            ("OSTRO_OIDC_CLIENTS", "mobile"),
+            ("OSTRO_OIDC_CLIENT_ID", "con sole"),
+        ];
+        let settings = [&usual, more].concat();
+        let get = |name: &str| settings.iter().rfind(|(known, _)| *known == name).map(|(_, value)| (*value).to_owned());
+        *Oidc::from(get, Client::new(None).unwrap()).await.unwrap().web.unwrap()
+    }
+
+    const BACK: &str = "https://ostro.example.com/auth/callback";
+
+    #[tokio::test]
+    async fn the_client_says_who_it_is_as_the_provider_wants_it() {
+        let file = crate::tests::Secret::new("client", b"s%+:/&=x\n");
+        let secret = [("OSTRO_OIDC_CLIENT_SECRET_FILE", file.path())];
+        // `con+sole:s%25%2B%3A%2F%26%3Dx`, each part as in a form.
+        let basic = Some("authorization: Basic Y29uK3NvbGU6cyUyNSUyQiUzQSUyRiUyNiUzRHg=");
+        let always = "grant_type=authorization_code&code=c%2F1&redirect_uri=https%3A%2F%2Fostro.example.com%2Fauth%2F\
+                      callback&code_verifier=v";
+        let post = format!("{always}&client_id=con+sole&client_secret=s%25%2B%3A%2F%26%3Dx");
+        for (methods, secret, header, body) in [
+            (json!(null), &secret[..], basic, always),
+            (json!(["client_secret_post", "client_secret_basic"]), &secret, basic, always),
+            (json!(["client_secret_post"]), &secret, None, &*post),
+            (json!(["client_secret_basic"]), &[], None, &format!("{always}&client_id=con+sole")),
+        ] {
+            let (url, said, asked) = code_flow(200, r#"{"id_token": "a.b.c"}"#).await;
+            said.lock().unwrap()["token_endpoint_auth_methods_supported"] = methods.clone();
+            assert_eq!(web(&url, secret).await.exchange(BACK, "c/1", "v").await.unwrap(), "a.b.c");
+            let sent = asked.lock().unwrap().pop().unwrap();
+            let (head, sent) = sent.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("POST /token "), "{head}");
+            assert_eq!(head.lines().find(|line| line.starts_with("authorization")), header, "{methods}");
+            assert_eq!(sent, body, "{methods}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_browser_is_sent_where_discovery_says_or_the_settings() {
+        let (url, said, asked) = code_flow(200, "").await;
+        let asks = |scope| {
+            format!(
+                "response_type=code&client_id=con+sole&redirect_uri=https%3A%2F%2Fostro.example.com%2Fauth%2Fcallback&\
+                 scope={scope}&state=s&nonce=n&code_challenge=c&code_challenge_method=S256"
+            )
+        };
+        let usual = asks("openid+profile+email");
+        let web_here = web(&url, &[]).await;
+        for _ in 0..2 {
+            let to = web_here.begin(BACK, "s", "n", "c").await.unwrap();
+            assert_eq!(to, format!("http://sso.example.com/auth?a=b&{usual}"));
+        }
+        assert_eq!(asked.lock().unwrap().len(), 1, "it is remembered");
+
+        let (to_auth, to_token) = (
+            ("OSTRO_OIDC_AUTH_URL", "https://login.example.com/auth"),
+            ("OSTRO_OIDC_TOKEN_URL", "http://127.0.0.1:1/t"),
+        );
+        for (scopes, sent) in
+            [("groups  email", "openid+groups+email"), ("email openid", "email+openid"), ("", "openid")]
+        {
+            let both = web(&url, &[to_auth, to_token, ("OSTRO_OIDC_SCOPES", scopes)]).await;
+            let to = both.begin(BACK, "s", "n", "c").await.unwrap();
+            assert_eq!(to, format!("https://login.example.com/auth?{}", asks(sent)));
+        }
+        assert_eq!(asked.lock().unwrap().len(), 1, "both are in the settings");
+        let one = web(&url, &[to_auth]).await;
+        assert_eq!(one.endpoints().await.unwrap().token, format!("{url}/token"));
+
+        // What is no address, or whoever is on the way could read a code and the secret.
+        for (name, wrong) in [
+            ("authorization_endpoint", json!(null)),
+            ("authorization_endpoint", json!("javascript:SECRET")),
+            ("token_endpoint", json!("SECRET")),
+            ("token_endpoint", json!(["SECRET"])),
+            ("issuer", json!("https://other.example.com")),
+        ] {
+            let before = said.lock().unwrap().clone();
+            said.lock().unwrap()[name] = wrong.clone();
+            let (web, asked_before) = (web(&url, &[]).await, asked.lock().unwrap().len());
+            for _ in 0..2 {
+                let why = format!("{:#}", web.begin(BACK, "s", "n", "c").await.unwrap_err());
+                assert!(why.contains(if name == "issuer" { "OSTRO_OIDC_ISSUER" } else { name }), "{wrong}: {why}");
+                assert!(!why.contains("SECRET"), "{why}");
+            }
+            assert_eq!(asked.lock().unwrap().len(), asked_before + 1, "a failure is remembered for a moment");
+            *said.lock().unwrap() = before;
+        }
+        let provider =
+            super::Provider { http: Client::new(None).unwrap(), issuer: url.clone(), keys: None, plain: false };
+        let strict = Web { provider: provider.into(), ..web(&url, &[]).await };
+        let why = format!("{:#}", strict.begin(BACK, "s", "n", "c").await.unwrap_err());
+        assert!(why.contains("authorization_endpoint is not encrypted") && why.contains(PLAIN), "{why}");
+    }
+
+    #[tokio::test]
+    async fn an_answer_without_an_id_token_signs_nobody_in_and_is_not_repeated() {
+        for (status, answer, why) in [
+            (400, r#"{"error": "invalid_grant", "error_description": "SECRET"}"#, "answered 400 (invalid_grant)"),
+            (401, r#"{"error": "SECRET"}"#, "answered 401"),
+            (302, "SECRET", "answered 302"),
+            (200, "SECRET", "no ID token"),
+            (200, r#"{"access_token": "SECRET"}"#, "no ID token"),
+            (200, r#"{"id_token": ["SECRET"]}"#, "no ID token"),
+        ] {
+            let (url, ..) = code_flow(status, answer).await;
+            let Err(NotSignedIn::Refused(said)) = web(&url, &[]).await.exchange(BACK, "c", "v").await else { panic!() };
+            assert!(said.contains(why) && !said.contains("SECRET"), "{said}");
+        }
+        let (url, ..) = code_flow(503, "SECRET").await;
+        let web = web(&url, &[]).await;
+        let silent = async || match web.exchange(BACK, "c", "v").await {
+            Err(NotSignedIn::Silent(why)) => format!("{why:#}"),
+            other => panic!("{other:?}"),
+        };
+        assert!(silent().await.contains("answered 503"));
+        // Anybody can begin sign-ins, and each code that is exchanged has a connection.
+        let _all = web.places.try_acquire_many(64).unwrap();
+        assert!(silent().await.contains("64"));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn without_keys_nobody_is_let_in_and_the_provider_is_asked_ever_less_often() {
         let signer = Signer::new("k");
@@ -1094,7 +1565,7 @@ mod tests {
             };
             changed.or(usual).filter(|value| *value != "UNSET").map(str::to_owned)
         };
-        let oidc = Oidc::from(get, Client::new(None).unwrap().within(Duration::from_millis(1)));
+        let oidc = Oidc::from(get, Client::new(None).unwrap().within(Duration::from_millis(1))).await;
         oidc.map(|oidc| oidc.rules.clone()).map_err(|error| format!("{error:#}"))
     }
 
@@ -1135,10 +1606,24 @@ mod tests {
             ("OSTRO_OIDC_LEEWAY_S", "1m"),
             ("OSTRO_OIDC_LEEWAY_S", "601"),
             ("OSTRO_OIDC_LEEWAY_S", "60000"),
+            ("OSTRO_OIDC_CLIENT_ID", ""),
+            ("OSTRO_OIDC_CLIENT_ID", " "),
         ] {
             let said = settings(&[(name, wrong)]).await.err().unwrap_or_else(|| panic!("{name}={wrong}"));
             assert!(said.contains(name), "{name}={wrong}: {said}");
             assert_eq!(said.contains("can sign tokens"), wrong.starts_with("http://"), "{said}");
+        }
+        // Of the client that signs people in.
+        for (name, wrong) in [
+            ("OSTRO_OIDC_AUTH_URL", "http://sso.example.com/auth"),
+            ("OSTRO_OIDC_TOKEN_URL", "http://sso.example.com/token"),
+            ("OSTRO_OIDC_TOKEN_URL", ""),
+            ("OSTRO_OIDC_CLIENT_SECRET_FILE", "/nowhere/HIDDEN"),
+            ("OSTRO_OIDC_CLIENT_SECRET_FILE", ""),
+            ("OSTRO_OIDC_CLIENT_SECRET_FILE", "/dev/null"),
+        ] {
+            let said = settings(&[("OSTRO_OIDC_CLIENT_ID", "console"), (name, wrong)]).await.err().unwrap();
+            assert!(said.contains(name) && !said.contains("HIDDEN"), "{name}={wrong}: {said}");
         }
         for plain in [("OSTRO_OIDC_ISSUER", "http://127.0.0.1:1"), ("OSTRO_OIDC_JWKS_URL", "http://127.0.0.1:1/keys")] {
             settings(&[plain, ("OSTRO_OIDC_INSECURE_HTTP", "yes")]).await.unwrap();
