@@ -20,7 +20,7 @@ use crate::standby::{self, Follower, PAGE, POLL, Stop};
 
 /// Between two tries, after an error or while another server has the lock.
 const AGAIN: Duration = Duration::from_secs(5);
-/// The longest that one step may take. The store waits without end for a host that vanished, and a server that no
+/// The longest that one step may take. The projector waits without end for a host that vanished, and a server that no
 /// longer reaches the journal must not keep the lock from those that do. A first migration, or a page of small facts,
 /// takes well under a second, and a page is bounded in facts and in bytes. What a longer limit costs is only how late
 /// history may be.
@@ -31,9 +31,9 @@ const LONGEST: Duration = Duration::from_secs(60);
 /// Returns only when the journal holds what this binary cannot read, or is not the one that history was made from. The
 /// server goes on without it, and one of a newer binary can take the lock.
 ///
-/// `journal` is the node's own pool, of which this holds two connections at most: one that listens, and one while a
-/// page or a snapshot is read. It holds none while another server has the lock, and only the one that listens while
-/// history is written, so a slow history database takes no more. The leader's commits have a connection of their own.
+/// `journal` is the node's own pool, of which this holds one connection at most, while a page or a snapshot is read,
+/// and none while history is written, so a slow history database takes no more. Beside it there is one that listens,
+/// but not while another server has the lock. The leader's commits have a connection of their own.
 pub async fn run(journal: Store, history: History) {
     // An error is heard once in each outage. Not with a pace: that would let the same words through at every try.
     let mut heard = HashSet::new();

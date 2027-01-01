@@ -714,3 +714,34 @@ async fn an_older_stream_of_an_agent_is_fenced_off_by_a_newer_one() {
     let token = proto::Token { run: 1, task: 0, attempt: 1, nonce: 2 };
     assert_eq!(kill.message, Some(to_agent::Message::Kill(token)));
 }
+
+/// The read that the node's loop waits for is under way when nothing passes any more, and its answer never comes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_whose_read_of_the_journal_is_never_answered_leads_again() {
+    let Some(mut cluster) = Cluster::start("unanswered", &[]).await else { return };
+    put_flow(&cluster.addresses(), flow("f", &ONE, None)).await;
+    let (_, epoch) = cluster.lease().await.unwrap();
+    cluster.servers.iter_mut().for_each(cluster::Process::kill);
+    // The node's first look at the journal waits for this, so it is under way for certain.
+    let mut lock = cluster.db.begin().await.unwrap();
+    sqlx::raw_sql("lock table fact in access exclusive mode").execute(&mut *lock).await.unwrap();
+    let forwarder = Forwarder::start(address(&cluster.url)).await;
+    cluster.url = forwarder.url(&cluster.url);
+    cluster.servers[0] = cluster.server(0);
+    let waits = "select count(*) from pg_stat_activity where wait_event_type = 'Lock' and application_name = 'ostro'
+                 and datname = current_database()";
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while cluster.count(waits).await == 0 {
+        assert!(Instant::now() < deadline, "the node does not read the journal");
+        sleep(Duration::from_millis(20)).await;
+    }
+    forwarder.fall_silent();
+    let silent = Instant::now();
+    lock.rollback().await.unwrap();
+    assert_eq!(cluster.leader(epoch).await, (0, epoch + 1));
+    // The wait for the answer is given up after 35 s, and each idle connection that is as dead costs 1 s.
+    let (took, log) = (silent.elapsed(), cluster.log(0));
+    println!("it led {took:?} after the silence");
+    assert!(took < Duration::from_secs(50), "{took:?}\n{log}");
+    assert!(log.contains("cannot read the journal") && log.contains("no answer within 35s"), "{log}");
+}

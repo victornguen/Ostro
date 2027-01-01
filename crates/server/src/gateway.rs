@@ -386,10 +386,18 @@ impl Control for Gateway {
         let access = access::known(&request)?;
         self.term().await?;
         // Not this server's copy: one that asks nobody who calls has none.
-        let there = self.store.access().await.map_err(|error| {
-            warn!("cannot read the roles and grants: {error}");
-            Status::unavailable("the journal's database did not answer")
-        })?;
+        let unread = Status::unavailable("the journal's database did not answer");
+        let there = match timeout(access::READ, self.store.access()).await {
+            Ok(Ok(there)) => there,
+            Ok(Err(error)) => {
+                warn!("cannot read the roles and grants: {error}");
+                return Err(unread);
+            }
+            Err(_) => {
+                warn!("cannot read the roles and grants: no answer in {:?}", access::READ);
+                return Err(unread);
+            }
+        };
         let made =
             there.roles.into_iter().map(|(name, permissions)| proto::Role { name, permissions, built_in: false });
         let grants = there.grants.into_iter().map(|(subject, role)| proto::RoleGrant { subject, role });

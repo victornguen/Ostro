@@ -49,7 +49,7 @@ The leader sets `synchronous_commit = on`. That waits for a synchronous standby 
 
 ## Snapshots
 
-Folding the whole journal on every start would take longer and longer. So each standby writes a snapshot of its state every 300 seconds, when something has changed. `OSTRO_SNAPSHOT_SECS` changes the period. The last three snapshots are kept, in Postgres.
+Folding the whole journal on every start would take longer and longer. So each standby writes a snapshot of its state every 300 seconds, when something has changed. `OSTRO_SNAPSHOT_SECS` changes the period. The last three snapshots are kept, in Postgres. A snapshot that takes more than 35 seconds to send there is not written: see [when a connection falls silent](/learn/leader-and-standbys#when-a-connection-to-postgres-falls-silent).
 
 A server that starts loads the latest snapshot and folds only the facts after it. If it cannot read that snapshot, it does not try an older one. It stops following and never leads, because a newer build may have written things it would skip.
 

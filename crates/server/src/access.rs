@@ -23,8 +23,9 @@ use crate::oidc::names;
 
 /// How long after a look whether the roles changed the next one is.
 const LOOK: Duration = Duration::from_secs(2);
-/// How long one look waits for the database.
-const READ: Duration = Duration::from_secs(5);
+/// How long one look waits for the database, and whoever else reads the roles and grants: their read is several
+/// statements, and only one that is given up this soon ends before Postgres lets go of its last one.
+pub const READ: Duration = Duration::from_secs(5);
 /// How long a copy counts that no look could confirm. Long enough for a restart or a fail-over of the database, which
 /// is no reason to stop everybody, and short enough to bound a right that was taken away meanwhile.
 const UNCONFIRMED: Duration = Duration::from_secs(60);

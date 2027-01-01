@@ -266,7 +266,9 @@ async fn an_idle_agent_that_is_gone_leaves_a_row_without_a_fact() {
     let mut gone = Box::pin(asked.agent_gone(from(alice, proto::AgentGoneRequest { agent: "w1".into() })));
     let early = timeout(Duration::from_millis(500), &mut gone).await;
     assert!(early.is_err(), "told before it was recorded: {early:?}");
-    sqlx::raw_sql("drop trigger refuse on audit").execute(&cluster.db).await.unwrap();
+    // Dropping the trigger instead would lock the table and its partitions in another order than the batches do.
+    let accept = "create or replace function refuse() returns trigger language plpgsql as $$ begin return new; end $$";
+    sqlx::raw_sql(accept).execute(&cluster.db).await.unwrap();
     gone.await.unwrap();
 
     assert_eq!((agents().await, cluster.last_seq().await), (0, before));

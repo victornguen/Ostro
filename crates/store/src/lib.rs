@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use sqlx::migrate::Migrator;
-use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool, PgPoolOptions};
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgPoolOptions};
 use sqlx::{AssertSqlSafe, ConnectOptions, Connection};
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
@@ -14,6 +14,7 @@ mod audit;
 mod history;
 mod journal;
 mod memory;
+mod pool;
 pub use access::{Access, AccessChange, Changed};
 pub use archive::{ArchivedDay, Archiver, Day};
 pub use audit::{Actor, AuditFilter, AuditPage, AuditRow, NewAudit};
@@ -22,6 +23,8 @@ pub use history::{
     PastRun, PastTask, Pinned, Projector, Reach, Wanted,
 };
 pub use journal::{Entry, Held, LeaderInfo, MOST_BYTES, MOST_ROWS, NewFact, NewKey, Page, Tail};
+
+use pool::Pool;
 
 /// Sessions that are not a leader's. No holder may take this name: a takeover ends the old holder's sessions by name.
 const PLAIN_NAME: &str = "ostro";
@@ -104,7 +107,7 @@ pub struct Store {
 
 #[derive(Debug, Clone)]
 enum Journal {
-    Postgres(PgPool),
+    Postgres(Pool),
     Memory(memory::Memory),
 }
 
@@ -112,10 +115,17 @@ impl Store {
     pub async fn connect(url: &str, shard: i16, connections: u32) -> Result<Self, StoreError> {
         let options = journal_options(url)?;
         // A commit that hangs would block the core for good. A core that fails steps down and starts over.
-        let options =
-            options.application_name(PLAIN_NAME).options([("statement_timeout", "30s"), ("lock_timeout", "10s")]);
+        let options = options.application_name(PLAIN_NAME).options([
+            ("lock_timeout", "10s"),
+            // As the leader's: each time a connection falls silent, Postgres would keep the session for hours.
+            ("tcp_keepalives_idle", "5"),
+            ("tcp_keepalives_interval", "1"),
+            ("tcp_keepalives_count", "3"),
+        ]);
         let pool = PgPoolOptions::new().max_connections(connections).acquire_timeout(Duration::from_secs(10));
-        Ok(Self { journal: Journal::Postgres(pool.connect_with(options).await?), shard, committed: None })
+        let pool = Pool::new(pool, options, Duration::from_secs(30));
+        drop(pool.acquire().await?); // a server that cannot connect is not to start
+        Ok(Self { journal: Journal::Postgres(pool), shard, committed: None })
     }
 
     /// A journal of its own in this process's memory, gone with the last clone: they all share it. It answers as one in
@@ -130,7 +140,7 @@ impl Store {
         // In memory there is no schema.
         let Journal::Postgres(pool) = &self.journal else { return Ok(()) };
         // Not under a leader's name, so that a takeover cannot end a change halfway.
-        let options = (*pool.connect_options()).clone().application_name(PLAIN_NAME).options([
+        let options = pool.connect_options().application_name(PLAIN_NAME).options([
             // The later setting wins.
             ("statement_timeout", "0"),
             // A node that froze or vanished must not keep the locks of its change, nor the turn. Nor may a session stay
@@ -164,7 +174,7 @@ impl Store {
     pub async fn check_schema(&self) -> Result<(), StoreError> {
         let Journal::Postgres(pool) = &self.journal else { return Ok(()) }; // as in `migrate`
         let sql = AssertSqlSafe(format!("select version, checksum from {CHANGES}"));
-        let there: Vec<(i64, Vec<u8>)> = match sqlx::query_as(sql).fetch_all(pool).await {
+        let there: Vec<(i64, Vec<u8>)> = match pool.run(async |c| sqlx::query_as(sql).fetch_all(c).await).await {
             // No such table: no change was ever made here.
             Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("42P01") => vec![],
             there => there?,
@@ -181,7 +191,7 @@ impl Store {
     pub async fn create(&self) -> Result<(), StoreError> {
         let Journal::Postgres(pool) = &self.journal else { return Ok(()) }; // as in `migrate`
         let sql = "select to_regclass('core_lease') is null";
-        if sqlx::query_scalar(sql).fetch_one(pool).await? {
+        if pool.run(async |c| sqlx::query_scalar(sql).fetch_one(c).await).await? {
             self.migrate().await?; // nodes that start together wait for each other there
         }
         Ok(())
@@ -259,6 +269,21 @@ mod tests {
     #[test]
     fn the_first_migration_stays_alone() {
         assert_eq!(sqlx::migrate!().iter().map(|migration| migration.version).collect::<Vec<_>>(), [1]);
+    }
+
+    /// As Postgres says it of the session's socket.
+    #[tokio::test]
+    async fn postgres_looks_whether_anybody_is_at_the_other_end_of_a_plain_session() {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            assert!(std::env::var_os("CI").is_none(), "SKIPPED: TEST_DATABASE_URL is not set (and CI is set)");
+            return eprintln!("SKIPPED: TEST_DATABASE_URL is not set");
+        };
+        let store = Store::connect(&url, 0, 1).await.unwrap();
+        let Journal::Postgres(pool) = &store.journal else { panic!("in memory") };
+        let sql = "select array[current_setting('tcp_keepalives_idle'), current_setting('tcp_keepalives_interval'),
+                                current_setting('tcp_keepalives_count')]";
+        let set: Vec<String> = pool.run(async |c| sqlx::query_scalar(sql).fetch_one(c).await).await.unwrap();
+        assert_eq!(set, ["5", "1", "3"]);
     }
 
     /// Of the role `history`, Postgres itself would look there first.

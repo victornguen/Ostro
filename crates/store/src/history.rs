@@ -11,10 +11,11 @@ use std::time::Duration;
 use ostro_core::fact::{Cause, Fact, Feature, RunEnd, SkipReason, Trigger};
 use ostro_core::ir::Flow;
 use ostro_core::model::{Ms, RunId};
-use sqlx::postgres::{PgArguments, PgConnectOptions, PgConnection, PgPool, PgPoolOptions, PgRow, Postgres};
+use sqlx::postgres::{PgArguments, PgConnectOptions, PgConnection, PgPoolOptions, PgRow, Postgres};
 use sqlx::query::QueryAs;
 use sqlx::{AssertSqlSafe, ConnectOptions, Connection, FromRow};
 
+use crate::pool::Pool;
 use crate::{PLAIN_NAME, StoreError};
 
 /// The first half of the lock's key, the shard being the second. Two integers never meet the one big integer that
@@ -222,8 +223,8 @@ pub struct PastOutputs {
 #[derive(Debug, Clone)]
 pub struct History {
     /// The reads': the server gives up a statement of theirs after 3 s, and a connection is waited for 2 s. Neither
-    /// bounds a whole call, and a server that has gone silent is waited for: the caller sets its own limit.
-    pool: PgPool,
+    /// bounds a whole call, which makes several: the caller sets its own limit.
+    pool: Pool,
     shard: i16,
 }
 
@@ -239,17 +240,19 @@ impl History {
             ("search_path", SCHEMA),
             ("plan_cache_mode", "force_custom_plan"),
             ("idle_in_transaction_session_timeout", "60s"),
+            // As a leader's: Postgres drops the sessions of a node that vanished, and with the projector's the lock.
+            ("tcp_keepalives_idle", "5"),
+            ("tcp_keepalives_interval", "1"),
+            ("tcp_keepalives_count", "3"),
         ]);
-        let pool = PgPoolOptions::new()
-            .max_connections(READERS)
-            .acquire_timeout(Duration::from_secs(2))
-            .connect_lazy_with(options.options([("statement_timeout", "3s")]));
-        Ok(Self { pool, shard })
+        let pool = PgPoolOptions::new().max_connections(READERS).acquire_timeout(Duration::from_secs(2));
+        Ok(Self { pool: Pool::new(pool, options, Duration::from_secs(3)), shard })
     }
 
     /// Runs that ended, the latest end first, and how far history had got when they were read.
     pub async fn ended(&self, wanted: &Wanted<'_>) -> Result<(Reach, Vec<EndedRun>), StoreError> {
-        let mut read = self.pool.begin_with(READ).await?;
+        let mut session = self.pool.acquire().await?;
+        let mut read = session.begin_with(READ).await?;
         let reach = self.reach(&mut read).await?;
         let rows: Vec<EndedRow> = self.asked(sqlx::query_as(ENDED), wanted).fetch_all(&mut *read).await?;
         read.commit().await?;
@@ -264,7 +267,8 @@ impl History {
         most: i64,
         since: Ms,
     ) -> Result<(Reach, Vec<EndedRun>, i64), StoreError> {
-        let mut read = self.pool.begin_with(READ).await?;
+        let mut session = self.pool.acquire().await?;
+        let mut read = session.begin_with(READ).await?;
         let reach = self.reach(&mut read).await?;
         let wanted = Wanted { flow, most, ..Wanted::default() };
         let rows: Vec<EndedRow> = self.asked(sqlx::query_as(ENDED), &wanted).fetch_all(&mut *read).await?;
@@ -276,7 +280,8 @@ impl History {
 
     /// `None`: history has no such run that ended.
     pub async fn past(&self, run: RunId) -> Result<(Reach, Option<PastRun>), StoreError> {
-        let mut read = self.pool.begin_with(READ).await?;
+        let mut session = self.pool.acquire().await?;
+        let mut read = session.begin_with(READ).await?;
         let reach = self.reach(&mut read).await?;
         let row: Option<EndedRow> =
             sqlx::query_as(ONE_ENDED).bind(self.shard).bind(run).fetch_optional(&mut *read).await?;
@@ -321,7 +326,8 @@ impl History {
 
     /// `None`: history has no such run that ended.
     pub async fn pinned(&self, run: RunId) -> Result<(Reach, Option<Pinned>), StoreError> {
-        let mut read = self.pool.begin_with(READ).await?;
+        let mut session = self.pool.acquire().await?;
+        let mut read = session.begin_with(READ).await?;
         let reach = self.reach(&mut read).await?;
         let sql = "select r.params_json, v.graph_json
                    from run r join flow_version v using (shard, flow, version)
@@ -337,7 +343,7 @@ impl History {
     pub async fn attempts(&self, run: RunId, position: i32) -> Result<i64, StoreError> {
         let sql = "select attempts from task where shard = $1 and run = $2 and position = $3";
         let asked = sqlx::query_scalar(sql).bind(self.shard).bind(run).bind(position);
-        Ok(asked.fetch_optional(&self.pool).await?.unwrap_or(0))
+        Ok(self.pool.run(async |c| asked.fetch_optional(c).await).await?.unwrap_or(0))
     }
 
     /// What the tasks at these positions of a run returned, in the order asked for. One that is not in the answer has
@@ -352,7 +358,7 @@ impl History {
                    where t.outputs_json is not null
                    order by p.place";
         let asked = sqlx::query_as(sql).bind(self.shard).bind(run).bind(positions).bind(MOST_OUTPUT_BYTES);
-        Ok(asked.fetch_all(&self.pool).await?)
+        Ok(self.pool.run(async |c| asked.fetch_all(c).await).await?)
     }
 
     /// For the test that each question meets its index: the plan of what [`History::ended`] sends, with the same
@@ -360,7 +366,7 @@ impl History {
     #[doc(hidden)]
     pub async fn plan(&self, wanted: &Wanted<'_>) -> Result<Vec<String>, StoreError> {
         let query = sqlx::query_as(AssertSqlSafe(format!("explain (costs off) {ENDED}")));
-        let lines: Vec<(String,)> = self.asked(query, wanted).fetch_all(&self.pool).await?;
+        let lines: Vec<(String,)> = self.pool.run(async |c| self.asked(query, wanted).fetch_all(c).await).await?;
         Ok(lines.into_iter().map(|line| line.0).collect())
     }
 
@@ -368,7 +374,8 @@ impl History {
     #[doc(hidden)]
     pub async fn count_plan(&self, flow: Option<&str>, since: Ms) -> Result<Vec<String>, StoreError> {
         let query = sqlx::query_as(AssertSqlSafe(format!("explain (costs off) {FAILED_SINCE}")));
-        let lines: Vec<(String,)> = query.bind(self.shard).bind(since).bind(flow).fetch_all(&self.pool).await?;
+        let lines: Vec<(String,)> =
+            self.pool.run(async |c| query.bind(self.shard).bind(since).bind(flow).fetch_all(c).await).await?;
         Ok(lines.into_iter().map(|line| line.0).collect())
     }
 
@@ -408,19 +415,15 @@ impl History {
 
     /// The right to write, `None` while another session has it. Brings the schema up to date first.
     pub async fn projector(&self) -> Result<Option<Projector>, StoreError> {
-        let options = (*self.pool.connect_options()).clone().options([
+        let options = self.pool.connect_options().options([
             // The reads' time limit is not for migrations and batches. The later setting wins.
             ("statement_timeout", "0"),
             // Rows and cursor are lost together, and the journal still has the facts.
             ("synchronous_commit", "off"),
-            // As a leader's: Postgres drops the session of a node that vanished, and with it the lock.
-            // ponytail: a node that froze between two batches but is still there keeps the lock until it wakes, and
-            // history waits. Give the lock a lease, as the core's, if that ever takes too long.
-            ("tcp_keepalives_idle", "5"),
-            ("tcp_keepalives_interval", "1"),
-            ("tcp_keepalives_count", "3"),
         ]);
         let mut connection = options.connect().await?;
+        // ponytail: a node that froze between two batches but is still there keeps the lock until it wakes, and history
+        // waits. Give the lock a lease, as the core's, if that ever takes too long.
         let sql = "select pg_try_advisory_lock($1, $2)";
         if !sqlx::query_scalar(sql).bind(LOCK).bind(i32::from(self.shard)).fetch_one(&mut connection).await? {
             return Ok(None);
@@ -1127,7 +1130,7 @@ mod tests {
             assert!(std::env::var_os("CI").is_none(), "SKIPPED: TEST_DATABASE_URL is not set (and CI is set)");
             return eprintln!("SKIPPED: TEST_DATABASE_URL is not set");
         };
-        let admin = PgPool::connect(&admin_url).await.unwrap();
+        let admin = sqlx::PgPool::connect(&admin_url).await.unwrap();
         let name = "ostro_test_history_idle";
         let sql = [format!("drop database if exists {name} with (force)"), format!("create database {name}")];
         for sql in sql {
@@ -1136,9 +1139,15 @@ mod tests {
         let history = History::new(&format!("{}/{name}", admin_url.rsplit_once('/').unwrap().0), 0).unwrap();
         let mut projector = history.projector().await.unwrap().unwrap();
         let show = "show idle_in_transaction_session_timeout";
-        let read: String = sqlx::query_scalar(show).fetch_one(&history.pool).await.unwrap();
+        let read: String = history.pool.run(async |c| sqlx::query_scalar(show).fetch_one(c).await).await.unwrap();
         let write: String = sqlx::query_scalar(show).fetch_one(&mut projector.connection).await.unwrap();
         assert_eq!([read, write], ["1min", "1min"]);
+        // And it finds out by itself that a server is gone.
+        let sql = "select array[current_setting('tcp_keepalives_idle'), current_setting('tcp_keepalives_interval'),
+                                current_setting('tcp_keepalives_count')]";
+        let read: Vec<String> = history.pool.run(async |c| sqlx::query_scalar(sql).fetch_one(c).await).await.unwrap();
+        let write: Vec<String> = sqlx::query_scalar(sql).fetch_one(&mut projector.connection).await.unwrap();
+        assert_eq!([read, write], [["5", "1", "3"], ["5", "1", "3"]]);
         drop(projector);
         let sql = format!("drop database {name} with (force)");
         sqlx::raw_sql(AssertSqlSafe(sql)).execute(&admin).await.unwrap();

@@ -53,7 +53,8 @@ anything else, as before.
   Postgres ends a session that hears nothing for 5 s while no statement runs (`idle_session_timeout`, from Postgres 14
   on). So a lost connection is noticed about 5 s
   after the host vanished, or at most about 10 s after the end of the statement that was running. The node says so once,
-  and makes the change again 5 s later.
+  and makes the change again 5 s later. The node's other connections are as silent then, and it asks for the lease once
+  it has given them up: at most about 35 s after they fell silent, and 1 s more for each idle one (0008).
 - The same limit of Postgres takes the turn from a node that froze. While a statement of it runs, the turn stays its own
   until that ends.
 - A session that makes changes gives up waiting for a table's lock after 200 ms, and each file sets its own

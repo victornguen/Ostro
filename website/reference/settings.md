@@ -39,6 +39,7 @@ file.
 - Default: none. Required.
 - Wrong: without it the server does not start: `OSTRO_DATABASE_URL is not set`. At start the server creates its schema
   there, or brings it up to date.
+- A server holds up to 14 connections to it: see [Connections a server holds](/learn/leader-and-standbys#connections-a-server-holds).
 
 ### OSTRO_LISTEN
 
@@ -156,6 +157,7 @@ A Postgres database in which every run that ended is kept, for the console. Noth
 - Allowed: a URL with `://`.
 - Wrong: a value without `://`, the empty one too, stops the start. A database that is away does not: the server
   connects when it first needs to.
+- A server holds up to 5 connections to it: see [Connections a server holds](/learn/leader-and-standbys#connections-a-server-holds).
 
 ### OSTRO_CONSOLE_LISTEN
 

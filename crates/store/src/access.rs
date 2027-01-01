@@ -1,7 +1,11 @@
 //! Roles and grants, which say who may do what. Rows beside the journal: no fact of it, and no part of the core's
 //! state. What a role, a permission or a subject may be is for the caller to check: here they are text.
 
+use std::io;
+
 use serde_json::json;
+use sqlx::Connection;
+use sqlx::postgres::PgConnection;
 
 use crate::audit::{self, Actor};
 use crate::{Journal, Store, StoreError};
@@ -51,9 +55,13 @@ impl Store {
     pub async fn access(&self) -> Result<Access, StoreError> {
         // Nothing asks who calls where the journal is in memory.
         let Journal::Postgres(pool) = &self.journal else { return Ok(Access::default()) };
+        pool.run(async |c| self.read_access(c).await).await
+    }
+
+    async fn read_access(&self, connection: &mut PgConnection) -> Result<Access, StoreError> {
         // All three as of one moment: a role from before a change and a grant from after it could give what nobody
         // gave.
-        let mut read = pool.begin_with("begin isolation level repeatable read read only").await?;
+        let mut read = connection.begin_with("begin isolation level repeatable read read only").await?;
         let version = sqlx::query_scalar(VERSION).bind(self.shard).fetch_one(&mut *read).await?;
         let sql = "select name, permissions from access_role where shard = $1 order by name";
         let roles = sqlx::query_as(sql).bind(self.shard).fetch_all(&mut *read).await?;
@@ -65,7 +73,7 @@ impl Store {
     /// [`Access::version`] alone.
     pub async fn access_version(&self) -> Result<i64, StoreError> {
         let Journal::Postgres(pool) = &self.journal else { return Ok(0) };
-        Ok(sqlx::query_scalar(VERSION).bind(self.shard).fetch_one(pool).await?)
+        Ok(pool.run(async |c| sqlx::query_scalar(VERSION).bind(self.shard).fetch_one(c).await).await?)
     }
 
     /// Makes the change if the lease is still of `epoch`, and records in the same transaction that `by` asked for it. One
@@ -73,7 +81,23 @@ impl Store {
     /// connection is for the journal.
     pub async fn change_access(&self, epoch: i64, change: &AccessChange, by: &Actor) -> Result<Changed, StoreError> {
         let Journal::Postgres(pool) = &self.journal else { return Err(StoreError::NoRoles) };
-        let mut writes = pool.begin().await?;
+        pool.run(async |c| self.write_access(c, epoch, change, by).await).await.map_err(|error| match error {
+            // Given up, maybe with the commit under way.
+            StoreError::Database(sqlx::Error::Io(late)) if late.kind() == io::ErrorKind::TimedOut => {
+                StoreError::Unknown(late.into())
+            }
+            error => error,
+        })
+    }
+
+    async fn write_access(
+        &self,
+        connection: &mut PgConnection,
+        epoch: i64,
+        change: &AccessChange,
+        by: &Actor,
+    ) -> Result<Changed, StoreError> {
+        let mut writes = connection.begin().await?;
         // The leader's batches wait for the row that is locked next, and so does the next takeover, which does not know
         // this session: one whose other end is gone must not keep it. The first is as for a batch.
         let limits = "set local synchronous_commit = on; set local statement_timeout = '5s';

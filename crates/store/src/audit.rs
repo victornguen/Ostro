@@ -6,7 +6,7 @@ use std::time::Duration;
 use ostro_core::model::Ms;
 use serde_json::{Value as Json, json};
 use sqlx::postgres::PgConnection;
-use sqlx::{AssertSqlSafe, Postgres, QueryBuilder};
+use sqlx::{AssertSqlSafe, Connection, Postgres, QueryBuilder};
 use tokio::time::timeout;
 
 use crate::{Journal, Store, StoreError};
@@ -194,7 +194,8 @@ impl Store {
         }
         // In the order of the partitions, so that Postgres reads the newest day first and stops at the limit.
         sql.push(" order by at desc, id desc limit ").push_bind(i64::from(limit) + 1);
-        let mut reads = pool.begin().await?;
+        let mut session = pool.acquire().await?;
+        let mut reads = timeout(ANSWER, session.begin()).await.map_err(|_| StoreError::Slow)??;
         let (mut rows, mut bytes) = (Vec::new(), 0);
         let read = async {
             // So that Postgres gives up too. It ends with the transaction, and the connection is used again.

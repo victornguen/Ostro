@@ -257,8 +257,8 @@ async fn serve() -> anyhow::Result<()> {
     let holder = format!("{listen}/{}/{started}", std::process::id());
     // A name the database would refuse would keep the node from ever leading: refuse it now.
     drop(Store::connect_as(&url, shard, &holder).await.with_context(|| format!("the holder name {holder}"))?);
-    // The leader writes on a connection of its own. These are for the journal's tail, which keeps one, and a second one
-    // on the server that writes history; for reads, snapshots, upkeep and the gateway.
+    // The leader writes on a connection of its own, and the journal's tail listens on one, with a second one on the
+    // server that writes history. These are for reads, snapshots, upkeep and the gateway.
     let plain = Store::connect(&url, shard, 10).await?;
     plain.create().await?; // an existing schema is brought up to date beside the node's loop
     if let Some(decider) = access.decider() {

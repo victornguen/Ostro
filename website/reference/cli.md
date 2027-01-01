@@ -114,7 +114,7 @@ Where a command refuses, the message is the server's. These can come from any co
 | `… may not call …: it needs the permission …` | The servers ask who calls, and no [role](/guides/roles) of yours, or [the service that decides](/guides/policy-service), allows the command. |
 | `nothing was changed: the name … of this caller …` | [The record of who did what](/guides/audit#when-a-change-cannot-be-recorded) cannot hold the caller's name and groups. |
 | `this node is a standby` | No server in the list leads. |
-| `the leader stepped down; the change may or may not have been made` | The leader changed meanwhile. Look, then ask again. |
+| `the leader stepped down; the change may or may not have been made` | The leader changed meanwhile, or the database did not answer a change of roles or grants. Look, then ask again. |
 
 ### serve
 

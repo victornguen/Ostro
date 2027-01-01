@@ -104,7 +104,7 @@ python -m ostro run MODULE[:FLOW] [--param NAME=VALUE]... [--params FILE] [--par
 | `… may not call …: it needs the permission …` | Серверы спрашивают, кто обращается, и ни одна ваша [роль](/ru/guides/roles) или [сервис, который решает](/ru/guides/policy-service), не разрешает эту команду. |
 | `nothing was changed: the name … of this caller …` | [Запись о том, кто что сделал](/ru/guides/audit#когда-изменение-нельзя-записать), не может вместить имя и группы вызывающего. |
 | `this node is a standby` | Ни один сервер из списка не лидер. |
-| `the leader stepped down; the change may or may not have been made` | Тем временем сменился лидер. Проверьте, затем повторите. |
+| `the leader stepped down; the change may or may not have been made` | Тем временем сменился лидер, или база данных не ответила на изменение ролей или выдач. Проверьте, затем повторите. |
 
 ### serve
 

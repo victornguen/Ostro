@@ -63,8 +63,8 @@ const AGENTS: Duration = Duration::from_secs(1);
 const CHANGE: Duration = Duration::from_secs(5);
 /// How often the log hears that the lease, or history, cannot be read.
 const PACE: Duration = Duration::from_secs(5);
-/// How long a read of history may take, the wait for a connection included. The pool's own limits do not bound it: a
-/// server that has gone silent after connecting is waited for. A read of object storage is given the same.
+/// How long a read of history may take, the wait for a connection included. The pool's own limits do not bound it:
+/// they are for each of its statements. A read of object storage is given the same.
 const HISTORY: Duration = Duration::from_secs(3);
 /// How long the node may take to say whether it has the run of a task, the wait for a turn included. History can answer
 /// for a run that ended also when the node cannot.

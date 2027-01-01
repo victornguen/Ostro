@@ -73,7 +73,7 @@ one flow or of all, as many as asked from none to 50, and how many failed: the r
 as failed no earlier than 24 hours before the answering node's clock. Cancelled runs are not counted, and a run that
 history lacks for a gap is not counted either. All three say how far history has got, which may be behind the node that
 answers. They take no turn of the node's loop and read no lease. Each read has 3 s, the wait for a connection included:
-the read pool of 4 connections does not bound a whole call, since a database that has gone silent is waited for. What
+the limits of the read pool of 4 connections are for one statement each (0008), and a call makes several. What
 went wrong goes to the log, and the browser is told one of two things, neither with the store's words. A stored flow,
 task state or trigger that this binary cannot read, as a newer server may write them, gives "this server cannot read
 what history holds of this run". An outcome or a cause of failure that it does not know fails the read itself and comes
@@ -163,12 +163,10 @@ console:
   same millisecond, nor if the journal has let go of it.
 - **Calls of history are not limited in number**, only the past pages that are built at once. The pool and the 3 s bound
   each read, not how many ask.
-- **A read that was given up can keep one of the read pool's 4 connections.** sqlx 0.9.1 tests a dropped connection with
-  a ping before it takes it back, without a limit, and sets no keepalive on its socket. So when history's database stops
-  answering and does not close the connection, a read keeps the connection it had until the database answers or the
-  socket fails. With all 4 held, every call of history on that node is refused after the pool's wait of 2 s; scheduling
-  is not touched. By the code of sqlx, not run: a connection that hangs while it is made, or while it is checked before
-  use, is dropped at that wait and keeps nothing.
+- **A read that was given up keeps one of the read pool's 4 connections for up to 8 s** when history's database stops
+  answering and does not close the connection (0008; until 2027-01-01 for as long as the socket lived). With all 4 held,
+  calls of history on that node are refused after the pool's wait of 2 s; scheduling is not touched. The readers'
+  sessions have the projector's TCP keepalives, so Postgres does not keep dead ones for hours.
 - **Only the spans of a past run's page are capped in bytes.** Its task rows, with their reasons, its edges and params
   are what a node's own page of the run holds, and the flow and the params bound them; how large edges can get is in
   0015, "Limits known". The two places bound the pages being built and the runs being read, not the answers that wait to

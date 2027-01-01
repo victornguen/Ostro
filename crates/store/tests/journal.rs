@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use ostro_store::{Actor, AuditFilter, MOST_BYTES, NewAudit, NewFact, NewKey, Store, StoreError};
+use ostro_store::{AccessChange, Actor, AuditFilter, MOST_BYTES, NewAudit, NewFact, NewKey, Store, StoreError};
 use sqlx::postgres::PgConnectOptions;
 
 const LEASE: Duration = Duration::from_secs(10);
@@ -830,5 +830,236 @@ async fn upkeep_makes_the_days_of_both_tables() {
     store.keep_partitions().await.unwrap();
     let all = Some(Vec::from_iter(0..=7));
     assert_eq!((days("fact").await, days("audit").await), (all.clone(), all));
+    drop_database(&url).await;
+}
+
+/// The database's address by way of this process. From the signal on, nothing passes on the connections that are open
+/// then, and nothing closes them, as when a host vanishes. New ones work.
+async fn through(url: &str) -> (String, tokio::sync::watch::Sender<()>) {
+    let options: PgConnectOptions = url.parse().unwrap();
+    let target = format!("{}:{}", options.get_host(), options.get_port());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (silent, silenced) = tokio::sync::watch::channel(());
+    tokio::spawn(async move {
+        loop {
+            let (mut inbound, _) = listener.accept().await.unwrap();
+            let (target, mut silenced) = (target.clone(), silenced.clone());
+            silenced.mark_unchanged();
+            tokio::spawn(async move {
+                let mut outbound = tokio::net::TcpStream::connect(target).await.unwrap();
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                    _ = silenced.changed() => std::future::pending().await,
+                }
+            });
+        }
+    });
+    let (server, name) = url.rsplit_once('/').unwrap();
+    (format!("{}@127.0.0.1:{port}/{name}", server.rsplit_once('@').unwrap().0), silent)
+}
+
+/// How long the store takes until it answers again, whatever it refuses before that.
+async fn answers_again(store: &Store) -> Duration {
+    let start = Instant::now();
+    let again = async { while store.last_seq().await.is_err() {} };
+    assert!(tokio::time::timeout(Duration::from_secs(60), again).await.is_ok(), "it never answers again");
+    start.elapsed()
+}
+
+/// Otherwise each one costs whoever gets it the whole wait for a connection, one after the other.
+#[tokio::test]
+async fn an_idle_connection_that_fell_silent_is_replaced_at_once() {
+    let Some(url) = database("silent_idle").await else { return };
+    let (by_way, silent) = through(&url).await;
+    let store = Store::connect(&by_way, 0, 1).await.unwrap();
+    store.last_seq().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await; // it is back in the pool
+    silent.send_replace(());
+    tokio::time::timeout(Duration::from_secs(3), store.last_seq()).await.expect("it was not replaced").unwrap();
+    drop_database(&url).await;
+}
+
+/// The caller's own limit ends the wait, and must not cost the pool the connection's place for good.
+#[tokio::test]
+async fn a_read_that_was_given_up_on_a_silent_connection_frees_its_place() {
+    let Some(url) = database("silent_read").await else { return };
+    let observer = sqlx::PgPool::connect(&url).await.unwrap();
+    let (by_way, silent) = through(&url).await;
+    let store = Store::connect(&by_way, 0, 1).await.unwrap();
+    let mut lock = observer.begin().await.unwrap();
+    sqlx::raw_sql("lock table core_lease in access exclusive mode").execute(&mut *lock).await.unwrap();
+    let given_up = tokio::time::timeout(Duration::from_secs(1), store.last_seq()).await;
+    assert!(given_up.is_err(), "the read did not wait for the lock: {given_up:?}");
+    silent.send_replace(());
+    lock.rollback().await.unwrap();
+    // As long as Postgres might still be at the statement, had it only been slow.
+    let took = answers_again(&store).await;
+    println!("free {took:?} after the silence");
+    assert!(took < Duration::from_secs(40), "{took:?}");
+    drop_database(&url).await;
+}
+
+/// The longest that a silent connection keeps its place: this read gives up 5 s after the silence at most, and how long
+/// Postgres has been at its last statement then is not known. No sooner either: it may be at it for 30 s more.
+#[tokio::test]
+async fn a_read_of_the_record_that_was_given_up_on_a_silent_connection_frees_its_place() {
+    let Some(url) = database("silent_record").await else { return };
+    let observer = sqlx::PgPool::connect(&url).await.unwrap();
+    let (by_way, silent) = through(&url).await;
+    let store = Store::connect(&by_way, 0, 1).await.unwrap();
+    let mut lock = observer.begin().await.unwrap();
+    sqlx::raw_sql("lock table audit in access exclusive mode").execute(&mut *lock).await.unwrap();
+    let filter = AuditFilter::default();
+    let (given_up, since) =
+        tokio::join!(tokio::time::timeout(Duration::from_secs(60), store.audit(&filter, 1)), async {
+            waiting(&observer, &["ostro"]).await;
+            silent.send_replace(());
+            lock.rollback().await.unwrap();
+            Instant::now()
+        });
+    assert!(matches!(given_up, Ok(Err(StoreError::Slow))), "{given_up:?}");
+    answers_again(&store).await;
+    let took = since.elapsed();
+    println!("free {took:?} after the silence");
+    assert!((35..45).contains(&took.as_secs()), "{took:?}");
+    drop_database(&url).await;
+}
+
+/// As the projector does after each of its failures.
+#[tokio::test]
+async fn a_tail_that_is_dropped_on_a_silent_connection_costs_the_store_none() {
+    let Some(url) = database("silent_tail").await else { return };
+    let (by_way, silent) = through(&url).await;
+    let store = Store::connect(&by_way, 0, 1).await.unwrap();
+    let tail = store.listen().await.unwrap();
+    silent.send_replace(());
+    drop(tail);
+    let took = answers_again(&store).await;
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    drop_database(&url).await;
+}
+
+/// Nobody else limits that wait. The change was sent, so it may have been made.
+#[tokio::test]
+async fn a_change_of_access_that_is_never_answered_is_given_up_as_unknown() {
+    let Some(url) = database("silent_change").await else { return };
+    let observer = sqlx::PgPool::connect(&url).await.unwrap();
+    leader(&url, "journal-silent-change").await.take_over("journal-silent-change", "a:1", LEASE).await.unwrap();
+    let (by_way, silent) = through(&url).await;
+    let store = Store::connect(&by_way, 0, 1).await.unwrap();
+    let mut lock = observer.begin().await.unwrap();
+    sqlx::query("select from core_lease for update").execute(&mut *lock).await.unwrap();
+    let change = AccessChange::PutRole { name: "r".into(), permissions: vec!["read".into()] };
+    let by = Actor::default();
+    let (changed, took) = tokio::join!(
+        async {
+            let start = Instant::now();
+            let changed = tokio::time::timeout(Duration::from_secs(60), store.change_access(1, &change, &by)).await;
+            (changed.expect("nothing ends the wait"), start.elapsed())
+        },
+        async {
+            waiting(&observer, &["ostro"]).await;
+            silent.send_replace(());
+            lock.rollback().await.unwrap();
+        }
+    )
+    .0;
+    assert!(matches!(changed, Err(StoreError::Unknown(_))), "{changed:?}");
+    assert!((35..45).contains(&took.as_secs()), "{took:?}");
+    store.last_seq().await.unwrap();
+    drop_database(&url).await;
+}
+
+/// Whoever gives up a statement leaves it running at Postgres. If its place were free before it ends, callers that come
+/// again and again would open ever more sessions, just when the database is slow.
+#[tokio::test]
+async fn reads_that_are_given_up_take_no_more_sessions_than_the_pool_has_places() {
+    let Some(url) = database("slow_reads").await else { return };
+    let observer = sqlx::PgPool::connect(&url).await.unwrap();
+    // The pool under test is the only one here, once the session that made the schema is gone.
+    let sessions = async || -> i64 {
+        let sql =
+            "select count(*) from pg_stat_activity where application_name = 'ostro' and datname = current_database()";
+        sqlx::query_scalar(sql).fetch_one(&observer).await.unwrap()
+    };
+    let start = Instant::now();
+    while sessions().await > 0 {
+        assert!(start.elapsed() < Duration::from_secs(5), "the session that made the schema stays");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let store = Store::connect(&url, 0, 2).await.unwrap();
+    // Each read waits for this lock until Postgres ends it after 10 s.
+    let mut lock = observer.begin().await.unwrap();
+    sqlx::raw_sql("lock table core_lease in access exclusive mode").execute(&mut *lock).await.unwrap();
+    let mut callers = tokio::task::JoinSet::new();
+    for _ in 0..6 {
+        let store = store.clone();
+        callers.spawn(async move {
+            loop {
+                drop(tokio::time::timeout(Duration::from_secs(1), store.last_seq()).await);
+            }
+        });
+    }
+    let (start, mut most) = (Instant::now(), 0);
+    while start.elapsed() < Duration::from_secs(15) {
+        most = most.max(sessions().await);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    callers.shutdown().await;
+    lock.rollback().await.unwrap();
+    assert_eq!(most, 2);
+    drop_database(&url).await;
+}
+
+/// The connection is there, and falls silent with the statement that would make it listen.
+#[tokio::test]
+async fn a_tail_that_gets_no_answer_when_it_begins_is_given_up() {
+    let Some(url) = database("silent_listen").await else { return };
+    let options: PgConnectOptions = url.parse().unwrap();
+    let target = format!("{}:{}", options.get_host(), options.get_port());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let (inbound, _) = listener.accept().await.unwrap();
+            let outbound = tokio::net::TcpStream::connect(&target).await.unwrap();
+            let ((mut asks, mut told), (mut answers, mut to)) = (inbound.into_split(), outbound.into_split());
+            tokio::spawn(async move { tokio::io::copy(&mut answers, &mut told).await });
+            tokio::spawn(async move {
+                let mut bytes = vec![0; 1 << 16];
+                loop {
+                    let read = tokio::io::AsyncReadExt::read(&mut asks, &mut bytes).await.unwrap_or(0);
+                    if read == 0 {
+                        break;
+                    }
+                    if bytes[..read].windows(6).any(|word| word == b"LISTEN") {
+                        std::future::pending::<()>().await;
+                    }
+                    tokio::io::AsyncWriteExt::write_all(&mut to, &bytes[..read]).await.unwrap();
+                }
+            });
+        }
+    });
+    let (server, name) = url.rsplit_once('/').unwrap();
+    let by_way = format!("{}@127.0.0.1:{port}/{name}", server.rsplit_once('@').unwrap().0);
+    let store = Store::connect(&by_way, 0, 1).await.unwrap();
+    let listens = tokio::time::timeout(Duration::from_secs(20), store.listen()).await.expect("nothing ends the wait");
+    assert!(matches!(listens, Err(StoreError::Slow)), "{:?}", listens.err());
+    drop_database(&url).await;
+}
+
+/// sqlx would listen again by itself, and wait for that without a limit. Who reads the tail does it, with one.
+#[tokio::test]
+async fn a_tail_whose_session_ended_says_so() {
+    let Some(url) = database("ended_tail").await else { return };
+    let observer = sqlx::PgPool::connect(&url).await.unwrap();
+    let store = Store::connect(&url, 0, 1).await.unwrap();
+    let mut tail = store.listen().await.unwrap();
+    let sql = "select count(pg_terminate_backend(pid)) from pg_stat_activity
+               where query like 'LISTEN%' and datname = current_database()";
+    assert_eq!(sqlx::query_scalar::<_, i64>(sql).fetch_one(&observer).await.unwrap(), 1);
+    let heard = tokio::time::timeout(Duration::from_secs(5), tail.recv()).await.expect("it listens on");
+    assert!(heard.is_err(), "{heard:?}");
     drop_database(&url).await;
 }

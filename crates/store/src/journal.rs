@@ -1,16 +1,18 @@
 //! The facts journal: the leader appends batches of facts in fenced transactions, standbys and readers tail them.
 //! The store does not read facts: it keeps the kind and the bytes that the core encoded.
 
+use std::io;
 use std::time::Duration;
 
 use ostro_core::model::{Ms, RunId};
 use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
-use sqlx::{AssertSqlSafe, ConnectOptions};
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection};
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 use tracing::warn;
 
 use crate::audit::{NewAudit, as_json};
+use crate::pool::Pool;
 use crate::{Journal, PLAIN_NAME, Store, StoreError, journal_options, millis};
 
 /// A batch with more rows than this would take long enough to write to cost the lease.
@@ -36,6 +38,8 @@ const CHANNEL: &str = "ostro_journal";
 const TELL: Duration = Duration::from_secs(2);
 /// The pause after one that failed.
 const TELL_AGAIN: Duration = Duration::from_secs(1);
+/// How long it may take until a tail listens, its connection included, for the same reason.
+const LISTEN: Duration = Duration::from_secs(10);
 
 /// Facts of shard `$1` after seq `$2` for which `$only` holds, in ascending seq: at most `$3`, and none that takes their
 /// payloads over `$4` bytes but the first. Beside each what `$before` selects. One statement, so that this is of the same
@@ -123,7 +127,8 @@ pub struct Tail {
 
 impl Tail {
     /// The newest `last_seq` after a commit. Notifications sent while the connection was down are lost without a word,
-    /// so callers also poll. Of a journal in memory it never returns.
+    /// so callers also poll. After an error, begin again with [`Store::listen`]. Of a journal in memory it never
+    /// returns.
     pub async fn recv(&mut self) -> Result<i64, StoreError> {
         // Only followers wait for this, and they poll too; the one node of a journal in memory soon leads, and then
         // needs no telling. An error would be reported and tried again for ever, and an answer without a commit would
@@ -131,7 +136,10 @@ impl Tail {
         // ponytail: wake it from `append` when several nodes in one process must follow each other within a poll.
         let Some(listener) = &mut self.listener else { return std::future::pending().await };
         loop {
-            let notification = listener.recv().await?;
+            // `None`: the connection is gone. sqlx would make another and wait for that to listen without a limit.
+            let Some(notification) = listener.try_recv().await? else {
+                return Err(sqlx::Error::from(io::Error::from(io::ErrorKind::ConnectionReset)).into());
+            };
             if let Some((shard, seq)) = notification.payload().split_once(':')
                 && shard.parse() == Ok(self.shard)
                 && let Ok(seq) = seq.parse()
@@ -156,7 +164,6 @@ impl Store {
             // Overrides a weaker default of the database or role: effects follow a commit only once a synchronous
             // standby has it.
             ("synchronous_commit", "on"),
-            ("statement_timeout", "5s"),
             ("lock_timeout", "1s"),
             ("idle_in_transaction_session_timeout", "5s"),
             ("tcp_keepalives_idle", "5"),
@@ -164,7 +171,9 @@ impl Store {
             ("tcp_keepalives_count", "3"),
         ]);
         let pool = PgPoolOptions::new().max_connections(1).acquire_timeout(Duration::from_secs(5));
-        Ok(Self { journal: Journal::Postgres(pool.connect_with(options).await?), shard, committed: Some(committed) })
+        let pool = Pool::new(pool, options, Duration::from_secs(5));
+        drop(pool.acquire().await?); // so that a name that Postgres refuses is refused here
+        Ok(Self { journal: Journal::Postgres(pool), shard, committed: Some(committed) })
     }
 
     /// Takes the lease if it has expired, or nobody ever held it, by the database's clock. Only on a store from
@@ -180,7 +189,7 @@ impl Store {
         // The next takeover ends the sessions named like the holder: a holder that its sessions are not named after
         // would make it end the wrong ones, or none.
         let sql = "select current_setting('application_name') = $1";
-        if !sqlx::query_scalar::<_, bool>(sql).bind(holder).fetch_one(pool).await? {
+        if !pool.run(async |c| sqlx::query_scalar::<_, bool>(sql).bind(holder).fetch_one(c).await).await? {
             return Err(StoreError::Holder(holder.to_owned()));
         }
         // Reads without a lock: a standby that asks while the lease is held must neither wait for a batch nor end
@@ -192,7 +201,8 @@ impl Store {
                                         and a.datname = current_database() and a.pid <> pg_backend_pid())
                    from core_lease l, lateral (select l.expires_at < clock_timestamp() as expired) e
                    where l.shard = $1";
-        let row: Option<(bool, i64)> = sqlx::query_as(sql).bind(self.shard).fetch_optional(pool).await?;
+        let row: Option<(bool, i64)> =
+            pool.run(async |c| sqlx::query_as(sql).bind(self.shard).fetch_optional(c).await).await?;
         if let Some((false, _)) = row {
             return Ok(None);
         }
@@ -205,7 +215,7 @@ impl Store {
                    where l.expires_at < clock_timestamp()
                    returning epoch, last_seq, to_ms(clock_timestamp())";
         let query = sqlx::query_as(sql).bind(self.shard).bind(holder).bind(address).bind(millis(lasts));
-        let row: Option<(i64, i64, i64)> = query.fetch_optional(pool).await?;
+        let row: Option<(i64, i64, i64)> = pool.run(async |c| query.fetch_optional(c).await).await?;
         Ok(row.map(|(epoch, last_seq, now)| Held { epoch, last_seq, now }))
     }
 
@@ -274,7 +284,8 @@ impl Store {
             query = query.bind(as_json(audit));
         }
         // Until `COMMIT` is sent, a failure leaves nothing behind: the transaction cannot commit without it.
-        let mut batch = pool.begin().await?;
+        let mut session = pool.acquire().await?;
+        let mut batch = session.begin().await?;
         let last_seq: Option<i64> = query.fetch_optional(&mut *batch).await.map_err(|error| match error {
             sqlx::Error::Database(ref db) if db.constraint() == Some("run_key_pkey") => {
                 StoreError::KeyClash(error.to_string())
@@ -300,7 +311,7 @@ impl Store {
             Journal::Memory(memory) => return memory.release(epoch),
         };
         let sql = "update core_lease set expires_at = clock_timestamp() where shard = $1 and epoch = $2";
-        let done = sqlx::query(sql).bind(self.shard).bind(epoch).execute(pool).await?;
+        let done = pool.run(async |c| sqlx::query(sql).bind(self.shard).bind(epoch).execute(c).await).await?;
         if done.rows_affected() == 1 { Ok(()) } else { Err(StoreError::Fenced(epoch)) }
     }
 
@@ -311,7 +322,8 @@ impl Store {
             Journal::Memory(memory) => return Ok(memory.last_seq()),
         };
         let sql = "select last_seq from core_lease where shard = $1";
-        let seq: Option<i64> = sqlx::query_scalar(sql).bind(self.shard).fetch_optional(pool).await?;
+        let seq: Option<i64> =
+            pool.run(async |c| sqlx::query_scalar(sql).bind(self.shard).fetch_optional(c).await).await?;
         Ok(seq.unwrap_or(0))
     }
 
@@ -329,22 +341,30 @@ impl Store {
         };
         let sql = page!("select to_ms(b.at) from fact b where b.shard = $1 and b.seq = $2", "");
         let query = sqlx::query_as(sql).bind(self.shard).bind(seq).bind(limit).bind(MOST_BYTES as i64);
-        let rows: Vec<PageRow> = query.fetch_all(pool).await?;
+        let rows: Vec<PageRow> = pool.run(async |c| query.fetch_all(c).await).await?;
         let before = rows.first().and_then(|row| row.4);
         let facts = rows.into_iter().map(|(seq, at, kind, payload, _)| Entry { seq, at, kind, payload }).collect();
         Ok(Page { before, facts })
     }
 
-    /// Hears of every commit to this shard's journal. Holds one of the store's connections for as long as it lives,
-    /// so never call it on a store from [`Store::connect_as`]: that store has only one, and its batches would wait
-    /// for it in vain.
+    /// Hears of every commit to this shard's journal, on a connection beside the store's own. Not for a store from
+    /// [`Store::connect_as`]: it would listen under the leader's name, and a takeover ends the sessions of that name.
     pub async fn listen(&self) -> Result<Tail, StoreError> {
         let pool = match &self.journal {
             Journal::Postgres(pool) => pool,
             Journal::Memory(_) => return Ok(Tail { listener: None, shard: self.shard }),
         };
-        let mut listener = PgListener::connect_with(pool).await?;
-        listener.listen(CHANNEL).await?;
+        // A listener that is dropped gives its connection back by a statement that sqlx waits for without a limit, so
+        // one that fell silent would keep a place of the store's for good.
+        let own = PgPoolOptions::new().max_connections(1).acquire_timeout(LISTEN);
+        let own = own.connect_lazy_with(pool.connect_options());
+        let listen = async {
+            let mut listener = PgListener::connect_with(&own).await?;
+            listener.eager_reconnect(false); // `recv` says that the connection is gone
+            listener.listen(CHANNEL).await?;
+            Ok::<_, sqlx::Error>(listener)
+        };
+        let listener = timeout(LISTEN, listen).await.map_err(|_| StoreError::Slow)??;
         Ok(Tail { listener: Some(listener), shard: self.shard })
     }
 
@@ -354,7 +374,9 @@ impl Store {
             Journal::Memory(memory) => return Ok(memory.find_key(flow, key)),
         };
         let sql = "select run_id from run_key where shard = $1 and flow_id = $2 and run_key = $3";
-        Ok(sqlx::query_scalar(sql).bind(self.shard).bind(flow).bind(key).fetch_optional(pool).await?)
+        Ok(pool
+            .run(async |c| sqlx::query_scalar(sql).bind(self.shard).bind(flow).bind(key).fetch_optional(c).await)
+            .await?)
     }
 
     /// The current leader; `None` when the lease has expired or was never taken.
@@ -365,7 +387,8 @@ impl Store {
         };
         let sql = "select epoch, holder, address, last_seq from core_lease
                    where shard = $1 and expires_at >= clock_timestamp()";
-        let row: Option<(i64, String, String, i64)> = sqlx::query_as(sql).bind(self.shard).fetch_optional(pool).await?;
+        let row: Option<(i64, String, String, i64)> =
+            pool.run(async |c| sqlx::query_as(sql).bind(self.shard).fetch_optional(c).await).await?;
         Ok(row.map(|(epoch, holder, address, last_seq)| LeaderInfo { epoch, holder, address, last_seq }))
     }
 
@@ -381,13 +404,13 @@ impl Store {
         let sql = "insert into snapshot as s (shard, seq, body)
                    select $1, $2, $3 where $2 <= (select last_seq from core_lease where shard = $1)
                    on conflict (shard, seq) do update set body = s.body";
-        let done = sqlx::query(sql).bind(self.shard).bind(seq).bind(body).execute(pool).await?;
+        let done = pool.run(async |c| sqlx::query(sql).bind(self.shard).bind(seq).bind(body).execute(c).await).await?;
         if done.rows_affected() == 0 {
             return Err(StoreError::SnapshotAhead(seq));
         }
         let sql = "delete from snapshot where shard = $1
                    and seq < (select seq from snapshot where shard = $1 order by seq desc offset 2 limit 1)";
-        sqlx::query(sql).bind(self.shard).execute(pool).await?;
+        pool.run(async |c| sqlx::query(sql).bind(self.shard).execute(c).await).await?;
         Ok(())
     }
 
@@ -397,7 +420,7 @@ impl Store {
             Journal::Memory(memory) => return Ok(memory.latest_snapshot()),
         };
         let sql = "select seq, body from snapshot where shard = $1 order by seq desc limit 1";
-        Ok(sqlx::query_as(sql).bind(self.shard).fetch_optional(pool).await?)
+        Ok(pool.run(async |c| sqlx::query_as(sql).bind(self.shard).fetch_optional(c).await).await?)
     }
 
     /// Creates the partitions of today and of the coming days, of the journal and of the audit record. Without one for
@@ -417,7 +440,7 @@ impl Store {
         let Journal::Postgres(pool) = &self.journal else { return Ok(()) };
         // Each in a transaction of its own: while one waits for a lock, the other's must not be held.
         for sql in ["select keep_fact_partitions($1)", "select keep_audit_partitions($1)"] {
-            sqlx::query(sql).bind(days_ahead).execute(pool).await?;
+            pool.run(async |c| sqlx::query(sql).bind(days_ahead).execute(c).await).await?;
         }
         Ok(())
     }
@@ -427,7 +450,8 @@ impl Store {
     pub async fn drop_old_fact_partitions(&self) -> Result<(), StoreError> {
         // In memory nothing is dropped: no local run gets as old as the facts that this lets go of.
         let Journal::Postgres(pool) = &self.journal else { return Ok(()) };
-        sqlx::query("select drop_old_fact_partitions($1)").bind(FACT_DAYS_KEPT).execute(pool).await?;
+        pool.run(async |c| sqlx::query("select drop_old_fact_partitions($1)").bind(FACT_DAYS_KEPT).execute(c).await)
+            .await?;
         Ok(())
     }
 }

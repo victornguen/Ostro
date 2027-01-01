@@ -47,6 +47,7 @@ description: What %product% does not have yet, so that you can judge whether it 
 - The console does not publish flows or set limits, and keeps no history for pools and limits.
 - The console asks for data at intervals. Nothing is pushed to it.
 - A pause does not end by itself, and there is no way to pause all flows.
+- The limits on a silent connection to Postgres have gaps: a server does not notice that the connection by which it hears of commits fell silent, and a snapshot that takes more than 35 seconds to send is not written. See [Leader and standbys](/learn/leader-and-standbys#known-gaps).
 
 ## Testing
 

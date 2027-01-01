@@ -50,7 +50,7 @@ impl Store {
     pub async fn archiver(&self) -> Result<Option<Archiver>, StoreError> {
         let Journal::Postgres(pool) = &self.journal else { return Ok(None) };
         // Not under a leader's name, so that a takeover does not end it.
-        let options = (*pool.connect_options()).clone().application_name(PLAIN_NAME).options([
+        let options = pool.connect_options().application_name(PLAIN_NAME).options([
             // As the projector's: Postgres drops the session of a node that vanished, and with it the lock.
             ("tcp_keepalives_idle", "5"),
             ("tcp_keepalives_interval", "1"),
@@ -72,7 +72,7 @@ impl Store {
         let sql = "select to_char(day, 'YYYY-MM-DD'), first_seq, last_seq from fact_archive
                    where shard = $1 and last_seq > $2 order by day limit 1";
         let row: Option<(String, i64, i64)> =
-            sqlx::query_as(sql).bind(self.shard).bind(seq).fetch_optional(pool).await?;
+            pool.run(async |c| sqlx::query_as(sql).bind(self.shard).bind(seq).fetch_optional(c).await).await?;
         Ok(row.map(|(day, first_seq, last_seq)| ArchivedDay { day: Day(day), first_seq, last_seq }))
     }
 }
