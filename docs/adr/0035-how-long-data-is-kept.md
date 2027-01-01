@@ -119,11 +119,12 @@ the state of the journal and writes it with the run.
 ## The call
 
 `Cleanup` runs the pass now. It needs `admin`, and only the leader answers it: another server refuses and names the
-leader. For this one call a number can take the place of each setting, in the same range.
+leader. For this one call a number can take the place of each setting, in the same range, but for the record of who did
+what, see below.
 
 ```sh
 ostro-server cleanup --dry-run --history-days 90
-ostro-server cleanup --history-days 90 --audit-days 365
+ostro-server cleanup --journal-days 60 --history-days 90
 ```
 
 A line for each kind says the days in force or `for ever`, and what went or would go. Then, where it applies, how many
@@ -133,7 +134,19 @@ open, says so, and the others go on. The command then prints all lines and ends 
 it each night notices. `more` alone is no failure.
 
 **A dry run changes nothing and leaves no row.** It takes no lock that a write waits for, and says what would go if the
-call were made until nothing is left.
+call were made until nothing is left. For the record it answers also for an age that the call itself is refused with,
+see below.
+
+**A call cannot remove the record of who did what sooner than the deployment has set.** With `audit_days` below the
+leader's `OSTRO_KEEP_AUDIT_DAYS`, or with any while that is not set, a call is refused with `FAILED_PRECONDITION` before
+its row is written and before anything of any kind is removed. Otherwise whoever has `admin` could remove all that is on
+record of them but the last day or two, with one row to say so. Ages that are as long or longer go. A dry run may ask
+with any age, and then says what a call with that age would remove if it were let.
+
+So an administrator can remove by a call: days of the journal past 30, every run of the history that ended over a day
+ago, and of the record only what the next pass would remove anyway. This holds against whoever has `admin` and no more.
+Whoever sets the variables of the servers can shorten the record's age, and whoever can write to the database can remove
+any row of it, and the record does not show either.
 
 **Every other run is on record, also if nothing was old enough.** The row has the action `Cleanup`, the target `data`,
 and the ages that the run goes by: `{"journal_days": 30, "history_days": 90, "audit_days": null}`, where `null` is a
@@ -170,6 +183,8 @@ Beside servers of an older build, or after a roll-back:
 - It knows no age for the history and the record, so those stay until a newer server leads.
 - It does not know `Cleanup`. The command then says: "the leader runs an older build, which cannot remove old data on
   request".
+- A leader of the first build that knew `Cleanup` takes any age for the record from a call, down to one day: the refusal
+  above came one build later, and holds only once every server that can lead has it.
 - **An older server that writes the history cannot put a version back.** It would meet a run of a version that left, and
   try the same batch again until a newer server takes over the writing, as a server with that step taken out did. That
   takes a run that is newly created of a version that is neither the newest nor used by any run in the history.
@@ -220,7 +235,7 @@ left, a history that catches up while its runs are removed, and versions. `crate
 settings, `inv3_an_old_leaders_cleanup_writes_no_row_and_removes_nothing`,
 `inv3_a_leader_that_is_replaced_in_a_cleanup_removes_nothing_more`, clocks that are far apart, where the server's own is
 moved and not the database's, and both databases have one clock, runs that take too long together and alone, two passes
-at once, a pass that is out of time, and a kind that cannot go; of `crates/server/src/projector.rs`: a version that is
-put back. `crates/server/tests/cleanup.rs` asks real servers: 40 old days and 1,500 runs beside a leader that works, a
-dry run and what the real one then removes, who may not call it, the command, and
-`inv5_inv6_after_a_cleanup_a_key_stays_taken_and_the_state_is_rebuilt_the_same`.
+at once, a call that asks for the record sooner than it is kept, a pass that is out of time, and a kind that cannot go;
+of `crates/server/src/projector.rs`: a version that is put back. `crates/server/tests/cleanup.rs` asks real servers: 40
+old days and 1,500 runs beside a leader that works, a dry run and what the real one then removes, who may not call it,
+the command, and `inv5_inv6_after_a_cleanup_a_key_stays_taken_and_the_state_is_rebuilt_the_same`.

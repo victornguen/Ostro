@@ -445,11 +445,14 @@ message AuditRow {
 
 message CleanupRequest {
   // Removes nothing and leaves no row: the answer says what would go if it were called until nothing is left.
+  // For the record it answers also for an age that the call itself is refused with.
   bool dry_run = 1;
   // How many days to go by in this call, in place of the leader's settings. INVALID_ARGUMENT for the journal below 30
   // and for the others below 1, and above 3650.
   optional uint32 journal_days = 2;
   optional uint32 history_days = 3;
+  // For the record of who did what. Below the leader's setting, or while it has none, only a dry run may ask for it:
+  // FAILED_PRECONDITION, before anything is written or removed.
   optional uint32 audit_days = 4;
 }
 

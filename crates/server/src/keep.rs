@@ -66,6 +66,21 @@ impl Ages {
         })
     }
 
+    /// Why a call that removes something may not go by the age it asks for. Whoever may call could otherwise remove what
+    /// they did from the record of who did what. That is for whoever sets what the servers go by.
+    pub fn refuses(self, asked: &CleanupRequest) -> Option<String> {
+        let days = asked.audit_days.filter(|_| !asked.dry_run)?;
+        let set = match self.audit {
+            Some(least) if days >= least => return None,
+            Some(least) => format!("is {least} days at this server"),
+            None => "is not set at this server, so the record is kept for ever".into(),
+        };
+        Some(format!(
+            "audit_days: a call cannot remove the record of who did what sooner than the deployment has set by \
+             OSTRO_KEEP_AUDIT_DAYS, which {set}. Nothing was removed. A dry run may ask with any age"
+        ))
+    }
+
     pub fn from(given: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
         let days = |name: &str, range: &RangeInclusive<u32>| {
             let Some(text) = given(name) else { return Ok(None) };
@@ -389,6 +404,11 @@ mod tests {
         _reads: mpsc::Receiver<crate::hub::Read>,
     }
 
+    async fn call(gateway: &Gateway, request: CleanupRequest) -> Result<CleanupReply, Status> {
+        let caller = Principal { name: "alice".into(), groups: vec![], proven: Proven::Token };
+        Ok(gateway.cleanup(identity::from(&caller, request)).await?.into_inner())
+    }
+
     impl Old {
         async fn new(name: &str) -> Option<Self> {
             let journal = Scratch::new(name).await?;
@@ -429,8 +449,10 @@ mod tests {
 
         async fn asked(&self, dry_run: bool) -> Result<CleanupReply, Status> {
             let request = CleanupRequest { dry_run, history_days: Some(1), audit_days: Some(1), journal_days: None };
-            let caller = Principal { name: "alice".into(), groups: vec![], proven: Proven::Token };
-            Ok(self.gateway.cleanup(identity::from(&caller, request)).await?.into_inner())
+            // At a server that keeps the record for as long as that. Its upkeep goes by what the test has set.
+            let mut gateway = self.gateway.clone();
+            gateway.keep.ages.audit = Some(1);
+            call(&gateway, request).await
         }
 
         async fn drop(self) {
@@ -459,6 +481,53 @@ mod tests {
         let Some(old) = Old::new("cleanup_unset").await else { return };
         assert!(!old.gateway.keep.upkeep(&old.gateway.store, 1).await);
         assert_eq!(old.left().await, (false, true, true));
+        old.drop().await;
+    }
+
+    #[tokio::test]
+    async fn a_call_cannot_remove_the_record_sooner_than_it_is_kept() {
+        let Some(mut old) = Old::new("cleanup_record").await else { return };
+        let asked = |dry_run, audit_days| CleanupRequest { dry_run, audit_days, ..CleanupRequest::default() };
+        let store = old.gateway.store.clone();
+        let rows = async || store.audit(&AuditFilter::default(), 10).await.unwrap().rows.len();
+        let all = CleanupRequest { journal_days: Some(30), history_days: Some(1), ..asked(false, Some(1)) };
+        for (set, short, said) in [
+            (None, [1, 2000], "is not set at this server, so the record is kept for ever"),
+            (Some(90), [1, 89], "is 90 days at this server"),
+        ] {
+            old.gateway.keep.ages.audit = set;
+            for request in [all, asked(false, Some(short[0])), asked(false, Some(short[1]))] {
+                let refusal = call(&old.gateway, request).await.unwrap_err();
+                let why = format!(
+                    "audit_days: a call cannot remove the record of who did what sooner than the deployment has set by \
+                     OSTRO_KEEP_AUDIT_DAYS, which {said}. Nothing was removed. A dry run may ask with any age"
+                );
+                assert_eq!((refusal.code(), refusal.message()), (Code::FailedPrecondition, why.as_str()));
+            }
+            for days in short {
+                let told = call(&old.gateway, asked(true, Some(days))).await.unwrap().audit.unwrap();
+                assert_eq!((told.days, told.removed), (Some(days), 1));
+            }
+            assert_eq!((old.left().await, rows().await), ((true, true, true), 0));
+        }
+        // Another server leads: that is said first, as its setting is what counts.
+        old.gateway.hub.set_leader(None);
+        assert!(ostro_proto::is_standby(&call(&old.gateway, all).await.unwrap_err()));
+        let (inbox, _inbox) = mpsc::channel(1);
+        old.gateway.hub.set_leader(Some((1, inbox)));
+
+        for (number, days) in [90, 91].into_iter().enumerate() {
+            let gone = call(&old.gateway, asked(false, Some(days))).await.unwrap().audit.unwrap();
+            assert_eq!((gone.days, gone.removed), (Some(days), 1));
+            assert_eq!((old.left().await.1, rows().await), (false, number + 1));
+            let day =
+                "create table audit_20200101 partition of audit for values from ('2020-01-01Z') to ('2020-01-02Z')";
+            sqlx::raw_sql(day).execute(&old.pool).await.unwrap();
+        }
+        // Without a number the setting goes, or nothing.
+        assert_eq!(call(&old.gateway, asked(false, None)).await.unwrap().audit.unwrap().removed, 1);
+        old.gateway.keep.ages.audit = None;
+        assert_eq!(call(&old.gateway, asked(false, None)).await.unwrap().audit.unwrap().days, None);
         old.drop().await;
     }
 

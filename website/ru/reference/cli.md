@@ -353,7 +353,7 @@ ostro-server cleanup [--dry-run] [--journal-days N] [--history-days N] [--audit-
 | `--dry-run` | ничего не удаляет и не оставляет строки: говорит, что было бы удалено, если запускать команду, пока ничего не останется |
 | `--journal-days N` | в этом вызове берет для журнала `N` дней, от 30 до 3650, вместо `OSTRO_KEEP_JOURNAL_DAYS` |
 | `--history-days N` | то же для запусков в истории, от 1 до 3650, вместо `OSTRO_KEEP_HISTORY_DAYS` |
-| `--audit-days N` | то же для записи, от 1 до 3650, вместо `OSTRO_KEEP_AUDIT_DAYS` |
+| `--audit-days N` | для записи, от 1 до 3650. Без `--dry-run` не может быть короче, чем `OSTRO_KEEP_AUDIT_DAYS` лидера, а пока она не задана, не принимается никакой. С `--dry-run` — любой |
 
 Команда выводит по строке для `journal`, `history` и `audit`, части разделены табуляцией: срок в днях или `for ever`, если этот вид не трогали; сколько дней или запусков удалено (`would go` — было бы удалено); затем, если есть что сказать, `N days wait for a snapshot or an archive`, `more` и `stopped:` с причиной. На каждый вид вызов тратит около 10 секунд, а идущая в этот момент транзакция еще должна завершиться, поэтому вызов может идти дольше 30 секунд. Если есть `more`, запустите команду еще раз. Если в какой-то строке есть `stopped`, код выхода `1`, в пробном прогоне тоже, после вывода всех строк. Строка, в которой есть только `more`, — не ошибка: код выхода `0`.
 
@@ -372,6 +372,8 @@ ostro-server cleanup [--dry-run] [--journal-days N] [--history-days N] [--audit-
 | `history_days: must be 1 to 3650`, `audit_days: must be 1 to 3650` | число для истории или записи вне этих границ |
 | `--journal-days is a number of days`, `--history-days is a number of days`, `--audit-days is a number of days` | значение — не целое число от 0 |
 | текст справки по командам | другой параметр или параметр без значения |
+| `audit_days: a call cannot remove the record of who did what sooner than the deployment has set by OSTRO_KEEP_AUDIT_DAYS, which is not set at this server, so the record is kept for ever. Nothing was removed. A dry run may ask with any age` | `--audit-days` без `--dry-run`, а у лидера нет `OSTRO_KEEP_AUDIT_DAYS`; не удаляется ничего ни из одного вида и ничего не записывается |
+| `audit_days: a call cannot remove the record of who did what sooner than the deployment has set by OSTRO_KEEP_AUDIT_DAYS, which is 90 days at this server. Nothing was removed. A dry run may ask with any age` | `--audit-days` без `--dry-run` короче, чем `OSTRO_KEEP_AUDIT_DAYS` лидера, здесь 90; не удаляется ничего ни из одного вида и ничего не записывается |
 | `a cleanup is under way` | на сервере идет другой вызов или проход самого лидера (`ABORTED`); в запись ничего не попадает |
 | ``not everything that is old could go: the lines with `stopped` say why`` | выводится после строк, когда какой-то вид остановился |
 | `the journal's database did not answer, and nothing was removed` | не удалось записать, что команду запросили |

@@ -394,7 +394,7 @@ Removes now what is older than it is kept, which the leader does each hour by it
 | `--dry-run` | removes nothing and leaves no row: says what would go if the command ran until nothing is left |
 | `--journal-days N` | goes by `N` days for the journal in this call, 30 to 3650, in place of `OSTRO_KEEP_JOURNAL_DAYS` |
 | `--history-days N` | the same for runs in the history, 1 to 3650, in place of `OSTRO_KEEP_HISTORY_DAYS` |
-| `--audit-days N` | the same for the record, 1 to 3650, in place of `OSTRO_KEEP_AUDIT_DAYS` |
+| `--audit-days N` | for the record, 1 to 3650. Without `--dry-run` it must not be shorter than the leader's `OSTRO_KEEP_AUDIT_DAYS`, and none is taken while that is not set. With `--dry-run` any is |
 
 It prints a line for `journal`, `history` and `audit`, with tabs between the parts: the age in days, or `for ever` for a kind that was left alone; how many days or runs were removed, or `would go`; then, where it applies, `N days wait for a snapshot or an archive`, `more` and `stopped:` with the reason. A call gives each kind about 10 seconds, and the transaction that is under way then still has to end, so a call can take more than 30 seconds. With `more`, run it again. If a line says `stopped`, the exit status is `1`, in a dry run too, after all lines are printed. A line that only says `more` is no failure: the exit status is `0`.
 
@@ -413,6 +413,8 @@ It prints a line for `journal`, `history` and `audit`, with tabs between the par
 | `history_days: must be 1 to 3650`, `audit_days: must be 1 to 3650` | the number for the history or the record is outside these limits |
 | `--journal-days is a number of days`, `--history-days is a number of days`, `--audit-days is a number of days` | the value is not a whole number from 0 |
 | the usage text | another option, or an option without its value |
+| `audit_days: a call cannot remove the record of who did what sooner than the deployment has set by OSTRO_KEEP_AUDIT_DAYS, which is not set at this server, so the record is kept for ever. Nothing was removed. A dry run may ask with any age` | `--audit-days` without `--dry-run`, and the leader has no `OSTRO_KEEP_AUDIT_DAYS`; nothing of any kind is removed and nothing is recorded |
+| `audit_days: a call cannot remove the record of who did what sooner than the deployment has set by OSTRO_KEEP_AUDIT_DAYS, which is 90 days at this server. Nothing was removed. A dry run may ask with any age` | `--audit-days` without `--dry-run` is shorter than the leader's `OSTRO_KEEP_AUDIT_DAYS`, here 90; nothing of any kind is removed and nothing is recorded |
 | `a cleanup is under way` | another call, or the leader's own pass, is under way on the server (`ABORTED`); nothing is recorded |
 | ``not everything that is old could go: the lines with `stopped` say why`` | printed after the lines when a kind stopped |
 | `the journal's database did not answer, and nothing was removed` | that the command was asked for could not be put on the record |

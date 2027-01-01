@@ -94,9 +94,10 @@ reader stays. What still stops changes is a missing today: the day began, none o
 still reads. The leader's batches are then refused until its lease runs out, and no term begins until the reader is
 done.
 
-**No call of a server changes a row.** Rows leave only as whole days, once they are older than `OSTRO_KEEP_AUDIT_DAYS`
-or than a `Cleanup` asks for, which is itself on record (0035). Whoever can write to the database can change and remove
-any row, and nothing would show it.
+**No call of a server changes a row, and none removes one before its time.** Rows leave only as whole days, once they
+are older than `OSTRO_KEEP_AUDIT_DAYS`: by the leader itself, or by a `Cleanup`, which is on record and cannot ask for
+less (0035). Whoever sets that variable, or can write to the database, can have rows removed sooner, and the record does
+not show it. Whoever can write to the database can change any row too.
 
 ### Reading it
 

@@ -110,7 +110,7 @@ Nothing puts a removal by hand on the record of who did what.
 ostro-server cleanup [--dry-run] [--journal-days N] [--history-days N] [--audit-days N]
 ```
 
-The command runs the removal at once. It needs [`admin`](/guides/roles#permissions), and only the leader answers it. The command line finds the leader among the servers in `OSTRO_SERVERS`. A number takes the place of the leader's setting for this one call, in the same range. A kind with neither is left alone. A call can take more than 30 seconds: it gives each kind about 10 seconds, and the transaction that is under way then still has to end.
+The command runs the removal at once. It needs [`admin`](/guides/roles#permissions), and only the leader answers it. The command line finds the leader among the servers in `OSTRO_SERVERS`. A number takes the place of the leader's setting for this one call, in the same range. A kind with neither is left alone. The record of who did what is different: [a call cannot remove it sooner than is set](#the-record-goes-no-sooner-than-is-set). A call can take more than 30 seconds: it gives each kind about 10 seconds, and the transaction that is under way then still has to end.
 
 ::: warning What is removed is gone
 Only a backup of the database brings it back. Past the journal's age the history is the only copy of a run. Make a dry run first.
@@ -128,7 +128,7 @@ history	for ever	0 runs would go
 audit	1 days	9 days would go
 ```
 
-The same command without `--dry-run` removes, and says `removed` where the dry run says `would go`.
+A real run prints `removed` where the dry run says `would go`. This command without `--dry-run` is refused there, because no age is set for the record: `audit_days: a call cannot remove the record of who did what sooner than the deployment has set by OSTRO_KEEP_AUDIT_DAYS, which is not set at this server, so the record is kept for ever. Nothing was removed. A dry run may ask with any age`.
 
 There is a line for each kind, with a tab between its parts:
 
@@ -144,6 +144,14 @@ There is a line for each kind, with a tab between its parts:
 If a line says `stopped`, the command prints all lines and then ends with exit status `1`, in a dry run too. So a job that runs it each night notices. A line that only says `more` is no failure.
 
 The [command reference](/reference/cli#cleanup) lists every message.
+
+### The record goes no sooner than is set
+
+A call cannot remove the record of who did what sooner than the leader's `OSTRO_KEEP_AUDIT_DAYS` says. A shorter `--audit-days` is refused, and so is any while that is not set. The refusal comes before anything of any kind is removed and before a row is written. A dry run may ask with any age, and an age that is as long or longer goes. With 90 days set, a shorter age is answered with `audit_days: a call cannot remove the record of who did what sooner than the deployment has set by OSTRO_KEEP_AUDIT_DAYS, which is 90 days at this server. Nothing was removed. A dry run may ask with any age`.
+
+Otherwise whoever has `admin` could remove, with one call, what the record says of them on all but the last day or two. To remove older days of the record, change the setting of the deployment: set `OSTRO_KEEP_AUDIT_DAYS` at every server and start it again. The leader then removes them by itself.
+
+This protects against `admin` and no more. Whoever sets the variables of the servers can shorten the age, and whoever can write to the database can remove rows. The record shows neither.
 
 ## On the record
 
@@ -164,8 +172,9 @@ While servers are replaced, and after a roll-back:
 
 - A server of an older build drops days of the journal that are older than 30 days, whatever the others set: as leader at most 8 an hour, as standby at most 8 after each of its snapshots.
 - A leader of an older build knows no age for the history and the record. They stay until a newer server leads.
-- An older leader does not know `cleanup`. The command line then says `the leader runs an older build, which cannot remove old data on request`.
+- A leader of a build from before `cleanup` does not know it. The command line then says `the leader runs an older build, which cannot remove old data on request`.
 - A server of an older build that writes the history cannot put back a removed version of a flow. If a run of such a version comes, it tries the same batch again and again, and writes no more history until a newer server takes the writing over. Scheduling goes on.
+- A server of the build before this one has `cleanup` without the refusal of a shorter age for the record. While it leads, a call can still remove the record sooner than is set, until it is replaced.
 
 ## What it costs
 

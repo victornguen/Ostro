@@ -112,6 +112,7 @@ async fn many_old_days_go_a_few_at_a_time_beside_a_leader_that_works() {
     let addresses = cluster.addresses();
     put_flow(&addresses, flow("f", &[("a", &[])], None)).await;
     history.reaches(1).await;
+    cluster.up("").await;
     for server in 0..3 {
         assert!(cluster.log(server).contains(r#"journal="30 days" history="for ever" audit="for ever""#));
         assert!(!cluster.log(server).contains("OSTRO_KEEP_HISTORY_DAYS is set"));
@@ -161,7 +162,10 @@ async fn many_old_days_go_a_few_at_a_time_beside_a_leader_that_works() {
         // The version that is left is of the runs that stay.
         assert_eq!(log.contains(said), !said.contains("versions="), "{said}: {log}");
     }
-    // Nobody asked for it.
+    // Nobody asked for it, and whoever does cannot have more of the record than that.
+    let (succeeded, said) = command(&cluster, &[], &["cleanup", "--audit-days", "39"]);
+    assert!(!succeeded && said.contains("OSTRO_KEEP_AUDIT_DAYS, which is 40 days at this server"), "{said}");
+    assert_eq!(ages(&cluster, "audit").await, (30..=40).collect::<Vec<_>>());
     assert_eq!(cluster.count("select count(*) from audit where action = 'Cleanup'").await, 0);
     std::fs::remove_dir_all(&cluster.directory).unwrap();
 }
@@ -174,6 +178,7 @@ async fn a_standby_drops_the_journals_days_by_the_setting() {
     let Some(cluster) = Cluster::start("cleanup_standby", &env).await else { return };
     let addresses = cluster.addresses();
     set_limit(&addresses, "l", 1).await;
+    cluster.up("").await;
     for server in 0..3 {
         let log = cluster.log(server);
         assert!(log.contains(r#"history="does not apply here: no OSTRO_HISTORY_URL""#), "{log}");
@@ -237,13 +242,15 @@ fn went(days: Option<u32>, removed: u64) -> Cleaned {
 async fn a_cleanup_does_what_its_dry_run_said_and_is_on_record() {
     let tokens = Tokens::with("cleanup", &[("alice", &["data-eng"]), ("bob", &["watchers"])]);
     let Some(history) = HistoryDatabase::make("cleanup").await else { return };
-    let more = [("OSTRO_HISTORY_URL", history.url.as_str()), (KEEP[0], "50")];
+    let more = [("OSTRO_HISTORY_URL", history.url.as_str()), (KEEP[0], "50"), (KEEP[2], "1")];
     let Some(cluster) = tokens.cluster("cleanup", &more).await else { return };
     let alice = tokens.of("alice");
     done(&cluster, alice, &["grant", "group:watchers", "operator"]).await;
     cluster.up(alice).await;
     done(&cluster, alice, &["enable-feature", "schedule-pause"]).await;
     history.reaches(1).await;
+    // The leader's first pass, which comes with the days ahead, would take days of the record by the setting.
+    sleep(Duration::from_secs(1)).await;
     // Ten days of each table and 2,500 runs are old at the ages asked for below, and one day waits for a snapshot.
     old_days(&cluster, 45, 54).await;
     let late = "update fact set at = now() - interval '54 days' where seq = (select max(seq) from fact)";
@@ -255,7 +262,7 @@ async fn a_cleanup_does_what_its_dry_run_said_and_is_on_record() {
     // By the settings alone, then by the numbers of the call.
     let dry = CleanupRequest { dry_run: true, ..Default::default() };
     let waits = Cleaned { waiting: 1, ..went(Some(50), 3) };
-    assert_eq!(clean(&cluster, alice, dry).await, [waits, went(None, 0), went(None, 0)]);
+    assert_eq!(clean(&cluster, alice, dry).await, [waits, went(None, 0), went(Some(1), 10)]);
     let asked =
         |dry_run| CleanupRequest { dry_run, journal_days: Some(44), history_days: Some(9), audit_days: Some(52) };
     let told = clean(&cluster, alice, asked(true)).await;
@@ -315,11 +322,13 @@ async fn a_cleanup_does_what_its_dry_run_said_and_is_on_record() {
 async fn the_command_prints_a_line_for_each_kind() {
     let tokens = Tokens::with("cleanup_line", &[("alice", &["data-eng"])]);
     let Some(history) = HistoryDatabase::make("cleanup_line").await else { return };
-    let more = [("OSTRO_HISTORY_URL", history.url.as_str())];
+    let more = [("OSTRO_HISTORY_URL", history.url.as_str()), (KEEP[2], "1")];
     let Some(cluster) = tokens.cluster("cleanup_line", &more).await else { return };
     let alice = tokens.of("alice");
     done(&cluster, alice, &["set-limit", "l", "1"]).await;
     history.reaches(1).await;
+    // The leader's first pass, which comes with the days ahead, would take days of the record by the setting.
+    sleep(Duration::from_secs(1)).await;
     old_days(&cluster, 36, 45).await;
     sqlx::raw_sql("update fact set at = now() - interval '45 days'").execute(&cluster.db).await.unwrap();
     old_runs(&history, 3, 1_000_000, 12).await;
@@ -387,7 +396,7 @@ async fn state_at(cluster: &Cluster, server: usize, seq: i64) -> State {
 #[tokio::test(flavor = "multi_thread")]
 async fn inv5_inv6_after_a_cleanup_a_key_stays_taken_and_the_state_is_rebuilt_the_same() {
     let Some(history) = HistoryDatabase::make("cleanup_keys").await else { return };
-    let env = [("OSTRO_HISTORY_URL", history.url.as_str()), ("OSTRO_SNAPSHOT_SECS", "1")];
+    let env = [("OSTRO_HISTORY_URL", history.url.as_str()), ("OSTRO_SNAPSHOT_SECS", "1"), (KEEP[2], "1")];
     let Some(mut cluster) = Cluster::start("cleanup_keys", &env).await else { return };
     let addresses = cluster.addresses();
     put_flow(&addresses, flow("f", &[("a", &[])], None)).await;
@@ -457,8 +466,10 @@ async fn inv5_inv6_after_a_cleanup_a_key_stays_taken_and_the_state_is_rebuilt_th
 #[tokio::test(flavor = "multi_thread")]
 async fn a_caller_that_cannot_be_recorded_removes_nothing() {
     let tokens = Tokens::with("cleanup_zero", &[("alice", &["data-eng"]), ("zero\0", &["data-eng"])]);
-    let Some(cluster) = tokens.cluster("cleanup_zero", &[]).await else { return };
+    let Some(cluster) = tokens.cluster("cleanup_zero", &[(KEEP[2], "1")]).await else { return };
     done(&cluster, tokens.of("alice"), &["set-limit", "l", "1"]).await;
+    // The leader's first pass, which comes with the days ahead, would take days of the record by the setting.
+    sleep(Duration::from_secs(1)).await;
     old_days(&cluster, 45, 46).await;
     let zero = tokens.of("zero\0");
     let (succeeded, said) = command(&cluster, &[("OSTRO_TOKEN", zero)], &["cleanup", "--audit-days", "1"]);

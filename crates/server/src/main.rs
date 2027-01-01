@@ -196,7 +196,9 @@ const USAGE: &str = r#"usage:
                                         removes now what is older than it is kept (OSTRO_KEEP_*), which the leader does
                                         each hour; needs admin, and who asked is on the audit record. N is how many days
                                         to go by this time in place of the leader's setting, 30 to 3650 for the journal
-                                        and 1 to 3650 for the others; a kind without either is kept for ever. With
+                                        and 1 to 3650 for the others; a kind without either is kept for ever. The audit
+                                        record goes no sooner than OSTRO_KEEP_AUDIT_DAYS of the leader says: a shorter N
+                                        for it, or any while that is unset, is refused but with --dry-run. With
                                         --dry-run nothing goes: it says what would. A line for each kind: its days, how
                                         many days or runs went, and `more` if the time for one call ran out: run it again.
                                         With `stopped` and why, a kind could not go on, and the command fails once it

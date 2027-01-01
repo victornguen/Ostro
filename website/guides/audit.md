@@ -5,7 +5,7 @@ description: The record of changes that the servers keep, what a row of it holds
 
 # Who did what
 
-The servers keep a record of who changed what. It is a table in the journal's Postgres, with a row for each change that a caller made. The row is written in the same transaction as the change. So a change that is committed has its row, and there is no row for a change that is not committed. Two calls are exceptions: [`AgentGone` and `Cleanup`](#what-is-not-recorded). No call of a server changes a row. Rows leave only as whole days, once they are older than [the age set for the record](/guides/retention), or than a `cleanup` asks for; by default they stay. Read the record with `ostro-server audit`. There is no page of the console for it yet.
+The servers keep a record of who changed what. It is a table in the journal's Postgres, with a row for each change that a caller made. The row is written in the same transaction as the change. So a change that is committed has its row, and there is no row for a change that is not committed. Two calls are exceptions: [`AgentGone` and `Cleanup`](#what-is-not-recorded). No call of a server changes a row. Rows leave only as whole days, once they are older than [the age set for the record](/guides/retention); by default they stay. Read the record with `ostro-server audit`. There is no page of the console for it yet.
 
 ## What is recorded
 
@@ -36,7 +36,7 @@ Thirteen calls. A call has the same name whether it comes from the command line 
 
 `AgentGone` and `Cleanup` are the two exceptions. `AgentGone` always has a row, also when the agent held nothing or the servers do not know it. Which agents are connected is not in the journal, and the call is a person's word that a worker is dead. The row does not say how many attempts the agent held.
 
-`Cleanup` removes in many transactions, so its row is written first and alone, and nothing is removed before it is committed. The row says who asked and with what ages. It can stand for a run that removed less, or nothing: what went is in the answer and in the log.
+`Cleanup` removes in many transactions, so its row is written first and alone, and nothing is removed before it is committed. The row says who asked and with what ages. It can stand for a run that removed less, or nothing: what went is in the answer and in the log. It [cannot remove the record itself sooner than is set](/guides/retention#the-record-goes-no-sooner-than-is-set).
 
 A change can be made and its caller not told, when the connection breaks or the leader steps down. The record then has it.
 
@@ -150,7 +150,7 @@ The cost of writing was measured with 20,000 `Trigger` calls, by distinct keys, 
 
 That is about 3 % fewer calls. The runs of one build differ from each other by more than that, so these figures say that the cost is small, and not exactly what it is. Other calls, a longer run, writing to a large table and Postgres on a machine of its own were not measured. The method and the raw output are in `docs/evidence/audit-cost.md`.
 
-Unless `OSTRO_KEEP_AUDIT_DAYS` is [set](/guides/retention) or a `cleanup` asks for an age, rows are kept for ever, and so are the names of people in them, with what they did. Whoever can write to the database can change or remove rows, and nothing would show it.
+Unless `OSTRO_KEEP_AUDIT_DAYS` is [set](/guides/retention), rows are kept for ever, and so are the names of people in them, with what they did. Whoever can write to the database can change or remove rows, and nothing would show it.
 
 The table is cut by days. A list without a filter reads the newest days first and stops when the page is full. A filter that matches few rows looks into every day, back to the first one or to `--since`. On a table of 600,000 rows over 60 days, the newest page without a filter looked into 5 days and read 16 blocks, and a list for a name with 12 rows looked into all 60 days and read 124 blocks, or 132 as the server asks, by a cursor. Times of these plans were not measured. Give `--since` when you can.
 

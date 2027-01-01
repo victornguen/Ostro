@@ -484,6 +484,10 @@ impl Control for Gateway {
         let ages = self.keep.ages.or(&asked).map_err(Status::invalid_argument)?;
         let by = if asked.dry_run { None } else { Some(caller?) };
         let (epoch, _) = self.term().await?;
+        // By the leader's setting, so only once it is known that this server leads.
+        if let Some(refusal) = self.keep.ages.refuses(&asked) {
+            return Err(Status::failed_precondition(refusal));
+        }
         // Also for a dry run: many at once would be in the way of the server's other work.
         let turn = self.keep.turn().ok_or_else(|| Status::aborted("a cleanup is under way"))?;
         let (store, keep) = (self.store.clone(), self.keep.clone());

@@ -180,7 +180,7 @@ How many days after its end a run stays in the history, with its tasks and attem
 
 ### OSTRO_KEEP_AUDIT_DAYS
 
-How many days of [the record of who did what](/guides/audit) are kept. The leader removes older days whole.
+How many days of [the record of who did what](/guides/audit) are kept. The leader removes older days whole. It is also the least that a call can ask for: [`cleanup`](/reference/cli#cleanup) refuses to remove the record sooner, and removes none of it while this is not set. A dry run may ask with any age.
 
 - Default: not set, and then the record is kept for ever.
 - Allowed: a whole number of days, 1 to 3650.
