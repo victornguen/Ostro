@@ -347,9 +347,9 @@ pub async fn ask(State(callers): State<Callers>, mut request: HttpRequest, next:
             if let Proven::OnBehalfOf { by, proven } = &caller.proven {
                 debug!(rpc, caller = caller.name, groups = ?caller.groups, by, ?proven, "on behalf of somebody else");
             }
-            // Also of somebody who was passed on: the server before may have an older copy of the roles.
+            // Also of somebody who was passed on: the server before may go by what no longer holds.
             if callers.are_asked()
-                && let Err(refusal) = callers.access.check(rpc, &caller)
+                && let Err(refusal) = callers.access.allow(rpc, &caller).await
             {
                 return refusal.into_http();
             }

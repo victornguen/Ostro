@@ -5,7 +5,7 @@ description: The six permissions, the roles that hold them, and how to give a ro
 
 # Who may do what
 
-A server that asks who calls, by [a file of tokens](/guides/tokens) or [a sign-in](/guides/sign-in), allows nothing that is not given. A known caller without a role may ask who leads and what its own rights are, and nothing else.
+A server that asks who calls, by [a file of tokens](/guides/tokens) or [a sign-in](/guides/sign-in), allows nothing that is not given. A known caller without a role may ask who leads and what its own rights are, and nothing else. This page is about roles. A server can also ask [a service of yours](/guides/policy-service) instead.
 
 A server that asks nobody checks nothing: everyone who reaches it may do everything. A [local run](/reference/cli#local) checks nothing either.
 
@@ -107,9 +107,10 @@ grant	user:token:ci-publisher	publisher
 grant	user:token:nightly-job	nightly
 OSTRO_ADMINS	1 there
 changes	4
+decided by	roles
 ```
 
-The line `OSTRO_ADMINS` says how many subjects that setting names, not who they are. `changes` counts the changes of roles and grants.
+The line `OSTRO_ADMINS` says how many subjects that setting names, not who they are. `changes` counts the changes of roles and grants. `decided by` says whether the roles decide or [a service of yours](/guides/policy-service).
 
 `whoami` shows your own name, how it was proven, your groups, roles and permissions. It needs no role:
 
@@ -123,6 +124,7 @@ proven	token
 groups	platform-admins
 roles	admin
 permissions	read, read-data, run, operate, publish, admin
+decided by	roles
 ```
 
 ## The first administrator
@@ -199,7 +201,7 @@ The server logs a warning that starts with `refused a call:`. A caller that is n
 | --- | --- | --- |
 | `… may not call …: it needs the permission …` | no role of the caller gives the permission | run `whoami`; have an administrator grant a role |
 | `Attach is for workers, …` | the agent's token is not in `system:agents` in the file | add the group to its entry |
-| `this server has not read the roles and grants yet, …` | it has not read them since it started, or it knows of a change that it could not read. The command line asks the next server | read its log for `cannot read the roles and grants` |
+| `this server has not read the roles and grants yet, …` | it has not read them since it started, it knows of a change that it could not read, or it could not confirm them for 60 s. The command line asks the next server | read its log for `cannot read the roles and grants`, or for `the roles and grants read before could not be confirmed for 60 s and no longer count` |
 | `the change was made, and this server has not read it yet` | the change is in the database, and the leader could not read the roles after it | look with `access` before you repeat anything; repeating the same command is harmless |
 | `there are … already, which is as many as there can be` | there are 1,000 roles or 10,000 grants | delete roles or revoke grants that are not used |
 | ``a subject is `group:NAME`, …`` | the subject has another form | write `group:NAME` or `user:PROOF:NAME` |
@@ -211,14 +213,14 @@ The server logs a warning that starts with `refused a call:`. A caller that is n
 
 ## How fast a change counts
 
-At the leader a change counts as soon as the leader has read it: at once as a rule, and up to 10 seconds later when the database hangs. At the other servers it counts within about two seconds. A command that reaches a standby just after a grant can be refused once more. A server that cannot read the database at all goes on with what it read before, for as long as that lasts: a revoke does not reach it until then.
+At the leader a change counts as soon as the leader has read it: at once as a rule, and up to 10 seconds later when the database hangs. At the other servers it counts within about two seconds. A command that reaches a standby just after a grant can be refused once more. A server that could not confirm its copy of the roles for 60 s, plus up to about 7 s, drops it and refuses whatever needs a permission until it reads again, `OSTRO_ADMINS` apart. A database that is away for longer than a minute brings every server there. Until then a server goes on with what it read before, and a revoke does not reach it.
 
 A server that knows of a change and cannot read it refuses whatever needs a permission, as `UNAVAILABLE`, to everyone but the subjects of `OSTRO_ADMINS`, until it has read it. So does a server that has not read the roles since it started. The command line then goes on to the next server.
 
 ## What is not built
 
 - There are no limits by flow. A role counts for all flows: whoever has `run` may run every one, and whoever has `read` sees all of them.
-- No service of your own can decide about each call. A webhook says whose a token is, not what the caller may do.
+- A service of your own can decide in place of the roles: see [A service that decides](/guides/policy-service). It has no limits by flow either.
 - There is no record of who did what, beyond the lines in the logs.
 - The console's page sends no token, has no pages for roles and hides nothing from a person by their rights.
 - An agent's token is not tied to a name or a pool.

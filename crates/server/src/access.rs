@@ -1,5 +1,6 @@
 //! What a caller may do: what each call needs, and who has that by the roles and grants, which administrators change
-//! while the servers run. The leader writes them, and each server that asks who calls keeps a copy.
+//! while the servers run. The leader writes them, and each server that asks who calls keeps a copy. Or a service of the
+//! deployment's own says who has it, in place of the roles.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::mem;
@@ -8,14 +9,15 @@ use std::time::Duration;
 
 use anyhow::Context;
 use ostro_proto::v2 as proto;
-use ostro_store::Store;
+use ostro_store::{Store, StoreError};
 use serde_json::Value as Json;
 use tokio::sync::{Mutex, watch};
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::{Code, Request, Status};
 use tracing::{info, warn};
 
+use crate::decider::Decider;
 use crate::identity::{AGENTS, Principal, Proven, SERVERS, SYSTEM, is_plain};
 use crate::oidc::names;
 
@@ -23,6 +25,9 @@ use crate::oidc::names;
 const LOOK: Duration = Duration::from_secs(2);
 /// How long one look waits for the database.
 const READ: Duration = Duration::from_secs(5);
+/// How long a copy counts that no look could confirm. Long enough for a restart or a fail-over of the database, which
+/// is no reason to stop everybody, and short enough to bound a right that was taken away meanwhile.
+const UNCONFIRMED: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Permission {
@@ -208,11 +213,22 @@ pub struct Access(Arc<Shared>);
 struct Shared {
     /// The subjects of `OSTRO_ADMINS`.
     admins: HashSet<String>,
-    /// `None` until it was read once, and while the server knows of a change that it could not read. Swapped whole, and
-    /// never borrowed across an await.
+    /// The service that says in place of the roles what everybody else may do. There is no copy with it.
+    decider: Option<Decider>,
+    /// `None` until it was read once, while the server knows of a change that it could not read, and once no look could
+    /// confirm it for [`UNCONFIRMED`]. Swapped whole, and never borrowed across an await.
     copy: watch::Sender<Option<Snapshot>>,
-    /// Whether the last look failed. Held for the whole of one, so that an older copy never comes after a newer one.
-    failing: Mutex<bool>,
+    /// Held for the whole of a look, so that an older copy never comes after a newer one.
+    looks: Mutex<Looks>,
+}
+
+/// What the looks before have found.
+#[derive(Default)]
+struct Looks {
+    /// Whether the last one failed.
+    failing: bool,
+    /// When the last one that did not fail began: the copy was as new as that.
+    confirmed: Option<Instant>,
 }
 
 /// The subjects that this caller is.
@@ -239,6 +255,72 @@ impl Access {
         Ok(Self(Arc::new(Shared { admins, ..Shared::default() })))
     }
 
+    /// And, in place of the roles, by the word of a service.
+    #[must_use]
+    pub fn or_by(self, decider: Decider) -> Self {
+        let admins = self.0.admins.clone();
+        Self(Arc::new(Shared { admins, decider: Some(decider), ..Shared::default() }))
+    }
+
+    pub fn decider(&self) -> Option<&Decider> {
+        self.0.decider.as_ref()
+    }
+
+    /// The word for what says who may do what.
+    pub fn decided_by(&self) -> &'static str {
+        if self.decider().is_some() { "webhook" } else { "roles" }
+    }
+
+    /// Whether the settings make this caller an administrator.
+    fn is_admin(&self, caller: &Principal) -> bool {
+        subjects(caller).iter().any(|subject| self.0.admins.contains(subject))
+    }
+
+    /// The permission that this call needs, if it is for a role, or for the service in their place, to say whether the
+    /// caller has it.
+    fn undecided(&self, path: &str, caller: &Principal) -> Option<Permission> {
+        let permission = match needs(path)? {
+            Needs::Nothing | Needs::Worker => return None,
+            Needs::OrServer(_) if caller.has_token_in(SERVERS) => return None,
+            Needs::OrServer(permission) | Needs::Permission(permission) => permission,
+        };
+        (!self.is_admin(caller)).then_some(permission)
+    }
+
+    /// Whether this caller may make the call at this path, by whatever decides here. As for [`Access::check`], it is of
+    /// a server that asks who calls.
+    pub async fn allow(&self, path: &str, caller: &Principal) -> Result<(), Status> {
+        let asked = self.decider().zip(self.undecided(path, caller));
+        let Some((decider, permission)) = asked else { return self.check(path, caller) };
+        let (service, call) = path.rsplit_once('/').unwrap_or_default();
+        let service = service.rsplit('.').next().unwrap_or_default();
+        let refusal = match decider.may(caller, (service, call), permission).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(reason)) => Status::permission_denied(format!(
+                "{:?}, proven by {}, may not call {call}: it needs the permission `{}`, and the service that decides who \
+                 may do what said no{}",
+                caller.name,
+                caller.proven.word(),
+                permission.word(),
+                reason.map(|reason| format!(": {reason}")).unwrap_or_default()
+            )),
+            Err(unanswered) => unanswered,
+        };
+        Err(refused(path, caller, permission.word(), refusal))
+    }
+
+    /// Who this caller is here, and what it may do, by whatever decides here.
+    pub async fn shown(&self, caller: &Principal) -> Result<proto::MyAccess, Status> {
+        let Some(decider) = self.decider().filter(|_| !self.is_admin(caller)) else { return self.mine(caller) };
+        let mut permitted = BTreeSet::new();
+        for permission in Permission::ALL {
+            if decider.may(caller, ("", ""), permission).await?.is_ok() {
+                permitted.insert(permission);
+            }
+        }
+        Ok(self.told(caller, BTreeSet::new(), permitted))
+    }
+
     /// How many subjects the settings make administrators.
     pub fn admins(&self) -> usize {
         self.0.admins.len()
@@ -248,7 +330,7 @@ impl Access {
     fn of(&self, caller: &Principal) -> Option<(BTreeSet<String>, BTreeSet<Permission>)> {
         let subjects = subjects(caller);
         let (mut roles, mut permitted) = (BTreeSet::new(), BTreeSet::new());
-        if subjects.iter().any(|subject| self.0.admins.contains(subject)) {
+        if self.is_admin(caller) {
             roles.insert(ADMIN.to_owned());
         }
         let copy = self.0.copy.borrow();
@@ -266,8 +348,8 @@ impl Access {
         Some((roles, permitted))
     }
 
-    /// Whether this caller may make the call at this path. Of a server that asks who calls: one that does not lets
-    /// everybody do everything.
+    /// Whether this caller may make the call at this path, by the roles. Of a server that asks who calls: one that does
+    /// not lets everybody do everything.
     pub fn check(&self, path: &str, caller: &Principal) -> Result<(), Status> {
         let (name, proven) = (&caller.name, caller.proven.word());
         let call = path.rsplit('/').next().unwrap_or_default();
@@ -298,42 +380,56 @@ impl Access {
                 }
             }
         };
-        warn!(rpc = path, caller = name, proven, needed, "refused a call: {}", refusal.message());
-        Err(refusal)
+        Err(refused(path, caller, needed, refusal))
     }
 
-    /// Who this caller is here, and what it may do.
+    /// Who this caller is here, and what it may do, by the roles.
     pub fn mine(&self, caller: &Principal) -> Result<proto::MyAccess, Status> {
         let (roles, permitted) = if caller.proven == Proven::Anonymous {
             (BTreeSet::new(), Permission::ALL.into()) // this server asks nobody
         } else {
             self.of(caller).ok_or_else(unread)?
         };
-        Ok(proto::MyAccess {
+        Ok(self.told(caller, roles, permitted))
+    }
+
+    fn told(&self, caller: &Principal, roles: BTreeSet<String>, permitted: BTreeSet<Permission>) -> proto::MyAccess {
+        proto::MyAccess {
             name: caller.name.clone(),
             groups: caller.groups.clone(),
             proven: caller.proven.word().into(),
             roles: roles.into_iter().collect(),
             permissions: permitted.into_iter().map(|permission| permission.word().into()).collect(),
-        })
+            decided_by: self.decided_by().into(),
+        }
     }
 
     /// Reads the roles and grants if their counter moved, or in any case when the caller knows of a change (`changed`).
     /// Whether what this server has now is as new as that. After a failure what was read before stays, but not if there
-    /// was a change since: nobody is to keep a right by it that was taken away. The log hears of failures once until a
-    /// look works again.
-    pub async fn look(&self, store: &Store, mut changed: bool) -> bool {
-        let mut failing = self.0.failing.lock().await;
+    /// was a change since, nor for longer than [`UNCONFIRMED`]: nobody is to keep a right by it that was taken away.
+    /// The log hears of failures once until a look works again, and once of a copy that goes.
+    pub async fn look(&self, store: &Store, changed: bool) -> bool {
+        self.look_by(changed, store.access_version(), store.access()).await
+    }
+
+    async fn look_by(
+        &self,
+        mut changed: bool,
+        version: impl Future<Output = Result<i64, StoreError>>,
+        all: impl Future<Output = Result<ostro_store::Access, StoreError>>,
+    ) -> bool {
+        let mut looks = self.0.looks.lock().await;
+        let began = Instant::now();
         let had = self.0.copy.borrow().as_ref().map(|copy| copy.version);
         let read = async {
             if !changed && had.is_some() {
                 // Not only a higher one: a database that was restored has the counter of then.
-                if had == Some(store.access_version().await?) {
+                if had == Some(version.await?) {
                     return Ok(None);
                 }
                 changed = true;
             }
-            store.access().await.map(Some)
+            all.await.map(Some)
         };
         let failed = match timeout(READ, read).await {
             Ok(Ok(read)) => {
@@ -344,17 +440,24 @@ impl Access {
                     }
                     self.0.copy.send_replace(Some(access.into()));
                 }
-                *failing = false;
+                *looks = Looks { failing: false, confirmed: Some(began) };
                 return true;
             }
             Ok(Err(error)) => error.to_string(),
             Err(late) => late.to_string(),
         };
-        let dropped = changed && self.0.copy.send_replace(None).is_some();
-        if mem::replace(&mut *failing, true) && !dropped {
+        let old = !changed && looks.confirmed.is_none_or(|confirmed| confirmed.elapsed() > UNCONFIRMED);
+        let dropped = (changed || old) && self.0.copy.send_replace(None).is_some();
+        if mem::replace(&mut looks.failing, true) && !dropped {
             return false;
         }
-        if had.is_some() && !changed {
+        if old && dropped {
+            warn!(
+                "the roles and grants read before could not be confirmed for {} s and no longer count, so every call that \
+                 needs a permission is refused, but to those whom OSTRO_ADMINS names: {failed}",
+                UNCONFIRMED.as_secs()
+            );
+        } else if had.is_some() && !changed {
             warn!("cannot read the roles and grants, and those read before still count: {failed}");
         } else {
             warn!(
@@ -374,6 +477,13 @@ impl Access {
     }
 }
 
+/// The same refusal, once the log has it.
+fn refused(path: &str, caller: &Principal, needed: &str, refusal: Status) -> Status {
+    let (name, proven) = (&caller.name, caller.proven.word());
+    warn!(rpc = path, caller = name, proven, needed, "refused a call: {}", refusal.message());
+    refusal
+}
+
 fn unread() -> Status {
     let mut metadata = MetadataMap::new();
     metadata.insert(ostro_proto::ROLES_UNREAD, MetadataValue::from_static("1"));
@@ -389,14 +499,14 @@ pub fn known<T>(request: &Request<T>) -> Result<Access, Status> {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+pub mod tests {
     use ostro_proto::prost::Message as _;
     use serde_json::json;
 
     use super::*;
 
     /// The path of every call that the two services declare.
-    fn calls() -> Vec<String> {
+    pub fn calls() -> Vec<String> {
         let files = prost_types::FileDescriptorSet::decode(ostro_proto::DESCRIPTORS).unwrap().file;
         let services = files.iter().flat_map(|file| file.service.iter().map(|service| (file.package(), service)));
         let calls = services.flat_map(|(package, service)| {
@@ -670,5 +780,57 @@ mod tests {
         let mine = Access::default().mine(&Principal::anonymous()).unwrap();
         assert_eq!((&*mine.name, &*mine.proven, mine.roles.len()), ("anonymous", "anonymous", 0));
         assert_eq!(mine.permissions, Permission::ALL.map(Permission::word));
+    }
+
+    /// Also what the log says of it: no other test may come to these lines, as one that does without a subscriber turns
+    /// them off for the whole process.
+    #[tokio::test(start_paused = true)]
+    async fn a_copy_that_cannot_be_confirmed_for_a_minute_no_longer_counts() {
+        let access = Access::from(|_| Some("user:token:root".into())).unwrap();
+        let (root, alice) = (caller("root", &[], Proven::Token), caller("alice", &["data-eng"], Proven::Token));
+        let code = |caller| access.check("/ostro.v2.Control/Trigger", caller).map_err(|refused| refused.code());
+        let rows = || ostro_store::Access {
+            version: 1,
+            roles: vec![],
+            grants: vec![("group:data-eng".into(), "operator".into())],
+        };
+        // One look of a server whose database answers, or not.
+        let look = async |works: bool| {
+            let fails = || ostro_store::StoreError::NoRoles;
+            let version = async { if works { Ok(1) } else { Err(fails()) } };
+            access.look_by(false, version, async { if works { Ok(rows()) } else { Err(fails()) } }).await
+        };
+        let log = crate::tests::Log::default();
+        let _guard = tracing::subscriber::set_default(log.subscriber("info"));
+        let warned = |what: &str| {
+            let said = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            // A call that is refused has a line of its own, with the same words in it.
+            let of_looks = said.lines().filter(|line| line.contains("WARN") && !line.contains("refused a call"));
+            of_looks.filter(|line| line.contains(what)).count()
+        };
+        assert!(look(true).await);
+        // Looks that find the counter as it was confirm the copy as well as one that reads everything.
+        for _ in 0..3 {
+            sleep(UNCONFIRMED).await;
+            assert!(look(true).await);
+        }
+        for _ in 0..UNCONFIRMED.as_secs() / LOOK.as_secs() {
+            sleep(LOOK).await;
+            assert!(!look(false).await);
+            assert_eq!((code(&alice), code(&root)), (Ok(()), Ok(())));
+        }
+        assert_eq!((warned("still count"), warned("confirmed")), (1, 0));
+        for _ in 0..3 {
+            sleep(LOOK).await;
+            assert!(!look(false).await);
+            assert_eq!((code(&alice), code(&root)), (Err(Code::Unavailable), Ok(())));
+        }
+        let refused = access.check("/ostro.v2.Control/Trigger", &alice).unwrap_err();
+        assert!(refused.metadata().contains_key(ostro_proto::ROLES_UNREAD), "{refused:?}");
+        assert_eq!((warned("still count"), warned("could not be confirmed for 60 s")), (1, 1));
+        // With the same counter as before: it is read all the same.
+        assert!(look(true).await);
+        assert_eq!((code(&alice), code(&root)), (Ok(()), Ok(())));
+        assert_eq!(warned("roles and grants"), 2);
     }
 }

@@ -10,7 +10,7 @@ By default a server asks nobody who they are. With `OSTRO_TOKENS` set, a request
 The file suits agents, servers and automation. For people there is another way beside it: [connect your sign-in](/guides/sign-in).
 
 ::: warning
-A token says who calls, not what the caller may do: that is decided by [roles](/guides/roles), and a caller without one may do next to nothing. An agent's token in `system:agents` can attach as an agent of any name. There is no TLS: tokens cross the network unencrypted. Use them on a network that nobody else listens to, or behind a proxy that encrypts. %product% is an early prototype, not usable yet.
+A token says who calls, not what the caller may do: that is decided by [roles](/guides/roles) or [a service of yours](/guides/policy-service), and a caller without one may do next to nothing. An agent's token in `system:agents` can attach as an agent of any name. There is no TLS: tokens cross the network unencrypted. Use them on a network that nobody else listens to, or behind a proxy that encrypts. %product% is an early prototype, not usable yet.
 :::
 
 ## What you get and what you do not

@@ -8,7 +8,7 @@ description: Let a server take callers from an OpenID Connect provider or from a
 Your company has a place where people sign in already. A server can take that place's word about whose a token is. Servers, agents and automation go on with [tokens of a file](/guides/tokens).
 
 ::: warning
-Signing in gives a caller a name and groups, not a right: what it may do is decided by [roles](/guides/roles). With a provider, everyone who has a token of it that passes the audience or client check is known to the server. The servers have no TLS: every token crosses the network to them unencrypted. Use a network that nobody else listens to, or a proxy that encrypts. %product% is an early prototype, not usable yet.
+Signing in gives a caller a name and groups, not a right: what it may do is decided by [roles](/guides/roles) or by [a service of yours](/guides/policy-service). With a provider, everyone who has a token of it that passes the audience or client check is known to the server. The servers have no TLS: every token crosses the network to them unencrypted. Use a network that nobody else listens to, or a proxy that encrypts. %product% is an early prototype, not usable yet.
 :::
 
 ## Choose a way
@@ -153,12 +153,12 @@ The service answers with status 200, for a token that is somebody's and for one 
 ```
 
 - With `true`, both `name`, a string, and `groups`, a list of strings that may be empty, are required. The name is taken as it is, and a leading `/` of a group stays. Other fields are ignored.
-- `expires_s` is a whole number of seconds from 0. The server goes by the answer that long without asking again, 300 seconds at most. Without it, the server asks for each call. A token that you withdraw stays good for up to that long.
+- `expires_s` is a whole number of seconds from 0. The server goes by the answer that long without asking again, 300 seconds at most, counted from when the question was sent. Without it, the server asks for each call. A token that you withdraw stays good for up to that long.
 - A `false` counts for 5 seconds. So does an answer whose name or number of groups is [not taken](#names-and-groups), whatever its `expires_s`.
 - Each server remembers up to 10,000 answers that name somebody and, apart from them, 10,000 that name nobody. It keeps them by the SHA-256 of the token.
 - A server has at most 64 questions open at once. A call waits for its turn within the 3 seconds that it has for an answer. Calls that come at once with one token that is not remembered yet may each ask the service, up to those 64. A call whose turn comes later takes the answer from memory, if it still counts.
 
-Anything else is a failure: another status, a redirect, another shape, more than 1 MiB, or no answer within 3 seconds. The call is refused as `UNAVAILABLE` with `the sign-in service did not answer`, and the log has the reason. Nobody is let in on a guess. An answer that still counts is not asked for again.
+Anything else is a failure: another status, a redirect, a body that is not a JSON object of this form, more than 1 MiB, or no answer within 3 seconds. The call is refused as `UNAVAILABLE` with `the sign-in service did not answer`, and the log has the reason. Nobody is let in on a guess. An answer that still counts is not asked for again.
 
 The service is asked over `https://`. `OSTRO_AUTH_WEBHOOK_INSECURE_HTTP=yes` allows `http://` for a test on one machine only.
 

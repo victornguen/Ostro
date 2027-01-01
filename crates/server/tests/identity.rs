@@ -220,6 +220,7 @@ async fn a_token_that_is_taken_out_of_the_file_is_refused_within_two_seconds() {
     let mut tokens = Tokens::new("withdrawn");
     let Some(cluster) = tokens.cluster("withdrawn", &[]).await else { return };
     done(&cluster, tokens.of("publisher"), &["set-limit", "waits for a leader", "1"]).await;
+    cluster.up(tokens.of("publisher")).await;
     let ask = async |server: usize, name: &str| {
         client(&cluster.addresses()[server]).leader(from(tokens.of(name), proto::LeaderRequest {})).await
     };
@@ -373,6 +374,7 @@ async fn a_file_that_became_a_pipe_holds_up_neither_a_server_nor_its_end() {
     let tokens = Tokens::new("pipe");
     let Some(mut cluster) = tokens.cluster("pipe", &[]).await else { return };
     done(&cluster, tokens.of("publisher"), &["set-limit", "waits for a leader", "1"]).await;
+    cluster.up(tokens.of("publisher")).await;
     let pipe = tokens.file.with_extension("pipe");
     assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
     std::fs::rename(&pipe, &tokens.file).unwrap();

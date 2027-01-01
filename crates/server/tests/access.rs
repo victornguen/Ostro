@@ -4,6 +4,8 @@
 
 mod cluster;
 
+use std::sync::{Arc, Mutex};
+
 use ostro_core::fact::{Fact, RunEnd};
 use ostro_proto::console;
 use ostro_proto::prost::Message as _;
@@ -19,8 +21,8 @@ use tonic::{Code, Status};
 use tonic_prost::ProstCodec;
 
 use crate::cluster::{
-    Cluster, SERVER_NAME, Service, Tokens, app, browser, client, command, done, ends, flow, from, not_started, random,
-    refused, web,
+    Cluster, Forwarder, SERVER_NAME, Service, Tokens, app, browser, client, command, done, ends, flow, from,
+    not_started, random, refused, web,
 };
 
 /// What a change of roles may take to reach every server.
@@ -66,6 +68,20 @@ async fn empty_call(cluster: &Cluster, server: usize, path: &str, token: &str) -
     call(cluster, server, path, token, tokio_stream::once(())).await
 }
 
+/// Waits until this server's console passes calls on to a leader: a server can be up well after the one that leads.
+/// Nobody is asked about `root`.
+async fn passes_on(cluster: &Cluster, server: usize, root: &str) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while let Err(early) = empty_call(cluster, server, "/ostro.console.v1.Console/Trigger", root).await {
+        // `Unknown` is a connection that nobody takes yet.
+        if ![Code::Unavailable, Code::Unknown].contains(&early.code()) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{early}: {}", logs(cluster));
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Whether the call got past the question who may make it. Whatever a handler says to an empty message is fine.
 fn allowed(answer: &Result<(), Status>) -> bool {
     match answer {
@@ -107,6 +123,7 @@ async fn a_caller_without_a_role_is_refused_every_call_before_its_body_is_read()
     let Some(cluster) = tokens.cluster("nobody", &more).await else { return };
     done(&cluster, tokens.of("root"), &["set-limit", "waits for a leader", "1"]).await;
     let (leader, _) = cluster.lease().await.unwrap();
+    passes_on(&cluster, (leader + 1) % 3, tokens.of("root")).await;
     let nobody = tokens.of("nobody");
     for server in [leader, (leader + 1) % 3] {
         for path in calls() {
@@ -378,6 +395,7 @@ async fn a_change_of_grants_reaches_a_standby_soon_and_the_leader_has_the_last_w
     done(&cluster, root, &["put-flow", file.to_str().unwrap()]).await;
     let (leader, _) = cluster.lease().await.unwrap();
     let standby = (leader + 1) % 3;
+    passes_on(&cluster, standby, root).await;
     let mut at_leader = client(&cluster.addresses()[leader]);
     let mut at_standby = client(&cluster.addresses()[standby]);
     let (group, name) = ("group:data-eng", "user:token:alice");
@@ -510,12 +528,14 @@ async fn the_commands_make_roles_give_them_and_show_them() {
             "grant\tuser:oidc:alice\tviewer",
             "OSTRO_ADMINS\t1 there",
             "changes\t3",
+            "decided by\troles",
         ]
     );
     // At whichever server is asked first.
     let as_alice = async || command(&cluster, &[("OSTRO_TOKEN", alice)], &["whoami"]).1;
     soon("the role", async || as_alice().await.contains("roles\tnightly\n")).await;
-    let whoami = "name\talice\nproven\ttoken\ngroups\tdata-eng, ops\nroles\tnightly\npermissions\tread, run\n";
+    let whoami = "name\talice\nproven\ttoken\ngroups\tdata-eng, ops\nroles\tnightly\npermissions\tread, run\n\
+                  decided by\troles\n";
     assert_eq!(as_alice().await, whoami);
     let (succeeded, said) = command(&cluster, &[("OSTRO_TOKEN", alice)], &["access"]);
     assert!(!succeeded && said.contains("`admin`") && said.contains("ostro-server whoami"), "{said}");
@@ -577,7 +597,7 @@ async fn what_is_granted_is_bounded_and_whatever_is_there_can_be_revoked() {
                     from generate_series(1, 10000) n";
     sqlx::raw_sql(full).execute(&cluster.db).await.unwrap();
     let (succeeded, said) = as_root(&["access"]);
-    assert!(succeeded && said.lines().count() == 4 + 1000 + 10_000 + 2, "{}", &said[..200]);
+    assert!(succeeded && said.lines().count() == 4 + 1000 + 10_000 + 3, "{}", &said[..200]);
     for (arguments, most) in [(["put-role", "more", "read"], "1000"), (["grant", "group:more", "viewer"], "10000")] {
         let (succeeded, said) = as_root(&arguments);
         assert!(!succeeded && said.contains(most) && said.contains("not in a state"), "{arguments:?}: {said}");
@@ -620,6 +640,7 @@ async fn a_server_that_cannot_read_the_roles_goes_by_those_it_read_or_by_the_set
     let Some(mut cluster) = tokens.cluster("unread", &[("OSTRO_ADMINS", "user:token:root")]).await else { return };
     let [root, alice] = ["root", "alice"].map(|name| tokens.of(name).to_owned());
     done(&cluster, &root, &["grant", "group:data-eng", "operator"]).await;
+    cluster.up(&root).await;
     let (leader, _) = cluster.lease().await.unwrap();
     let (kept, fresh) = ((leader + 1) % 3, (leader + 2) % 3);
     soon("granted", async || read(&cluster, kept, &alice).await.is_ok()).await;
@@ -672,6 +693,7 @@ async fn a_server_that_knows_of_a_change_it_cannot_read_obeys_nothing_from_befor
     let Some(cluster) = tokens.cluster("known", &[("OSTRO_ADMINS", "user:token:root")]).await else { return };
     let [root, alice] = ["root", "alice"].map(|name| tokens.of(name));
     done(&cluster, root, &["grant", "group:data-eng", "admin"]).await;
+    cluster.up(root).await;
     let (leader, _) = cluster.lease().await.unwrap();
     let standby = (leader + 1) % 3;
     for server in [leader, standby] {
@@ -756,4 +778,372 @@ fn a_wrong_administrator_stops_the_start() {
     // Nobody is asked there, so nobody can be found to be one.
     let said = not_started(&[("OSTRO_ADMINS", "group:platform-admins")]);
     assert!(said.contains("OSTRO_ADMINS") && said.contains("asks nobody"), "{said}");
+}
+
+/// What decides instead of the roles: a service that the test gives its rules.
+struct Policy {
+    service: Service,
+    /// What it answers to the question it is asked.
+    rules: Arc<Mutex<Rules>>,
+}
+
+type Rules = Box<dyn Fn(&Json) -> (u16, Json) + Send>;
+
+impl Policy {
+    async fn start(rules: impl Fn(&Json) -> (u16, Json) + Send + 'static) -> Self {
+        let rules: Arc<Mutex<Rules>> = Arc::new(Mutex::new(Box::new(rules)));
+        let service = Service::start({
+            let rules = rules.clone();
+            move |_, body| rules.lock().unwrap()(&serde_json::from_str(body).unwrap())
+        })
+        .await;
+        Self { service, rules }
+    }
+
+    fn change(&self, rules: impl Fn(&Json) -> (u16, Json) + Send + 'static) {
+        *self.rules.lock().unwrap() = Box::new(rules);
+    }
+
+    /// Its address, with what nobody is to read in a log.
+    fn url(&self) -> String {
+        format!("{}/may?key={QUERY}", self.service.address)
+    }
+
+    /// The questions since the last time.
+    fn questions(&self) -> Vec<Json> {
+        let asked = std::mem::take(&mut *self.service.asked.lock().unwrap());
+        asked.iter().map(|(_, body)| serde_json::from_str(body).unwrap()).collect()
+    }
+}
+
+const QUERY: &str = "in-the-query";
+const NO_ANSWER: &str = "the service that decides who may do what did not answer";
+
+/// The settings with which such a service decides, and `root` is an administrator in any case.
+fn decided_at(url: &str) -> [(&'static str, &str); 4] {
+    [
+        ("OSTRO_AUTHZ", "webhook"),
+        ("OSTRO_AUTHZ_WEBHOOK", url),
+        ("OSTRO_AUTHZ_WEBHOOK_INSECURE_HTTP", "yes"),
+        ("OSTRO_ADMINS", "user:token:root"),
+    ]
+}
+
+/// The three servers' logs.
+fn logs(cluster: &Cluster) -> String {
+    (0..3).map(|server| format!("server {server}:\n{}", cluster.log(server))).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_decides_every_call_that_needs_a_permission() {
+    let app = app("policy");
+    // `asker` alone may do what the service is asked, and the groups are of no use to anybody.
+    let policy = Policy::start(|question| {
+        let allowed = question["caller"]["name"] == "asker";
+        (200, if allowed { json!({"allowed": true}) } else { json!({"allowed": false, "reason": "not on a holiday"}) })
+    })
+    .await;
+    let tokens = Tokens::with("policy", &[("root", &[]), ("asker", &["data-eng"]), ("nobody", &["data-eng"])]);
+    let (own, own_file, url) = (random(), tokens.file.with_extension("own"), policy.url());
+    std::fs::write(&own_file, format!("{own}\n")).unwrap();
+    let more = [("OSTRO_CONSOLE_DIR", app.to_str().unwrap())];
+    let more = [&decided_at(&url)[..], &more, &[("OSTRO_AUTHZ_WEBHOOK_TOKEN_FILE", own_file.to_str().unwrap())]];
+    let Some(cluster) = tokens.cluster("policy", &more.concat()).await else { return };
+    done(&cluster, tokens.of("root"), &["set-limit", "waits for a leader", "1"]).await;
+    // A role is worth nothing here.
+    done(&cluster, tokens.of("root"), &["grant", "group:data-eng", "admin"]).await;
+    let (leader, _) = cluster.lease().await.unwrap();
+    passes_on(&cluster, (leader + 1) % 3, tokens.of("root")).await;
+    policy.questions();
+    for server in [leader, (leader + 1) % 3] {
+        for path in calls() {
+            let name = path.trim_start_matches("/ostro.");
+            let permission =
+                PERMITTED.iter().find(|(_, calls)| calls.contains(&name)).map(|(permission, _)| permission);
+            let Some(permission) = permission else {
+                // What needs none, and what is for workers: neither is for the service to say.
+                for name in ["asker", "nobody"] {
+                    let answer = empty_call(&cluster, server, &path, tokens.of(name)).await;
+                    if path.ends_with("/Attach") {
+                        assert!(refused(answer, Code::PermissionDenied).message().contains("system:agents"));
+                    } else {
+                        answer.unwrap();
+                    }
+                }
+                // To show what a caller may do is another matter.
+                let shows = |one: &Json| one["call"] == "" && path.ends_with("/GetMyAccess");
+                assert!(policy.questions().iter().all(shows), "{path}");
+                continue;
+            };
+            let (service, method) = name.rsplit_once('/').unwrap();
+            let of = |name: &str| {
+                json!({
+                    "caller": {"name": name, "proven": "token", "groups": ["data-eng"]},
+                    "service": service.rsplit('.').next().unwrap(), "call": method, "permission": permission,
+                })
+            };
+            // A body that never comes: a server that read it would not answer.
+            let answer = call(&cluster, server, &path, tokens.of("nobody"), tokio_stream::pending()).await;
+            let status = refused(answer, Code::PermissionDenied);
+            let ends = "the service that decides who may do what said no: not on a holiday";
+            let said = [format!("may not call {method}: it needs the permission `{permission}`"), "\"nobody\"".into()];
+            assert!(status.message().ends_with(ends), "{path}: {status}");
+            assert!(said.iter().all(|what| status.message().contains(what)), "{path}: {status}");
+            assert!(!status.message().contains("whoami") && !status.message().contains("data-eng"), "{path}: {status}");
+            assert_eq!(policy.questions(), [of("nobody")], "{path}");
+
+            let answer = empty_call(&cluster, server, &path, tokens.of("asker")).await;
+            assert!(allowed(&answer), "{path}: {answer:?}\n{}", logs(&cluster));
+            let mut asked = policy.questions();
+            assert_eq!(asked.remove(0), of("asker"), "{path}");
+            // What a standby's console passes on, the leader asks about too.
+            let mut again = of("asker");
+            again["service"] = "Control".into();
+            again["caller"]["passed_on_by"] = SERVER_NAME.into();
+            let passes_on = server != leader && service.ends_with("Console");
+            assert!(asked.is_empty() || passes_on && asked == [again], "{path}: {asked:?}");
+        }
+        let unknown = empty_call(&cluster, server, "/ostro.v2.Control/DropEverything", tokens.of("asker")).await;
+        refused(unknown, Code::Unimplemented);
+    }
+    let log = cluster.log(leader);
+    let said = log.lines().find(|line| line.contains("refused a call") && line.contains("Control/Trigger")).unwrap();
+    for what in ["WARN", "caller=\"nobody\"", "proven=\"token\"", "needed=\"run\"", "not on a holiday"] {
+        assert!(said.contains(what), "without {what}: {said}");
+    }
+    let started: Vec<_> = log.lines().filter(|line| line.contains("a service says who may do what")).collect();
+    assert!(started.len() == 1 && started[0].contains("host=\"127.0.0.1\""), "{log}");
+    assert!(started[0].contains("roles and grants in the database are not asked"), "{log}");
+    // The change of the roles above was made, and nothing has read them for it.
+    assert_eq!(cluster.count("select count(*) from access_grant").await, 1);
+    let log = logs(&cluster);
+    assert!(!log.contains("read the roles") && !log.contains(QUERY) && !log.contains(&own), "{log}");
+    assert!(log.lines().filter(|line| line.contains("refused a call")).all(|line| !line.contains("data-eng")), "{log}");
+    tokens.unsaid(&cluster);
+    std::fs::remove_file(&own_file).unwrap();
+    std::fs::remove_dir_all(&app).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_a_standby_passes_on_is_asked_about_at_both_and_the_leader_has_the_last_word() {
+    let app = app("both");
+    let policy = Policy::start(|_| (200, json!({"allowed": true, "expires_s": 300}))).await;
+    let tokens = Tokens::with("both", &[("root", &[]), ("alice", &["data-eng"]), ("bob", &["ops"])]);
+    let (own, own_file, url) = (random(), tokens.file.with_extension("own"), policy.url());
+    std::fs::write(&own_file, format!("{own}\n")).unwrap();
+    let more = [("OSTRO_CONSOLE_DIR", app.to_str().unwrap())];
+    let more = [&decided_at(&url)[..], &more, &[("OSTRO_AUTHZ_WEBHOOK_TOKEN_FILE", own_file.to_str().unwrap())]];
+    let Some(cluster) = tokens.cluster("both", &more.concat()).await else { return };
+    let file = cluster.directory.join("f.json");
+    std::fs::write(&file, flow("f", &[("a", &[])], None)).unwrap();
+    done(&cluster, tokens.of("root"), &["put-flow", file.to_str().unwrap()]).await;
+    let (leader, _) = cluster.lease().await.unwrap();
+    passes_on(&cluster, (leader + 1) % 3, tokens.of("root")).await;
+    assert_eq!(policy.questions(), [] as [Json; 0]);
+    let mut console = browser(&cluster.consoles()[(leader + 1) % 3], false);
+    let mut trigger = async |who: &str, key: &str| {
+        let request = console::TriggerRequest { flow: "f".into(), key: key.into(), ..Default::default() };
+        console.trigger(from(tokens.of(who), request)).await.map(drop)
+    };
+    let of = |service: &str, name: &str, groups: &[&str], by: Option<&str>| {
+        let mut caller = json!({"name": name, "proven": "token", "groups": groups});
+        if let Some(by) = by {
+            caller["passed_on_by"] = by.into();
+        }
+        json!({"caller": caller, "service": service, "call": "Trigger", "permission": "run"})
+    };
+    // Each server remembers for itself, so the second call asks at neither.
+    for key in ["first", "second"] {
+        trigger("alice", key).await.unwrap();
+    }
+    // A server presents its own token, and tells nobody the caller's.
+    let sent = [&own, tokens.of("alice"), tokens.of(SERVER_NAME)].map(|token| policy.service.times(token));
+    assert_eq!(sent, [2, 0, 0]);
+    let both = [of("Console", "alice", &["data-eng"], None), of("Control", "alice", &["data-eng"], Some(SERVER_NAME))];
+    assert_eq!(policy.questions(), both);
+
+    // What the standby lets pass the leader may refuse, and that is what the caller is told.
+    policy.change(|question| {
+        let allowed = question["caller"].get("passed_on_by").is_none();
+        (200, json!({"allowed": allowed, "reason": "not through a console"}))
+    });
+    let status = refused(trigger("bob", "third").await, Code::PermissionDenied);
+    assert!(status.message().contains("\"bob\"") && status.message().ends_with(": not through a console"), "{status}");
+    let both = [of("Console", "bob", &["ops"], None), of("Control", "bob", &["ops"], Some(SERVER_NAME))];
+    assert_eq!(policy.questions(), both);
+    assert_eq!([(leader + 1) % 3, leader].map(|server| refusals(&cluster, server, "bob", "Trigger")), [0, 1]);
+    let runs = cluster.journal().await.iter().filter(|(_, fact)| matches!(fact, Fact::RunCreated { .. })).count();
+    assert_eq!(runs, 2);
+    tokens.unsaid(&cluster);
+    std::fs::remove_file(&own_file).unwrap();
+    std::fs::remove_dir_all(&app).unwrap();
+}
+
+/// How often this server warned that the service does not answer.
+fn silences(log: &str) -> usize {
+    log.lines().filter(|line| line.contains("WARN") && line.contains("OSTRO_AUTHZ_WEBHOOK: ")).count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_the_service_only_the_administrators_of_the_settings_and_the_workers_get_through() {
+    let policy = Policy::start(|_| (200, json!({"allowed": true}))).await;
+    // The servers ask at an address that stays, whatever becomes of the service behind it.
+    let front = Forwarder::start(policy.service.address.replace("http://", "")).await;
+    let url = format!("http://127.0.0.1:{}/may?key={QUERY}", front.port);
+    let tokens = Tokens::with("down", &[("root", &[]), ("alice", &["data-eng"])]);
+    let Some(cluster) = tokens.cluster("down", &decided_at(&url)).await else { return };
+    let [root, alice] = ["root", "alice"].map(|name| tokens.of(name));
+    done(&cluster, alice, &["set-limit", "by the service", "1"]).await;
+    let (leader, _) = cluster.lease().await.unwrap();
+    read(&cluster, leader, alice).await.unwrap();
+    assert_eq!(silences(&cluster.log(leader)), 0, "{}", logs(&cluster));
+
+    drop(policy);
+    let mine = async |token| {
+        let request = from(token, proto::GetMyAccessRequest {});
+        client(&cluster.addresses()[leader]).get_my_access(request).await.map(tonic::Response::into_inner)
+    };
+    for _ in 0..3 {
+        let status = refused(read(&cluster, leader, alice).await, Code::Unavailable);
+        assert_eq!(status.message(), NO_ANSWER);
+        assert_eq!(refused(mine(alice).await, Code::Unavailable).message(), NO_ANSWER);
+    }
+    let (succeeded, said) = command(&cluster, &[("OSTRO_TOKEN", alice)], &["set-limit", "refused", "1"]);
+    assert!(!succeeded && said.contains(NO_ANSWER), "{said}");
+    done(&cluster, root, &["set-limit", "by the settings", "1"]).await;
+    assert_eq!(mine(root).await.unwrap().permissions.len(), 6);
+    attached(&cluster, leader, tokens.of("agents")).await.unwrap();
+    client(&cluster.addresses()[leader]).leader(from(alice, proto::LeaderRequest {})).await.unwrap();
+    let agents = from(tokens.of(SERVER_NAME), proto::GetAgentsRequest {});
+    client(&cluster.addresses()[leader]).get_agents(agents).await.unwrap();
+    assert_eq!(silences(&cluster.log(leader)), 1, "{}", logs(&cluster));
+
+    // It is back, and nobody told the servers.
+    let policy = Policy::start(|_| (200, json!({"allowed": true}))).await;
+    front.repoint(policy.service.address.replace("http://", ""));
+    read(&cluster, leader, alice).await.unwrap_or_else(|status| panic!("{status}: {}", logs(&cluster)));
+    policy.change(|_| (503, json!({"allowed": true})));
+    refused(read(&cluster, leader, alice).await, Code::Unavailable);
+    assert_eq!(silences(&cluster.log(leader)), 2, "{}", logs(&cluster));
+    assert!(!logs(&cluster).contains(QUERY), "{}", logs(&cluster));
+    let named = |(_, fact): &(i64, Fact)| match fact {
+        Fact::LimitSet { name, .. } => Some(name.clone()),
+        _ => None,
+    };
+    let limits: Vec<_> = cluster.journal().await.iter().filter_map(named).collect();
+    assert_eq!(limits, ["by the service", "by the settings"]);
+    tokens.unsaid(&cluster);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_answer_of_the_service_counts_once_the_one_before_is_no_longer_remembered() {
+    const REMEMBERED: Duration = Duration::from_secs(4);
+    let says = |allowed: bool| move |_: &Json| (200, json!({"allowed": allowed, "expires_s": REMEMBERED.as_secs()}));
+    let policy = Policy::start(says(true)).await;
+    let tokens = Tokens::with("late", &[("root", &[]), ("alice", &["data-eng"])]);
+    let url = policy.url();
+    let Some(cluster) = tokens.cluster("late", &decided_at(&url)).await else { return };
+    done(&cluster, tokens.of("root"), &["set-limit", "waits for a leader", "1"]).await;
+    let (leader, _) = cluster.lease().await.unwrap();
+    for allowed in [true, false] {
+        policy.change(says(allowed));
+        // Whatever it said before, and it may still count.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let asked = loop {
+            let asked = Instant::now();
+            let answer = read(&cluster, leader, tokens.of("alice")).await;
+            if answer.is_ok() == allowed && !policy.questions().is_empty() {
+                break asked;
+            }
+            assert!(Instant::now() < deadline, "{allowed}: {answer:?}: {}", logs(&cluster));
+            sleep(Duration::from_millis(20)).await;
+        };
+        policy.change(says(!allowed));
+        // The answer before counts for as long as nobody asks again, and that is not before its time.
+        loop {
+            let answer = read(&cluster, leader, tokens.of("alice")).await;
+            let questions = policy.questions().len();
+            assert_eq!((answer.is_ok(), questions), if questions == 0 { (allowed, 0) } else { (!allowed, 1) });
+            if questions == 1 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{allowed}: {answer:?}: {}", logs(&cluster));
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert!(asked.elapsed() >= REMEMBERED, "{:?}", asked.elapsed());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_commands_say_that_a_service_decides() {
+    let policy = Policy::start(|question| {
+        let allowed = ["read", "admin"].contains(&question["permission"].as_str().unwrap());
+        (200, json!({"allowed": allowed}))
+    })
+    .await;
+    let tokens = Tokens::with("shows", &[("root", &[]), ("alice", &["data-eng", "ops"])]);
+    let url = policy.url();
+    let Some(cluster) = tokens.cluster("shows", &decided_at(&url)).await else { return };
+    let [root, alice] = ["root", "alice"].map(|name| tokens.of(name));
+    done(&cluster, alice, &["grant", "group:data-eng", "operator"]).await;
+    policy.questions();
+    let whoami = "name\talice\nproven\ttoken\ngroups\tdata-eng, ops\nroles\t\npermissions\tread, admin\n\
+                  decided by\twebhook\n";
+    assert_eq!(done(&cluster, alice, &["whoami"]).await, whoami);
+    let asked = policy.questions();
+    assert!(asked.len() == 6 && asked.iter().all(|one| one["service"] == "" && one["call"] == ""), "{asked:?}");
+    let whoami = done(&cluster, root, &["whoami"]).await;
+    let all = "roles\tadmin\npermissions\tread, read-data, run, operate, publish, admin\ndecided by\twebhook\n";
+    assert!(whoami.ends_with(all), "{whoami}");
+    let access = done(&cluster, alice, &["access"]).await;
+    assert!(access.contains("grant\tgroup:data-eng\toperator\n"), "{access}");
+    assert!(access.ends_with("OSTRO_ADMINS\t1 there\nchanges\t1\ndecided by\twebhook\n"), "{access}");
+}
+
+#[test]
+fn a_wrong_way_to_decide_stops_the_start_with_the_reason() {
+    let tokens = Tokens::with("wrong_way", &[]);
+    let file = ("OSTRO_TOKENS", tokens.file.to_str().unwrap());
+    let webhook = ("OSTRO_AUTHZ", "webhook");
+    let url = ("OSTRO_AUTHZ_WEBHOOK", "https://policy.example.com/may?key=in-the-query");
+    for way in ["", "Webhook", "none", "opa"] {
+        for asked in [&[file][..], &[]] {
+            let said = not_started(&[asked, &[("OSTRO_AUTHZ", way), url]].concat());
+            assert!(said.contains("OSTRO_AUTHZ is one of roles or webhook"), "{way}: {said}");
+        }
+    }
+    // Nobody is known there, so there is nobody to ask about.
+    for open in [&[][..], &[("OSTRO_NO_AUTH", "yes")]] {
+        let said = not_started(&[open, &[webhook, url]].concat());
+        assert!(said.contains("OSTRO_AUTHZ=webhook") && said.contains("OSTRO_TOKENS"), "{said}");
+    }
+    let and = |more: &[(&str, &str)]| not_started(&[&[file, webhook], more].concat());
+    assert!(and(&[]).contains("OSTRO_AUTHZ=webhook needs OSTRO_AUTHZ_WEBHOOK"));
+    let said = and(&[("OSTRO_AUTHZ_WEBHOOK", "http://policy.example.com/may?key=in-the-query")]);
+    assert!(said.contains("OSTRO_AUTHZ_WEBHOOK_INSECURE_HTTP") && said.contains("allow every call"), "{said}");
+    assert!(!said.contains(QUERY), "{said}");
+    let said = and(&[url, ("OSTRO_AUTHZ_WEBHOOK_TOKEN_FILE", "/nowhere/SECRET")]);
+    assert!(said.contains("OSTRO_AUTHZ_WEBHOOK_TOKEN_FILE") && !said.contains("SECRET"), "{said}");
+    let said = and(&[url, ("OSTRO_CA_FILE", "/nowhere/ca.pem")]);
+    assert!(said.contains("OSTRO_CA_FILE") && said.contains("No such file"), "{said}");
+}
+
+#[test]
+fn settings_of_a_service_that_does_not_decide_are_named_at_the_start() {
+    let tokens = Tokens::with("unused", &[]);
+    let file = ("OSTRO_TOKENS", tokens.file.to_str().unwrap());
+    let url = ("OSTRO_AUTHZ_WEBHOOK", "https://policy.example.com/may?key=in-the-query");
+    let more = [url, ("OSTRO_AUTHZ_WEBHOOK_TOKEN_FILE", "/nowhere/SECRET")];
+    let unused = "set and not used, as OSTRO_AUTHZ is roles: OSTRO_AUTHZ_WEBHOOK, OSTRO_AUTHZ_WEBHOOK_TOKEN_FILE";
+    let warned = |said: &str, of: &str| said.lines().filter(|line| line.contains("WARN") && line.contains(of)).count();
+    for chosen in [&[][..], &[("OSTRO_AUTHZ", "roles")]] {
+        let said = not_started(&[&[file][..], chosen, &more].concat());
+        assert_eq!(warned(&said, unused), 1, "{said}");
+        assert!(!said.contains(QUERY) && !said.contains("SECRET"), "{said}");
+    }
+    // Both services are asked with one set of certificates, which is read and told of once. An administrator in the
+    // settings is not required.
+    let sign_in = [("OSTRO_AUTH", "webhook"), ("OSTRO_AUTH_WEBHOOK", "https://sign-in.example.com/whose")];
+    let said = not_started(&[&[file, url, ("OSTRO_AUTHZ", "webhook")], &sign_in[..]].concat());
+    assert_eq!((warned(&said, "not used"), said.matches("root certificate").count()), (0, 1), "{said}");
 }

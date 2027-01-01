@@ -38,7 +38,7 @@ use tower::Layer as _;
 pub const SERVER: &str = env!("CARGO_BIN_EXE_ostro-server");
 
 /// Who calls and who may: each test's to say, not that of whoever runs it.
-pub const CALLERS: [&str; 19] = [
+pub const CALLERS: [&str; 23] = [
     "OSTRO_ADMINS",
     "OSTRO_TOKENS",
     "OSTRO_TOKEN",
@@ -58,6 +58,10 @@ pub const CALLERS: [&str; 19] = [
     "OSTRO_AUTH_WEBHOOK",
     "OSTRO_AUTH_WEBHOOK_INSECURE_HTTP",
     "OSTRO_AUTH_WEBHOOK_TOKEN_FILE",
+    "OSTRO_AUTHZ",
+    "OSTRO_AUTHZ_WEBHOOK",
+    "OSTRO_AUTHZ_WEBHOOK_INSECURE_HTTP",
+    "OSTRO_AUTHZ_WEBHOOK_TOKEN_FILE",
 ];
 
 pub struct Process(Child);
@@ -209,6 +213,17 @@ impl Cluster {
             }
             assert!(Instant::now() < deadline, "nobody took the lease, see {}", self.directory.display());
             sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Waits until each server takes calls: one can be up well after the one that leads.
+    pub async fn up(&self, token: &str) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        for (server, address) in self.addresses().iter().enumerate() {
+            while let Err(early) = client(address).leader(from(token, proto::LeaderRequest {})).await {
+                assert!(Instant::now() < deadline, "server {server}: {early}: {}", self.log(server));
+                sleep(Duration::from_millis(50)).await;
+            }
         }
     }
 

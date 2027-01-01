@@ -9,7 +9,7 @@ The programs of %product% are set up through environment variables. They read no
 
 | Read by | Variables |
 | --- | --- |
-| [`ostro-server serve`](#server) | `OSTRO_DATABASE_URL`, `OSTRO_LISTEN`, `OSTRO_NO_AUTH`, `OSTRO_TOKENS`, `OSTRO_AUTH`, `OSTRO_OIDC_*`, `OSTRO_AUTH_WEBHOOK*`, `OSTRO_CA_FILE`, `OSTRO_ADMINS`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `OSTRO_ADDRESS`, `OSTRO_SHARD`, `OSTRO_SNAPSHOT_SECS`, `OSTRO_HISTORY_URL`, `OSTRO_CONSOLE_*`, `OSTRO_S3_*`, `RUST_LOG` |
+| [`ostro-server serve`](#server) | `OSTRO_DATABASE_URL`, `OSTRO_LISTEN`, `OSTRO_NO_AUTH`, `OSTRO_TOKENS`, `OSTRO_AUTH`, `OSTRO_OIDC_*`, `OSTRO_AUTH_WEBHOOK*`, `OSTRO_CA_FILE`, `OSTRO_ADMINS`, `OSTRO_AUTHZ`, `OSTRO_AUTHZ_WEBHOOK*`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `OSTRO_ADDRESS`, `OSTRO_SHARD`, `OSTRO_SNAPSHOT_SECS`, `OSTRO_HISTORY_URL`, `OSTRO_CONSOLE_*`, `OSTRO_S3_*`, `RUST_LOG` |
 | [the client commands of `ostro-server`](#several-programs) | `OSTRO_SERVERS`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `RUST_LOG`, and `OSTRO_S3_*` for `put-flow` |
 | [`ostro-agent`](#agent) | `OSTRO_AGENT`, `OSTRO_AGENT_DIR`, `OSTRO_SERVERS`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `OSTRO_POOL`, `OSTRO_CAPACITY`, `OSTRO_COMMANDS`, `OSTRO_CODE`, its timings, `OSTRO_S3_*`, `RUST_LOG` and three for a supervising program |
 | [the runner host](#runner-host) | `OSTRO_RUNNER_SOCKET`, `OSTRO_AGENT_DIR`, `OSTRO_KILL_AFTER_MS` |
@@ -20,7 +20,7 @@ The programs of %product% are set up through environment variables. They read no
 ::: warning
 By default nobody is asked who they are: whoever reaches a server may publish, trigger, cancel and pause. With
 [`OSTRO_TOKENS`](#ostro-tokens) or [`OSTRO_AUTH`](#ostro-auth) a caller needs a token, and may do only what
-[a role](/guides/roles) gives it. See [Ask callers for a token](/guides/tokens) and
+[a role](/guides/roles), or [a service that decides](/guides/policy-service), gives it. See [Ask callers for a token](/guides/tokens) and
 [Connect your sign-in](/guides/sign-in).
 :::
 
@@ -77,14 +77,49 @@ A file that says who may call, on both ports. A request without a token from the
 
 ### OSTRO_ADMINS
 
-Who has the role `admin` on this server, whatever the grants say. They have it also while the server cannot read the roles. It is the way in for the first administrator: a server
-that asks who calls allows nothing that no role gives. See [Who may do what](/guides/roles).
+Who has the role `admin` on this server, whatever the grants or a [service that decides](/guides/policy-service) say. The
+service is never asked about them. They have it also while the server cannot read the roles. It is the way in for the first administrator: a server
+that asks who calls allows nothing that no role or service gives. See [Who may do what](/guides/roles).
 
 - Default: not set.
 - Allowed: subjects separated by commas: `group:NAME`, or `user:PROOF:NAME` where `PROOF` is `token`, `oidc` or
   `webhook`. It is read at start, and each server goes by its own.
 - Wrong: an empty value, or an entry that is not a subject, stops the start. A server that asks nobody who calls warns
   that the setting is not used.
+
+### OSTRO_AUTHZ
+
+What says who may do what: the roles, or [a service of yours](/guides/policy-service).
+
+- Default: `roles`.
+- Allowed: `roles`, `webhook`.
+- Wrong: any other value stops the start, the empty one too. So does `webhook` on a server without `OSTRO_TOKENS` and
+  `OSTRO_AUTH`.
+
+### OSTRO_AUTHZ_WEBHOOK
+
+The address of the service, which is asked about each call.
+
+- Default: none. Required when `OSTRO_AUTHZ` is `webhook`.
+- Allowed: an `https://` address.
+- Wrong: missing or `http://` stops the start. A service that gives no answer gets the call refused with `UNAVAILABLE`.
+  With `OSTRO_AUTHZ` `roles` the setting does nothing, and the server warns with its name, as for the two below.
+
+### OSTRO_AUTHZ_WEBHOOK_TOKEN_FILE
+
+The token that the server presents to the service. The file is read for each question.
+
+- Default: not set, and no token is sent.
+- Allowed: a regular file with one word of printable ASCII.
+- Wrong: at start it stops the start. Later, calls that need the service get `UNAVAILABLE`, and the log warns.
+
+### OSTRO_AUTHZ_WEBHOOK_INSECURE_HTTP
+
+Allows `http://` for the service, for a test on one machine only: whoever is on the way can allow every call.
+
+- Default: not set.
+- Allowed: `yes`.
+- Wrong: another value counts as not set, and an `http://` address then stops the start.
 
 ### OSTRO_ADDRESS
 
@@ -168,7 +203,7 @@ webhook. `SSL_CERT_FILE` and `SSL_CERT_DIR` replace the system's.
 
 - Default: not set.
 - Allowed: the path of a PEM file with at least one certificate. It is read at start, and only when `OSTRO_AUTH` is
-  `oidc` or `webhook`.
+  `oidc` or `webhook`, or `OSTRO_AUTHZ` is `webhook`.
 - Wrong: a file that is missing, is not PEM or has no certificate stops the start.
 
 ### OSTRO_OIDC_ISSUER

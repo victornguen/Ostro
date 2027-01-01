@@ -148,7 +148,8 @@ async fn make_change(
     change: AccessChange,
 ) -> Result<(), Status> {
     let (name, proven) = (&caller.name, caller.proven.word());
-    let keeps_copy = caller.proven != Proven::Anonymous; // a server that asks nobody has no use for one
+    // A server that asks nobody has no use for one, nor has one where a service decides.
+    let keeps_copy = caller.proven != Proven::Anonymous && access.decider().is_none();
     let changed = match store.change_access(epoch, &change).await {
         Ok(changed) => changed,
         Err(StoreError::Fenced(_)) => return Err(ostro_proto::standby()), // since a moment ago
@@ -363,7 +364,7 @@ impl Control for Gateway {
     }
 
     async fn get_access(&self, request: Request<proto::GetAccessRequest>) -> Answered<proto::Access> {
-        let admins = access::known(&request)?.admins();
+        let access = access::known(&request)?;
         self.term().await?;
         // Not this server's copy: one that asks nobody who calls has none.
         let there = self.store.access().await.map_err(|error| {
@@ -376,13 +377,14 @@ impl Control for Gateway {
         Ok(Response::new(proto::Access {
             roles: access::built_in_roles().chain(made).collect(),
             grants: grants.collect(),
-            admins: u32::try_from(admins).unwrap_or(u32::MAX),
+            admins: u32::try_from(access.admins()).unwrap_or(u32::MAX),
             version: there.version,
+            decided_by: access.decided_by().into(),
         }))
     }
 
     async fn get_my_access(&self, request: Request<proto::GetMyAccessRequest>) -> Answered<proto::MyAccess> {
         let (caller, access) = asked(&request)?;
-        Ok(Response::new(access.mine(&caller)?))
+        Ok(Response::new(access.shown(&caller).await?))
     }
 }

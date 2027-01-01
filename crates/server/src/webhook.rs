@@ -1,93 +1,36 @@
 //! Sign-in by the word of another service, which is asked whose a token is.
 
-use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{bail, ensure};
 use ostro_blob::sha256;
 use ostro_http::Client;
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::Semaphore;
-use tokio::time::{Instant, timeout};
 use tonic::Status;
 use tracing::warn;
 
-use crate::identity::{Taken, encrypted, read, taken};
+use crate::identity::{Taken, taken};
+use crate::outside::{About, Outside};
 
-/// How long the service has to answer.
-const WITHIN: Duration = Duration::from_secs(3);
 /// The longest that its word for a token counts, however long it says.
 const LONGEST: Duration = Duration::from_secs(300);
 /// How long it counts that a token is nobody's.
 const REFUSED: Duration = Duration::from_secs(5);
-/// How many questions are open at the service at once. Anybody can make up tokens, and each question has a connection.
-const MOST_OPEN: usize = 64;
-/// How many tokens of somebody are remembered, and how many of nobody.
-const MOST: usize = 10_000;
 
 /// What the service said of a token: whose it is, or why that is nobody who is let in.
 type Word = Result<Taken, String>;
 
 const NOBODY: &str = "no such token is known here, nor to the sign-in service";
 
-/// The service's words that still count, by the SHA-256 of the token: no token itself is kept.
-#[derive(Default)]
-struct Memory {
-    somebody: Share,
-    /// Apart, as anybody can make up tokens: they push out nobody who is known.
-    nobody: Share,
-}
-
-/// At most [`MOST`] words. The one that came first goes for a new one.
-#[derive(Default)]
-struct Share {
-    words: HashMap<String, Remembered>,
-    /// The digests in the order in which their words came.
-    order: BTreeMap<u64, String>,
-    came: u64,
-}
-
-struct Remembered {
-    word: Word,
-    came: u64,
-    until: Instant,
-}
-
-impl Memory {
-    fn recall(&self, digest: &str, now: Instant) -> Option<Word> {
-        let mut remembered = [&self.somebody, &self.nobody].into_iter().filter_map(|share| share.words.get(digest));
-        remembered.find(|one| now < one.until).map(|one| one.word.clone())
-    }
-
-    /// In place of what was said of this token before, whichever of the two that was.
-    fn keep(&mut self, digest: String, word: Word, counts: Duration, now: Instant) {
-        self.somebody.forget(&digest);
-        self.nobody.forget(&digest);
-        if counts.is_zero() {
-            return;
-        }
-        let share = if word.is_ok() { &mut self.somebody } else { &mut self.nobody };
-        share.came += 1;
-        share.order.insert(share.came, digest.clone());
-        share.words.insert(digest, Remembered { word, came: share.came, until: now + counts });
-        if share.order.len() > MOST
-            && let Some((_, oldest)) = share.order.pop_first()
-        {
-            share.words.remove(&oldest);
-        }
-    }
-}
-
-impl Share {
-    fn forget(&mut self, digest: &str) {
-        if let Some(before) = self.words.remove(digest) {
-            self.order.remove(&before.came);
-        }
-    }
-}
+static ABOUT: About<Word> = About {
+    chosen: "OSTRO_AUTH=webhook",
+    settings: Webhook::SETTINGS,
+    plainly: "whoever is on its way reads every token, and can say whose it is",
+    word,
+    // As anybody can make up tokens: they push out nobody who is known.
+    apart: Result::is_err,
+};
 
 /// What an answer says, and for how long. An error repeats nothing of it.
 fn word(status: u16, body: &[u8]) -> anyhow::Result<(Word, Duration)> {
@@ -100,7 +43,9 @@ fn word(status: u16, body: &[u8]) -> anyhow::Result<(Word, Duration)> {
     }
     const FORM: &str = r#"{"authenticated": false} or {"authenticated": true, "name": "...", "groups": ["..."]}"#;
     ensure!(status == 200, "it answered {status}");
-    let answer: Option<Answer> = serde_json::from_slice(body).ok();
+    // A list of the values would be read as well.
+    let object = body.trim_ascii_start().starts_with(b"{");
+    let answer: Option<Answer> = serde_json::from_slice(body).ok().filter(|_| object);
     match answer {
         Some(Answer { authenticated: false, .. }) => Ok((Err(NOBODY.into()), REFUSED)),
         Some(Answer { name: Some(name), groups: Some(groups), expires_s, .. }) => {
@@ -115,16 +60,8 @@ fn word(status: u16, body: &[u8]) -> anyhow::Result<(Word, Duration)> {
     }
 }
 
-/// Asks the service whose a token is.
-pub struct Webhook {
-    url: String,
-    /// The file of the token that this server presents to the service.
-    own_token: Option<PathBuf>,
-    http: Client,
-    /// Of the questions that may be open at once.
-    places: Semaphore,
-    memory: Mutex<Memory>,
-}
+/// Asks the service whose a token is. Its words are remembered by the SHA-256 of the token: no token itself is kept.
+pub struct Webhook(Box<Outside<Word>>);
 
 impl Webhook {
     /// Each setting of this way to sign in.
@@ -133,64 +70,16 @@ impl Webhook {
 
     /// By the settings `get` gives.
     pub async fn from(get: impl Fn(&str) -> Option<String>, http: Client) -> anyhow::Result<Self> {
-        const PLAIN: &str = "OSTRO_AUTH_WEBHOOK_INSECURE_HTTP";
-        let url = get("OSTRO_AUTH_WEBHOOK").context("OSTRO_AUTH=webhook needs OSTRO_AUTH_WEBHOOK")?;
-        let plain = get(PLAIN).is_some_and(|plain| plain == "yes");
-        let why = "whoever is on its way reads every token, and can say whose it is";
-        encrypted("OSTRO_AUTH_WEBHOOK", &url, plain, PLAIN, why)?;
-        let own_token = get("OSTRO_AUTH_WEBHOOK_TOKEN_FILE").map(PathBuf::from);
-        let places = Semaphore::new(MOST_OPEN);
-        let webhook = Self { url, own_token, http, places, memory: Mutex::default() };
-        // It is read again for every question. This is for whoever starts the server.
-        webhook.authorization().await?;
-        Ok(webhook)
-    }
-
-    /// What this server presents, if anything. An error does not repeat the file's name: that may be the token.
-    async fn authorization(&self) -> anyhow::Result<Option<String>> {
-        const NAME: &str = "OSTRO_AUTH_WEBHOOK_TOKEN_FILE";
-        let Some(file) = &self.own_token else { return Ok(None) };
-        let text = timeout(WITHIN, read(file.clone())).await.context(NAME)?.context(NAME)?;
-        let token = str::from_utf8(&text).unwrap_or_default().trim();
-        let whole = !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic());
-        ensure!(whole, "{NAME}: a token is one word of printable ASCII");
-        Ok(Some(format!("Bearer {token}")))
-    }
-
-    fn recall(&self, digest: &str) -> Option<Word> {
-        self.memory.lock().unwrap_or_else(PoisonError::into_inner).recall(digest, Instant::now())
-    }
-
-    async fn ask(&self, token: &str, digest: String) -> anyhow::Result<Word> {
-        let _place = self.places.acquire().await?;
-        // Another call with the same token may have been answered while this one waited.
-        if let Some(word) = self.recall(&digest) {
-            return Ok(word);
-        }
-        let authorization = self.authorization().await?;
-        let headers: Vec<_> = authorization.iter().map(|own| ("authorization", own.as_str())).collect();
-        let answer = self.http.post_json(&self.url, &headers, &json!({"token": token})).await?;
-        let (word, counts) = word(answer.status, &answer.body)?;
-        // Before the place is given back, for whoever gets it.
-        let mut memory = self.memory.lock().unwrap_or_else(PoisonError::into_inner);
-        memory.keep(digest, word.clone(), counts, Instant::now());
-        Ok(word)
+        Ok(Self(Outside::from(&ABOUT, get, http).await?.into()))
     }
 
     pub async fn caller(&self, token: &[u8]) -> Result<Taken, Status> {
-        let digest = sha256(token);
-        let word = match (self.recall(&digest), std::str::from_utf8(token)) {
-            (Some(word), _) => word,
-            // JSON cannot carry it.
-            (None, Err(_)) => Err(NOBODY.into()),
-            (None, Ok(token)) => {
-                let answered = timeout(WITHIN, self.ask(token, digest)).await.context("no answer within 3 s").flatten();
-                answered.map_err(|error| {
-                    warn!("OSTRO_AUTH_WEBHOOK: {error:#}");
-                    Status::unavailable("the sign-in service did not answer")
-                })?
-            }
-        };
+        // JSON cannot carry another one.
+        let text = std::str::from_utf8(token).map_err(|_| Status::unauthenticated(NOBODY))?;
+        let word = self.0.ask(sha256(token), &json!({"token": text}), None).await.map_err(|no| {
+            warn!("OSTRO_AUTH_WEBHOOK: {:#}", no.why);
+            Status::unavailable("the sign-in service did not answer")
+        })?;
         word.map_err(Status::unauthenticated)
     }
 }
@@ -200,9 +89,11 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
+    use tokio::time::Instant;
     use tonic::Code;
 
     use super::*;
+    use crate::outside::{MOST_OPEN, WITHIN};
 
     fn somebody(name: &str) -> Word {
         Ok(Taken { name: name.into(), groups: vec!["data-eng".into()], left_out: 0 })
@@ -245,6 +136,8 @@ mod tests {
         for wrong in [
             json!({}),
             json!([]),
+            json!([false, null, null, null]),
+            json!([true, "SECRET", [], 60]),
             json!("SECRET"),
             json!({"authenticated": "true", "name": "SECRET", "groups": []}),
             json!({"authenticated": true}),
@@ -264,62 +157,10 @@ mod tests {
         assert!(super::word(200, &good[1..]).is_err());
     }
 
+    /// Anybody can make up tokens, and would else push whoever is known out of the memory.
     #[test]
-    fn a_word_counts_for_its_time_and_the_oldest_is_dropped_for_a_new_one() {
-        let (mut memory, start) = (Memory::default(), Instant::now());
-        let at = |seconds: u64| start + Duration::from_secs(seconds);
-        memory.keep("a".into(), somebody("a"), Duration::from_secs(60), start);
-        memory.keep("b".into(), nobody(), REFUSED, start);
-        memory.keep("c".into(), somebody("c"), Duration::ZERO, start);
-        assert_eq!(memory.recall("a", at(59)), Some(somebody("a")));
-        assert_eq!((memory.recall("a", at(60)), memory.recall("c", start)), (None, None));
-        assert_eq!((memory.recall("b", at(4)), memory.recall("b", at(5))), (Some(nobody()), None));
-
-        for number in 0..MOST as u64 {
-            let came = at(100) + Duration::from_millis(number);
-            memory.keep(number.to_string(), somebody("a"), LONGEST, came);
-            assert!(memory.somebody.words.len() <= MOST);
-        }
-        assert!(memory.recall("0", at(200)).is_some());
-        memory.keep("new".into(), somebody("a"), LONGEST, at(200));
-        assert_eq!((memory.recall("0", at(200)), memory.somebody.words.len()), (None, MOST));
-        assert!(["1", "9999", "new"].iter().all(|kept| memory.recall(kept, at(200)).is_some()));
-        // One that is kept again is as new as that, and in nobody's place.
-        memory.keep("1".into(), somebody("b"), LONGEST, at(201));
-        memory.keep("newer".into(), somebody("a"), LONGEST, at(202));
-        assert_eq!((memory.recall("1", at(202)), memory.recall("2", at(202))), (Some(somebody("b")), None));
-        assert!(memory.recall("3", at(202)).is_some());
-    }
-
-    /// Anybody can make up tokens, and would else make the service be asked again for everybody.
-    #[test]
-    fn tokens_of_nobody_push_nobody_out_of_the_memory() {
-        let (mut memory, now) = (Memory::default(), Instant::now());
-        memory.keep("a".into(), somebody("a"), LONGEST, now);
-        for number in 0..=MOST {
-            memory.keep(number.to_string(), nobody(), REFUSED, now);
-        }
-        assert_eq!(memory.recall("a", now), Some(somebody("a")));
-        assert_eq!((memory.recall("0", now), memory.recall("1", now)), (None, Some(nobody())));
-    }
-
-    /// As of two questions for one token that were open at once.
-    #[test]
-    fn the_word_that_came_last_counts_whatever_the_one_before_said() {
-        let now = Instant::now();
-        let short = Duration::from_secs(1);
-        for (first, last) in [(somebody("a"), nobody()), (nobody(), somebody("a")), (somebody("a"), somebody("b"))] {
-            let mut memory = Memory::default();
-            memory.keep("t".into(), first.clone(), LONGEST, now);
-            memory.keep("t".into(), last.clone(), short, now);
-            assert_eq!(memory.recall("t", now), Some(last));
-            // Nor does the one before come back.
-            assert_eq!(memory.recall("t", now + short), None);
-            // One that counts for no time takes it away as well.
-            memory.keep("t".into(), first, LONGEST, now);
-            memory.keep("t".into(), somebody("c"), Duration::ZERO, now);
-            assert_eq!(memory.recall("t", now), None);
-        }
+    fn those_who_are_nobody_are_remembered_apart() {
+        assert!((ABOUT.apart)(&nobody()) && !(ABOUT.apart)(&somebody("a")));
     }
 
     async fn webhook(url: String) -> Arc<Webhook> {

@@ -52,7 +52,8 @@ service Control {
   // and administrators.
   rpc GetState(GetStateRequest) returns (GetStateReply);
   // Who the caller is and what it may do, as this node sees it: a change of roles reaches the other nodes within
-  // seconds. UNAVAILABLE while the node has not read the roles, unless its settings make the caller an administrator.
+  // seconds. UNAVAILABLE while the node has not read the roles, or if the service that decides in their place does not
+  // answer, unless its settings make the caller an administrator.
   rpc GetMyAccess(GetMyAccessRequest) returns (MyAccess);
 }
 
@@ -356,6 +357,9 @@ message Access {
   uint32 admins = 3;
   // How many changes of roles and grants there were.
   int64 version = 4;
+  // What says who may do what at the server that answers: `roles`, or `webhook` for a service of the deployment's own,
+  // which is asked in place of the roles and grants above. Empty from an older server, where it is the roles.
+  string decided_by = 5;
 }
 
 message Role {
@@ -378,4 +382,7 @@ message MyAccess {
   string proven = 3;
   repeated string roles = 4;
   repeated string permissions = 5;
+  // As in `Access`. With `webhook` there are no roles, but for whom the server's settings make an administrator, and
+  // the permissions are what the service said of each.
+  string decided_by = 6;
 }

@@ -1,6 +1,7 @@
 # 0031. Who may do what
 
 Status: accepted, 2026-12-31. Amends 0028 and 0029, where whoever is known may call anything.
+Amended by 0032, with which a service can decide in place of the roles.
 
 With 0028 and 0029 each call has a known caller, and every known caller had the same rights. A token made for one
 schedule could publish a flow, and a person who was to look at runs could declare an agent dead.
@@ -98,8 +99,12 @@ warning says who asked for what.
 moved. The leader reads right after its own change, before it answers. The copy is replaced as a whole, so a call sees
 the roles before a change or after it.
 
-- **A read that fails leaves the copy as it was,** if the server knows of no change since. The log says so once until
-  one works again. Roles would otherwise stop everybody at a hiccup of the database.
+- **A read that fails leaves the copy as it was, for up to 60 s,** if the server knows of no change since. The log says
+  so once until one works again. Roles would otherwise stop everybody at a hiccup of the database.
+- **A copy that no look could confirm for more than 60 s no longer counts.** Each look that works confirms it, also one
+  that finds the counter where it was. The first that fails after the 60 s drops the copy, and the log says so: a server
+  that is cut off from the database would else obey a right without end that was taken away. The time is enough for a
+  restart or a fail-over of the database. The next look that works brings the copy back.
 - **A copy from before a known change is not used.** If the leader made a change and cannot read the roles after it, or
   a server sees that the counter moved and cannot read the rest, it drops its copy: else somebody could go on with a
   right that was taken away, and give it back to themselves. The administrator who made the change is then told, as
@@ -152,14 +157,15 @@ A server that asks nobody takes these too, as it takes everything, so roles can 
   replaced: the build before ignores them.
 - **While builds are mixed the older one decides if it leads.** A leader of the build before lets every known caller do
   everything, and so does the whole cluster after a roll-back. Roles count once every server has this build.
-- **A revoke is late at a standby,** by up to the 2 s between two looks and the time of a read, and by as long as the
-  standby cannot read even the counter. In that time it still shows what the caller could read. Changes are checked
-  again by the leader. One that has just taken over goes by what it read as a standby, until its next look.
+- **A revoke is late at a standby,** by up to the 2 s between two looks and the time of a read. If the standby cannot
+  read even the counter, it is late by up to 60 s and one more look, which takes 7 s at most with the wait before it. In
+  that time it still shows what the caller could read. Changes are checked again by the leader. One that has just taken
+  over goes by what it read as a standby, until its next look.
 - **At the leader the old rights count until its read after the change ends,** which is at once as a rule, and up to 10
   s if the database hangs: 5 s for a look that was under way and 5 s for its own.
 - **A grant is late at a standby too.** A console or a command that asks one just after it may be refused once more.
 - **A server that has no copy of the roles is of no use to people** until it can read them, those of `OSTRO_ADMINS`
-  apart. They have to ask another.
+  apart. They have to ask another. A database that is away for longer than a minute brings every server there.
 - **An open stream outlives its right,** as it does its token (0028): an agent whose group is withdrawn stays connected
   until its connection breaks.
 - **There are no limits by flow.** Whoever has `run` may run every flow, and whoever may read sees all of them in each
@@ -180,7 +186,7 @@ A server that asks nobody takes these too, as it takes everything, so roles can 
 ## Not done
 
 - Roles for some flows only, and lists that leave out the others.
-- A service of the deployment's own that decides about each call, as one can say whose a token is (0029).
+- A service of the deployment's own that decides about each call, as one can say whose a token is (0029). 0032 adds it.
 - A record of who did what, beyond the lines in the log.
 - Pages of the console for roles, and hiding there what a person may not do.
 - Tying an agent's name and pool to its token.
@@ -188,8 +194,9 @@ A server that asks nobody takes these too, as it takes everything, so roles can 
 ## Checked by
 
 The unit tests of `crates/server/src/access.rs`: what each declared call needs, subjects, names of roles, the union over
-a caller's name and groups, what holds without a copy, and the words of a refusal. `crates/store/tests/access.rs`: each
-change, a repeated one, the counter, a role that is replaced or deleted beside a grant of it, how many there can be, and
+a caller's name and groups, what holds without a copy, a copy that is not confirmed for a minute, and the words of a
+refusal. `crates/store/tests/access.rs`: each change, a repeated one, the counter, a role that is replaced or deleted
+beside a grant of it, how many there can be, and
 `inv3_a_change_of_roles_with_an_old_epoch_writes_nothing`. `crates/server/tests/access.rs` asks real servers: every call
 without a role and with each single permission, the whole state, administrators of the settings, a worker with and
 without its group, a grant and a revoke that reach a standby, a standby with an old copy, a change whose client goes

@@ -3,6 +3,7 @@
 mod access;
 mod clock;
 mod console;
+mod decider;
 mod gateway;
 mod hub;
 mod identity;
@@ -11,6 +12,7 @@ mod local;
 mod logs;
 mod node;
 mod oidc;
+mod outside;
 mod past;
 mod projector;
 mod standby;
@@ -28,6 +30,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, bail, ensure};
 use ostro_blob::{MOST_CODE_BYTES, Storage, code_digest, code_key, is_sha256, longer_than, sha256};
 use ostro_core::ir::Kind;
+use ostro_http::Client;
 use ostro_proto::v2::control_client::ControlClient;
 use ostro_proto::v2::control_server::ControlServer;
 use ostro_proto::v2::{self as proto};
@@ -40,6 +43,7 @@ use tonic::service::interceptor::InterceptedService;
 use tonic::transport::{Channel, Endpoint, Server};
 
 use crate::access::Access;
+use crate::decider::Decider;
 use crate::identity::{Callers, SignIn};
 use crate::oidc::Oidc;
 use crate::webhook::Webhook;
@@ -86,6 +90,16 @@ const USAGE: &str = r#"usage:
                                         OSTRO_ADMINS, who has the role admin whatever the grants say: subjects
                                         (see `grant`) separated by commas. A server that asks who calls allows
                                         nothing that no role gives, so this is the way in for the first administrator
+                                        OSTRO_AUTHZ (roles), what says who may do what: the roles and grants, or
+                                        webhook, another service, which is asked about each call in their place.
+                                        People are let through without it only if OSTRO_ADMINS names them, also when
+                                        it is down; agents are not asked about
+                                        for webhook: OSTRO_AUTHZ_WEBHOOK, the URL that is sent {"caller": {"name":
+                                        "...", "proven": "...", "groups": ["..."]}, "service": "Control",
+                                        "call": "Trigger", "permission": "run"} and answers {"allowed": true,
+                                        "expires_s": 30} or {"allowed": false, "reason": "...", "expires_s": 30};
+                                        OSTRO_AUTHZ_WEBHOOK_TOKEN_FILE, a file of the token to present there;
+                                        OSTRO_AUTHZ_WEBHOOK_INSECURE_HTTP=yes allows http://
                                         OSTRO_CA_FILE, a PEM file of certificate authorities to trust besides the
                                         system's, for every HTTPS request of a server
                                         OSTRO_HISTORY_URL, a Postgres database for the runs that ended (unset: none
@@ -94,7 +108,7 @@ const USAGE: &str = r#"usage:
                                         and for the browser console, on a port of its own (unset: none):
                                         OSTRO_CONSOLE_LISTEN, an address under the same rule: if nobody is asked who
                                         they are, whoever reaches it may read, trigger, cancel and pause, and else
-                                        whom a role allows it; OSTRO_CONSOLE_DIR, the built app;
+                                        whom a role or the service allows it; OSTRO_CONSOLE_DIR, the built app;
                                         OSTRO_CONSOLE_HOSTS (localhost:PORT,127.0.0.1:PORT,[::1]:PORT), what a
                                         browser may have in its address bar, HOST:PORT separated by commas.
                                         On port 80 or 443, or behind a proxy, a browser may send the host alone:
@@ -137,8 +151,10 @@ const USAGE: &str = r#"usage:
   ostro-server grant SUBJECT ROLE           to group:NAME, or to user:PROOF:NAME where PROOF is token (of OSTRO_TOKENS),
                                         oidc or webhook. Every server knows of it within seconds
   ostro-server revoke SUBJECT ROLE
-  ostro-server access                       the roles, who has them, and how many administrators OSTRO_ADMINS names
-  ostro-server whoami                       the caller's own name, groups, roles and permissions; needs no role
+  ostro-server access                       the roles, who has them, how many administrators OSTRO_ADMINS names, and
+                                        whether the roles decide or a service (OSTRO_AUTHZ)
+  ostro-server whoami                       the caller's own name, groups, roles and permissions, and what decides;
+                                        needs no role
 The others talk to the nodes in OSTRO_SERVERS (http://127.0.0.1:7400), separated by commas. To those that ask who
 calls they present the token in the file OSTRO_TOKEN_FILE, without the line end, or else the one in OSTRO_TOKEN."#;
 
@@ -177,8 +193,10 @@ fn check_flow(file: &str) -> anyhow::Result<()> {
 
 async fn serve() -> anyhow::Result<()> {
     let url = std::env::var("OSTRO_DATABASE_URL").context("OSTRO_DATABASE_URL is not set")?;
-    let access = Access::from(|name| std::env::var_os(name).map(|value| value.to_string_lossy().into_owned()))?;
-    let callers = callers().await?.who_may(access.clone());
+    let access = Access::from(given)?;
+    let (callers, http) = callers().await?;
+    let access = deciding(access, &callers, http).await?;
+    let callers = callers.who_may(access.clone());
     if !callers.are_asked() && access.admins() > 0 {
         tracing::warn!(
             "OSTRO_ADMINS is set and not used: this server asks nobody who calls, and everybody may do everything"
@@ -217,7 +235,14 @@ async fn serve() -> anyhow::Result<()> {
     // on the server that writes history; for reads, snapshots, upkeep and the gateway.
     let plain = Store::connect(&url, shard, 10).await?;
     plain.create().await?; // an existing schema is brought up to date beside the node's loop
-    if callers.are_asked() {
+    if let Some(decider) = access.decider() {
+        tracing::info!(
+            host = decider.host(),
+            admins = access.admins(),
+            "a service says who may do what, and OSTRO_ADMINS who may in any case: the roles and grants in the database \
+             are not asked"
+        );
+    } else if callers.are_asked() {
         // Before the first call. One that fails is no reason to stop: the schema may still lack them.
         tracing::info!(admins = access.admins(), "roles say who may do what, and OSTRO_ADMINS who may in any case");
         access.look(&plain, true).await;
@@ -291,11 +316,64 @@ async fn serve() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// How callers are told apart. An empty `OSTRO_TOKENS` is a file that is not there, and not a wish to ask nobody.
-async fn callers() -> anyhow::Result<Callers> {
-    let get = |name: &str| std::env::var_os(name).map(|value| value.to_string_lossy().into_owned());
+/// A setting whose value need not be whole text: what is wrong in it is not to be taken for one that is not set.
+fn given(name: &str) -> Option<String> {
+    std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
+}
+
+/// Warns of those settings of a way that was not chosen that are there.
+fn warn_unused(names: impl Iterator<Item = &'static str>, chosen: &str) {
+    let unused: Vec<_> = names.filter(|name| std::env::var_os(name).is_some()).collect();
+    if !unused.is_empty() {
+        tracing::warn!("set and not used, as {chosen}: {}", unused.join(", "));
+    }
+}
+
+/// With the service that decides in place of the roles, if the settings choose one. `http` is what this
+/// server asks others with, if that is there already.
+async fn deciding(access: Access, callers: &Callers, http: Option<Client>) -> anyhow::Result<Access> {
+    let way = given("OSTRO_AUTHZ").unwrap_or_else(|| "roles".into());
+    ensure!(["roles", "webhook"].contains(&&*way), "OSTRO_AUTHZ is one of roles or webhook");
+    if way == "roles" {
+        warn_unused(Decider::SETTINGS.into_iter(), "OSTRO_AUTHZ is roles");
+        return Ok(access);
+    }
+    ensure!(
+        callers.are_asked(),
+        "OSTRO_AUTHZ=webhook needs OSTRO_TOKENS or OSTRO_AUTH: a server that asks nobody who calls has no caller to ask \
+         the service about"
+    );
+    let http = http.map_or_else(client, Ok)?;
+    Ok(access.or_by(Decider::from(given, http).await?))
+}
+
+/// What asks other services over HTTPS.
+fn client() -> anyhow::Result<Client> {
+    let bundle = std::env::var_os("OSTRO_CA_FILE").map(PathBuf::from);
+    let http = Client::new(bundle.as_deref()).context("OSTRO_CA_FILE")?;
+    let roots = http.system_roots();
+    if roots.taken == 0 && bundle.is_none() {
+        tracing::warn!(
+            "no root certificate is trusted, so no https:// request succeeds: the system has none, and OSTRO_CA_FILE is \
+             not set"
+        );
+    } else {
+        tracing::info!(certificates = roots.taken, "the system's root certificates are trusted");
+    }
+    if let Some(first) = roots.faults.first() {
+        tracing::warn!(
+            faults = roots.faults.len(),
+            "some of the system's root certificates could not be read: {first}"
+        );
+    }
+    Ok(http)
+}
+
+/// How callers are told apart, and what asks another service about them, if one is asked. An empty `OSTRO_TOKENS` is a
+/// file that is not there, and not a wish to ask nobody.
+async fn callers() -> anyhow::Result<(Callers, Option<Client>)> {
     // Set, and nothing or misspelt, it is no wish to ask nobody either.
-    let way = get("OSTRO_AUTH").unwrap_or_else(|| "none".into());
+    let way = given("OSTRO_AUTH").unwrap_or_else(|| "none".into());
     ensure!(["none", "oidc", "webhook"].contains(&&*way), "OSTRO_AUTH is one of none, oidc or webhook");
     let file = std::env::var_os("OSTRO_TOKENS");
     ensure!(
@@ -313,13 +391,9 @@ async fn callers() -> anyhow::Result<Callers> {
     };
     let others =
         [("oidc", &Oidc::SETTINGS[..]), ("webhook", &Webhook::SETTINGS)].into_iter().filter(|(of, _)| *of != way);
-    let unused: Vec<_> =
-        others.flat_map(|(_, names)| names).copied().filter(|name| std::env::var_os(name).is_some()).collect();
-    if !unused.is_empty() {
-        tracing::warn!("set and not used, as OSTRO_AUTH is {way}: {}", unused.join(", "));
-    }
+    warn_unused(others.flat_map(|(_, names)| names).copied(), &format!("OSTRO_AUTH is {way}"));
     if way == "none" {
-        return Ok(callers);
+        return Ok((callers, None));
     }
     if !callers.are_asked() {
         let seen = if way == "webhook" { ", and those that they present are sent to the sign-in service" } else { "" };
@@ -328,27 +402,12 @@ async fn callers() -> anyhow::Result<Callers> {
              on to the leader and no agent can attach{seen}"
         );
     }
-    let bundle = std::env::var_os("OSTRO_CA_FILE").map(PathBuf::from);
-    let http = ostro_http::Client::new(bundle.as_deref()).context("OSTRO_CA_FILE")?;
-    let roots = http.system_roots();
-    if roots.taken == 0 && bundle.is_none() {
-        tracing::warn!(
-            "no root certificate is trusted, so no https:// request succeeds: the system has none, and OSTRO_CA_FILE is \
-             not set"
-        );
-    } else {
-        tracing::info!(certificates = roots.taken, "the system's root certificates are trusted");
-    }
-    if let Some(first) = roots.faults.first() {
-        tracing::warn!(
-            faults = roots.faults.len(),
-            "some of the system's root certificates could not be read: {first}"
-        );
-    }
-    Ok(callers.or_by(match &*way {
-        "oidc" => SignIn::Oidc(Oidc::from(get, http)?),
-        _ => SignIn::Webhook(Webhook::from(get, http).await?),
-    }))
+    let http = client()?;
+    let sign_in = match &*way {
+        "oidc" => SignIn::Oidc(Oidc::from(given, http.clone())?),
+        _ => SignIn::Webhook(Webhook::from(given, http.clone()).await?),
+    };
+    Ok((callers.or_by(sign_in), Some(http)))
 }
 
 fn asks_nobody() -> bool {
@@ -547,6 +606,11 @@ async fn control(command: &str, arguments: &[&str]) -> anyhow::Result<()> {
     Err(last.unwrap_or_else(|| anyhow::anyhow!("OSTRO_SERVERS is empty")))
 }
 
+/// What says who may do what at a server that says this of it. One of an older build says nothing, and goes by roles.
+fn decided_by(said: &str) -> &str {
+    if said.is_empty() { "roles" } else { said }
+}
+
 #[expect(clippy::print_stdout, reason = "this is a command line")]
 async fn ask(
     mut client: ControlClient<InterceptedService<Channel, Bearer>>,
@@ -615,11 +679,13 @@ async fn ask(
                 println!("grant\t{}\t{}", grant.subject, grant.role);
             }
             println!("OSTRO_ADMINS\t{} there\nchanges\t{}", access.admins, access.version);
+            println!("decided by\t{}", decided_by(&access.decided_by));
         }
         ("whoami", []) => {
             let mine = client.get_my_access(proto::GetMyAccessRequest {}).await?.into_inner();
             println!("name\t{}\nproven\t{}\ngroups\t{}", mine.name, mine.proven, mine.groups.join(", "));
             println!("roles\t{}\npermissions\t{}", mine.roles.join(", "), mine.permissions.join(", "));
+            println!("decided by\t{}", decided_by(&mine.decided_by));
         }
         _ => bail!(USAGE),
     }

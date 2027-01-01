@@ -101,7 +101,7 @@ python -m ostro run MODULE[:FLOW] [--param NAME=VALUE]... [--params FILE] [--par
 
 | Сообщение | Когда |
 | --- | --- |
-| `… may not call …: it needs the permission …` | Серверы спрашивают, кто обращается, и ни одна ваша [роль](/ru/guides/roles) не разрешает эту команду. |
+| `… may not call …: it needs the permission …` | Серверы спрашивают, кто обращается, и ни одна ваша [роль](/ru/guides/roles) или [сервис, который решает](/ru/guides/policy-service), не разрешает эту команду. |
 | `this node is a standby` | Ни один сервер из списка не лидер. |
 | `the leader stepped down; the change may or may not have been made` | Тем временем сменился лидер. Проверьте, затем повторите. |
 
@@ -304,7 +304,7 @@ ostro-server revoke SUBJECT ROLE
 ostro-server access
 ```
 
-Выводит по строке на каждую роль с ее разрешениями, по строке на каждую выдачу, сколько субъектов называет `OSTRO_ADMINS` и сколько было изменений; поля разделены табуляцией. Нужно `admin`.
+Выводит по строке на каждую роль с ее разрешениями, по строке на каждую выдачу, сколько субъектов называет `OSTRO_ADMINS`, сколько было изменений, и последней строкой `decided by`: `roles` или `webhook`. Поля разделены табуляцией. Нужно `admin`.
 
 ### whoami
 
@@ -312,7 +312,7 @@ ostro-server access
 ostro-server whoami
 ```
 
-Выводит ваше имя, как оно подтверждено, ваши группы, роли и разрешения, по строке на каждое. Роль не нужна.
+Выводит ваше имя, как оно подтверждено, ваши группы, роли и разрешения, по строке на каждое, и последней строкой `decided by`: `roles` или [`webhook`](/ru/guides/policy-service). Роль не нужна.
 
 В локальном стеке из `compose.yaml` эти команды выполняются в отдельном контейнере, например `docker compose run --rm cli leader`. См. [«Запустить локальный стек»](/ru/guides/local-stack).
 

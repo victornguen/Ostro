@@ -111,7 +111,7 @@ Where a command refuses, the message is the server's. These can come from any co
 
 | Message | When |
 | --- | --- |
-| `… may not call …: it needs the permission …` | The servers ask who calls, and no [role](/guides/roles) of yours allows the command. |
+| `… may not call …: it needs the permission …` | The servers ask who calls, and no [role](/guides/roles) of yours, or [the service that decides](/guides/policy-service), allows the command. |
 | `this node is a standby` | No server in the list leads. |
 | `the leader stepped down; the change may or may not have been made` | The leader changed meanwhile. Look, then ask again. |
 
@@ -345,7 +345,7 @@ ostro-server access
 ```
 
 Prints a line for each role, with its permissions, a line for each grant, how many subjects `OSTRO_ADMINS` names and
-how many changes there were, separated by tabs. It needs `admin`.
+how many changes there were, separated by tabs, and last `decided by`: `roles` or `webhook`. It needs `admin`.
 
 ### whoami
 
@@ -353,7 +353,7 @@ how many changes there were, separated by tabs. It needs `admin`.
 ostro-server whoami
 ```
 
-Prints your name, how it was proven, your groups, roles and permissions, one line each. It needs no role.
+Prints your name, how it was proven, your groups, roles and permissions, one line each, and last `decided by`: `roles` or [`webhook`](/guides/policy-service). It needs no role.
 
 In the local stack of `compose.yaml`, these commands run in a container of their own, for example
 `docker compose run --rm cli leader`. See [Local stack](/guides/local-stack).

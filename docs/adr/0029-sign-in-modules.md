@@ -123,19 +123,20 @@ token. It is read for each question, so it can be replaced while the server runs
 - `name` is a string, taken as it is, and `groups` a list of strings, which may be empty. Both are required with `true`.
   They are held to what is said of names above, and a leading `/` of a group stays. Other fields are ignored.
 - `expires_s`, a whole number from 0, is for how many seconds the server may go by this answer without asking again.
-  More than 300 counts as 300. Without it the server asks for each call. A withdrawn token is good for up to that long.
+  More than 300 counts as 300. The time runs from when the question was sent. Without it the server asks for each call.
+  A withdrawn token is good for up to that long.
 - A `false` counts for 5 seconds, and so does a name or a number of groups that is not taken, whatever its `expires_s`.
   Of two answers for one token the one that comes last counts.
-- Every other answer is a failure: another status, a redirect too, another shape, more than 1 MiB, or none within 3
-  seconds, the connection included. The call is then refused as `UNAVAILABLE` with "the sign-in service did not answer",
-  and the log has the reason. Nobody is let in on a guess. An answer that still counts is not asked for again, so it
-  outlasts a failure.
+- Every other answer is a failure: another status, a redirect too, what is not a JSON object of this form, more than 1
+  MiB, or none within 3 seconds, the connection included. The call is then refused as `UNAVAILABLE` with "the sign-in
+  service did not answer", and the log has the reason. Nobody is let in on a guess. An answer that still counts is not
+  asked for again, so it outlasts a failure.
 - **At most 64 questions of a server are open at once.** Anybody can make up tokens, and each question has a connection:
   without a bound a flood of them would leave the server without connections, and reach the service whole. A call waits
-  for its turn within the same 3 seconds, and is then refused as one without an answer. When its turn comes it takes the
-  answer that another call with the same token has got meanwhile, if that still counts. Calls that come at once with one
-  token ask 64 times at most when the service says for how long its answer counts; without `expires_s` nothing is
-  remembered, and each call asks.
+  for its turn within the same 3 seconds, and is then refused as one without an answer, though the log says that it is
+  for want of a place. When its turn comes it takes the answer that another call with the same token has got meanwhile,
+  if that still counts. Calls that come at once with one token ask 64 times at most when the service says for how long
+  its answer counts; without `expires_s` nothing is remembered, and each call asks.
 - The service is asked over `https://`, or over `http://` with `OSTRO_AUTH_WEBHOOK_INSECURE_HTTP=yes`: whoever is on the
   way reads the tokens, and can say whose they are.
 
@@ -204,9 +205,9 @@ between `aws-lc` and RustCrypto, so it is RustCrypto.
 The unit tests of `crates/server/src/oidc.rs`: each check of a token and each algorithm, with keys that the test makes,
 which keys are taken, the names and groups, when keys are fetched, and what discovery may say. Those of
 `crates/server/src/webhook.rs`: what an answer may be, how long it counts, how many questions are open at once and how
-long one may take. `crates/server/tests/identity.rs` asks real servers with a provider and a service that the test
-starts: a signed and an expired token beside one of the file, a new key, a person whose groups say that they are a
-server, a change at a standby's console that the leader hears of with name, groups and proof, a service that refuses,
-fails and is gone, the settings that stop a start and those of which it warns. The unit tests of
-`crates/server/src/identity.rs` have the names and groups that are taken from a module. `crates/http/src/tests.rs` has
-the client against a TLS server with a certificate made in the test.
+long one may take, and those of `crates/server/src/outside.rs`: what is remembered. `crates/server/tests/identity.rs`
+asks real servers with a provider and a service that the test starts: a signed and an expired token beside one of the
+file, a new key, a person whose groups say that they are a server, a change at a standby's console that the leader hears
+of with name, groups and proof, a service that refuses, fails and is gone, the settings that stop a start and those of
+which it warns. The unit tests of `crates/server/src/identity.rs` have the names and groups that are taken from a
+module. `crates/http/src/tests.rs` has the client against a TLS server with a certificate made in the test.

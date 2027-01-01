@@ -225,7 +225,8 @@ so an address other than loopback also needs `OSTRO_NO_AUTH=yes` (`docs/adr/0015
 instead, a file of who may call, or `OSTRO_AUTH`, a provider or a service that says whose a token is, each call needs a
 token (`docs/adr/0028-who-is-calling.md`, `docs/adr/0029-sign-in-modules.md`), which the page cannot send yet: it is
 refused what it asks for. A caller may then do what a role gives it, and `OSTRO_ADMINS` names the first administrators
-(`docs/adr/0031-who-may-do-what.md`). With the local stack of `compose.yaml` up, the three servers' consoles are at
+(`docs/adr/0031-who-may-do-what.md`), or a service of your own decides (`docs/adr/0032-a-service-that-decides.md`). With
+the local stack of `compose.yaml` up, the three servers' consoles are at
 <http://localhost:7481>, <http://localhost:7482> and <http://localhost:7483>.
 
 With `OSTRO_HISTORY_URL` set to a Postgres database, the servers keep every run that ended there. The console's Runs
@@ -291,7 +292,7 @@ checks that the simulator notices.
 
 ## Where things are written down
 
-Decisions are in `docs/adr`: 0007 to 0031 describe the current design. Measurements are in `docs/evidence`, with
+Decisions are in `docs/adr`: 0007 to 0032 describe the current design. Measurements are in `docs/evidence`, with
 their raw output in `docs/evidence/raw`:
 
 | Gate | Result | Document |
