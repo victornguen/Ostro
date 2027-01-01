@@ -7,12 +7,15 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 use crate::{Storage, VARIABLES, encode};
+
+/// A test's bucket this old was left by an earlier run: no run lasts this long.
+const LEFT_BEHIND: Duration = Duration::from_secs(60 * 60);
 
 /// Made-up settings, for what needs no store.
 pub fn settings(endpoint: &str, key: &str, secret: &str) -> impl Fn(&str) -> Option<String> {
@@ -64,10 +67,24 @@ pub fn signed(store: &(String, String, String), args: &[&str]) -> (u16, Vec<u8>)
     fetch(&[&signing[..], args].concat())
 }
 
-/// A bucket of the test's own, with versioning when asked.
+/// A bucket of the test's own, with versioning when asked. Removes first what earlier runs of the test left: the
+/// buckets of the same `name` made over an hour ago.
 pub fn bucket(store: &(String, String, String), name: &str, versioned: bool) -> String {
-    let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos() % 1_000_000_000;
-    let bucket = format!("ostro-{name}-{}-{nanos}", std::process::id());
+    let now = since_epoch();
+    // The store may hold what another program is using: no test fails because an old bucket stays.
+    if std::panic::catch_unwind(|| sweep(store, name, now)).is_err() {
+        eprintln!("the old buckets of {name} were not all removed");
+    }
+    let bucket = format!("ostro-{name}-{}-{}", std::process::id(), now.as_nanos());
+    make(store, &bucket, versioned);
+    bucket
+}
+
+fn since_epoch() -> Duration {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap()
+}
+
+fn make(store: &(String, String, String), bucket: &str, versioned: bool) {
     let (status, _) = signed(store, &["-X", "PUT", &format!("{}/{bucket}", store.0)]);
     assert_eq!(status, 200, "cannot create the bucket {bucket}");
     if versioned {
@@ -77,7 +94,66 @@ pub fn bucket(store: &(String, String, String), name: &str, versioned: bool) -> 
             signed(store, &["-X", "PUT", "--data-binary", body, &format!("{}/{bucket}?versioning=", store.0)]);
         assert_eq!(status, 200, "cannot enable versioning");
     }
-    bucket
+}
+
+/// Removes the buckets `ostro-{name}-{pid}-{nanos}` whose `nanos` since 1970 say they were made over an hour before
+/// `now`: a younger one may be that of a run of the same test going on in another process.
+fn sweep(store: &(String, String, String), name: &str, now: Duration) {
+    // A last part under a second's worth is no time: names once ended in the fraction of a second alone, and a
+    // checkout that still makes them may be using one.
+    let old = 1_000_000_000..(now - LEFT_BEHIND).as_nanos();
+    for bucket in buckets(store) {
+        let mut parts = bucket.rsplitn(3, '-');
+        let (Some(made), Some(_pid), Some(before)) = (parts.next(), parts.next(), parts.next()) else { continue };
+        let left = before.strip_prefix("ostro-") == Some(name) && made.parse().is_ok_and(|made| old.contains(&made));
+        if left && !remove(store, &bucket) {
+            eprintln!("cannot remove the old bucket {bucket}");
+        }
+    }
+}
+
+/// The store's answer to a listing.
+fn listing(store: &(String, String, String), url: &str) -> String {
+    let (status, listed) = signed(store, &[url]);
+    let listed = String::from_utf8(listed).unwrap();
+    assert_eq!(status, 200, "cannot list {url}: {listed}");
+    listed
+}
+
+/// What every `<tag>` of a listing holds, as it was before XML.
+fn elements(listed: &str, tag: &str) -> Vec<String> {
+    let (open, close) = (format!("<{tag}>"), format!("</{tag}>"));
+    let text = |rest: &str| {
+        let text = rest.split_once(&close).unwrap().0;
+        let text = text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'");
+        text.replace("&amp;", "&")
+    };
+    listed.split(&open).skip(1).map(text).collect()
+}
+
+fn buckets(store: &(String, String, String)) -> Vec<String> {
+    elements(&listing(store, &format!("{}/", store.0)), "Name")
+}
+
+/// Removes a bucket with every version and delete marker in it. False if it is still there.
+fn remove(store: &(String, String, String), bucket: &str) -> bool {
+    let bucket = format!("{}/{bucket}", store.0);
+    // A listing holds 1000 at most. Bounded: what the store does not remove is listed again and again.
+    for _ in 0..100 {
+        let listed = listing(store, &format!("{bucket}?versions="));
+        let versions = elements(&listed, "Key").into_iter().zip(elements(&listed, "VersionId"));
+        let urls: Vec<String> = versions
+            .map(|(key, id)| format!("{bucket}/{}?versionId={}", encode(&key, true), encode(&id, false)))
+            .collect();
+        if urls.is_empty() {
+            break;
+        }
+        for urls in urls.chunks(500) {
+            let urls = urls.iter().map(String::as_str);
+            signed(store, &["-X", "DELETE"].into_iter().chain(urls).collect::<Vec<_>>());
+        }
+    }
+    signed(store, &["-X", "DELETE", &bucket]).0 == 204
 }
 
 /// The keys under `prefix`, in order, each as many times as it has versions: what was written twice shows.
@@ -179,5 +255,51 @@ impl Front {
     /// How many connections were made while the store was there.
     pub fn connections(&self) -> usize {
         self.made.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_earlier_runs_bucket_is_removed_with_what_it_holds_and_no_other() {
+        let Some(store) = store() else { return };
+        let made = |name: &str, ago: Duration, versioned: bool| {
+            let nanos = (since_epoch() - ago).as_nanos();
+            let bucket = format!("ostro-{name}-{}-{nanos}", std::process::id());
+            make(&store, &bucket, versioned);
+            bucket
+        };
+        let put = |bucket: &str, key: &str| {
+            let (status, said) = signed(&store, &["-X", "PUT", "--data-binary", "x", &url(&store, bucket, key)]);
+            assert_eq!(status, 200, "cannot put {key}: {}", String::from_utf8_lossy(&said));
+        };
+        let long_ago = 2 * LEFT_BEHIND;
+
+        // Written twice and then deleted, so that it holds two versions and a delete marker.
+        let old = made("sweep", long_ago, true);
+        let awkward = "a b/\"<&>'+#?%\u{e9}";
+        put(&old, awkward);
+        put(&old, awkward);
+        assert_eq!(signed(&store, &["-X", "DELETE", &url(&store, &old, awkward)]).0, 204);
+        let old_plain = made("sweep", long_ago, false);
+        put(&old_plain, "kept");
+
+        let young = made("sweep", LEFT_BEHIND / 2, false);
+        let other = made("sweep-other", long_ago, false);
+        // As names once were, with no time in them.
+        let timeless = format!("ostro-sweep-{}-7", std::process::id());
+        make(&store, &timeless, false);
+
+        let new = bucket(&store, "sweep", false);
+        let there = buckets(&store);
+        for gone in [&old, &old_plain] {
+            assert!(!there.contains(gone), "{gone} stays");
+        }
+        for kept in [&young, &other, &timeless, &new] {
+            assert!(there.contains(kept), "{kept} is gone");
+            assert!(remove(&store, kept), "cannot remove {kept}");
+        }
     }
 }
