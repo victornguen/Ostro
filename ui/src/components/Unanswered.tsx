@@ -2,9 +2,10 @@ import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import { overviewQuery } from "../api/client";
-import { useHeard } from "../api/clock";
+import { faultWords, useHeard } from "../api/clock";
 import { sentence } from "../api/remark";
 import { useSettings } from "../api/settings";
+import { cn } from "./ui/cn";
 
 // There is no such thing, and where to go from here. Such a page has nothing of its own to ask for: it asks for the
 // overview, so that the top bar says what it says on every page.
@@ -24,13 +25,14 @@ export function Unknown({ children }: { children: ReactNode }) {
 // Before the first answer it asks what the console has heard and not the query's own error, which goes
 // away each time the page asks again.
 export function Unanswered({ unknown }: { unknown?: ReactNode }) {
-  const { failed, words } = useHeard();
+  const { failed, ...said } = useHeard();
   const { updates } = useSettings();
   if (unknown) return <Unknown>{unknown}</Unknown>;
   if (!failed) return <p className="note">Waiting for the first answer.</p>;
+  const words = faultWords("The server", said);
   return (
-    <p className="sheet empty is-silent">
-      {words ? sentence(`The server cannot answer: ${words}`) : "No server has answered yet."}{" "}
+    <p className={cn("sheet empty", !said.denied && "is-silent")}>
+      {words ? sentence(words) : "No server has answered yet."}{" "}
       {updates ? "The page keeps asking." : "Updates are paused, so the page does not ask again."}
     </p>
   );

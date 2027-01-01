@@ -1,7 +1,8 @@
 // What the tests share: where the servers are, the rule every page is held to, and the steps a person takes.
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { test as base, expect, type Page, type Request } from "@playwright/test";
+import AxeBuilder from "@axe-core/playwright";
+import { test as base, expect, type Page, type Request, type TestInfo } from "@playwright/test";
 
 // The console of each server.
 export const SERVERS = (
@@ -61,6 +62,24 @@ export const test = base.extend<{ ownOrigin: undefined }>({
     { auto: true },
   ],
 });
+
+// The accessibility rule that every page is held to.
+export async function check(page: Page, testInfo: TestInfo, what: string) {
+  const { violations, passes, incomplete } = await new AxeBuilder({ page }).analyze();
+  const grave = violations.filter(({ impact }) => impact === "serious" || impact === "critical");
+  const words = grave.map(({ id, nodes }) => `${id}: ${nodes.map(({ target }) => target.join(" ")).join(", ")}`);
+  expect(words).toEqual([]);
+  // What axe could not decide is not a pass. Of contrast there is always some, over pictures: a person reads the list.
+  const undecided = incomplete.flatMap(({ id, impact, nodes }) =>
+    nodes.map(({ target, any }) => ({ rule: id, impact, target: target.join(" "), why: any[0]?.message })),
+  );
+  await testInfo.attach(`${what}: not decided by axe`, {
+    body: JSON.stringify(undecided, null, 2),
+    contentType: "application/json",
+  });
+  expect(undecided.filter(({ rule }) => rule !== "color-contrast")).toEqual([]);
+  expect(passes.map(({ id }) => id)).toContain("color-contrast");
+}
 
 // A key no other run has, so that the tests can run again on the same stack.
 export const newKey = (what: string) => `${what}-${Date.now().toString(36)}`;

@@ -4,13 +4,14 @@ import { create } from "@bufbuild/protobuf";
 import { Code, ConnectError } from "@connectrpc/connect";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Link, useLocation, useNavigate, useParams, useRouter, useSearch } from "@tanstack/react-router";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import { flowQuery, gapsQuery, historyPace, pastRunQuery, queryClient, runQuery, serverWords } from "../api/client";
 import { formatTime, ms } from "../api/clock";
 import { useFailure } from "../api/failure";
 import { shortVersion, taskState } from "../api/flow";
 import { gapWords, type NoPast, noPast } from "../api/history";
 import { useLive } from "../api/live";
+import { useMay } from "../api/me";
 import { retriedText, taskRemark } from "../api/remark";
 import { isRunId, isUnfinished, paramWords, reasonLine, runState, spanText } from "../api/run";
 import { useSettings } from "../api/settings";
@@ -21,6 +22,7 @@ import { Copy } from "../components/Copy";
 import { Fact, Facts } from "../components/Facts";
 import { LazyGraph } from "../components/LazyGraph";
 import { type Linked, useLinked, useLinkedRow } from "../components/linked";
+import { Needs } from "../components/Needs";
 import { PageHead, useOpener } from "../components/PageHead";
 import { Said } from "../components/Said";
 import { StateMark } from "../components/StateMark";
@@ -142,6 +144,10 @@ function OneRun({ id }: { id: string }) {
   const asked = gapsQuery();
   const neither = unknown && past.none === "unknown";
   const gaps = useQuery({ ...asked, enabled: neither && asked.enabled }).data?.history?.gaps;
+  const mayRun = useMay("run");
+  const needsId = useId();
+  const needs = mayRun ? undefined : needsId;
+  const cancels = !unknown && row !== undefined && isUnfinished(row);
   // What the heading and the browser's tab call the run.
   const about = whole ? `${row.flow} ${row.key}` : `Run ${id}`;
   return (
@@ -168,12 +174,18 @@ function OneRun({ id }: { id: string }) {
           ) : undefined
         }
         under={
-          whole && (
-            <>
+          <>
+            {whole && (
               <WhyLine row={row} tasks={page.tasks} now={ms(page.head?.nowMs ?? 0n)} still={!recorded && live.still} />
-              {recorded && <p className="mt-1 text-ink-2 text-sm">From history.</p>}
-            </>
-          )
+            )}
+            {whole && recorded && <p className="mt-1 text-ink-2 text-sm">From history.</p>}
+            {/* With the buttons: a run of which only its state is left can still be cancelled. */}
+            {!mayRun && (whole || cancels) && (
+              <Needs id={needsId} permission="run">
+                {!cancels ? "Run again needs" : whole ? "Run again and Cancel run need" : "Cancel run needs"}
+              </Needs>
+            )}
+          </>
         }
         // Nothing on history's page changes, so it is not said to be old, unless the node's answer beside it is, which
         // holds back "Run again".
@@ -195,8 +207,9 @@ function OneRun({ id }: { id: string }) {
               }}
               gone={!whole}
               stale={stale}
+              needs={needs}
             />
-            <CancelRun row={row} gone={unknown} stale={stale} />
+            <CancelRun row={row} gone={unknown} stale={stale} needs={needs} />
           </div>
         )}
       </PageHead>
@@ -323,8 +336,8 @@ function Note({ run, whole }: { run: string; whole: boolean }) {
   );
 }
 
-type AgainProps = { flow: string; from: From; gone: boolean; stale: boolean };
-function RunAgain({ flow, from, gone, stale }: AgainProps) {
+type AgainProps = { flow: string; from: From; gone: boolean; stale: boolean; needs?: string };
+function RunAgain({ flow, from, gone, stale, needs }: AgainProps) {
   // What the dialog was opened with: the flow's page, asked for once per click so that no later answer opens it, and the
   // run as it was at that click, since the node may drop its tasks before the flow's page has come.
   const [opened, setOpened] = useState<{ page: FlowPage; from: From }>();
@@ -337,7 +350,7 @@ function RunAgain({ flow, from, gone, stale }: AgainProps) {
     setOpened(undefined);
     giveBack();
   }
-  const off = isPending || stale;
+  const off = isPending || stale || needs !== undefined;
   return (
     <>
       <span role="status" className={isError ? "self-center text-ink-2 text-sm" : "sr-only"}>
@@ -347,6 +360,7 @@ function RunAgain({ flow, from, gone, stale }: AgainProps) {
         <Button
           ref={opener}
           aria-disabled={off}
+          aria-describedby={needs}
           className="aria-disabled:opacity-60"
           onClick={() => off || mutate(from)}
         >

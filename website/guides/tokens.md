@@ -19,8 +19,7 @@ You get a name for every caller. The server logs each refused request as a warni
 
 You do not get:
 
-- sign-in for people by the file alone: [connect your sign-in](/guides/sign-in) for that;
-- a sign-in page in the console: a person can [sign in from a browser](/guides/browser-sign-in) with a provider, and no page takes a token;
+- a sign-in with people's own accounts by the file alone: [connect your sign-in](/guides/sign-in) for that;
 - a tie between a token and an agent's name or pool;
 - a record of who did what.
 
@@ -91,7 +90,7 @@ An agent keeps both settings from the runner host, and so from tasks. A task sti
 
 ## Turn it on in a running cluster
 
-Do it in this order. The browser console stops working at the last step, unless people can [sign in from a browser](/guides/browser-sign-in) with a provider.
+Do it in this order. From the last step on, the console asks people to sign in. Give the servers the settings of the [browser sign-in](/guides/browser-sign-in) before that step, or nobody can use the console after it.
 
 1. Make the tokens and write the file.
 2. Give every client, agent and server its token, and restart the agents and the servers. A server without `OSTRO_TOKENS` ignores tokens, so nothing changes yet. Each server warns once that it has a token of its own and neither `OSTRO_TOKENS` nor `OSTRO_AUTH`; this is expected.

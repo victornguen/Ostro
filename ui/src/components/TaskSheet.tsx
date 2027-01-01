@@ -9,6 +9,7 @@ import { formatTime, ms } from "../api/clock";
 import { declaredAs, readCommand } from "../api/command";
 import { exactWords, shortVersion, taskState } from "../api/flow";
 import type { Live } from "../api/live";
+import { useMay } from "../api/me";
 import { tableColumns, typeWords } from "../api/params";
 import { sentence } from "../api/remark";
 import { useSettings } from "../api/settings";
@@ -32,6 +33,7 @@ import type { Edge, InputSpec, Param, RunPage, RunRow, Stored, TaskSpec, TaskSta
 import { TaskCode, TaskCommand } from "./Code";
 import { Copy } from "./Copy";
 import { TaskLog } from "./Log";
+import { Needs } from "./Needs";
 import { focusHeading } from "./PageHead";
 import { StateMark } from "./StateMark";
 import { middle } from "./shape";
@@ -313,6 +315,7 @@ type PartsProps = {
 };
 const Parts = ({ spec, declared, given, returned }: PartsProps) => {
   const command = readCommand(spec);
+  const mayRead = useMay("read-data");
   return (
     <>
       <Part title={given ? "Given" : "Takes"}>
@@ -325,7 +328,11 @@ const Parts = ({ spec, declared, given, returned }: PartsProps) => {
       {spec.codeHash && (
         <Part title="Code">
           {/* Anew for each task, and for each text of one: nothing of another's failure or focus stays. */}
-          <TaskCode key={`${spec.id} ${spec.codeHash}`} spec={spec} />
+          {mayRead ? (
+            <TaskCode key={`${spec.id} ${spec.codeHash}`} spec={spec} />
+          ) : (
+            <Needs permission="read-data">The source needs</Needs>
+          )}
         </Part>
       )}
       {command && (
@@ -416,6 +423,7 @@ type RunSheetProps = {
 export function RunSheet({ task, page, row, live, facts }: RunSheetProps) {
   const spec = page.specs.find(({ id }) => id === task);
   const inRun = page.tasks.find(({ id }) => id === task);
+  const mayRead = useMay("read-data");
   return (
     <Frame
       task={task}
@@ -434,14 +442,24 @@ export function RunSheet({ task, page, row, live, facts }: RunSheetProps) {
       {inRun && inRun.attempt > 0 && (
         <Part title="Log">
           {/* Also of the run: which attempt is chosen, and when one was seen over, are that run's. */}
-          <TaskLog key={`${row.run}/${task}`} run={row.run} task={inRun} endedMs={row.endedMs} />
+          {mayRead ? (
+            <TaskLog key={`${row.run}/${task}`} run={row.run} task={inRun} endedMs={row.endedMs} />
+          ) : (
+            <Needs permission="read-data">The log needs</Needs>
+          )}
         </Part>
       )}
-      {spec && inRun ? (
+      {spec && inRun && mayRead ? (
         <Values key={task} spec={spec} page={page} run={row.run} state={inRun.state} />
       ) : spec ? (
         <>
-          <Missing>This run ended before it started any task.</Missing>
+          {inRun ? (
+            <div className="lead">
+              <Needs permission="read-data">What this task was given and returned needs</Needs>
+            </div>
+          ) : (
+            <Missing>This run ended before it started any task.</Missing>
+          )}
           <Parts spec={spec} declared={page} />
         </>
       ) : (

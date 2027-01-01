@@ -8,7 +8,7 @@ description: What each page of the browser console shows, why a task waits, and 
 The console is a page in the browser that shows which runs are unfinished and why. From it you trigger a run, cancel one and pause a schedule.
 
 ::: warning
-By default the console asks nobody who they are. Whoever reaches it may trigger, cancel and pause, and reads what tasks were given, returned and printed. Nothing is redacted. If the server asks who calls, by [a file of tokens](/guides/tokens) or [your sign-in](/guides/sign-in), the console's calls need a session or a token. The pages load, and their calls are refused until you [sign in](/guides/browser-sign-in). %product% is an early prototype, not usable yet.
+By default the console asks nobody who they are. Whoever reaches it may trigger, cancel and pause, and reads what tasks were given, returned and printed. Nothing is redacted. If the server asks who calls, by [a file of tokens](/guides/tokens) or [your sign-in](/guides/sign-in), the console asks you to [sign in](#signing-in-and-rights). %product% is an early prototype, not usable yet.
 :::
 
 ## Open it
@@ -30,6 +30,32 @@ Three parts of the console need more:
 - the logs of tasks, with the `OSTRO_S3_*` settings on the servers and the agents.
 
 To look at the pages with made-up data and no servers, run `VITE_FIXTURE=1 npm run dev` in `ui`.
+
+## Signing in and rights
+
+If the server asks who calls, the console opens its sign-in page: see [Sign in from a browser](/guides/browser-sign-in). The top bar then shows who is signed in, and under the name the button `Sign out`.
+
+What you may do is decided by [roles](/guides/roles) or by [a service of yours](/guides/policy-service). The console says what is not for you:
+
+| What | Needs | Without it the console says |
+| --- | --- | --- |
+| every page | `read` | `Nothing to show` |
+| `Trigger run` | `run` | `Triggering a run needs the permission run.` |
+| `Run again`, `Cancel run` | `run` | `Run again and Cancel run need the permission run.`; `Run again needs the permission run.` for a run that has ended; `Cancel run needs the permission run.` for an unfinished run of which only the state is left |
+| `Pause schedule`, `Resume schedule` | `operate` | `Pausing or resuming the schedule needs the permission operate.` |
+| the log of a task | `read-data` | `The log needs the permission read-data.` |
+| what a task was given and returned | `read-data` | `What this task was given and returned needs the permission read-data.` |
+| the source of a task | `read-data` | `The source needs the permission read-data.` |
+
+A button that you may not use is dimmed, can still be reached with the keyboard, and has its line on the page. A dialog that is open follows your rights too, and says why it may not be used. A task's declared settings stay visible without `read-data`.
+
+Without `read`, the console shows `Nothing to show` in place of every page. It says who you are and names your subject, as `user:token:bob`, so that an administrator can grant you a role. Where a service decides, it says to ask whoever runs that service.
+
+The console asks again who is signed in when its window gets the focus. If you have just been given a role, you do not have to reload: come back to the window, or press `Look again` on that page. The button says `Looking` while it asks, and then `You still do not have it.` or `No server has answered.` if that is so.
+
+The console only spares you a refusal: the server decides on every call. Where the server asks nobody, or does not answer who you are, everything is offered. Where a service decides, the server asks it about each permission before it answers who you are, so the console waits up to 20 seconds for that answer. After 10 seconds without it, the pages open with everything offered. A change that is refused shows the server's words where you asked for it, and the buttons then follow your new rights.
+
+A read that the server refuses is shown as a refusal, with the server's words: on the page after `The server refuses this:`, and in the top bar after the server's name and `refuses this:`. A service that decides can refuse a read while it still says that you have the permission. One limit: where only a call for history is refused, the pages say `History does not answer`.
 
 ## The top bar
 
@@ -122,7 +148,7 @@ Beside a task that waits, the console says why in one sentence:
 
 ## What the console does not do
 
-- It has no sign-in page, no sign-out button and does not say who is signed in: see [Sign in from a browser](/guides/browser-sign-in). It has no pages for [roles](/guides/roles) and hides nothing by them, and it keeps no record of who triggered or cancelled.
+- It has no page for [roles](/guides/roles) and grants, and it keeps no record of who triggered or cancelled. It has no list of who is signed in, and it does not renew a session.
 - It does not publish flows or set limits. Use the [command line](/guides/publish-and-run).
 - The Pools and Limits pages show the present only, with no history.
 - It asks for data at intervals. No server pushes changes to it.

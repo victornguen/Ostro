@@ -1,7 +1,8 @@
 # A local stack to try the system with: Postgres, an object store, three servers and two agents that run the flows
-# of `examples/demo.py`. Not a deployment: the servers ask nobody who they are, and the passwords below are written
+# of `examples/demo.py`. Not a deployment: these servers ask nobody who they are, and the passwords below are written
 # here. Only the browser console is published, and only to this machine, because it asks nobody either: one address for
-# each server, http://localhost:7481, http://localhost:7482 and http://localhost:7483.
+# each server, http://localhost:7481, http://localhost:7482 and http://localhost:7483. A fourth server, at
+# http://localhost:7484, asks who calls. It is for signing in, has no part in the rest, and starts only when asked for.
 #
 #   docker compose up -d --build
 #   docker compose run --rm cli trigger chain my-first-run '{"n": 3}'      # prints the run's id
@@ -10,7 +11,8 @@
 #   docker compose exec agent-1 ls /var/lib/ostro/logs                     # what the tasks running on it print
 #                                                                          # (then it is in the bucket, under logs/)
 #   docker compose run --rm setup && docker compose restart agent-1 agent-2   # after a change to the flows
-#   docker compose down -v                                                 # stops it and forgets everything
+#   docker compose --profile signin up -d signin                           # the server that asks who calls
+#   docker compose --profile signin down -v                                # stops it all and forgets everything
 name: ostro-play
 
 x-servers: &servers http://server-1:7401,http://server-2:7402,http://server-3:7403
@@ -132,6 +134,50 @@ services:
       <<: *agent-1
       OSTRO_AGENT: agent-2
     volumes: [agent-2:/var/lib/ostro, ./examples:/flows:ro]
+
+  # Signing in from a browser, for its test: a server that asks who calls, on a database of its own and with no part in
+  # the stack above. Its key and its file of tokens are made as it starts, so each start signs everybody out. Alice is
+  # its administrator, and bob has no role.
+  signin-database:
+    image: postgres:17-alpine
+    profiles: [signin]
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      PGHOST: postgres
+      PGUSER: postgres
+      PGPASSWORD: ostro-play
+    command: [sh, -c, "psql -d signin -c '' 2>/dev/null || createdb signin"]
+  signin:
+    <<: *server
+    profiles: [signin]
+    # A setting that it does not take shows as an exit, and not as one start after another.
+    restart: "no"
+    depends_on:
+      signin-database: { condition: service_completed_successfully }
+    environment:
+      OSTRO_DATABASE_URL: postgres://postgres:ostro-play@postgres:5432/signin
+      OSTRO_LISTEN: 0.0.0.0:7404
+      OSTRO_ADDRESS: http://signin:7404
+      OSTRO_CONSOLE_LISTEN: 0.0.0.0:7480
+      OSTRO_CONSOLE_DIR: /usr/share/ostro/console
+      OSTRO_CONSOLE_HOSTS: localhost:7484
+      OSTRO_CONSOLE_URL: http://localhost:7484
+      OSTRO_SESSION_KEY_FILE: /tmp/session-key
+      OSTRO_TOKENS: /tmp/tokens.json
+      OSTRO_ADMINS: user:token:alice
+      ALICE_TOKEN: ostro-play-alice
+      BOB_TOKEN: ostro-play-bob
+    command:
+      - sh
+      - -euc
+      - |
+        umask 077
+        entry() { printf '{"sha256": "%s", "name": "%s", "groups": []}' "$$(printf %s "$$2" | sha256sum | cut -c 1-64)" "$$1"; }
+        head -c 32 /dev/urandom > /tmp/session-key
+        echo "[$$(entry alice "$$ALICE_TOKEN"), $$(entry bob "$$BOB_TOKEN")]" > /tmp/tokens.json
+        exec ostro-server serve
+    ports: ["127.0.0.1:7484:7480"]
 
   # The command line: `docker compose run --rm cli leader`.
   cli:

@@ -1,4 +1,5 @@
 import { createRootRoute, createRoute, createRouter, parseSearchWith, redirect } from "@tanstack/react-router";
+import { SIGN_IN } from "./api/me";
 import { isRunId, type RunFilter } from "./api/run";
 import { PageHead } from "./components/PageHead";
 import { Shell } from "./components/Shell";
@@ -10,6 +11,7 @@ import { Overview } from "./routes/overview";
 import { Pools } from "./routes/pools";
 import { Run } from "./routes/run";
 import { Runs } from "./routes/runs";
+import { SignIn } from "./routes/signin";
 
 const NotFound = () => (
   <>
@@ -51,6 +53,13 @@ export const router = createRouter({
     }),
     createRoute({ getParentRoute, path: "/pools", component: Pools }),
     createRoute({ getParentRoute, path: "/limits", component: Limits }),
+    createRoute({
+      getParentRoute,
+      path: SIGN_IN,
+      component: SignIn,
+      // The page to come back to.
+      validateSearch: ({ next }: Record<string, unknown>): { next?: string } => ({ next: text(next) }),
+    }),
   ]),
 });
 

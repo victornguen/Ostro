@@ -3,10 +3,12 @@ import { ConnectError } from "@connectrpc/connect";
 import { useMutation } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { type FormEvent, useEffect, useId, useRef, useState } from "react";
-import { isRefusal, trigger } from "../api/client";
+import { isDenied, isRefusal, trigger } from "../api/client";
+import { useMay } from "../api/me";
 import { buildParams, onlySchema, prefill, wholeParams } from "../api/params";
 import type { FlowPage, FlowRow } from "../gen/console_pb";
 import { Failure } from "./Failure";
+import { Needs } from "./Needs";
 import { LabelledField, ParamField } from "./ParamField";
 import { Button } from "./ui/button";
 
@@ -61,11 +63,16 @@ type DialogProps = {
 export function TriggerDialog({ flow, page, from, onClose }: DialogProps) {
   const title = useId();
   const note = useId();
+  const needs = useId();
+  const mayRun = useMay("run");
   const dialog = useRef<HTMLDialogElement>(null);
   const failure = useRef<HTMLDivElement>(null);
   const navigate = useNavigate();
   const [errors, setErrors] = useState<Errors>({ params: new Map() });
   const { mutate, isPending, error } = useMutation({ mutationFn: trigger });
+  const off = isPending || !mayRun;
+  // The servers have just said it.
+  const denied = error !== null && isDenied(error);
   const whole = onlySchema(page.params, page.paramsJson);
   // One for each opening: pressing twice, or again after no answer, makes one run.
   const [minted] = useState(() => (from ? freshKey() : undefined));
@@ -95,7 +102,7 @@ export function TriggerDialog({ flow, page, from, onClose }: DialogProps) {
 
   function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (isPending) return;
+    if (off) return;
     const typed = new FormData(event.currentTarget);
     const read = (name: string) => typed.get(name) as string | null;
     const key = read("key") ?? "";
@@ -206,13 +213,24 @@ export function TriggerDialog({ flow, page, from, onClose }: DialogProps) {
             </LabelledField>
           )}
         </div>
-        <div role="alert" tabIndex={-1} ref={failure}>
+        <div role="alert" id={denied ? needs : undefined} tabIndex={-1} ref={failure}>
           {error && !isPending && !atField(error, page, whole) && <Failure error={error} safe={SAFE} />}
         </div>
+        {!mayRun && !denied && (
+          <Needs id={needs} permission="run">
+            Triggering a run needs
+          </Needs>
+        )}
         <div className="buttons">
           <Button onClick={() => dialog.current?.close()}>Close</Button>
           {/* Not `disabled`: that would take the focus away from it while the servers answer. */}
-          <Button type="submit" variant="primary" aria-disabled={isPending} className="aria-disabled:opacity-60">
+          <Button
+            type="submit"
+            variant="primary"
+            aria-disabled={off}
+            aria-describedby={mayRun ? undefined : needs}
+            className="aria-disabled:opacity-60"
+          >
             {from ? (isPending ? "Starting" : "Run again") : isPending ? "Triggering" : "Trigger run"}
           </Button>
         </div>

@@ -92,7 +92,7 @@ The stack does not set `OSTRO_CODE`, so its workers run only the code they hold.
 docker compose down -v
 ```
 
-This stops the stack and removes its volumes: the journal, the objects and the agents' directories are gone.
+This stops the stack and removes its volumes: the journal, the objects and the agents' directories are gone. If you have started the [server for signing in](/guides/browser-sign-in#try-it-on-the-local-stack), add `--profile signin` before `down`, so that it goes too.
 
 ## A stack with an old volume
 

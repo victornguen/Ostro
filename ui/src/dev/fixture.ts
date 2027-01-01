@@ -578,6 +578,8 @@ export function createGrpcWebTransport({ interceptors = [] }: { interceptors?: I
   return createRouterTransport(
     ({ service }) => {
       service(Console, {
+        // It asks nobody who calls.
+        whoAmI: () => ({ permissions: ["read", "read-data", "run", "operate", "publish", "admin"] }),
         getOverview: () => ({ ...overview, head: head() }),
         getSource,
         listEndedRuns,

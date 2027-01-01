@@ -178,7 +178,6 @@ A token of a provider is good until it expires: nothing asks the provider whethe
 
 ## What is not built yet
 
-- The console's pages have no sign-in page: see [Sign in from a browser](/guides/browser-sign-in) for what works today.
 - A role counts for [all flows](/guides/roles#what-is-not-built).
 - There is one provider. A webhook can check the tokens of several.
 - Groups that only the provider's userinfo endpoint has are not read.

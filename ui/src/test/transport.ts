@@ -22,6 +22,10 @@ export const node = {
   log: (_asked: LogAsked): object | undefined => undefined,
   // Every call, as "method argument".
   calls: [] as string[],
+  // How often it was asked who is there. Not among `calls`, which are the pages' own.
+  asks: 0,
+  // Milliseconds before the answer to that.
+  slow: 0,
   // Of each call for a run, the version whose declarations the page said that it has.
   specsOf: [] as string[],
 };
@@ -40,6 +44,10 @@ function head() {
 async function hear(method: Method, call: string) {
   node.calls.push(call);
   if (node.delay) await new Promise((resolve) => setTimeout(resolve, node.delay));
+  refuse(method);
+}
+
+function refuse(method: Method) {
   const code = node.down ? Code.Unavailable : node.fails[method];
   if (code) throw new ConnectError(node.says ?? "refused", code, node.says === undefined ? undefined : SAYS);
 }
@@ -49,6 +57,13 @@ export function createGrpcWebTransport(options: { interceptors?: Interceptor[]; 
   return createRouterTransport(
     ({ service }) => {
       service(Console, {
+        // A node asks nobody who calls unless a test says who is there.
+        async whoAmI() {
+          node.asks += 1;
+          if (node.slow) await new Promise((resolve) => setTimeout(resolve, node.slow));
+          refuse("whoAmI");
+          return { permissions: ["read", "read-data", "run", "operate", "publish", "admin"], ...node.answers.whoAmI };
+        },
         async getOverview() {
           await hear("getOverview", "getOverview");
           return { head: head(), ...node.answers.getOverview };

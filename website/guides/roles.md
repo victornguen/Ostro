@@ -222,7 +222,7 @@ A server that knows of a change and cannot read it refuses whatever needs a perm
 - There are no limits by flow. A role counts for all flows: whoever has `run` may run every one, and whoever has `read` sees all of them.
 - A service of your own can decide in place of the roles: see [A service that decides](/guides/policy-service). It has no limits by flow either.
 - There is no record of who did what, beyond the lines in the logs.
-- The console has no pages for roles and hides nothing from a person by their rights. It also has no [sign-in page](/guides/browser-sign-in).
+- The console has no page for roles and grants: make and give them with the command line. It does [say what a person may not do](/guides/console#signing-in-and-rights).
 - An agent's token is not tied to a name or a pool.
 
 Three more things to know. A server's token can speak for anybody, so it is worth an administrator's. Names are compared byte by byte: a letter that Unicode writes in two ways makes two names, so grant to the name that `whoami` shows. A subject with a comma cannot stand in `OSTRO_ADMINS`, which is separated by commas: grant it the role `admin` instead.

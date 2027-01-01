@@ -6,6 +6,12 @@ import { Said } from "./Said";
 
 export const focusHeading = (options?: FocusOptions) => document.querySelector("h1")?.focus(options);
 
+export function useTitle(title: string) {
+  useEffect(() => {
+    document.title = `${title} - ${PROJECT}`;
+  }, [title]);
+}
+
 type PageHeadProps = {
   title: string;
   // What the heading shows, where that is more than the title's plain words.
@@ -22,9 +28,7 @@ type PageHeadProps = {
 export function PageHead({ title, heading, under, live, tab, children }: PageHeadProps) {
   // A state is never named while what is on screen is old or no newer one is asked for.
   const told = tab ? (live?.still ? `Not live: ${tab.about}` : tab.words) : title;
-  useEffect(() => {
-    document.title = `${told} - ${PROJECT}`;
-  }, [told]);
+  useTitle(told);
   return (
     <div className="page-top">
       <div className="page-head">

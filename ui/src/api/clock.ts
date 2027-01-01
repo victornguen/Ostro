@@ -22,8 +22,9 @@ type Heard = {
   answered: boolean;
   // The latest call failed, and none has been answered since.
   failed: boolean;
-  // Why, when it was a server that said so: it is there, and cannot answer.
+  // Why, when it was a server that said so: it is there, and cannot answer, or will not for who calls (`denied`).
   words?: string;
+  denied?: boolean;
 };
 
 let record: Heard = { wall: 0, monotonic: 0, answered: false, failed: false };
@@ -48,12 +49,16 @@ export const useHeard = () => useSyncExternalStore(subscribe, heard);
 // A page comes with its head; an accepted change and a refusal are answers without one.
 export function noteAnswer(head?: Head): void {
   const arrived = head && { head, wall: Date.now(), monotonic: performance.now() };
-  keep({ ...record, ...arrived, answered: true, failed: false, words: undefined });
+  keep({ ...record, ...arrived, answered: true, failed: false, words: undefined, denied: false });
 }
 
-export function noteFailure(words?: string): void {
-  keep({ ...record, failed: true, words });
+export function noteFailure(words?: string, denied = false): void {
+  keep({ ...record, failed: true, words, denied });
 }
+
+// What `who`, a server, said instead of an answer. Undefined: nothing.
+export const faultWords = (who: string, { words, denied }: { words?: string; denied?: boolean }) =>
+  words && `${who} ${denied ? "refuses this" : "cannot answer"}: ${words}`;
 
 // The larger of the two clocks: the monotonic one may stand still while a laptop sleeps, and the wall clock may be
 // set back. Either way, data must not look younger than it is.

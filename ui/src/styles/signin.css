@@ -1,0 +1,240 @@
+@layer components {
+  /* Signing in: one sheet, a little above the middle of the page */
+  .signin {
+    width: min(400px, 100%);
+    margin: clamp(12px, 12dvh, 120px) auto 0;
+    overflow: hidden;
+    .top {
+      padding: 24px 28px 20px;
+      /* It has the focus when this page opens by itself: the ring is as wide as the words. */
+      h1 {
+        width: fit-content;
+      }
+      p {
+        margin-top: 2px;
+        color: var(--ink-2);
+        overflow-wrap: anywhere;
+      }
+      b {
+        color: var(--ink);
+        font-weight: 500;
+      }
+    }
+    .ended {
+      margin: 0 28px 20px;
+      padding: 8px 12px;
+      border-radius: var(--r-control);
+      background: var(--wait-soft);
+      font-size: 0.8125rem;
+      overflow-wrap: anywhere;
+    }
+    .way {
+      display: grid;
+      gap: 8px;
+      padding: 0 28px 28px;
+      .field input {
+        height: 38px;
+      }
+    }
+    .hint {
+      color: var(--ink-3);
+      font-size: 0.8125rem;
+      line-height: 1.4;
+    }
+    /* Two ways: the word between them stands in the rule that parts them. */
+    .or {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-top: -8px;
+      padding: 0 28px 14px;
+      color: var(--ink-3);
+      font-size: 0.8125rem;
+      &::before,
+      &::after {
+        content: "";
+        flex: 1;
+        border-top: 1px solid var(--rule);
+      }
+    }
+    .refused {
+      margin-top: 4px;
+      padding: 8px 12px;
+      border-radius: var(--r-control);
+      background: var(--fail-soft);
+      color: var(--fail-ink);
+      font-size: 0.8125rem;
+      font-weight: 500;
+      overflow-wrap: anywhere;
+      a {
+        color: inherit;
+      }
+    }
+    .no-way {
+      display: grid;
+      gap: 10px;
+      padding: 20px 28px 24px;
+      border-top: 1px solid var(--rule);
+      background: var(--layer);
+      color: var(--ink-2);
+      strong {
+        color: var(--ink);
+        font-weight: 600;
+      }
+    }
+    .no-way.is-silent {
+      grid-template-columns: 24px minmax(0, 1fr);
+      gap: 12px;
+      &::before {
+        content: "";
+        height: 24px;
+        background: url("./silent.svg") center / contain no-repeat;
+      }
+    }
+  }
+  @media (max-width: 720px) {
+    .signin {
+      margin-top: 8px;
+      .top {
+        padding: 20px 20px 16px;
+      }
+      .ended {
+        margin-inline: 20px;
+      }
+      .way,
+      .or,
+      .no-way {
+        padding-inline: 20px;
+      }
+    }
+  }
+
+  /* Who is signed in, on the top bar. Narrow, the first letter stands for the name. */
+  .account-button {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 32px;
+    padding: 0 10px 0 5px;
+    border-radius: var(--r-control);
+    color: var(--shell-ink);
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 150ms var(--ease);
+    &:hover,
+    &[data-state="open"] {
+      background: var(--shell-hover);
+    }
+    .initial {
+      display: grid;
+      place-items: center;
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      background: var(--shell-ink-2);
+      color: var(--shell);
+      font-size: 0.75rem;
+      font-weight: 600;
+      line-height: 1;
+      text-transform: uppercase;
+      &::before {
+        content: attr(data-initial);
+      }
+    }
+    .name {
+      max-width: 16ch;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+  }
+  @media (max-width: 1200px) {
+    .account-button {
+      padding: 0 5px;
+      /* Still the button's name for who does not see it. */
+      .name {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        clip-path: inset(50%);
+      }
+    }
+  }
+  .account {
+    z-index: 10;
+    width: min(320px, calc(100vw - 16px));
+    max-height: var(--radix-popover-content-available-height);
+    overflow-y: auto;
+    border: 1px solid var(--rule);
+    border-radius: var(--r-sheet);
+    background: var(--over);
+    color: var(--ink);
+    box-shadow: var(--lift-over);
+    font-size: 0.8125rem;
+    .about {
+      padding: 16px 18px;
+    }
+    .name {
+      margin-bottom: 12px;
+      font-size: 1rem;
+      font-weight: 600;
+      letter-spacing: -0.011em;
+      overflow-wrap: anywhere;
+    }
+    dl {
+      display: grid;
+      gap: 8px;
+      > div {
+        display: grid;
+        grid-template-columns: 96px minmax(0, 1fr);
+        gap: 12px;
+      }
+    }
+    dt {
+      color: var(--ink-3);
+    }
+    dd {
+      overflow-wrap: anywhere;
+    }
+    .foot {
+      display: grid;
+      gap: 10px;
+      padding: 12px 18px;
+      border-top: 1px solid var(--rule);
+      border-radius: 0 0 var(--r-sheet) var(--r-sheet);
+      background: var(--layer);
+      [role="alert"] {
+        color: var(--fail-ink);
+        font-weight: 500;
+        &:empty {
+          display: none;
+        }
+      }
+    }
+  }
+
+  /* What a control or a part of a page needs that this person does not have. */
+  .needs {
+    display: flex;
+    align-items: start;
+    gap: 7px;
+    color: var(--ink-3);
+    font-size: 0.8125rem;
+    line-height: 18px;
+    svg {
+      flex: none;
+      width: 14px;
+      height: 14px;
+      margin-top: 1px;
+    }
+  }
+  /* Under a page's actions, which stand at the right end of its head. */
+  .page-top > .needs {
+    justify-content: flex-end;
+    padding-top: 6px;
+  }
+  @media (max-width: 720px) {
+    .page-top > .needs {
+      justify-content: flex-start;
+    }
+  }
+}

@@ -12,6 +12,7 @@ import {
   type TaskLog,
   TaskLogSchema,
   type TriggerRequestSchema,
+  type WhoAmIReply,
 } from "../gen/console_pb";
 import { noteAnswer, noteFailure, pace, serverNow } from "./clock";
 import { kept, noPast, type PastFilter } from "./history";
@@ -35,6 +36,12 @@ export function isOlder(error: unknown) {
   return code === Code.Unimplemented && metadata.has("grpc-status") && !rawMessage;
 }
 
+// A server that knows who calls, or does not, and says no for that.
+export function isDenied(error: unknown) {
+  const { code, metadata } = ConnectError.from(error);
+  return metadata.has("grpc-status") && (code === Code.Unauthenticated || code === Code.PermissionDenied);
+}
+
 // Those that change something. Whether they succeed says nothing of the pages.
 const CHANGES: readonly unknown[] = [Console.method.trigger, Console.method.cancel, Console.method.setPaused];
 
@@ -48,6 +55,16 @@ const OF_HISTORY: readonly unknown[] = [
   Console.method.getTaskData,
 ];
 
+// A refusal for who calls means that the page no longer knows who that is, or what they may do.
+const renewOnRefusal: Interceptor = (next) => async (request) => {
+  try {
+    return await next(request);
+  } catch (error) {
+    if (request.method !== Console.method.whoAmI && isDenied(error)) onDenied(ConnectError.from(error));
+    throw error;
+  }
+};
+
 // Every call passes here, so what the console says of the servers has one source.
 const observe: Interceptor = (next) => async (request) => {
   // A task's source and its log are the object store's to give. What these calls meet says nothing of the node or of
@@ -55,6 +72,8 @@ const observe: Interceptor = (next) => async (request) => {
   if (request.method === Console.method.getSource || request.method === Console.method.getTaskLog) {
     return next(request);
   }
+  // Nor does who is there, which a server may not know how to tell while it answers the pages.
+  if (request.method === Console.method.whoAmI) return next(request);
   if (OF_HISTORY.includes(request.method)) {
     try {
       const response = await next(request);
@@ -77,7 +96,7 @@ const observe: Interceptor = (next) => async (request) => {
     const spoken = CHANGES.includes(request.method) && (serverWords(error) !== undefined || older);
     if (isRefusal(error) || spoken) noteAnswer();
     // A call the console gave up itself says nothing of the server. The signal tells it from a deadline that passed.
-    else if (request.signal.reason?.name !== "AbortError") noteFailure(serverWords(error));
+    else if (request.signal.reason?.name !== "AbortError") noteFailure(serverWords(error), isDenied(error));
     throw error;
   }
 };
@@ -86,7 +105,7 @@ const client = createClient(
   Console,
   createGrpcWebTransport({
     baseUrl: location.origin,
-    interceptors: [observe],
+    interceptors: [renewOnRefusal, observe],
     // A request that never answers would hold back every later one of its kind.
     defaultTimeoutMs: 10_000,
   }),
@@ -100,6 +119,97 @@ export const queryClient = new QueryClient({
     mutations: { networkMode: "always" },
   },
 });
+
+export type Me = {
+  // Absent: the server is of a build from before the call.
+  reply?: WhoAmIReply;
+  // Whether the server asks who calls.
+  asks: boolean;
+  // Somebody was signed in before, and did not sign out: what a server said of it, which may be nothing.
+  ended?: string;
+  // How often whoever was signed in gave way to somebody else, or to nobody.
+  turn: number;
+};
+// Nobody is signed in where somebody has to be.
+export const isOut = ({ asks, reply }: Pick<Me, "asks" | "reply">) => asks && !reply?.name;
+
+const ME = ["me"];
+// A server where a service decides asks it about each permission, one after the other, which may take 18 s.
+const WHO_MS = 20_000;
+// What the latest call that was refused for want of a caller was told.
+let unknownCaller = "";
+
+// An older server's refusal is an answer too: it says whether that server asks who calls.
+async function whoIsThere(signal: AbortSignal): Promise<Omit<Me, "turn">> {
+  try {
+    const reply = await client.whoAmI({}, { signal, timeoutMs: WHO_MS });
+    return { reply, asks: reply.asked };
+  } catch (error) {
+    const { code, metadata } = ConnectError.from(error);
+    if (!metadata.has("grpc-status")) throw error;
+    if (code === Code.Unimplemented) return { asks: false };
+    if (code === Code.Unauthenticated) return { asks: true };
+    throw error;
+  }
+}
+
+// The same name proven another way is another person.
+const person = ({ reply }: Pick<Me, "reply">) => reply?.name && `${reply.proven}:${reply.name}`;
+
+// Who is there, for the whole app. Asked once, when the window gets the focus or is shown again, and by `renewMe`; on
+// an interval only for as long as the latest question had no answer.
+export const meQuery = () =>
+  queryOptions({
+    queryKey: ME,
+    queryFn: async ({ signal }): Promise<Me> => {
+      const me = await whoIsThere(signal);
+      const before = queryClient.getQueryData<Me>(ME);
+      const said = unknownCaller;
+      unknownCaller = "";
+      const gone = before !== undefined && Boolean(person(before)) && person(before) !== person(me);
+      if (gone) forgetPages();
+      const turn = (before?.turn ?? 0) + Number(gone);
+      if (!isOut(me)) return { ...me, turn };
+      return { ...me, turn, ended: gone ? said : before?.ended };
+    },
+    gcTime: Number.POSITIVE_INFINITY,
+    staleTime: Number.POSITIVE_INFINITY,
+    // Each control that needs a permission looks here, and none of them asks.
+    retryOnMount: false,
+    refetchOnWindowFocus: "always",
+    refetchInterval: ({ state }) => state.status === "error" && RENEW_MS,
+  });
+
+const RENEW_MS = 5000;
+
+// A window beside another one is in view all the time, and the query library looks only at that. For this one question:
+// the pages ask by themselves.
+window.addEventListener("focus", () => void queryClient.refetchQueries({ queryKey: ME }, { cancelRefetch: false }));
+
+// A question that is out was asked before what this is called for, so it is asked anew.
+export async function renewMe(): Promise<Me | undefined> {
+  await queryClient.refetchQueries({ queryKey: ME });
+  const state = queryClient.getQueryState<Me>(ME);
+  return state?.status === "success" ? state.data : undefined;
+}
+
+// As if the page had just been opened: nobody is known, and nobody's session has ended.
+export const forgetMe = () => queryClient.resetQueries({ queryKey: ME });
+
+// What the pages were told is for whoever asked, and not for the next person who signs in.
+export const forgetPages = () => queryClient.removeQueries({ predicate: ({ queryKey }) => queryKey[0] !== ME[0] });
+
+// A page goes on asking while it is refused, and a service may decide about each question of who is there. A session
+// that has ended is asked about at once: no page asks again while updates are paused.
+const DENIED = ["denied"];
+function onDenied({ code, rawMessage }: ConnectError) {
+  const unknown = code === Code.Unauthenticated;
+  if (unknown) unknownCaller = rawMessage;
+  const ended = unknown && Boolean(queryClient.getQueryData<Me>(ME)?.reply?.name);
+  if (!ended && Date.now() - (queryClient.getQueryData<number>(DENIED) ?? 0) < RENEW_MS) return;
+  queryClient.setQueryData(DENIED, Date.now());
+  void queryClient.refetchQueries({ queryKey: ME }, { cancelRefetch: false });
+}
 
 // What history last said of itself, whichever call it answered; kept while the session lasts, unlike its runs. By it
 // a page that still waits for history knows that history is kept, and how much room its words will take.

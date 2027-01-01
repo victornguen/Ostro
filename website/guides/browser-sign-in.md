@@ -5,11 +5,28 @@ description: Let a person sign in at the console with your provider or with a to
 
 # Sign in from a browser
 
-A server can sign a person in from a browser. It runs the sign-in at your provider itself, or takes a token of the [file of tokens](/guides/tokens). The browser then keeps a session cookie, and the calls of the [console](/guides/console) carry it. The server knows who makes them.
+A person opens the [console](/guides/console) in a browser and signs in on its sign-in page, with your provider or with a token of the [file of tokens](/guides/tokens). The server runs the sign-in at the provider itself. The browser then keeps a session cookie, and the console's calls carry it, so the server knows who makes them.
 
 ::: warning
-Only the server's side is built. The console's pages have no sign-in page and no sign-out button, do not say who is signed in, and do not send you to sign in. With a provider, open `/auth/login` yourself: after that the pages work with your rights. No page takes a token of the file. %product% is an early prototype, not usable yet.
+Signing in gives a name and groups, not a right: see [What you may do](#what-you-may-do). %product% is an early prototype, not usable yet.
 :::
+
+## Try it on the local stack
+
+The file `compose.yaml` of the [local stack](/guides/local-stack) has one more server for this, in the profile `signin`. It asks who calls and takes the tokens of a file.
+
+```sh
+docker compose --profile signin up -d --build signin
+```
+
+Then open `http://localhost:7484`, by this address and no other. Enter one of the two tokens:
+
+| Token | Who it is | What you see |
+| --- | --- | --- |
+| `ostro-play-alice` | `alice`, an administrator | the console, her name on the top bar, and `Sign out` under it |
+| `ostro-play-bob` | `bob`, who has no role | `Nothing to show`, and that to an administrator he is `user:token:bob` |
+
+Both tokens are written in `compose.yaml`. They are for this playground only: never use them anywhere else. The server has a database of its own, no agents and no flows, so its console is empty. Each start of this server makes a new key, which signs everybody out. It does not restart by itself: if it stops, start it with the same command. `docker compose --profile signin down -v` stops the whole stack, this server too, and forgets everything.
 
 ## What you need
 
@@ -70,7 +87,7 @@ export OSTRO_CONSOLE_LISTEN=127.0.0.1:7481
 export OSTRO_CONSOLE_DIR=ui/dist
 ```
 
-The server then takes a token at `/auth/token`. The page that would send it is not built, so a person cannot yet sign in this way in the console.
+The sign-in page then has the token field alone.
 
 ## The address of the console
 
@@ -78,9 +95,28 @@ The server then takes a token at `/auth/token`. The page that would send it is n
 
 **Use `https://` for the console's address for anything but a laptop.** Over `http://` nothing protects the cookies. On the machine itself, `http://` with `localhost`, `127.0.0.1` or `[::1]` needs no other setting. Any other `http://` address needs `OSTRO_CONSOLE_INSECURE_HTTP=yes`, and is for a test only: whoever is on the way can take a session and use it, or put a person into another's. The server warns at start.
 
+## Sign in on the console
+
+Open the console. If the server asks who calls and nobody is signed in, the sign-in page `/signin` opens. After signing in you are back at the page that you asked for. The page offers what the server has:
+
+- the button `Sign in with your account`, with a provider;
+- the field `Token` and the button `Sign in with a token`, with a file of tokens;
+- both, with `or` between them.
+
+A server that asks nobody has no use for the page: `/signin` leads on to the console. Where there is no way in, the page says so:
+
+| The page says | Why |
+| --- | --- |
+| `This console has no sign-in for a browser. The command line works with a token.` | the server asks who calls, and has no way to sign a person in; the page names `OSTRO_SESSION_KEY_FILE` and `OSTRO_CONSOLE_URL` |
+| `This server cannot sign a person in from a browser. It asks who calls, and is older than browser sign-in. The command line works with a token.` | the server is of an older build than the page |
+| `No server has answered yet. The page keeps asking.` | no server answers; the page asks again every 5 seconds |
+| `The server cannot answer: …` | the server answers, and says why it cannot tell who is there |
+
+Open the console by `OSTRO_CONSOLE_URL`. Opened by another of its hosts, the page cannot sign you in. A token gets `This console is at …: sign in and out there.`, where the address is a link to the sign-in page there. The provider's way fails at its end.
+
 ## Sign in with the provider
 
-1. Open `https://ostro.example.com/auth/login`. To come back to a certain page, add `?next=` with its path, as in `/auth/login?next=/flows/f`. Only a path of this console is followed. Anything else leads to `/`.
+1. Press `Sign in with your account`. The browser opens `/auth/login`, with the page to come back to in `next`, as in `/auth/login?next=/flows/f`. Only a path of this console is followed. Anything else leads to `/`.
 2. The server makes the secrets of this sign-in, keeps them for 10 minutes in a signed cookie, `__Host-ostro_signin` over `https://` and `ostro_signin` over `http://`, and sends the browser to the provider.
 3. You sign in at the provider.
 4. The provider sends the browser back to `/auth/callback` with a code. The server checks that this browser began the sign-in, changes the code for an ID token (with PKCE) and checks the token: its signature, issuer and time, that `aud` has the client, that `azp`, if it is there, is the client, and its `nonce`.
@@ -90,7 +126,11 @@ A sign-in that fails shows a page that says why, with a link to begin again, and
 
 ## Sign in with a token of the file
 
-`POST /auth/token` takes a token and answers with a session. The body goes through a pipe here, so that the token does not show in the list of processes:
+Enter the token in the field `Token` and press `Sign in with a token`. Under the field the page says `A token from the server's tokens file. This page does not keep it.` It sends the token to `POST /auth/token`. A refusal shows the server's sentence under the field.
+
+A password manager of the browser may offer to keep the token. The page does not keep it, and the browser may. Decline, or sign in with the provider.
+
+A script or a check can make the same call. The body goes through a pipe here, so that the token does not show in the list of processes:
 
 ```sh
 printf '{"token": "%s"}' "$(cat alice-token)" |
@@ -102,11 +142,26 @@ printf '{"token": "%s"}' "$(cat alice-token)" |
 
 The answer is `204` with a `set-cookie` header for `__Host-ostro_session`. A browser sends `origin` by itself. With curl, send the value of `OSTRO_CONSOLE_URL` there, without a slash at the end. Without it, or with another one, the answer is `403`.
 
-This call is for the sign-in page that is not built. The cookie that curl gets stays with curl, and does not sign in your browser.
+The cookie that curl gets stays with curl, and does not sign in your browser.
 
 - Only a token of the file is taken. A token that the file does not have is not sent to a webhook: what somebody types into a form may be a password.
 - An empty token is refused.
 - A token in `system:servers` or `system:agents` opens no session. A server's token may speak for anybody, and neither is a person's.
+
+## Who is signed in
+
+When somebody is signed in, the top bar shows the first letter of their name and the name; a narrower window shows the letter alone. Press it to see:
+
+- the name;
+- `Signed in by`: `account` for the provider, or `token`;
+- `Groups`, or `none`;
+- `Roles`, or `none`; the line is not there where [a service decides](/guides/policy-service);
+- `Permissions`: what you may do;
+- `Rights from`: `roles`, or `a service`;
+- `Session ends`, written as the `Times` setting of the console says;
+- the button `Sign out`.
+
+At a server that asks nobody, the bar has none of this.
 
 ## The session
 
@@ -121,19 +176,25 @@ The session is a cookie: `__Host-ostro_session` if the console's address is `htt
 
 A session lasts `OSTRO_SESSION_HOURS`, 8 by default, and is not prolonged by use. No server keeps it: each checks the signature. It counts at the console's port only, and only for a call that comes from a page of `OSTRO_CONSOLE_URL` and has no `authorization` header. A header decides alone. A session never has a group that begins with `system:`. Turning the provider off ends the sessions that it opened, and a new key ends them all.
 
+## When a session ends
+
+A session ends when its time is up, when its token leaves the file, or when the provider's sign-in is switched off. The console watches no clock for it: it learns of the end when a call is refused, or when the window gets the focus again, and it then asks the server who is signed in. The pages ask for data at intervals, so that is soon, unless updates are paused. Then the sign-in page opens with a line that says why. Mostly it is `Your session has ended.`, since a browser drops its cookie at the end. Else it is the server's sentence, such as `The session no longer counts: sign in again.` After signing in you are back at the page that you were on. What the pages had loaded is dropped.
+
 ## What you may do
 
-The same as any caller: what [roles](/guides/roles), or [a service of yours](/guides/policy-service), give your name and groups. A grant to `user:oidc:alice` counts for her at the command line and in the browser alike, if the provider gives the same name in both. The name in the browser comes from the ID token alone. With a token of the file the subject is `user:token:alice`.
+The same as any caller: what [roles](/guides/roles), or [a service of yours](/guides/policy-service), give your name and groups. A grant to `user:oidc:alice` counts for her at the command line and in the browser alike, if the provider gives the same name in both. The name in the browser comes from the ID token alone. With a token of the file the subject is `user:token:alice`. The console [says what you may not do](/guides/console#signing-in-and-rights).
 
 ## Sign out
 
-The console has no button for it. `POST /auth/logout`, from a page of `OSTRO_CONSOLE_URL`, answers `204` and takes the cookie from the browser that sent it. By hand, delete the cookies of the console's site in your browser.
+Press your name on the top bar, then `Sign out`. The sign-in page opens, and signing in again leads back to the page that you left. If signing out fails, the console says `You are still signed in.` and why.
 
-Signing out here does nothing at the provider: if it still knows you, the next `/auth/login` signs you in again at once. A copy of the cookie that somebody made stays good until the session ends.
+The button sends `POST /auth/logout`, which answers `204` and takes the cookie from this browser. The server takes it only from a page of `OSTRO_CONSOLE_URL`.
+
+Signing out here does nothing at the provider: if it still knows you, the next `Sign in with your account` signs you in again at once. A copy of the cookie that somebody made stays good until the session ends.
 
 ## The `WhoAmI` call
 
-The console's service has a call for a page to ask who is there: `/ostro.console.v1.Console/WhoAmI`, in gRPC-web as the console's other calls. It is the one call that needs no caller. The command [`whoami`](/reference/cli#whoami) is another call.
+The console's pages ask who is there with a call of the console's service: `/ostro.console.v1.Console/WhoAmI`, in gRPC-web as the console's other calls. It is the one call that needs no caller. The command [`whoami`](/reference/cli#whoami) is another call.
 
 | Field | What it says |
 | --- | --- |
@@ -160,7 +221,18 @@ The proxy may spread requests over several servers that have the same settings a
 
 ## When it does not work
 
-A sign-in that fails shows `You are not signed in: …`.
+The sign-in page says:
+
+| Message | Cause | What to do |
+| --- | --- | --- |
+| `Needs a token.` | the field is empty | enter the token |
+| `The server took the token, but this browser kept no session. It has to allow cookies for this address.` | the browser did not keep the cookie | allow cookies for the console's address |
+| `The server took the token, and did not answer who is signed in. The page keeps asking.` | no answer after the sign-in | wait, and check the servers |
+| `The server did not answer.` | the connection failed, or no answer came within 10 seconds | check the servers and the proxy |
+| `The server refused with status … and no reason.` | an answer without a text, such as a `403` because a proxy changed `Origin`, or an error page of a proxy | check the address and the proxy |
+| `You are still signed in. …` | signing out failed; the reason follows | correct it and sign out again |
+
+A sign-in at the provider that fails shows `You are not signed in: …`.
 
 | Message | Cause | What to do |
 | --- | --- | --- |
@@ -207,7 +279,6 @@ At start:
 
 ## What it costs and what is not built
 
-- The console's pages have no sign-in page, no sign-out button and do not say who is signed in.
 - One session cannot be withdrawn. To end it early, change the key, which signs everybody out, or take its token out of the file. Fewer hours limit how long a lost cookie counts.
 - The key is one more secret on every server, and whoever has it can be anybody at the console. A new one needs each server restarted.
 - A right that the provider takes away counts until the session ends. So does a change of the issuer or the client in the settings, unless the key changes too.
@@ -222,6 +293,7 @@ At start:
 - `OSTRO_CONSOLE_URL` is one address. A person who opens the console by another of its hosts cannot sign in there, by either way.
 - Anybody can begin a sign-in and end it with a made-up code. That costs the provider a request and takes one of the 64 places.
 - The log has no line for a sign-in that succeeded.
-- Not built: signing out at the provider, renewing a session or asking the provider during one, several providers, a list of who is signed in, names and groups from the provider's userinfo endpoint, and a limit on tries of a token.
+- Not built: signing out at the provider, renewing a session or asking the provider during one, several providers, a list of who is signed in, names and groups from the provider's userinfo endpoint, and a limit on tries of a token. The console has no page for roles and grants, and none for a record of who did what.
+- Not tried in a browser by the project's tests: a sign-in at a provider, and the `__Host-` cookie names of an `https` address, which tests of the server check.
 
 The record behind this is `docs/adr/0033-browser-sign-in.md`.

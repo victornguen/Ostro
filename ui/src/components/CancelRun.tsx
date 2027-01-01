@@ -2,10 +2,12 @@
 import { Code, ConnectError } from "@connectrpc/connect";
 import { useMutation } from "@tanstack/react-query";
 import { useEffect, useId, useRef, useState } from "react";
-import { cancel, queryClient, runQuery } from "../api/client";
+import { cancel, isDenied, queryClient, runQuery } from "../api/client";
+import { useMay } from "../api/me";
 import { isUnfinished } from "../api/run";
 import { type RunRow, RunState } from "../gen/console_pb";
 import { Failure } from "./Failure";
+import { Needs } from "./Needs";
 import { useOpener } from "./PageHead";
 import { Button } from "./ui/button";
 
@@ -15,9 +17,11 @@ type Props = {
   gone: boolean;
   // The row is an old answer.
   stale: boolean;
+  // The id of what says that the person may not.
+  needs?: string;
 };
 
-export function CancelRun({ row, gone, stale }: Props) {
+export function CancelRun({ row, gone, stale, needs }: Props) {
   const [open, setOpen] = useState(false);
   const [opener, giveBack] = useOpener();
   const { mutate, reset, isPending, isSuccess, error } = useMutation({
@@ -28,13 +32,14 @@ export function CancelRun({ row, gone, stale }: Props) {
     onSettled: (_reply, _error, run) => void queryClient.invalidateQueries({ queryKey: runQuery(run).queryKey }),
   });
   const under = isPending || isSuccess || row.state === RunState.CANCELLING;
+  const off = under || stale || needs !== undefined;
   const over = gone ? "This server no longer knows this run." : isUnfinished(row) ? undefined : "This run has ended.";
   function onClose() {
     setOpen(false);
     giveBack();
   }
   function ask() {
-    if (under || stale) return;
+    if (off) return;
     reset();
     setOpen(true);
   }
@@ -45,7 +50,8 @@ export function CancelRun({ row, gone, stale }: Props) {
         <Button
           ref={opener}
           variant="danger"
-          aria-disabled={under || stale}
+          aria-disabled={off}
+          aria-describedby={needs}
           className="aria-disabled:opacity-60"
           onClick={ask}
         >
@@ -93,6 +99,10 @@ function Question(props: {
   // As it was asked: of a run whose tasks are gone the servers send no names.
   const [name] = useState(props.name);
   const id = useId();
+  const mayRun = useMay("run");
+  const off = pending || !mayRun;
+  // The servers have just said it.
+  const denied = error !== null && isDenied(error);
   const dialog = useRef<HTMLDialogElement>(null);
   const message = useRef<HTMLDivElement>(null);
   const close = useRef<HTMLButtonElement>(null);
@@ -122,7 +132,7 @@ function Question(props: {
           ? `${over} There is nothing left to cancel.`
           : "Tasks that have not started will not run. Running tasks are told to stop."}
       </p>
-      <div role="alert" ref={message} tabIndex={-1}>
+      <div role="alert" id={denied ? `${id}needs` : undefined} ref={message} tabIndex={-1}>
         {error && !pending && (
           <Failure
             error={error}
@@ -135,6 +145,11 @@ function Question(props: {
           />
         )}
       </div>
+      {!over && !mayRun && !denied && (
+        <Needs id={`${id}needs`} permission="run">
+          Cancel run needs
+        </Needs>
+      )}
       <div className="buttons">
         <Button ref={close} onClick={() => dialog.current?.close()}>
           {/* Once the call has been sent nobody can promise that. */}
@@ -143,9 +158,10 @@ function Question(props: {
         {!over && (
           <Button
             variant="danger"
-            aria-disabled={pending}
+            aria-disabled={off}
+            aria-describedby={mayRun ? undefined : `${id}needs`}
             className="aria-disabled:opacity-60"
-            onClick={() => pending || onConfirm()}
+            onClick={() => off || onConfirm()}
           >
             {pending ? "Cancelling" : "Cancel run"}
           </Button>

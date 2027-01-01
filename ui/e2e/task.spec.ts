@@ -266,12 +266,17 @@ test("on a narrow page a long line of source scrolls in its box and the sheet do
 test("on a narrow page the tag that counts the plates out of sight lies on no row of a plate", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`${ANY}/flows/chain`);
-  const tag = await page.getByRole("button", { name: /more to the right$/ }).boundingBox();
+  // The graph opens on a task that is not over yet, so a run that an earlier test left going puts the tag at the left.
+  const tags = page.getByRole("button", { name: /more to the (left|right)$/ });
+  await expect(tags.first()).toBeVisible();
   const rows = await page.locator(".plate-row").evaluateAll((all) => all.map((row) => row.getBoundingClientRect()));
   expect(rows.length).toBeGreaterThan(0);
-  const { y, height } = tag ?? { y: 0, height: 0 };
-  // One beside the tag would be past the page's edge.
-  expect(rows.filter(({ top, bottom, left }) => left < 390 && top < y + height && bottom > y)).toHaveLength(0);
+  for (const tag of await tags.all()) {
+    const { y, height } = (await tag.boundingBox()) ?? { y: 0, height: 0 };
+    expect(height).toBeGreaterThan(0);
+    // One beside the tag would be past the page's edge.
+    expect(rows.filter(({ top, bottom, left }) => left < 390 && top < y + height && bottom > y)).toHaveLength(0);
+  }
 });
 
 test("on a narrow page the sheet has the whole width and nothing scrolls sideways", async ({ page }) => {

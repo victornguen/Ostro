@@ -115,7 +115,7 @@ The leader's answer is the one that counts. A rule that looks at `service` must 
 
 ## What whoami and access show
 
-With `OSTRO_AUTHZ=webhook`, `whoami` has no roles: the line `permissions` is what the service answers to the six questions. The questions are asked one after another, so a slow service can keep `whoami` waiting for up to 18 seconds. If one gets no answer, `whoami` fails. For a subject of `OSTRO_ADMINS` it shows the role `admin` and all six, without a question. The console's `WhoAmI` call asks, waits and fails in the same way.
+With `OSTRO_AUTHZ=webhook`, `whoami` has no roles: the line `permissions` is what the service answers to the six questions. The questions are asked one after another, so a slow service can keep `whoami` waiting for up to 18 seconds. If one gets no answer, `whoami` fails. For a subject of `OSTRO_ADMINS` it shows the role `admin` and all six, without a question. The console's `WhoAmI` call asks, waits and fails in the same way. The console waits up to 20 seconds for it. It asks what you may do only to show it: a service that decides call by call can still refuse a page's read, and the console then [shows the refusal](/guides/console#signing-in-and-rights) with the service's words.
 
 `whoami` and `access` end with the line `decided by`, which says `webhook` or `roles`.
 

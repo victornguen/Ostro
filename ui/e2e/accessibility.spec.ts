@@ -1,23 +1,5 @@
-import AxeBuilder from "@axe-core/playwright";
-import { expect, type Page, type TestInfo } from "@playwright/test";
-import { ANY, fillTrigger, forget, listedRun, newKey, runState, taskRow, test, trigger } from "./stack";
-
-async function check(page: Page, testInfo: TestInfo, what: string) {
-  const { violations, passes, incomplete } = await new AxeBuilder({ page }).analyze();
-  const grave = violations.filter(({ impact }) => impact === "serious" || impact === "critical");
-  const words = grave.map(({ id, nodes }) => `${id}: ${nodes.map(({ target }) => target.join(" ")).join(", ")}`);
-  expect(words).toEqual([]);
-  // What axe could not decide is not a pass. Of contrast there is always some, over pictures: a person reads the list.
-  const undecided = incomplete.flatMap(({ id, impact, nodes }) =>
-    nodes.map(({ target, any }) => ({ rule: id, impact, target: target.join(" "), why: any[0]?.message })),
-  );
-  await testInfo.attach(`${what}: not decided by axe`, {
-    body: JSON.stringify(undecided, null, 2),
-    contentType: "application/json",
-  });
-  expect(undecided.filter(({ rule }) => rule !== "color-contrast")).toEqual([]);
-  expect(passes.map(({ id }) => id)).toContain("color-contrast");
-}
+import { expect, type Page } from "@playwright/test";
+import { ANY, check, fillTrigger, forget, listedRun, newKey, runState, taskRow, test, trigger } from "./stack";
 
 // How light the page's ground is: the sum of its three colours.
 const ground = (page: Page) =>

@@ -25,12 +25,15 @@ export function LabelledField({
   label,
   hint,
   required,
+  only,
   error,
   children,
 }: {
   label: string;
   hint: ReactNode;
   required: boolean;
+  // Of its form: that it is required need not be written beside it.
+  only?: boolean;
   error?: string;
   children: (described: Described) => ReactNode;
 }) {
@@ -38,7 +41,7 @@ export function LabelledField({
   return (
     <div className="field">
       <label htmlFor={id}>
-        {label} {required && <span className="required">required</span>}
+        {label} {required && !only && <span className="required">required</span>}
       </label>
       {children({
         id,

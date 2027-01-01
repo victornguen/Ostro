@@ -38,19 +38,22 @@ export const usePausing = (flow: string) =>
 
 type Pausing = ReturnType<typeof usePausing>;
 
-// `stale`: the flow's row is an old answer.
-export function PauseButton({ flow, pausing, stale }: { flow: FlowRow; pausing: Pausing; stale: boolean }) {
+// `stale`: the flow's row is an old answer. `needs`: the id of what says that the person may not.
+type PauseButtonProps = { flow: FlowRow; pausing: Pausing; stale: boolean; needs?: string };
+export function PauseButton({ flow, pausing, stale, needs }: PauseButtonProps) {
   const { mutate, isPending, variables } = pausing;
   if (!flow.schedule?.kind.case) return null;
   // What a press asks for, or the press that is out did.
   const pause = isPending ? variables : !isPaused(flow);
+  const off = isPending || stale || needs !== undefined;
   const under = isPending ? (pause ? "Pausing" : "Resuming") : undefined;
   return (
     // Not `disabled`: the focus stays on it while the press is out, and the same button then offers the way back.
     <Button
-      aria-disabled={isPending || stale}
+      aria-disabled={off}
+      aria-describedby={needs}
       className="aria-disabled:opacity-60"
-      onClick={() => isPending || stale || mutate(pause)}
+      onClick={() => off || mutate(pause)}
     >
       <svg viewBox="0 0 14 14" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.5">
         <path d={pause ? "M5 3v8M9 3v8" : "M4.5 3l6 4-6 4z"} strokeLinecap="round" strokeLinejoin="round" />
@@ -74,7 +77,8 @@ function Refusal({ error, asked }: { error: Error; asked: boolean }) {
   return <Failure error={error} safe={`${asked ? "Pausing" : "Resuming"} again is safe.`} />;
 }
 
-export function PauseNote({ flow, pausing }: { flow: FlowRow; pausing: Pausing }) {
+// `id`: of the refusal, where that is what says that the person may not.
+export function PauseNote({ flow, pausing, id }: { flow: FlowRow; pausing: Pausing; id?: string }) {
   const { error, isPending, variables, reset } = pausing;
   // The page shows what the last press asked for.
   const made = !isPending && variables !== undefined && isPaused(flow) === variables;
@@ -99,7 +103,9 @@ export function PauseNote({ flow, pausing }: { flow: FlowRow; pausing: Pausing }
       <p role="status" className="sr-only">
         {said}
       </p>
-      <div role="alert">{error && !isPending && !made && <Refusal error={error} asked={variables ?? true} />}</div>
+      <div role="alert" id={id}>
+        {error && !isPending && !made && <Refusal error={error} asked={variables ?? true} />}
+      </div>
     </div>
   );
 }

@@ -69,7 +69,8 @@ async function open(path = "/") {
       <RouterProvider router={app.router} />
     </QueryClientProvider>,
   );
-  await screen.findByRole("banner");
+  // It has the areas once it is known who is there.
+  await screen.findByRole("navigation", { name: "Areas" });
 }
 
 const areas = () => within(screen.getByRole("navigation", { name: "Areas" }));

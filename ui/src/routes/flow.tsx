@@ -4,13 +4,14 @@ import { Code } from "@connectrpc/connect";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useParams, useSearch } from "@tanstack/react-router";
 import { useEffect, useId, useRef, useState } from "react";
-import { flowQuery, historyHeard, recentRunsQuery, runQuery, serverWords } from "../api/client";
+import { flowQuery, historyHeard, isDenied, recentRunsQuery, runQuery, serverWords } from "../api/client";
 import { formatTime, ms, nodeName } from "../api/clock";
 import { declaredAs } from "../api/command";
 import { useFailure } from "../api/failure";
 import { scheduleWords, shortVersion } from "../api/flow";
 import { gapWords, heardWords, kept, lastGiven, silentWords, stripWords, upToWords, useLast } from "../api/history";
 import { type Live, useLive } from "../api/live";
+import { useMay } from "../api/me";
 import { onlySchema, paramField, typeWords } from "../api/params";
 import { isUnfinished, ordered, runState } from "../api/run";
 import { useSettings } from "../api/settings";
@@ -21,6 +22,7 @@ import { Fact, Facts } from "../components/Facts";
 import type { GraphTask } from "../components/FlowGraph";
 import { LazyGraph } from "../components/LazyGraph";
 import { useLinked } from "../components/linked";
+import { Needs } from "../components/Needs";
 import { NextDue } from "../components/NextDue";
 import { PageHead } from "../components/PageHead";
 import { PauseButton, PauseNote, usePausing } from "../components/PauseSchedule";
@@ -53,6 +55,9 @@ function OneFlow({ id, onHeard }: { id: string; onHeard: (words: string) => void
   const unknown = useFailure(answer, id) === Code.NotFound;
   useSettings(); // How times are written.
   const pausing = usePausing(id);
+  const mayRun = useMay("run");
+  const mayOperate = useMay("operate");
+  const needs = useId();
   const [triggering, setTriggering] = useState(false);
   const opener = useRef<HTMLButtonElement>(null);
   function onClose() {
@@ -84,20 +89,48 @@ function OneFlow({ id, onHeard }: { id: string; onHeard: (words: string) => void
     );
   }
   const { flow, head } = data;
+  const scheduled = flow.schedule?.kind.case !== undefined;
+  // The servers have just said it, at the button.
+  const denied = pausing.error !== null && isDenied(pausing.error);
+  const offTrigger = live.stale || !mayRun;
   return (
     <>
       {crumbs}
-      <PageHead title={id} live={live} under={<PauseNote flow={flow} pausing={pausing} />}>
+      <PageHead
+        title={id}
+        live={live}
+        under={
+          <>
+            {scheduled && !mayOperate && !denied && (
+              <Needs id={`${needs}operate`} permission="operate">
+                Pausing or resuming the schedule needs
+              </Needs>
+            )}
+            {!mayRun && (
+              <Needs id={`${needs}run`} permission="run">
+                Triggering a run needs
+              </Needs>
+            )}
+            <PauseNote flow={flow} pausing={pausing} id={denied ? `${needs}operate` : undefined} />
+          </>
+        }
+      >
         <Active flow={flow} />
-        <div className={flow.schedule?.kind.case ? "actions has-schedule" : "actions"}>
-          <PauseButton flow={flow} pausing={pausing} stale={live.stale} />
+        <div className={scheduled ? "actions has-schedule" : "actions"}>
+          <PauseButton
+            flow={flow}
+            pausing={pausing}
+            stale={live.stale}
+            needs={mayOperate ? undefined : `${needs}operate`}
+          />
           {/* As on a run's page: nothing is started from data that is old. */}
           <Button
             ref={opener}
             variant="primary"
-            aria-disabled={live.stale}
+            aria-disabled={offTrigger}
+            aria-describedby={mayRun ? undefined : `${needs}run`}
             className="aria-disabled:opacity-60"
-            onClick={() => live.stale || setTriggering(true)}
+            onClick={() => offTrigger || setTriggering(true)}
           >
             Trigger run
           </Button>

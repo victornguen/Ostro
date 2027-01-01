@@ -41,8 +41,8 @@ export function useLive({ data, error }: Answer): Live {
 // The latest error of a query that was never answered: it forgets its own each time it asks again.
 const lastErrors = new WeakMap<object, Error>();
 
-// The kinds of query that history and the object store answer.
-const OF_STORES: ReadonlySet<string> = new Set(["history", "source", "log"]);
+// The kinds of query that say nothing of the node: history and the object store answer them, or they ask who is there.
+const NOT_OF_NODE: ReadonlySet<string> = new Set(["history", "source", "log", "me"]);
 
 // Of all that the page on screen shows: when its oldest answer was built, and why a part of it could not be refreshed or
 // read. A page may ask for several things, and one call may fail while the others are answered. Both are absent while
@@ -53,7 +53,7 @@ export function useOnScreen(): { asOf?: number; error?: Error; recorded?: boolea
   const parts = () =>
     cache
       // History's calls and the object store's say nothing of the node, and what they could not get the page says itself.
-      .findAll({ type: "active", predicate: ({ queryKey: [kind] }) => !OF_STORES.has(kind as string) })
+      .findAll({ type: "active", predicate: ({ queryKey: [kind] }) => !NOT_OF_NODE.has(kind as string) })
       .map((query) => {
         const { data, error } = query.state as QueryState<Answer["data"]>;
         if (error) lastErrors.set(query, error);
