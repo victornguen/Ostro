@@ -57,10 +57,12 @@ A server that starts loads the latest snapshot and folds only the facts after it
 
 The journal is split into one partition for each day, in UTC. The leader makes them seven days ahead. A whole day is dropped at once, when both of these hold:
 
-- it is older than 30 days;
+- it is older than `OSTRO_KEEP_JOURNAL_DAYS`, 30 days by default and at least;
 - the oldest kept snapshot already covers all of its facts.
 
 A server that runs alone writes no snapshots, so nothing is dropped for it.
+
+At most 8 days go in one transaction, and none while the clocks of the database and of the server are more than a day apart. [How long data is kept](/guides/retention) has the settings and the command that removes old data now.
 
 A new leader needs only the partition of the day in which it begins. It makes the days ahead beside its work. So a long transaction that reads the journal from outside, such as a dump, delays them, and does not stop a server from leading while today's partition is there.
 
@@ -75,7 +77,7 @@ The state holds runs that are not finished. A server also remembers the latest e
 The servers then copy every run that ends into rows for runs, tasks and attempts. One server at a time does the writing. The rows are made from committed facts, and nothing is decided from them.
 
 ::: warning What to know before you turn it on
-On a Postgres server of its own, history that is slow or away leaves scheduling as it is. On the journal's server it shares the disk, the write-ahead log and the read load. Nothing deletes old history, so watch its size. After 30 days it is the only copy of a run, so back it up if that matters.
+On a Postgres server of its own, history that is slow or away leaves scheduling as it is. On the journal's server it shares the disk, the write-ahead log and the read load. Old runs leave it only [if you set an age](/guides/retention), so watch its size. Once the journal has dropped the days of a run, after 30 days by default, history is the only copy, so back it up if that matters.
 :::
 
 If the writing of history stops for longer than the journal keeps facts, it finds a gap. It records the gap and does not guess what was in it.

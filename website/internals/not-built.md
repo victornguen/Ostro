@@ -11,7 +11,7 @@ description: What %product% does not have yet, so that you can judge whether it 
 
 - **No limits by flow, and no pages for rights.** A server can ask every caller for a token: [of a file](/guides/tokens), or [of one OpenID Connect provider, or one that a webhook vouches for](/guides/sign-in). It then allows only what [a role](/guides/roles), or [a service of yours](/guides/policy-service), gives. So a person can sign in from the command line with a token that they got elsewhere, and a server can [sign a person in from a browser](/guides/browser-sign-in). The console has a sign-in page, says who is signed in and says what they may not do. It has no page for roles and grants or for [the record of who did what](/guides/audit), and no list of sessions. A session is not renewed, one session cannot be withdrawn, and signing out does nothing at the provider. A role counts for all flows. Such a service is not told the flow, or the caller's roles. There is one provider, its userinfo endpoint is not asked, and no client program fetches or renews a token. By default nobody is asked, and whoever reaches a port may publish, trigger, cancel, pause and act as an agent, and on the console's port read parameters, task values, source and logs. A server listens beyond the local machine only with `OSTRO_TOKENS`, `OSTRO_AUTH` or `OSTRO_NO_AUTH=yes`.
 - **No TLS**, between clients, agents and servers, or to object storage. Tokens cross the network unencrypted.
-- **A record of who did what, with limits.** The servers keep [a row for each change that a caller made](/guides/audit). No page of the console shows it, and the page of a run does not say who started it. Sign-ins, reads and refusals are not recorded. Rows are never removed, they are not sent to another system and not signed.
+- **A record of who did what, with limits.** The servers keep [a row for each change that a caller made](/guides/audit). No page of the console shows it, and the page of a run does not say who started it. Sign-ins, reads and refusals are not recorded. Rows are kept for ever unless [an age is set](/guides/retention), and they are not sent to another system or signed.
 - **No separation between tasks and their agent.** Tasks run as the agent's user, so a task can write results for other running attempts, and on Linux it can read the storage keys.
 - **No signed code.** With [published code](/guides/published-code), whoever may publish runs any Python on those workers.
 - **No secrets in the SDK**, and nothing is redacted from logs, task values or published source.
@@ -36,7 +36,7 @@ description: What %product% does not have yet, so that you can judge whether it 
 
 ## Data and history
 
-- **Little expires.** The journal drops days older than 30 days. Stored values, logs, published source and code, and history grow until you remove them yourself. [The record of who did what](/guides/audit) only grows.
+- **Little expires by default.** The journal drops days older than 30 days. History and [the record of who did what](/guides/audit) are kept for ever unless [you set an age](/guides/retention). Servers remove nothing from the bucket: stored values, logs, published source and code stay until you remove them.
 - **No archive of the journal.** The store can record which days are archived, but no server or command archives it.
 - **No lineage** and no metrics.
 - **No search in parameters**, and no way to rebuild history older than what the journal still holds.

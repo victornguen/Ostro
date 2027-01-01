@@ -188,7 +188,7 @@ impl Memory {
 }
 
 /// The time that the leader's clock starts from. 0 if this machine's clock is set before 1970.
-fn wall() -> Ms {
+pub fn wall() -> Ms {
     let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     Ms::try_from(since.as_millis()).unwrap_or(Ms::MAX)
 }

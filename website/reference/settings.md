@@ -9,7 +9,7 @@ The programs of %product% are set up through environment variables. They read no
 
 | Read by | Variables |
 | --- | --- |
-| [`ostro-server serve`](#server) | `OSTRO_DATABASE_URL`, `OSTRO_LISTEN`, `OSTRO_NO_AUTH`, `OSTRO_TOKENS`, `OSTRO_AUTH`, `OSTRO_OIDC_*`, `OSTRO_AUTH_WEBHOOK*`, `OSTRO_CA_FILE`, `OSTRO_ADMINS`, `OSTRO_AUTHZ`, `OSTRO_AUTHZ_WEBHOOK*`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `OSTRO_ADDRESS`, `OSTRO_SHARD`, `OSTRO_SNAPSHOT_SECS`, `OSTRO_HISTORY_URL`, `OSTRO_CONSOLE_*`, `OSTRO_SESSION_*`, `OSTRO_S3_*`, `RUST_LOG` |
+| [`ostro-server serve`](#server) | `OSTRO_DATABASE_URL`, `OSTRO_LISTEN`, `OSTRO_NO_AUTH`, `OSTRO_TOKENS`, `OSTRO_AUTH`, `OSTRO_OIDC_*`, `OSTRO_AUTH_WEBHOOK*`, `OSTRO_CA_FILE`, `OSTRO_ADMINS`, `OSTRO_AUTHZ`, `OSTRO_AUTHZ_WEBHOOK*`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `OSTRO_ADDRESS`, `OSTRO_SHARD`, `OSTRO_SNAPSHOT_SECS`, `OSTRO_HISTORY_URL`, `OSTRO_KEEP_*`, `OSTRO_CONSOLE_*`, `OSTRO_SESSION_*`, `OSTRO_S3_*`, `RUST_LOG` |
 | [the client commands of `ostro-server`](#several-programs) | `OSTRO_SERVERS`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `RUST_LOG`, and `OSTRO_S3_*` for `put-flow` |
 | [`ostro-agent`](#agent) | `OSTRO_AGENT`, `OSTRO_AGENT_DIR`, `OSTRO_SERVERS`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `OSTRO_POOL`, `OSTRO_CAPACITY`, `OSTRO_COMMANDS`, `OSTRO_CODE`, its timings, `OSTRO_S3_*`, `RUST_LOG` and three for a supervising program |
 | [the runner host](#runner-host) | `OSTRO_RUNNER_SOCKET`, `OSTRO_AGENT_DIR`, `OSTRO_KILL_AFTER_MS` |
@@ -151,13 +151,41 @@ server that runs alone writes none.
 
 ### OSTRO_HISTORY_URL
 
-A Postgres database in which every run that ended is kept, for the console. Nothing deletes from it.
+A Postgres database in which every run that ended is kept, for the console. Old runs leave it only with [`OSTRO_KEEP_HISTORY_DAYS`](#ostro-keep-history-days), or by [`cleanup`](/reference/cli#cleanup).
 
 - Default: not set, and then no history is kept.
 - Allowed: a URL with `://`.
 - Wrong: a value without `://`, the empty one too, stops the start. A database that is away does not: the server
   connects when it first needs to.
 - A server holds up to 5 connections to it: see [Connections a server holds](/learn/leader-and-standbys#connections-a-server-holds).
+
+### OSTRO_KEEP_JOURNAL_DAYS
+
+How many days of the [journal](/learn/journal) are kept. The leader removes a day once it is older and the oldest kept snapshot covers it. See [How long data is kept](/guides/retention).
+
+- Default: `30`.
+- Allowed: a whole number of days, 30 to 3650.
+- Wrong: the server does not start: `OSTRO_KEEP_JOURNAL_DAYS is a whole number of days, 30 to 3650`.
+- Give every server the same. Where they differ, the shortest counts.
+
+### OSTRO_KEEP_HISTORY_DAYS
+
+How many days after its end a run stays in the history, with its tasks and attempts. A version of a flow leaves once no run uses it; the newest of each flow stays.
+
+- Default: not set, and then runs are kept for ever.
+- Allowed: a whole number of days, 1 to 3650.
+- Wrong: the server does not start: `OSTRO_KEEP_HISTORY_DAYS is a whole number of days, 1 to 3650`. An empty value is wrong too.
+- Set without `OSTRO_HISTORY_URL`, it removes nothing: the server warns at start, `OSTRO_KEEP_HISTORY_DAYS is set and OSTRO_HISTORY_URL is not: while this server leads, no old runs leave the history`.
+- Give every server the same. Where they differ, the leader's counts.
+
+### OSTRO_KEEP_AUDIT_DAYS
+
+How many days of [the record of who did what](/guides/audit) are kept. The leader removes older days whole.
+
+- Default: not set, and then the record is kept for ever.
+- Allowed: a whole number of days, 1 to 3650.
+- Wrong: the server does not start: `OSTRO_KEEP_AUDIT_DAYS is a whole number of days, 1 to 3650`. An empty value is wrong too.
+- Give every server the same. Where they differ, the leader's counts.
 
 ### OSTRO_CONSOLE_LISTEN
 

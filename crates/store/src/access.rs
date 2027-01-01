@@ -3,9 +3,9 @@
 
 use std::io;
 
-use serde_json::json;
-use sqlx::Connection;
+use serde_json::{Value as Json, json};
 use sqlx::postgres::PgConnection;
+use sqlx::{Connection, Postgres, Transaction};
 
 use crate::audit::{self, Actor};
 use crate::{Journal, Store, StoreError};
@@ -48,6 +48,16 @@ pub struct Changed {
 const MOST_ROLES: i64 = 1_000;
 const MOST_GRANTS: i64 = 10_000;
 
+/// Of a transaction that was given up, maybe with the commit under way.
+fn unknown_if_late(error: StoreError) -> StoreError {
+    match error {
+        StoreError::Database(sqlx::Error::Io(late)) if late.kind() == io::ErrorKind::TimedOut => {
+            StoreError::Unknown(late.into())
+        }
+        error => error,
+    }
+}
+
 const GRANTS: &str = "select count(*) from access_grant where shard = $1 and role = $2";
 const VERSION: &str = "select coalesce((select version from access_version where shard = $1), 0)";
 
@@ -81,13 +91,41 @@ impl Store {
     /// connection is for the journal.
     pub async fn change_access(&self, epoch: i64, change: &AccessChange, by: &Actor) -> Result<Changed, StoreError> {
         let Journal::Postgres(pool) = &self.journal else { return Err(StoreError::NoRoles) };
-        pool.run(async |c| self.write_access(c, epoch, change, by).await).await.map_err(|error| match error {
-            // Given up, maybe with the commit under way.
-            StoreError::Database(sqlx::Error::Io(late)) if late.kind() == io::ErrorKind::TimedOut => {
-                StoreError::Unknown(late.into())
-            }
-            error => error,
+        pool.run(async |c| self.write_access(c, epoch, change, by).await).await.map_err(unknown_if_late)
+    }
+
+    /// Records that `by` asked to remove what is older than the ages in `details`. The row stands alone, before anything is
+    /// removed, and only if the lease is still of `epoch`.
+    pub async fn record_cleanup(&self, epoch: i64, by: &Actor, details: Json) -> Result<(), StoreError> {
+        let Journal::Postgres(pool) = &self.journal else { return Ok(()) };
+        pool.run(async |c| {
+            let mut writes = self.fence(c, epoch).await?;
+            audit::add(&mut writes, (self.shard, epoch), by, ("Cleanup", "data", details.clone())).await?;
+            writes.commit().await.map_err(StoreError::Unknown)
         })
+        .await
+        .map_err(unknown_if_late)
+    }
+
+    /// A transaction that holds the lease row, which is still of `epoch`.
+    async fn fence<'c>(
+        &self,
+        connection: &'c mut PgConnection,
+        epoch: i64,
+    ) -> Result<Transaction<'c, Postgres>, StoreError> {
+        let mut writes = connection.begin().await?;
+        // The leader's batches wait for the row that is locked next, and so does the next takeover, which does not know
+        // this session: one whose other end is gone must not keep it. The first is as for a batch.
+        let limits = "set local synchronous_commit = on; set local statement_timeout = '5s';
+                      set local lock_timeout = '1s'; set local idle_in_transaction_session_timeout = '1s'";
+        sqlx::raw_sql(limits).execute(&mut *writes).await?;
+        // Invariant 3. It also makes the changes come one after another, so what is looked up after it still holds at
+        // the commit.
+        let sql = "select from core_lease where shard = $1 and epoch = $2 for update";
+        if sqlx::query(sql).bind(self.shard).bind(epoch).fetch_optional(&mut *writes).await?.is_none() {
+            return Err(StoreError::Fenced(epoch));
+        }
+        Ok(writes)
     }
 
     async fn write_access(
@@ -97,18 +135,7 @@ impl Store {
         change: &AccessChange,
         by: &Actor,
     ) -> Result<Changed, StoreError> {
-        let mut writes = connection.begin().await?;
-        // The leader's batches wait for the row that is locked next, and so does the next takeover, which does not know
-        // this session: one whose other end is gone must not keep it. The first is as for a batch.
-        let limits = "set local synchronous_commit = on; set local statement_timeout = '5s';
-                      set local lock_timeout = '1s'; set local idle_in_transaction_session_timeout = '1s'";
-        sqlx::raw_sql(limits).execute(&mut *writes).await?;
-        // Invariant 3. It also makes the changes come one after another, so what is looked up below still holds at the
-        // commit.
-        let sql = "select from core_lease where shard = $1 and epoch = $2 for update";
-        if sqlx::query(sql).bind(self.shard).bind(epoch).fetch_optional(&mut *writes).await?.is_none() {
-            return Err(StoreError::Fenced(epoch));
-        }
+        let mut writes = self.fence(connection, epoch).await?;
         let there = "select exists (select from access_role where shard = $1 and name = $2)";
         // What there can be too many of after this change, and what `PutRole` replaced.
         let (mut more, mut replaced) = (None, None);

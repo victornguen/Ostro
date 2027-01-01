@@ -9,7 +9,7 @@ description: Все переменные окружения, которые чи
 
 | Кто читает | Переменные |
 | --- | --- |
-| [`ostro-server serve`](#server) | `OSTRO_DATABASE_URL`, `OSTRO_LISTEN`, `OSTRO_NO_AUTH`, `OSTRO_TOKENS`, `OSTRO_AUTH`, `OSTRO_OIDC_*`, `OSTRO_AUTH_WEBHOOK*`, `OSTRO_CA_FILE`, `OSTRO_ADMINS`, `OSTRO_AUTHZ`, `OSTRO_AUTHZ_WEBHOOK*`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `OSTRO_ADDRESS`, `OSTRO_SHARD`, `OSTRO_SNAPSHOT_SECS`, `OSTRO_HISTORY_URL`, `OSTRO_CONSOLE_*`, `OSTRO_SESSION_*`, `OSTRO_S3_*`, `RUST_LOG` |
+| [`ostro-server serve`](#server) | `OSTRO_DATABASE_URL`, `OSTRO_LISTEN`, `OSTRO_NO_AUTH`, `OSTRO_TOKENS`, `OSTRO_AUTH`, `OSTRO_OIDC_*`, `OSTRO_AUTH_WEBHOOK*`, `OSTRO_CA_FILE`, `OSTRO_ADMINS`, `OSTRO_AUTHZ`, `OSTRO_AUTHZ_WEBHOOK*`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `OSTRO_ADDRESS`, `OSTRO_SHARD`, `OSTRO_SNAPSHOT_SECS`, `OSTRO_HISTORY_URL`, `OSTRO_KEEP_*`, `OSTRO_CONSOLE_*`, `OSTRO_SESSION_*`, `OSTRO_S3_*`, `RUST_LOG` |
 | [клиентские команды `ostro-server`](#several-programs) | `OSTRO_SERVERS`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `RUST_LOG`, а для `put-flow` еще `OSTRO_S3_*` |
 | [`ostro-agent`](#agent) | `OSTRO_AGENT`, `OSTRO_AGENT_DIR`, `OSTRO_SERVERS`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `OSTRO_POOL`, `OSTRO_CAPACITY`, `OSTRO_COMMANDS`, `OSTRO_CODE`, его интервалы и сроки, `OSTRO_S3_*`, `RUST_LOG` и три переменные для управляющей программы |
 | [раннер](#runner-host) | `OSTRO_RUNNER_SOCKET`, `OSTRO_AGENT_DIR`, `OSTRO_KILL_AFTER_MS` |
@@ -125,12 +125,40 @@ description: Все переменные окружения, которые чи
 
 ### OSTRO_HISTORY_URL
 
-База данных Postgres, в которой для консоли сохраняется каждый завершенный запуск. Из нее ничего не удаляется.
+База данных Postgres, в которой для консоли сохраняется каждый завершенный запуск. Старые запуски удаляются из нее, только если задана [`OSTRO_KEEP_HISTORY_DAYS`](#ostro-keep-history-days), или командой [`cleanup`](/ru/reference/cli#cleanup).
 
 - По умолчанию: не задана, и тогда история не ведется.
 - Допустимо: URL с `://`.
 - При ошибке: значение без `://`, в том числе пустое, не дает серверу запуститься. Недоступная база запуску не мешает: сервер подключается, когда она впервые понадобится.
 - Сервер держит до 5 соединений с этой базой: см. [«Сколько соединений держит сервер»](/ru/learn/leader-and-standbys#сколько-соединении-держит-сервер).
+
+### OSTRO_KEEP_JOURNAL_DAYS
+
+Сколько дней [журнала](/ru/learn/journal) хранить. Лидер удаляет день, когда он стал старше и самый старый из хранимых снимков уже покрывает его. См. [«Сколько хранятся данные»](/ru/guides/retention).
+
+- По умолчанию: `30`.
+- Допустимо: целое число дней от 30 до 3650.
+- При ошибке: сервер не запускается: `OSTRO_KEEP_JOURNAL_DAYS is a whole number of days, 30 to 3650`.
+- Задавайте всем серверам одно и то же. Где значения различаются, действует самое короткое.
+
+### OSTRO_KEEP_HISTORY_DAYS
+
+Сколько дней после окончания запуск остается в истории вместе с задачами и попытками. Версия потока удаляется, когда ею не пользуется ни один запуск; самая новая у каждого потока остается.
+
+- По умолчанию: не задана, и тогда запуски хранятся без срока.
+- Допустимо: целое число дней от 1 до 3650.
+- При ошибке: сервер не запускается: `OSTRO_KEEP_HISTORY_DAYS is a whole number of days, 1 to 3650`. Пустое значение тоже ошибка.
+- Без `OSTRO_HISTORY_URL` она ничего не удаляет: сервер предупреждает при старте, `OSTRO_KEEP_HISTORY_DAYS is set and OSTRO_HISTORY_URL is not: while this server leads, no old runs leave the history`.
+- Задавайте всем серверам одно и то же. Где значения различаются, действует значение лидера.
+
+### OSTRO_KEEP_AUDIT_DAYS
+
+Сколько дней [записи о том, кто что сделал](/ru/guides/audit) хранить. Лидер удаляет более старые дни целиком.
+
+- По умолчанию: не задана, и тогда запись хранится без срока.
+- Допустимо: целое число дней от 1 до 3650.
+- При ошибке: сервер не запускается: `OSTRO_KEEP_AUDIT_DAYS is a whole number of days, 1 to 3650`. Пустое значение тоже ошибка.
+- Задавайте всем серверам одно и то же. Где значения различаются, действует значение лидера.
 
 ### OSTRO_CONSOLE_LISTEN
 

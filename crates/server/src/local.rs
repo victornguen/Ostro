@@ -48,6 +48,7 @@ use tracing::warn;
 use crate::gateway::Gateway;
 use crate::hub::Hub;
 use crate::identity::{self, Callers};
+use crate::keep::Keep;
 use crate::node::{self, Node};
 use crate::standby::PAGE;
 use crate::{GRACE, READS, clock, wire};
@@ -368,6 +369,7 @@ pub async fn run(directory: &Path, flow: &str, request: &Path) -> anyhow::Result
         address: address.clone(),
         plain: store.clone(),
         snapshots: Duration::from_secs(300),
+        keep: Keep::default(),
     };
     let (reads, read_inbox) = mpsc::channel(READS);
     let hub = Arc::new(Hub::new(reads));
@@ -376,7 +378,7 @@ pub async fn run(directory: &Path, flow: &str, request: &Path) -> anyhow::Result
         let hub = hub.clone();
         async move { node::run(node, &hub, read_inbox, stopping).await }
     });
-    let gateway = Gateway { store: store.clone(), hub: hub.clone() };
+    let gateway = Gateway { store: store.clone(), hub: hub.clone(), keep: Keep::default() };
     let run = trigger(&gateway, asked).await?;
 
     let (end, mut ended) = watch::channel(false);

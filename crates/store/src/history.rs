@@ -11,7 +11,8 @@ use std::time::Duration;
 use ostro_core::fact::{Cause, Fact, Feature, RunEnd, SkipReason, Trigger};
 use ostro_core::ir::Flow;
 use ostro_core::model::{Ms, RunId};
-use sqlx::postgres::{PgArguments, PgConnectOptions, PgConnection, PgPoolOptions, PgRow, Postgres};
+use sqlx::error::ErrorKind;
+use sqlx::postgres::{PgArguments, PgConnectOptions, PgConnection, PgDatabaseError, PgPoolOptions, PgRow, Postgres};
 use sqlx::query::QueryAs;
 use sqlx::{AssertSqlSafe, ConnectOptions, Connection, FromRow};
 
@@ -74,6 +75,8 @@ const ENDED: &str = ended_runs!(
      order by p.ended_at_ms desc, p.run desc
      limit $7"
 );
+/// The states that are an end.
+const ENDS: [&str; 3] = ["succeeded", "failed", "cancelled"];
 const ONE_ENDED: &str =
     ended_runs!("select * from run where shard = $1 and run = $2 and state in ('succeeded', 'failed', 'cancelled')");
 
@@ -82,6 +85,38 @@ const ONE_ENDED: &str =
 /// the count passes over the failures it counts and no other run.
 const FAILED_SINCE: &str = "select count(*) from run
     where shard = $1 and state = 'failed' and ended_at_ms >= $2 and ($3::text is null or flow = $3)";
+
+/// What of the runs is old enough to go: they ended more than `$2` days ago by the database's clock, whose `now()` an
+/// index can be asked for. A removal and what only tells of one both go by this.
+macro_rules! old_runs {
+    () => {
+        "ended_at_ms < (extract(epoch from now()) * 1000)::bigint - $2::bigint * 86400000"
+    };
+}
+
+/// The day a run ended, as `2026-12-31`.
+macro_rules! end_day {
+    ($ms:literal) => {
+        concat!("(to_timestamp(", $ms, " / 1000.0) at time zone 'utc')::date::text")
+    };
+}
+
+/// So many runs go in one transaction at most. Whoever writes history waits for such a transaction: how long is measured
+/// in `docs/evidence/cleanup-cost.md`. What the outputs take is not counted, and may make it too long: whoever asks then
+/// asks for fewer.
+pub const MOST_REMOVED_RUNS: i64 = 1_000;
+/// And no more runs than have so many tasks for each run that is asked for: one may have thousands. One always goes.
+const REMOVED_TASKS_A_RUN: i64 = 20;
+
+/// What was removed from history, or would be.
+#[derive(Debug, Clone, Default, PartialEq, Eq, sqlx::FromRow)]
+pub struct OldRuns {
+    pub gone: i64,
+    /// The next call can remove more.
+    pub more: bool,
+    /// The day on which the latest of `gone` ended.
+    pub up_to: Option<String>,
+}
 
 /// Facts that were gone before history read them. `from` is the time of the last fact before them, none if history
 /// held nothing, and `to` that of the first after them.
@@ -404,6 +439,105 @@ impl History {
             .bind(wanted.most)
     }
 
+    /// Removes runs that ended more than `days` days ago, with their tasks and attempts, the oldest first: at most `most`
+    /// of them, in one transaction. [`StoreError::locked`] if whoever writes history kept it from starting, and
+    /// [`StoreError::cancelled`] if so many take too long, or [`StoreError::LargeRun`] if it was one.
+    pub async fn remove_old_runs(&self, days: i32, most: i64) -> Result<OldRuns, StoreError> {
+        let removed = self.pool.run(async |c| self.remove_runs(c, days, most).await).await;
+        nothing_there(removed)
+    }
+
+    async fn remove_runs(&self, connection: &mut PgConnection, days: i32, most: i64) -> Result<OldRuns, StoreError> {
+        let mut batch = connection.begin().await?;
+        // All of it within what one statement of this pool may take.
+        sqlx::raw_sql("set local statement_timeout = '2s'; set local lock_timeout = '1s'").execute(&mut *batch).await?;
+        self.stop_the_writer(&mut batch).await?;
+        // One more than may go, to know whether that is all. Each end by itself, as in [`ENDED`].
+        let sql = concat!(
+            "select p.run, p.tasks, p.flow, ",
+            end_day!("p.ended_at_ms"),
+            " from unnest($3::text[]) as e (state)
+              cross join lateral (
+                  select run, tasks, flow, ended_at_ms from run where shard = $1 and state = e.state and ",
+            old_runs!(),
+            "     order by ended_at_ms, run
+                  limit $4
+              ) p
+              order by p.ended_at_ms, p.run
+              limit $4"
+        );
+        let old = sqlx::query_as(sql).bind(self.shard).bind(days).bind(ENDS).bind(most + 1);
+        let old: Vec<(RunId, i64, String, String)> = old.fetch_all(&mut *batch).await?;
+        let mut tasks = 0;
+        let fits = |(_, more, ..): &&(RunId, i64, String, String)| {
+            let first = tasks == 0;
+            tasks += more.max(&1);
+            first || tasks <= most * REMOVED_TASKS_A_RUN
+        };
+        let going: Vec<_> = old.iter().take(most as usize).take_while(fits).collect();
+        let Some((run, _, flow, up_to)) = going.last() else { return Ok(OldRuns::default()) };
+        let runs: Vec<RunId> = going.iter().map(|(run, ..)| *run).collect();
+        let sql = "with attempts as (delete from attempt where shard = $1 and run = any($2)),
+                        tasks as (delete from task where shard = $1 and run = any($2))
+                   delete from run where shard = $1 and run = any($2)";
+        let gone = sqlx::query(sql).bind(self.shard).bind(&runs).execute(&mut *batch).await.map_err(StoreError::from);
+        gone.map_err(|error| match error {
+            error if error.cancelled() && runs.len() == 1 => StoreError::LargeRun { run: *run, flow: flow.clone() },
+            error => error,
+        })?;
+        batch.commit().await?;
+        Ok(OldRuns { gone: runs.len() as i64, more: old.len() > runs.len(), up_to: Some(up_to.clone()) })
+    }
+
+    /// Whoever writes history begins each batch with this row. With it held no fact can bring back a part of a run that
+    /// goes, nor a run come that needs a version that goes. Writers of older builds do the same.
+    async fn stop_the_writer(&self, batch: &mut PgConnection) -> Result<(), StoreError> {
+        sqlx::query("select from projected where shard = $1 for update").bind(self.shard).execute(batch).await?;
+        Ok(())
+    }
+
+    /// The time of this database, by which a run is old.
+    pub async fn time(&self) -> Result<Ms, StoreError> {
+        let sql = "select (extract(epoch from now()) * 1000)::bigint";
+        Ok(self.pool.run(async |c| sqlx::query_scalar(sql).fetch_one(c).await).await?)
+    }
+
+    /// What [`History::remove_old_runs`] would remove if it were called until nothing is left. Only reads.
+    pub async fn old_runs(&self, days: i32) -> Result<OldRuns, StoreError> {
+        let sql = concat!(
+            "select count(*) as gone, false as more, ",
+            end_day!("max(ended_at_ms)"),
+            " as up_to from run where shard = $1 and state = any($3) and ",
+            old_runs!()
+        );
+        let counted = self.pool.run(async |c| {
+            sqlx::query_as(sql).bind(self.shard).bind(days).bind(ENDS).fetch_one(c).await.map_err(StoreError::from)
+        });
+        nothing_there(counted.await)
+    }
+
+    /// Removes the versions of flows that no run of history uses. The newest of each flow stays, as its next run is most
+    /// likely of it, and so does one of which nobody knows whether it is.
+    // ponytail: it looks at every run once, while history is not written. Past some millions of runs that takes longer
+    // than the 2 s it has, and then the versions stay: an index of the runs by version would find them.
+    pub async fn remove_unused_versions(&self) -> Result<u64, StoreError> {
+        let removed = self.pool.run(async |c| {
+            let mut batch = c.begin().await?;
+            let limits = "set local statement_timeout = '2s'; set local lock_timeout = '1s'";
+            sqlx::raw_sql(limits).execute(&mut *batch).await?;
+            self.stop_the_writer(&mut batch).await?;
+            let sql = "delete from flow_version v where shard = $1
+                       and exists (select from flow_version n where n.shard = $1 and n.flow = v.flow
+                                   and n.registered_at_ms > coalesce(v.registered_at_ms, -1))
+                       and not exists (select from run r
+                                       where r.shard = $1 and r.flow = v.flow and r.version = v.version)";
+            let done = sqlx::query(sql).bind(self.shard).execute(&mut *batch).await?;
+            batch.commit().await?;
+            Ok::<_, StoreError>(done.rows_affected())
+        });
+        nothing_there(removed.await)
+    }
+
     async fn reach(&self, read: &mut PgConnection) -> Result<Reach, StoreError> {
         let sql = "select seq, time_ms from projected where shard = $1";
         let at: Option<(i64, Ms)> = sqlx::query_as(sql).bind(self.shard).fetch_optional(&mut *read).await?;
@@ -475,8 +609,16 @@ impl Projector {
         self.time
     }
 
-    /// The facts right after the cursor, whose seqs follow from it: no caller can leave one out.
+    /// The facts right after the cursor, whose seqs follow from it: no caller can leave one out. After
+    /// [`StoreError::NoVersion`] they are to be given to [`Projector::apply_with`], of this projector too.
     pub async fn apply(&mut self, facts: &[Fact]) -> Result<(), StoreError> {
+        self.apply_with(facts, &[]).await
+    }
+
+    /// The same, and puts back those of `versions` that the facts make a run of. A version leaves history when its last
+    /// run does, and the journal says only once that it is registered: an older one that is made current again is named
+    /// by its next run and by nothing else. In the same transaction as the run, or it would leave again before it.
+    pub async fn apply_with(&mut self, facts: &[Fact], versions: &[&Flow]) -> Result<(), StoreError> {
         let Some(last) = facts.last() else { return Ok(()) };
         let cursor = self.cursor + facts.len() as i64;
         let mut batch = self.connection.begin().await?;
@@ -497,6 +639,14 @@ impl Projector {
             if let Fact::FlowRegistered { at, flow } = fact {
                 put_version(&mut batch, self.shard, flow, Some(*at)).await?;
             }
+        }
+        let named = |known: &&&Flow| {
+            facts.iter().any(|fact| {
+                matches!(fact, Fact::RunCreated { flow, version, .. } if flow == known.id() && version == known.version())
+            })
+        };
+        for flow in versions.iter().filter(named) {
+            put_version(&mut batch, self.shard, flow, None).await?;
         }
         // Known already, and enabled only now: a gap's snapshot was later than the gap's end, and told of this fact
         // before it came. A feature is enabled once, so whatever has been blamed until now was not told apart.
@@ -551,6 +701,16 @@ impl Projector {
         batch.commit().await?;
         self.cursor = next - 1;
         Ok(())
+    }
+}
+
+/// Before the first server has written history there are no tables.
+fn nothing_there<T: Default>(answer: Result<T, StoreError>) -> Result<T, StoreError> {
+    match answer {
+        Err(StoreError::Database(sqlx::Error::Database(error))) if error.code().as_deref() == Some("42P01") => {
+            Ok(T::default())
+        }
+        answer => answer,
     }
 }
 
@@ -1029,7 +1189,18 @@ impl Rows {
             .bind(column(runs, |row| row.state.as_str()))
             .bind(column(runs, |row| row.tasks_done))
             .execute(&mut *batch)
-            .await?;
+            .await
+            .map_err(|error| match &error {
+                // A run has no number of tasks if its version is not there.
+                sqlx::Error::Database(refusal)
+                    if refusal.kind() == ErrorKind::NotNullViolation
+                        && refusal.try_downcast_ref::<PgDatabaseError>().and_then(PgDatabaseError::column)
+                            == Some("tasks") =>
+                {
+                    StoreError::NoVersion
+                }
+                _ => error.into(),
+            })?;
         let tasks = &self.tasks;
         let sql = "insert into task (shard, run, position, state, attempts, user_failures, infra_failures, ready_at_ms,
                                      ended_at_ms, outputs_json, id)

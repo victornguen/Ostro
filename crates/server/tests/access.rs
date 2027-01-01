@@ -190,6 +190,7 @@ const PERMITTED: [(&str, &[&str]); 6] = [
             "v2.Control/Revoke",
             "v2.Control/GetAccess",
             "v2.Control/GetAudit",
+            "v2.Control/Cleanup",
         ],
     ),
 ];

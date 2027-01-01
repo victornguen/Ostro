@@ -7,6 +7,7 @@ mod decider;
 mod gateway;
 mod hub;
 mod identity;
+mod keep;
 mod leader;
 mod local;
 mod logs;
@@ -46,6 +47,7 @@ use tonic::transport::{Channel, Endpoint, Server};
 use crate::access::Access;
 use crate::decider::Decider;
 use crate::identity::{Callers, SignIn};
+use crate::keep::{Ages, Keep};
 use crate::oidc::{Oidc, Web};
 use crate::signin::Browsers;
 use crate::webhook::Webhook;
@@ -113,8 +115,18 @@ const USAGE: &str = r#"usage:
                                         OSTRO_CA_FILE, a PEM file of certificate authorities to trust besides the
                                         system's, for every HTTPS request of a server
                                         OSTRO_HISTORY_URL, a Postgres database for the runs that ended (unset: none
-                                        are kept). It only grows. On a server of its own it leaves scheduling as it
-                                        is; on the journal's it shares the disk and the load
+                                        are kept). On a server of its own it leaves scheduling as it is; on the
+                                        journal's it shares the disk and the load
+                                        How long data is kept, in whole days, the same for every server. Where they
+                                        differ, the shortest counts for the journal, as every server lets go of its
+                                        days, and the leader's for the rest. The leader removes what is older each hour,
+                                        and nothing while the clock of the database is over a day from its own:
+                                        OSTRO_KEEP_JOURNAL_DAYS (30), 30 to 3650, the days of the journal. One goes
+                                        only once snapshots cover it. Run keys are never removed;
+                                        OSTRO_KEEP_HISTORY_DAYS (unset: for ever), 1 to 3650, a run that ended, with
+                                        its tasks and attempts, after its end. Needs OSTRO_HISTORY_URL;
+                                        OSTRO_KEEP_AUDIT_DAYS (unset: for ever), 1 to 3650, the days of the record of
+                                        who did what
                                         and for the browser console, on a port of its own (unset: none):
                                         OSTRO_CONSOLE_LISTEN, an address under the same rule: if nobody is asked who
                                         they are, whoever reaches it may read, trigger, cancel and pause, and else
@@ -164,8 +176,8 @@ const USAGE: &str = r#"usage:
   ostro-server put-role NAME PERMISSION ... makes a role, or replaces it: that changes the rights of everybody who has
                                         it, at once. The permissions are read; read-data (what tasks wrote, their source
                                         and logs); run (trigger and cancel); operate (pause, limits and agent-gone);
-                                        publish (put-flow and deactivate); admin (roles, grants, enable-feature and
-                                        audit). The roles viewer, operator, publisher and admin are built in
+                                        publish (put-flow and deactivate); admin (roles, grants, enable-feature, audit
+                                        and cleanup). The roles viewer, operator, publisher and admin are built in
   ostro-server delete-role NAME             once nobody has it
   ostro-server grant SUBJECT ROLE           to group:NAME, or to user:PROOF:NAME where PROOF is token (of OSTRO_TOKENS),
                                         oidc or webhook. Every server knows of it within seconds
@@ -180,6 +192,15 @@ const USAGE: &str = r#"usage:
                                         Trigger, what it was done to (a flow, run:ID, a limit, an agent, a feature, a
                                         role or a subject) and details. TIME is as 2027-01-31T09:00:00Z. Each filter is
                                         the whole text. If there are more, the last line has the PLACE to go on from
+  ostro-server cleanup [--dry-run] [--journal-days N] [--history-days N] [--audit-days N]
+                                        removes now what is older than it is kept (OSTRO_KEEP_*), which the leader does
+                                        each hour; needs admin, and who asked is on the audit record. N is how many days
+                                        to go by this time in place of the leader's setting, 30 to 3650 for the journal
+                                        and 1 to 3650 for the others; a kind without either is kept for ever. With
+                                        --dry-run nothing goes: it says what would. A line for each kind: its days, how
+                                        many days or runs went, and `more` if the time for one call ran out: run it again.
+                                        With `stopped` and why, a kind could not go on, and the command fails once it
+                                        has printed the lines. `more` alone is no failure
 The others talk to the nodes in OSTRO_SERVERS (http://127.0.0.1:7400), separated by commas. To those that ask who
 calls they present the token in the file OSTRO_TOKEN_FILE, without the line end, or else the one in OSTRO_TOKEN."#;
 
@@ -251,6 +272,8 @@ async fn serve() -> anyhow::Result<()> {
         Ok(History::new(&url, shard)?)
     });
     let history = history.transpose().context("OSTRO_HISTORY_URL")?;
+    let ages = Ages::from(given)?;
+    let keep = Keep::new(ages, history.clone());
     // Every standby writes snapshots, so a node that runs alone writes none. Electing one writer is left for later.
     let snapshots: u64 = setting("OSTRO_SNAPSHOT_SECS", "300").parse().context("OSTRO_SNAPSHOT_SECS")?;
     let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
@@ -278,6 +301,20 @@ async fn serve() -> anyhow::Result<()> {
         // Nobody waits for it, not even at the end: a batch that is cut off leaves nothing behind.
         tokio::spawn(projector::run(plain.clone(), history.clone()));
     }
+    let here = ages.history.is_none() || history.is_some();
+    let kept = |days: Option<u32>| days.map_or("for ever".to_owned(), |days| format!("{days} days"));
+    tracing::info!(
+        journal = kept(Some(ages.journal)),
+        history = if here { kept(ages.history) } else { "does not apply here: no OSTRO_HISTORY_URL".to_owned() },
+        audit = kept(ages.audit),
+        "how long data is kept: where servers differ, the shortest counts for the journal, and the leader's for the rest"
+    );
+    if !here {
+        tracing::warn!(
+            "OSTRO_KEEP_HISTORY_DAYS is set and OSTRO_HISTORY_URL is not: while this server leads, no old runs leave the \
+             history"
+        );
+    }
     let address = setting("OSTRO_ADDRESS", &format!("http://{listen}"));
     let node = node::Node {
         url: Some(url),
@@ -286,6 +323,7 @@ async fn serve() -> anyhow::Result<()> {
         address: address.clone(),
         plain: plain.clone(),
         snapshots: Duration::from_secs(snapshots.max(1)),
+        keep: keep.clone(),
     };
     let (reads, read_inbox) = mpsc::channel(READS);
     let hub = Arc::new(hub::Hub::new(reads));
@@ -295,7 +333,7 @@ async fn serve() -> anyhow::Result<()> {
         async move { node::run(node, &hub, read_inbox, stopping).await }
     });
 
-    let gateway = gateway::Gateway { store: plain, hub: hub.clone() };
+    let gateway = gateway::Gateway { store: plain, hub: hub.clone(), keep };
     let service = ControlServer::new(gateway.clone()).max_decoding_message_size(MAX_MESSAGE_BYTES);
     let (end, ended) = watch::channel(false);
     let end_of = |mut ended: watch::Receiver<bool>| async move { node::stopped(&mut ended).await };
@@ -637,6 +675,7 @@ async fn control(command: &str, arguments: &[&str]) -> anyhow::Result<()> {
     let lacks = match command {
         "pause" | "resume" => Some("pause a schedule"),
         "audit" => Some("say who did what"),
+        "cleanup" => Some("remove old data on request"),
         "put-role" | "delete-role" | "grant" | "revoke" | "access" | "whoami" => Some("say who may do what"),
         _ => None,
     };
@@ -700,6 +739,48 @@ fn audit_request(mut filters: &[&str]) -> anyhow::Result<proto::GetAuditRequest>
     }
     ensure!(filters.is_empty(), USAGE);
     Ok(request)
+}
+
+fn cleanup_request(mut flags: &[&str]) -> anyhow::Result<proto::CleanupRequest> {
+    let mut request = proto::CleanupRequest::default();
+    loop {
+        flags = match flags {
+            [] => return Ok(request),
+            ["--dry-run", rest @ ..] => {
+                request.dry_run = true;
+                rest
+            }
+            [name, days, rest @ ..] => {
+                let field = match *name {
+                    "--journal-days" => &mut request.journal_days,
+                    "--history-days" => &mut request.history_days,
+                    "--audit-days" => &mut request.audit_days,
+                    _ => bail!(USAGE),
+                };
+                *field = Some(days.parse().with_context(|| format!("{name} is a number of days"))?);
+                rest
+            }
+            _ => bail!(USAGE),
+        };
+    }
+}
+
+/// A line of what became of one kind, counted in `of`.
+fn cleaned(kind: &str, of: &str, dry: bool, went: &proto::Cleaned) -> String {
+    let proto::Cleaned { days, removed, waiting, more, stopped } = went;
+    let days = days.map_or("for ever".to_owned(), |days| format!("{days} days"));
+    let mut columns = vec![kind.to_owned(), days];
+    columns.push(format!("{removed} {of} {}", if dry { "would go" } else { "removed" }));
+    if *waiting > 0 {
+        columns.push(format!("{waiting} {of} wait for a snapshot or an archive"));
+    }
+    if *more {
+        columns.push("more".into());
+    }
+    if !stopped.is_empty() {
+        columns.push(format!("stopped: {stopped}"));
+    }
+    columns.join("\t")
 }
 
 #[expect(clippy::print_stdout, reason = "this is a command line")]
@@ -783,6 +864,19 @@ async fn ask(
             if let Some(last) = audit.rows.last().filter(|_| audit.more) {
                 println!("more\t--before {}-{}", last.at_ms, last.id);
             }
+        }
+        ("cleanup", flags) => {
+            let request = cleanup_request(flags)?;
+            let (dry, mut stopped) = (request.dry_run, false);
+            let proto::CleanupReply { journal, history, audit } = client.cleanup(request).await?.into_inner();
+            for (kind, of, went) in
+                [("journal", "days", journal), ("history", "runs", history), ("audit", "days", audit)]
+            {
+                let went = went.unwrap_or_default();
+                stopped |= !went.stopped.is_empty();
+                println!("{}", cleaned(kind, of, dry, &went));
+            }
+            ensure!(!stopped, "not everything that is old could go: the lines with `stopped` say why");
         }
         ("whoami", []) => {
             let mine = client.get_my_access(proto::GetMyAccessRequest {}).await?.into_inner();

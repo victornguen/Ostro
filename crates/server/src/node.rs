@@ -10,6 +10,7 @@ use tokio::time::{Instant, sleep, timeout};
 use tracing::{error, info, warn};
 
 use crate::hub::{Hub, Read};
+use crate::keep::Keep;
 use crate::leader::{self, LEASE, Term};
 use crate::standby::{Follower, Next, Stop};
 
@@ -35,6 +36,7 @@ pub struct Node {
     /// For everything but the leader's own writes.
     pub plain: Store,
     pub snapshots: Duration,
+    pub keep: Keep,
 }
 
 /// Returns only when told to stop, after a planned hand-off if it leads.
@@ -55,7 +57,8 @@ pub async fn run(node: Node, hub: &Hub, mut reads: mpsc::Receiver<Read>, mut sto
             Err(Stop::Fault(fault)) => break park(&fault, reads, &mut stop).await,
         };
         loop {
-            let next = follower.follow(&node.plain, &mut tail, &mut reads, &mut stop, ask_after, node.snapshots);
+            let upkeep = (node.snapshots, &node.keep);
+            let next = follower.follow(&node.plain, &mut tail, &mut reads, &mut stop, ask_after, upkeep);
             match next.await {
                 Ok(Next::Stop) => break 'rebuild,
                 Ok(Next::Ask) => {}
@@ -80,7 +83,7 @@ pub async fn run(node: Node, hub: &Hub, mut reads: mpsc::Receiver<Read>, mut sto
                     continue;
                 }
             }
-            let result = leader::lead(term, &node.plain, follower, hub, &mut reads, &mut stop).await;
+            let result = leader::lead(term, (&node.plain, &node.keep), follower, hub, &mut reads, &mut stop).await;
             hub.set_leader(None);
             match result {
                 Ok(()) => break 'rebuild,
@@ -311,7 +314,8 @@ pub mod tests {
             let hub = Arc::new(Hub::new(reads));
             let name = format!("node{number}");
             let (url, snapshots) = (Some(scratch.url.clone()), Duration::from_secs(300));
-            let node = Node { url, shard: 0, holder: name.clone(), address: name, plain, snapshots };
+            let node =
+                Node { url, shard: 0, holder: name.clone(), address: name, plain, snapshots, keep: Keep::default() };
             hubs.push(hub.clone());
             let stopping = stopping.clone();
             nodes.push(tokio::spawn(async move { run(node, &hub, inbox, stopping).await }));
@@ -462,8 +466,8 @@ pub mod tests {
             sleep(Duration::from_millis(100)).await;
             lock.commit().await.unwrap();
         };
-        let (now, long) = (Instant::now(), Duration::from_secs(300));
-        let follow = follower.follow(&plain, &mut tail, &mut waiting, &mut stopping, now, long);
+        let (now, long, keep) = (Instant::now(), Duration::from_secs(300), Keep::default());
+        let follow = follower.follow(&plain, &mut tail, &mut waiting, &mut stopping, now, (long, &keep));
         let (next, ()) = tokio::join!(timeout(Duration::from_secs(10), follow), held);
         assert!(matches!(next, Ok(Ok(Next::Ask))), "the lease is free");
         let answered: Vec<_> = answers.into_iter().filter_map(|mut answer| answer.try_recv().ok()).collect();
@@ -540,9 +544,9 @@ pub mod tests {
     ) -> Vec<i64> {
         let (reads, mut waiting) = mpsc::channel(N);
         let ((_seen, mut tail), (stop, mut stopping)) = (watch::channel(0), watch::channel(false));
-        let (now, long) = (Instant::now(), Duration::from_secs(300));
+        let (now, long, keep) = (Instant::now(), Duration::from_secs(300), Keep::default());
         let early = pause.is_zero().then(|| asks::<N>(&reads));
-        let follow = follower.follow(store, &mut tail, &mut waiting, &mut stopping, now, long);
+        let follow = follower.follow(store, &mut tail, &mut waiting, &mut stopping, now, (long, &keep));
         let asked = async {
             sleep(pause).await;
             let mut seqs = vec![];
@@ -582,7 +586,9 @@ pub mod tests {
             stop.send_replace(true);
             assert!(answer.expect("no answer").unwrap().is_ok());
         };
-        let follow = follower.follow(&plain, &mut tail, &mut waiting, &mut stopping, later, Duration::from_secs(300));
+        let keep = Keep::default();
+        let follow =
+            follower.follow(&plain, &mut tail, &mut waiting, &mut stopping, later, (Duration::from_secs(300), &keep));
         tokio::select! {
             _ = async { tokio::join!(follow, asked) } => {}
             () = commits => {}
@@ -607,7 +613,8 @@ pub mod tests {
         let (reads, mut inbox) = mpsc::channel(1);
         let (hub, (_stop, mut stopping)) = (Hub::new(reads), watch::channel(false));
         let term = Term { own, held, asked_at };
-        let led = leader::lead(term, &plain, follower, &hub, &mut inbox, &mut stopping);
+        let keep = Keep::default();
+        let led = leader::lead(term, (&plain, &keep), follower, &hub, &mut inbox, &mut stopping);
         let error = timeout(LEASE, led).await.expect("it leads").unwrap_err();
         assert_eq!(error.to_string(), "the schema lacks what this build needs: 0002 fact archive");
         assert!(hub.leader().is_none());
@@ -628,6 +635,7 @@ pub mod tests {
             address: "http://node.test".into(),
             plain: scratch.store().await,
             snapshots: Duration::from_secs(300),
+            keep: Keep::default(),
         };
         let running = tokio::spawn({
             let hub = hub.clone();

@@ -236,8 +236,9 @@ page then lists them, and a run whose tasks a server no longer has opens from th
 
 On a Postgres server of its own this history leaves scheduling as it is, slow or away. It may also be on the journal's
 server, or in the journal's own database, and then shares the disk, the write-ahead log and the read load. Nothing
-deletes old runs from it, so watch its size; and past the 30 days that the journal keeps, it is the only copy of a run,
-so back it up if that matters.
+deletes old runs from it unless `OSTRO_KEEP_HISTORY_DAYS` is set (`docs/adr/0035-how-long-data-is-kept.md`), so watch
+its size; and past the days that the journal keeps, 30 by default, it is the only copy of a run, so back it up if that
+matters.
 
 The local stack keeps them in a second database, `history`, on the journal's Postgres. A stack whose volume is older
 than that needs it made once, and until then its console says that history does not answer:
@@ -294,7 +295,7 @@ checks that the simulator notices.
 
 ## Where things are written down
 
-Decisions are in `docs/adr`: 0007 to 0033 describe the current design. Measurements are in `docs/evidence`, with
+Decisions are in `docs/adr`: 0007 to 0035 describe the current design. Measurements are in `docs/evidence`, with
 their raw output in `docs/evidence/raw`:
 
 | Gate | Result | Document |

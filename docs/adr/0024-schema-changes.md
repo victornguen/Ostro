@@ -91,12 +91,17 @@ was running, and begins the change again 5 s later by itself: nothing is to be d
 they hold. Whoever archives a day writes it, and since 0003 the drop of old partitions reads it.
 
 `0003_drop_only_archived_days.sql` makes `fact_archiving`, the shards that archive, and replaces the body of
-`drop_old_fact_partitions`: once a shard archives, a day with a fact of it that is not recorded as archived is not dropped, by
-builds from before either. The rule for dropping lives there from now on, and no longer in `0001_journal.sql`.
+`drop_old_fact_partitions`: once a shard archives, a day with a fact of it that is not recorded as archived is not
+dropped, by builds from before either. The rule for dropping moved there from `0001_journal.sql`, and on to 0006.
 
 `0004_roles_and_grants.sql` makes the tables of who may do what (0031), and changes none.
 
 `0005_audit.sql` makes the table of who did what (0034) and the function that makes its days, and changes none.
+
+`0006_drop_a_few_days_at_a_time.sql` makes the functions that say which days of the journal and of the audit record are
+old, and that drop at most 8 of them a call (0035). It replaces the body of `drop_old_fact_partitions` once more, so the
+rule for dropping lives there from now on. That function still returns nothing: a connection of an older build that has
+the call prepared would be refused once the result had another type.
 
 ## Not built
 

@@ -195,7 +195,7 @@ The standbys fold the same facts, the console shows what they fold to, and after
 - **Secrets in the SDK.** Until there are any, tasks read them from the environment.
 - **Alerts.** Nothing calls you when a run fails.
 - **Proof that a worker is dead.** Nothing watches for it, so a task whose worker falls silent starts again only when its lease and another minute have passed.
-- **Deletion of old history.** The history of runs only grows.
+- **Removal from object storage.** Old days and runs leave the databases by [the ages you set](/guides/retention), but logs and values stay in the bucket.
 
 </section>
 

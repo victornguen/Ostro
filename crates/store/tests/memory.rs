@@ -585,7 +585,7 @@ async fn upkeep_leaves_the_journal_as_it_is(journal: &Journal) {
     plain.migrate().await.unwrap();
     plain.check_schema().await.unwrap();
     plain.keep_partitions().await.unwrap();
-    plain.drop_old_fact_partitions().await.unwrap();
+    plain.drop_old_fact_partitions(30).await.unwrap();
     assert_eq!(payloads(plain).await, [b"1", b"2"]);
     assert_eq!(plain.find_key("f", "k").await.unwrap(), Some(7));
     assert_eq!(plain.latest_snapshot().await.unwrap(), Some((2, b"two".to_vec())));

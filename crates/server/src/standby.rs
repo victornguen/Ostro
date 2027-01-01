@@ -19,6 +19,7 @@ use tracing::{info, warn};
 
 use crate::clock;
 use crate::hub::{Answer, Leads, Read, Reply};
+use crate::keep::Keep;
 use crate::node::stopped;
 use crate::views::{self, Blocks, MOST_SPANS, Source};
 use crate::wire::state_name;
@@ -535,7 +536,7 @@ impl Follower {
         reads: &mut mpsc::Receiver<Read>,
         stop: &mut watch::Receiver<bool>,
         ask_after: Instant,
-        snapshots: Duration,
+        (snapshots, keep): (Duration, &Keep),
     ) -> Result<Next, Stop> {
         let mut poll = interval(POLL);
         let mut ask = interval(ASK);
@@ -563,7 +564,7 @@ impl Follower {
                         return Ok(Next::Ask);
                     }
                 }
-                _ = snapshot.tick() => self.snapshot(store),
+                _ = snapshot.tick() => self.snapshot(store, keep),
                 // Last: however many ask, the journal and the lease wait for one answer at most. The other way round,
                 // a node would show ever older states as fresh, and never take the lease.
                 read = reads.recv() => match read {
@@ -609,7 +610,7 @@ impl Follower {
     }
 
     /// Writes the state in the background, then lets go of journal partitions that it covers.
-    fn snapshot(&mut self, store: &Store) {
+    fn snapshot(&mut self, store: &Store, keep: &Keep) {
         if self.applied == self.snapshotted || self.snapshot.as_ref().is_some_and(|writing| !writing.is_finished()) {
             return;
         }
@@ -618,14 +619,12 @@ impl Follower {
             Ok(body) => body,
             Err(error) => return warn!("cannot write a snapshot: {error}"),
         };
-        let (store, seq) = (store.clone(), self.applied);
+        let (store, keep, seq) = (store.clone(), keep.clone(), self.applied);
         self.snapshot = Some(tokio::spawn(async move {
-            let written = store.put_snapshot(seq, &body).await;
-            for result in [written, store.drop_old_fact_partitions().await] {
-                if let Err(error) = result {
-                    warn!(seq, "snapshot and partition upkeep: {error}");
-                }
+            if let Err(error) = store.put_snapshot(seq, &body).await {
+                warn!(seq, "cannot write a snapshot: {error}");
             }
+            keep.after_snapshot(&store).await;
         }));
     }
 }

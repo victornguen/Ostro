@@ -13,8 +13,8 @@ use ostro_core::ir::Flow;
 use ostro_core::model::{Ms, RunId};
 use ostro_core::state::{Run, State, TaskState};
 use ostro_store::{
-    Blame, EndedRun, FailedTask, Gap, History, MOST_ATTEMPTS, MOST_OUTPUT_BYTES, NewFact, Outcome, PastAttempt,
-    PastOutputs, PastTask, Pinned, Projector, Reach, Store, StoreError, Wanted,
+    Blame, EndedRun, FailedTask, Gap, History, MOST_ATTEMPTS, MOST_OUTPUT_BYTES, NewFact, OldRuns, Outcome,
+    PastAttempt, PastOutputs, PastTask, Pinned, Projector, Reach, Store, StoreError, Wanted,
 };
 use serde_json::{Value as Json, json};
 use sqlx::PgPool;
@@ -309,6 +309,291 @@ fn folded(facts: &[Fact], seen: &mut BTreeSet<&'static str>) -> BTreeMap<RunId, 
     }
     assert!(state.runs().is_empty(), "every run of these journals ends");
     ended
+}
+
+/// Has the runs end so many days and minutes ago.
+async fn ended(scratch: &Scratch, runs: &[RunId], days: i64, minutes: i64) {
+    let sql = "update history.run set ended_at_ms = (extract(epoch from now()) * 1000)::bigint - $2
+               where run = any($1) and ended_at_ms is not null";
+    let ago = (days * 24 * 60 + minutes) * 60_000;
+    let done = sqlx::query(sql).bind(runs).bind(ago).execute(&scratch.pool).await.unwrap();
+    assert_eq!(done.rows_affected(), runs.len() as u64);
+}
+
+/// The rows of a dump that are not of these runs.
+fn without(dump: &[String], runs: &[RunId]) -> Vec<String> {
+    let of = |row: &String| runs.iter().any(|run| row.contains(&format!("\"run\": {run},")));
+    dump.iter().filter(|row| !of(row)).cloned().collect()
+}
+
+#[tokio::test]
+async fn a_run_leaves_history_whole_once_it_ended_longer_ago_than_the_age() {
+    let Some(scratch) = Scratch::new("removed").await else { return };
+    let mut facts = scripted();
+    let mut later = Script { facts: vec![], ..Script::default() };
+    later.registered(flow("1", &["a", "b", "c"])).created(6, "1").started(6).begun(6, 0, 1);
+    facts.extend(later.facts.split_off(1));
+    project(&mut scratch.projector(0).await, &facts, 1_000).await;
+    let history = History::new(&scratch.url, 0).unwrap();
+    // One of each end, and the last that is old enough ended a minute before the age.
+    ended(&scratch, &[2, 4], 90, 0).await;
+    ended(&scratch, &[1], 40, 1).await;
+    ended(&scratch, &[3, 5], 40, -1).await;
+    let before = scratch.dump(0).await;
+    let of_five = history.past(5).await.unwrap();
+
+    let told = history.old_runs(40).await.unwrap();
+    assert_eq!((told.gone, told.more), (3, false));
+    assert_eq!(scratch.dump(0).await, before, "to ask removes nothing");
+    let removed = history.remove_old_runs(40, 10).await.unwrap();
+    assert_eq!(removed, told);
+    let day = "select (now() at time zone 'utc' - interval '40 days 1 minute')::date::text";
+    let day: String = sqlx::query_scalar(day).fetch_one(&scratch.pool).await.unwrap();
+    assert_eq!(removed.up_to, Some(day));
+    let left = scratch.dump(0).await;
+    assert_eq!(left, without(&before, &[1, 2, 4]));
+    assert!(left.len() < before.len() - 3, "tasks and attempts went with the runs");
+    assert!(left.iter().any(|row| row.starts_with("attempt ") && row.contains("\"run\": 6,")), "{left:?}");
+
+    // What is shown of the others is as it was, and of those removed there is nothing, as of a run that never was.
+    let (_, runs) = history.ended(&Wanted { most: 50, ..Wanted::default() }).await.unwrap();
+    assert_eq!(runs.iter().map(|run| run.run).collect::<Vec<_>>(), [5, 3]);
+    let (_, runs, failed) = history.recent(Some("f"), 50, 0).await.unwrap();
+    assert_eq!((runs.len(), failed), (2, 0), "the only run that failed is gone");
+    assert_eq!(history.past(5).await.unwrap(), of_five);
+    assert_eq!(of_five.1.unwrap().attempts_left_out, 0);
+    for run in [1, 2, 4, 99] {
+        assert!(history.past(run).await.unwrap().1.is_none() && history.pinned(run).await.unwrap().1.is_none());
+    }
+    assert_eq!(history.remove_old_runs(40, 10).await.unwrap(), OldRuns::default());
+    scratch.drop().await;
+}
+
+/// A late result, or an attempt that is given up late, can come after the run ended.
+#[tokio::test]
+async fn a_late_fact_of_a_removed_run_brings_nothing_back() {
+    let Some(scratch) = Scratch::new("removed_late").await else { return };
+    let mut projector = scratch.projector(0).await;
+    project(&mut projector, &scripted(), 1_000).await;
+    let history = History::new(&scratch.url, 0).unwrap();
+    assert_eq!(history.remove_old_runs(40, 10).await.unwrap().gone, 5);
+    let left = without(&scratch.dump(0).await, &[]);
+    let mut late = Script::default();
+    late.registered(flow("1", &["a", "b", "c"])).created(1, "1").started(1).begun(1, 0, 1).suspected(1, 0, true);
+    late.returned(1, 0, 1, &[inline("late", json!(1))]).ready(1, 1).skipped(1, 2, SkipReason::UpstreamFailed);
+    // Without the facts that make the run.
+    for fact in &late.facts[2..] {
+        projector.apply(std::slice::from_ref(fact)).await.unwrap();
+    }
+    let rows = |dump: Vec<String>| dump.into_iter().filter(|row| !row.starts_with("projected")).collect::<Vec<_>>();
+    assert_eq!(rows(scratch.dump(0).await), rows(left));
+    scratch.drop().await;
+}
+
+#[tokio::test]
+async fn so_many_runs_go_at_a_time_and_the_oldest_first() {
+    let Some(scratch) = Scratch::new("removed_batches").await else { return };
+    let history = History::new(&scratch.url, 0).unwrap();
+    assert_eq!(history.old_runs(1).await.unwrap(), OldRuns::default(), "nobody has written any yet");
+    assert_eq!(history.remove_old_runs(1, 2).await.unwrap(), OldRuns::default());
+    assert_eq!(history.remove_unused_versions().await.unwrap(), 0);
+    project(&mut scratch.projector(0).await, &scripted(), 1_000).await;
+    let told = history.old_runs(1).await.unwrap();
+    assert_eq!((told.gone, told.up_to.as_deref()), (5, Some("1970-01-01")));
+    for (gone, more, left) in [(2, true, &[3, 4, 5][..]), (2, true, &[5]), (1, false, &[])] {
+        let removed = history.remove_old_runs(1, 2).await.unwrap();
+        assert_eq!((removed.gone, removed.more), (gone, more));
+        assert_eq!(scratch.runs().await.iter().map(|run| run.0).collect::<Vec<_>>(), left);
+    }
+    scratch.drop().await;
+}
+
+/// A run with thousands of tasks takes longer than one with five.
+#[tokio::test]
+async fn large_runs_go_fewer_at_a_time() {
+    let Some(scratch) = Scratch::new("removed_large").await else { return };
+    project(&mut scratch.projector(0).await, &scripted(), 1_000).await;
+    sqlx::raw_sql("update history.run set tasks = case run when 1 then 30000 when 5 then 9000 else 7000 end")
+        .execute(&scratch.pool)
+        .await
+        .unwrap();
+    let history = History::new(&scratch.url, 0).unwrap();
+    for (gone, more) in [(1, true), (2, true)] {
+        let removed = history.remove_old_runs(1, 1_000).await.unwrap();
+        assert_eq!((removed.gone, removed.more), (gone, more));
+    }
+    // Whoever asks for fewer runs, as those took too long, gets fewer also where the tasks were what limited them.
+    let removed = history.remove_old_runs(1, 500).await.unwrap();
+    assert_eq!((removed.gone, removed.more), (1, true));
+    scratch.drop().await;
+}
+
+/// Postgres ends the removal itself. Whoever asked is told so, and can ask for fewer.
+#[tokio::test]
+async fn a_removal_that_takes_too_long_removes_nothing_and_says_so() {
+    let Some(scratch) = Scratch::new("removed_slow").await else { return };
+    project(&mut scratch.projector(0).await, &scripted(), 1_000).await;
+    let slow = "create function slow() returns trigger language plpgsql as $$ begin
+                    perform pg_sleep(case old.run when 1 then 0.9 else 3 end); return old;
+                end $$;
+                create trigger slow before delete on history.run for each row execute function slow()";
+    sqlx::raw_sql(slow).execute(&scratch.pool).await.unwrap();
+    let (history, before) = (History::new(&scratch.url, 0).unwrap(), scratch.dump(0).await);
+    let refused = history.remove_old_runs(1, 1_000).await.unwrap_err();
+    assert!(refused.cancelled() && !refused.locked(), "{refused:?}");
+    assert_eq!(scratch.dump(0).await, before);
+    assert_eq!(history.remove_old_runs(1, 1).await.unwrap().gone, 1);
+    // One that does not go by itself either is named.
+    let refused = history.remove_old_runs(1, 1).await.unwrap_err();
+    assert!(matches!(&refused, StoreError::LargeRun { run: 2, flow } if flow == "f"), "{refused:?}");
+    scratch.drop().await;
+}
+
+/// The version and when it was registered.
+async fn versions(scratch: &Scratch) -> Vec<(String, Option<i64>)> {
+    let sql = "select version, registered_at_ms from history.flow_version where flow = 'f' order by version";
+    sqlx::query_as(sql).fetch_all(&scratch.pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_version_leaves_after_its_last_run_unless_it_is_the_newest() {
+    let Some(scratch) = Scratch::new("removed_versions").await else { return };
+    let mut script = Script::default();
+    script.registered(flow("1", &["a"])).registered(flow("2", &["a", "b"])).registered(flow("3", &["a"]));
+    for (run, version) in [(1, "1"), (2, "1"), (3, "2"), (4, "3")] {
+        script.created(run, version).run_cancelling(run).finished(run, RunEnd::Cancelled);
+    }
+    project(&mut scratch.projector(0).await, &script.facts, 1_000).await;
+    let history = History::new(&scratch.url, 0).unwrap();
+    let names = async || versions(&scratch).await.into_iter().map(|row| row.0).collect::<Vec<_>>();
+    for (removed, left) in [(0, &["1", "2", "3"][..]), (1, &["2", "3"]), (1, &["3"]), (0, &["3"])] {
+        assert_eq!(history.remove_unused_versions().await.unwrap(), removed);
+        assert_eq!(names().await, left);
+        let runs = if removed == 0 { 2 } else { 1 };
+        history.remove_old_runs(1, runs).await.unwrap();
+    }
+    assert!(scratch.runs().await.is_empty());
+    scratch.drop().await;
+}
+
+/// The core says once of a version that it is registered. When an older one is made current again, its next run names
+/// it and nothing else does.
+#[tokio::test]
+async fn a_run_of_a_version_that_had_left_is_kept_once_the_version_is_put_back() {
+    let Some(scratch) = Scratch::new("removed_version_again").await else { return };
+    let mut script = Script::default();
+    script.registered(flow("1", &["a", "b"])).registered(flow("2", &["a"]));
+    script.created(1, "1").run_cancelling(1).finished(1, RunEnd::Cancelled);
+    let mut projector = scratch.projector(0).await;
+    project(&mut projector, &script.facts, 1_000).await;
+    let history = History::new(&scratch.url, 0).unwrap();
+    assert_eq!(history.remove_old_runs(1, 10).await.unwrap().gone, 1);
+    assert_eq!(history.remove_unused_versions().await.unwrap(), 1);
+
+    let seen = script.facts.len();
+    script.created(2, "1").run_cancelling(2).finished(2, RunEnd::Cancelled);
+    let (again, cursor) = (&script.facts[seen..], projector.cursor());
+    assert!(matches!(projector.apply(again).await, Err(StoreError::NoVersion)));
+    assert_eq!((scratch.runs().await, projector.cursor()), (vec![], cursor), "nothing was written");
+    // Of all that the caller knows only what these facts name comes back, and the same projector goes on.
+    let (first, second) = (flow("1", &["a", "b"]), flow("2", &["a"]));
+    let never_named = flow("9", &["a"]);
+    projector.apply_with(again, &[&second, &first, &never_named]).await.unwrap();
+    assert_eq!(versions(&scratch).await, [("1".to_owned(), None), ("2".to_owned(), Some(20))]);
+    let past = history.past(2).await.unwrap().1.unwrap();
+    assert_eq!((past.version.as_str(), past.run.tasks), ("1", 2));
+    // It is no newer than it was.
+    assert_eq!(history.remove_old_runs(1, 10).await.unwrap().gone, 1);
+    assert_eq!(history.remove_unused_versions().await.unwrap(), 1);
+    scratch.drop().await;
+}
+
+/// Only a run without its version is helped by putting the version back. Another column that is empty is another error.
+#[tokio::test]
+async fn another_empty_column_is_not_taken_for_a_missing_version() {
+    let Some(scratch) = Scratch::new("removed_column").await else { return };
+    let mut projector = scratch.projector(0).await;
+    sqlx::raw_sql("alter table history.run alter started_at_ms set not null").execute(&scratch.pool).await.unwrap();
+    let facts = scripted();
+    let created = facts.iter().position(|fact| matches!(fact, Fact::RunCreated { .. })).unwrap();
+    let refused = projector.apply(&facts[..=created]).await.unwrap_err();
+    assert!(
+        matches!(&refused, StoreError::Database(error) if error.to_string().contains("started_at_ms")),
+        "{refused:?}"
+    );
+    drop(projector);
+    scratch.drop().await;
+}
+
+/// A batch of the writer that is open and makes a run of a version which nothing else uses: unseen from outside, it must
+/// not lose its version, nor may its facts be of a run that goes meanwhile.
+#[tokio::test]
+async fn nothing_leaves_while_a_batch_of_the_writer_is_open() {
+    let Some(scratch) = Scratch::new("removed_beside").await else { return };
+    let mut script = Script::default();
+    script.registered(flow("1", &["a"])).registered(flow("2", &["a"]));
+    script.created(1, "2").run_cancelling(1).finished(1, RunEnd::Cancelled);
+    project(&mut scratch.projector(0).await, &script.facts, 1_000).await;
+    let history = History::new(&scratch.url, 0).unwrap();
+    let mut batch = scratch.pool.begin().await.unwrap();
+    // As every build of it begins one.
+    let sql = "update history.projected set seq = seq + 3 where shard = 0;
+               insert into history.run (shard, run, flow, version, key, generation, trigger, params_json, created_at_ms,
+                                        ended_at_ms, state, tasks)
+               values (0, 2, 'f', '1', 'k2', 1, 'manual', '{}', 60, 60, 'cancelled', 1)";
+    sqlx::raw_sql(sql).execute(&mut *batch).await.unwrap();
+    for refused in [history.remove_unused_versions().await.err(), history.remove_old_runs(1, 10).await.err()] {
+        assert!(refused.as_ref().is_some_and(StoreError::locked), "{refused:?}");
+    }
+    batch.commit().await.unwrap();
+    assert_eq!(history.remove_unused_versions().await.unwrap(), 0);
+    assert_eq!(history.past(2).await.unwrap().1.unwrap().version, "1");
+    scratch.drop().await;
+}
+
+/// History that is built anew with an age shorter than the journal's: what it writes is too old already.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writer_that_catches_up_and_a_removal_do_not_fight() {
+    let Some(scratch) = Scratch::new("removed_catching_up").await else { return };
+    let mut script = Script::default();
+    script.registered(flow("1", &["a", "b"])).registered(flow("2", &["a"]));
+    for run in 1..=300 {
+        let version = if run % 3 == 0 { "1" } else { "2" };
+        script.created(run, version).started(run).begun(run, 0, 1).failed(run, 0, Cause::User, true, None);
+        script.begun(run, 0, 2).succeeded(run, 0, 2);
+        if version == "1" {
+            script.begun(run, 1, 1).succeeded(run, 1, 1);
+        }
+        script.finished(run, RunEnd::Succeeded);
+    }
+    script.created(301, "1").started(301).begun(301, 0, 1);
+    let mut projector = scratch.projector(0).await;
+    let facts = script.facts.clone();
+    // Batches that end within a run.
+    let writer = tokio::spawn(async move { project(&mut projector, &facts, 7).await });
+    let history = History::new(&scratch.url, 0).unwrap();
+    let (mut gone, mut beside) = (0, 0);
+    loop {
+        let written = writer.is_finished();
+        match history.remove_old_runs(1, 20).await {
+            Ok(removed) => {
+                gone += removed.gone;
+                beside += i32::from(!written && removed.gone > 0);
+                if written && removed.gone == 0 {
+                    break;
+                }
+            }
+            Err(error) => assert!(error.locked(), "{error}"),
+        }
+    }
+    writer.await.unwrap();
+    assert!(beside > 3, "only {beside} batches went beside the writer");
+    assert_eq!(gone, 300);
+    assert_eq!(scratch.runs().await, [(301, "running".to_owned(), 2, 0)]);
+    assert_eq!(scratch.tasks().await, [(301, 0, "a".to_owned())]);
+    assert_eq!(scratch.attempts().await.len(), 1);
+    assert!(history.ended(&Wanted { most: 50, ..Wanted::default() }).await.unwrap().1.is_empty());
+    scratch.drop().await;
 }
 
 async fn project(projector: &mut Projector, facts: &[Fact], batch: usize) {
@@ -1783,6 +2068,94 @@ async fn history_cost() {
         println!("free disk at the end: {:?} bytes", free_disk());
     } else {
         println!("{LAST} runs were not measured: that needs a database under 1 GB and 15 GiB free by now");
+    }
+    scratch.drop().await;
+}
+
+/// Not a check: prints how fast old runs are removed in batches of several sizes, and how long the longest transaction
+/// takes, which is how long whoever writes history may have to wait for it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement: minutes, and gigabytes of disk"]
+async fn removal_cost() {
+    const RUNS: i64 = 200_000;
+    let Some(scratch) = Scratch::new("removal_cost").await else { return };
+    let sql = "select version() || ', shared_buffers ' || current_setting('shared_buffers') || ', synchronous_commit '
+                      || current_setting('synchronous_commit') || ', fsync ' || current_setting('fsync')";
+    println!("{}", sqlx::query_scalar::<_, String>(sql).fetch_one(&scratch.pool).await.unwrap());
+    drop(scratch.projector(0).await);
+    let history = History::new(&scratch.url, 0).unwrap();
+    // A run a second, of twenty flows of two versions, as one that writes them as they come would have left them. The
+    // fifth task of each failed once.
+    let fill = "insert into history.flow_version (shard, flow, version, registered_at_ms, task_ids, graph_json)
+                select 0, 'flow_' || f, v::text, v, '{extract,clean,join,check,publish}', repeat('x', 4000)
+                from generate_series(0, 19) f, generate_series(1, 2) v;
+                insert into history.run (shard, run, flow, version, key, generation, trigger, params_json, created_at_ms,
+                                         started_at_ms, ended_at_ms, state, tasks, tasks_done)
+                select 0, n, 'flow_' || n % 20, (1 + n / 20 % 2)::text, 'scheduled__' || n, 1, 'schedule', '{\"day\": 1}', at,
+                       at + 50, at + 60000, case n % 20 when 0 then 'failed' when 1 then 'cancelled' else 'succeeded' end,
+                       5, 5
+                from (select n, 1700000000000 + n * 1000 as at from generate_series(1, 200000) n) made;
+                insert into history.task (shard, run, position, id, state, attempts, user_failures, infra_failures,
+                                          ready_at_ms, ended_at_ms, outputs_json)
+                select 0, n, p, (array['extract', 'clean', 'join', 'check', 'publish'])[p + 1], 'succeeded', 1 + p / 4,
+                       p / 4, 0, null, 1700000000000 + n * 1000 + p * 10000, repeat('o', 200)
+                from generate_series(1, 200000) n, generate_series(0, 4) p;
+                insert into history.attempt (shard, run, position, number, agent, assigned_at_ms, started_at_ms,
+                                             ended_at_ms, outcome, failed_by, reason)
+                select 0, n, least(a, 4), 1 + a / 5, 'worker-' || n % 50, 1700000000000, 1700000000100, 1700000009000,
+                       case a when 4 then 'failed' else 'succeeded' end, case a when 4 then 'task' end,
+                       case a when 4 then 'the source did not answer in time' end
+                from generate_series(1, 200000) n, generate_series(0, 5) a";
+    for most in [200, 1_000, 4_000, 1_000] {
+        sqlx::raw_sql("truncate history.run, history.task, history.attempt, history.flow_version")
+            .execute(&scratch.pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql(fill).execute(&scratch.pool).await.unwrap();
+        sqlx::raw_sql("vacuum (analyze) history.run, history.task, history.attempt")
+            .execute(&scratch.pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql("checkpoint").execute(&scratch.pool).await.unwrap();
+        let size = database_size(&scratch).await;
+        let start = Instant::now();
+        let told = history.old_runs(30).await.unwrap();
+        assert_eq!(told.gone, RUNS);
+        let counted = start.elapsed();
+        let start = Instant::now();
+        assert_eq!(history.remove_unused_versions().await.unwrap(), 0);
+        let looked = start.elapsed();
+
+        let (mut took, mut gone) = (vec![], 0);
+        let all = Instant::now();
+        loop {
+            let start = Instant::now();
+            let removed = history.remove_old_runs(30, most).await.unwrap();
+            took.push(start.elapsed());
+            gone += removed.gone;
+            if !removed.more {
+                break;
+            }
+        }
+        let all = all.elapsed().as_secs_f64();
+        assert_eq!(gone, RUNS);
+        let (first, last) = (took[..10].iter().max().unwrap(), took[took.len() - 10..].iter().max().unwrap());
+        println!(
+            "{most} at a time: {gone} runs in {all:.1} s, {:.0} runs a second; {} transactions, the longest of the first \
+             ten {first:.1?}, of the last ten {last:.1?}",
+            gone as f64 / all,
+            took.len()
+        );
+        took.sort_unstable();
+        println!(
+            "  a transaction: median {:.1?}, 99 of 100 within {:.1?}, the longest {:.1?}",
+            took[took.len() / 2],
+            took[took.len() * 99 / 100],
+            took[took.len() - 1]
+        );
+        println!("  with all runs there: to count them {counted:.1?}, to look for unused versions {looked:.1?}");
+        let after = database_size(&scratch).await;
+        println!("  the database had {size} bytes before and {after} after, before any vacuum was waited for");
     }
     scratch.drop().await;
 }

@@ -390,7 +390,7 @@ async fn fact_partitions_are_made_ahead_and_dropped_only_behind_a_snapshot() {
         if let Some(seq) = snapshot {
             a.put_snapshot(seq, b"state").await.unwrap();
         }
-        a.drop_old_fact_partitions().await.unwrap();
+        a.drop_old_fact_partitions(30).await.unwrap();
         assert_eq!(sqlx::query_scalar::<_, i64>(old).fetch_one(&pool).await.unwrap(), left, "{snapshot:?}");
     }
     assert_eq!(a.read_after(0, 10).await.unwrap().iter().map(|e| e.seq).collect::<Vec<_>>(), [3, 4, 5]);
@@ -406,7 +406,7 @@ async fn partition_upkeep_leaves_other_partitions_alone() {
     let pool = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::raw_sql("create table fact_default partition of fact default").execute(&pool).await.unwrap();
     store.keep_partitions().await.unwrap();
-    store.drop_old_fact_partitions().await.unwrap();
+    store.drop_old_fact_partitions(30).await.unwrap();
     let left = "select count(*) from pg_class where relname = 'fact_default'";
     assert_eq!(sqlx::query_scalar::<_, i64>(left).fetch_one(&pool).await.unwrap(), 1);
 }
@@ -465,9 +465,9 @@ async fn a_partition_is_not_dropped_under_a_batch_that_writes_into_it() {
     });
     waiting(&test, &["journal-drop-race-a"]).await;
     let upkeep = Store::connect(&url, 0, 1).await.unwrap();
-    let drop = tokio::spawn(async move { upkeep.drop_old_fact_partitions().await });
+    let drop = tokio::spawn(async move { upkeep.drop_old_fact_partitions(30).await });
     let dropping = "select count(*) from pg_stat_activity
-                    where query like '%drop_old_fact_partitions%' and wait_event_type = 'Lock'";
+                    where query like '%drop_old_fact_days%' and wait_event_type = 'Lock'";
     let started = async {
         while sqlx::query_scalar::<_, i64>(dropping).fetch_one(&test).await.unwrap() == 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -722,7 +722,10 @@ async fn a_page_of_the_audit_reads_only_the_days_it_needs() {
          insert into audit (shard, at, epoch, actor, proven, groups, via, action, target, details)
              select 0, timestamptz '2020-01-01Z' + n * interval '86.4 seconds', 1, 'a' || n % 20, 'token', '{}', '',
                     'Trigger', 'run:' || n, '{}' from generate_series(0, 59999) n;
-         analyze audit;",
+         analyze audit;
+         -- `analyze` looks into every day, and a session tells of its looks up to a second late: after the reset
+         -- below, on a slow machine, which then counted all of them.
+         select pg_stat_force_next_flush();",
     )
     .execute(&pool)
     .await

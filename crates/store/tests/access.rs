@@ -266,6 +266,23 @@ async fn inv3_a_change_of_roles_with_an_old_epoch_writes_nothing() {
     drop_database(&url).await;
 }
 
+/// The row stands alone before anything is removed, so a leader that is none any more must fail at it.
+#[tokio::test]
+async fn inv3_a_cleanup_is_recorded_only_under_the_lease_of_its_epoch() {
+    let Some((url, plain, leader)) = led("cleanup").await else { return };
+    let ages = json!({"journal_days": 30, "history_days": null, "audit_days": 7});
+    plain.record_cleanup(1, &asker(), ages.clone()).await.unwrap();
+    leader.release(1).await.unwrap();
+    let next = Store::connect_as(&url, 0, "access-b").await.unwrap();
+    assert_eq!(next.take_over("access-b", "b:1", LEASE).await.unwrap().unwrap().epoch, 2);
+    for epoch in [0, 1, 3] {
+        let refused = plain.record_cleanup(epoch, &asker(), ages.clone()).await;
+        assert!(matches!(refused, Err(StoreError::Fenced(of)) if of == epoch), "{refused:?}");
+    }
+    assert_eq!(rows(&plain).await, [("Cleanup".to_owned(), "data".to_owned(), ages)]);
+    drop_database(&url).await;
+}
+
 fn super_user() -> AccessChange {
     grant("user:token:mallory", "admin", true)
 }

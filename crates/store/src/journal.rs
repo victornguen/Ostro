@@ -32,7 +32,19 @@ const AUDITED: &str = ", audited as (
                    )";
 /// Of the journal and of the audit record alike.
 const DAYS_AHEAD: i32 = 7;
-const FACT_DAYS_KEPT: i32 = 30;
+
+/// What became of the days that are old enough to go.
+#[derive(Debug, Clone, Default, PartialEq, Eq, sqlx::FromRow)]
+pub struct OldDays {
+    /// How many were dropped, or would be.
+    pub gone: i32,
+    /// How many more the next call can drop.
+    pub more: i32,
+    /// How many wait, for an archive or for a snapshot.
+    pub waiting: i32,
+    /// The newest of `gone`, as `2026-12-31`.
+    pub up_to: Option<String>,
+}
 const CHANNEL: &str = "ostro_journal";
 /// How long one notification may take, a new session for it included. sqlx sets no limit, and a host may vanish.
 const TELL: Duration = Duration::from_secs(2);
@@ -392,6 +404,16 @@ impl Store {
         Ok(row.map(|(epoch, holder, address, last_seq)| LeaderInfo { epoch, holder, address, last_seq }))
     }
 
+    /// The epoch of the lease, held or run out, and the database's time. Locks nothing. `None`: nobody led yet.
+    pub async fn epoch_and_time(&self) -> Result<Option<(i64, Ms)>, StoreError> {
+        let pool = match &self.journal {
+            Journal::Postgres(pool) => pool,
+            Journal::Memory(memory) => return Ok(memory.leader().map(|leader| (leader.epoch, crate::memory::wall()))),
+        };
+        let sql = "select epoch, (extract(epoch from now()) * 1000)::bigint from core_lease where shard = $1";
+        Ok(pool.run(async |c| sqlx::query_as(sql).bind(self.shard).fetch_optional(c).await).await?)
+    }
+
     /// Keeps the latest three: one bad snapshot still leaves older ones to recover from. Partitions are dropped only
     /// up to the oldest of them, so each stays usable.
     pub async fn put_snapshot(&self, seq: i64, body: &[u8]) -> Result<(), StoreError> {
@@ -445,14 +467,40 @@ impl Store {
         Ok(())
     }
 
-    /// Drops old partitions whose facts the oldest kept snapshot of every shard covers, and which every shard that
-    /// archives has archived. Postgres warns of those that wait for their archive. Locks the journal for a moment.
-    pub async fn drop_old_fact_partitions(&self) -> Result<(), StoreError> {
-        // In memory nothing is dropped: no local run gets as old as the facts that this lets go of.
-        let Journal::Postgres(pool) = &self.journal else { return Ok(()) };
-        pool.run(async |c| sqlx::query("select drop_old_fact_partitions($1)").bind(FACT_DAYS_KEPT).execute(c).await)
-            .await?;
-        Ok(())
+    /// Drops at most 8 days of the journal that ended more than `days` days ago, the oldest first: those whose facts the
+    /// oldest kept snapshot of every shard covers, and which every shard that archives has archived. Postgres warns of
+    /// those that wait for their archive. Locks the journal for a moment. [`StoreError::locked`] if somebody reads it in
+    /// a transaction that stays open: nothing is dropped then.
+    pub async fn drop_old_fact_partitions(&self, days: i32) -> Result<OldDays, StoreError> {
+        self.old_days("select dropped as gone, free as more, waiting, up_to::text from drop_old_fact_days($1)", days)
+            .await
+    }
+
+    /// What [`Store::drop_old_fact_partitions`] would drop if it were called until nothing is left. Only reads.
+    pub async fn old_fact_partitions(&self, days: i32) -> Result<OldDays, StoreError> {
+        let sql = "select (count(*) filter (where waits_for is null))::int as gone, 0 as more,
+                          count(waits_for)::int as waiting, (max(day) filter (where waits_for is null))::text as up_to
+                   from old_fact_days($1)";
+        self.old_days(sql, days).await
+    }
+
+    /// As [`Store::drop_old_fact_partitions`], of the audit record. Nothing keeps an old day of it.
+    pub async fn drop_old_audit_partitions(&self, days: i32) -> Result<OldDays, StoreError> {
+        let sql = "select dropped as gone, free as more, 0 as waiting, up_to::text from drop_old_audit_days($1)";
+        self.old_days(sql, days).await
+    }
+
+    /// As [`Store::old_fact_partitions`], of the audit record.
+    pub async fn old_audit_partitions(&self, days: i32) -> Result<OldDays, StoreError> {
+        let sql =
+            "select count(*)::int as gone, 0 as more, 0 as waiting, max(day)::text as up_to from old_audit_days($1)";
+        self.old_days(sql, days).await
+    }
+
+    async fn old_days(&self, sql: &'static str, days: i32) -> Result<OldDays, StoreError> {
+        // In memory nothing is dropped: no local run gets as old as what this lets go of.
+        let Journal::Postgres(pool) = &self.journal else { return Ok(OldDays::default()) };
+        Ok(pool.run(async |c| sqlx::query_as(sql).bind(days).fetch_one(c).await).await?)
     }
 }
 

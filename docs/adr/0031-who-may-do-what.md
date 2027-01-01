@@ -24,7 +24,7 @@ check off, or a mode that only warned, would be left on in some deployment, and 
 | `run` | start a run and cancel one | `Trigger`, `Cancel` | `Trigger`, `Cancel` |
 | `operate` | pause a schedule, set a limit, declare an agent dead | `SetPaused`, `SetLimit`, `AgentGone` | `SetPaused` |
 | `publish` | change which code runs | `PutFlow`, `Deactivate` | |
-| `admin` | change who may do what, switch on a feature, and read the whole state | `GetState`, `EnableFeature`, `PutRole`, `DeleteRole`, `Grant`, `Revoke`, `GetAccess`, `GetAudit` (0034) | |
+| `admin` | change who may do what, switch on a feature, remove old data, and read the whole state | `GetState`, `EnableFeature`, `PutRole`, `DeleteRole`, `Grant`, `Revoke`, `GetAccess`, `GetAudit` (0034), `Cleanup` (0035) | |
 
 `Leader` and `GetMyAccess` need none. The lines are drawn where the harm differs. `read-data` is apart from `read`,
 since a table or a log may hold what a list of runs does not. `publish` is apart from `run`: whoever publishes chooses

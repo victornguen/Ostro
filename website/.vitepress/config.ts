@@ -74,6 +74,7 @@ const SECTIONS: { en: string; ru: string; pages: Entry[] }[] = [
       ["guides/roles", "Who may do what", "Кто что может"],
       ["guides/policy-service", "A service that decides", "Сервис, который решает"],
       ["guides/audit", "Who did what", "Кто что сделал"],
+      ["guides/retention", "How long data is kept", "Сколько хранятся данные"],
       ["guides/pause-a-schedule", "Pause a schedule", "Приостановить расписание"],
     ],
   },

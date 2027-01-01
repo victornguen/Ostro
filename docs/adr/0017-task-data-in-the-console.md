@@ -110,7 +110,8 @@ int output: IR 1407616, tasks+edges 282446, specs 442456, built in 461.125µs
 ## Limits known
 
 - **Outputs from before the column stay unrecorded.** History can be built anew from the facts that the journal still
-  has (0016), which brings back those of the last 30 days and loses the runs that are older.
+  has (0016), which brings back those of the last 30 days, or of as many as the journal is kept (0035), and loses the
+  runs that are older.
 - **During an upgrade** a server of before the second migration cannot take over the writing of history once a newer one
   has migrated it, since sqlx refuses a database with a migration that it does not know. The newer ones go on. Until a
   newer server has migrated it, `GetTaskData` of a run that ended is told that history did not answer. Reasoned from the

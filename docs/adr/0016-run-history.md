@@ -1,6 +1,7 @@
 # 0016. Run history: rows derived from the journal, that nothing decides by
 
-Status: accepted, 2026-12-25. The points marked provisional are defaults that the owner has not confirmed.
+Status: accepted, 2026-12-25; amended by 0035, by which old runs can leave. The points marked provisional are defaults
+that the owner has not confirmed.
 
 A node remembers the latest ended runs in memory (0015); older ones are gone from it. The servers can also keep every
 run that ended, with every attempt, and the console's service answers for them. What it costs is measured in
@@ -17,8 +18,8 @@ That promise is not made for a history database on the journal's own Postgres se
 write-ahead log and read load there. A disk that history filled would stop the journal's commits, and with them all
 scheduling. That Postgres wrote 304,000 to 324,000 kB of write-ahead log in the time of a run instead of 143,000 kB, and
 what this costs the start of tasks was not resolved ("What it costs"). Reads of the console take its processor and disk
-time too, up to 4 at once for each server. Nothing deletes old history, so wherever it is kept its size has to be
-watched until a policy of deletion exists.
+time too, up to 4 at once for each server. Unless `OSTRO_KEEP_HISTORY_DAYS` is set (0035) nothing deletes old history,
+so wherever it is kept its size has to be watched.
 
 - Provisional: it is kept in the database that `OSTRO_HISTORY_URL` names. Unset, there is no history: no server writes
   any, the console answers as before, and the three calls below say that this server keeps none. So does `GetTaskData`
@@ -51,20 +52,22 @@ history read, with every page. What an operator does then: drop the schema `hist
 its database) and start the servers again. History is then built anew from the facts that the journal still has. Runs
 older than those are lost by it, and a gap is recorded where the journal's first facts are gone.
 
-**Only runs it saw whole.** Provisional. The journal lets go of facts after 30 days (0008), so history that starts late
-on an old journal, or stops for longer, finds a gap. It records the gap, deletes the runs that had not ended, passes
-over later facts of runs it does not hold, and takes from the latest snapshot the flow versions registered in the gap
-and whether the journal tells who caused a failure (0012). That snapshot may be later than the gap's end, and the
-feature enabled in between: when history reads the fact that enabled it, it takes back whom it had blamed before that.
-`TaskFailed` names no attempt, so a run carried across a gap would get a wrong history. The answers list the gaps.
+**Only runs it saw whole.** Provisional. The journal lets go of facts after 30 days, or later if so set (0008, 0035), so
+history that starts late on an old journal, or stops for longer, finds a gap. It records the gap, deletes the runs that
+had not ended, passes over later facts of runs it does not hold, and takes from the latest snapshot the flow versions
+registered in the gap and whether the journal tells who caused a failure (0012). That snapshot may be later than the
+gap's end, and the feature enabled in between: when history reads the fact that enabled it, it takes back whom it had
+blamed before that. `TaskFailed` names no attempt, so a run carried across a gap would get a wrong history. The answers
+list the gaps.
 
-**Nothing else is deleted from history.** Provisional: nobody has asked for a policy of deletion, and history is small
-for what it keeps, a row for each run, task and attempt (the sizes are under "What it costs").
+**Nothing else is deleted from history by default.** With `OSTRO_KEEP_HISTORY_DAYS`, or by a `Cleanup`, runs that ended
+longer ago leave whole, and a version of a flow once no run uses it (0035). History is small for what it keeps, a row
+for each run, task and attempt (the sizes are under "What it costs").
 
-**Past the journal's retention history is the only copy of a run.** The journal lets go of facts after 30 days, and
-there is no archive of them, so only what is younger can be built again. If older runs matter, the history database
-needs a backup. (The first migration's comment says that all of it can be built again. It stays as it is: a database
-that has run a migration refuses one that was changed.)
+**Past the journal's retention history is the only copy of a run.** The journal lets go of facts after 30 days by
+default, and there is no archive of them, so only what is younger can be built again. If older runs matter, the history
+database needs a backup. (The first migration's comment says that all of it can be built again. It stays as it is: a
+database that has run a migration refuses one that was changed.)
 
 **Three calls of the console, which any node answers from the history database.** `ListEndedRuns` gives ended runs, 50
 a page, the latest end first, by flow, by end and by the start of a key. `GetPastRun` gives one run with every attempt
@@ -180,7 +183,7 @@ console:
 
 ## Not built
 
-- Deletion, lineage, audit, metrics, search in parameters, and rebuilding history from an archive.
+- Lineage, audit, metrics, search in parameters, and rebuilding history from an archive.
 - A pause between two batches once history has caught up. A batch is written for every commit it hears of, so the rows
   of one run and task are written several times; a pause might write most of them once and save write-ahead log. Not
   measured.

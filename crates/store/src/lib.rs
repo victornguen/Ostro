@@ -19,10 +19,10 @@ pub use access::{Access, AccessChange, Changed};
 pub use archive::{ArchivedDay, Archiver, Day};
 pub use audit::{Actor, AuditFilter, AuditPage, AuditRow, NewAudit};
 pub use history::{
-    Blame, EndedRun, FailedTask, Gap, History, MOST_ATTEMPTS, MOST_OUTPUT_BYTES, Outcome, PastAttempt, PastOutputs,
-    PastRun, PastTask, Pinned, Projector, Reach, Wanted,
+    Blame, EndedRun, FailedTask, Gap, History, MOST_ATTEMPTS, MOST_OUTPUT_BYTES, MOST_REMOVED_RUNS, OldRuns, Outcome,
+    PastAttempt, PastOutputs, PastRun, PastTask, Pinned, Projector, Reach, Wanted,
 };
-pub use journal::{Entry, Held, LeaderInfo, MOST_BYTES, MOST_ROWS, NewFact, NewKey, Page, Tail};
+pub use journal::{Entry, Held, LeaderInfo, MOST_BYTES, MOST_ROWS, NewFact, NewKey, OldDays, Page, Tail};
 
 use pool::Pool;
 
@@ -81,6 +81,9 @@ pub enum StoreError {
     /// Nothing was written.
     #[error("history is no longer at seq {0}: another server moved it")]
     Moved(i64),
+    /// Nothing was written. It left with its last run, and is to be given to [`Projector::apply_with`].
+    #[error("history no longer has the version of a flow that a run is of")]
+    NoVersion,
     /// Nothing was written.
     #[error("there is no role {0:?}")]
     NoRole(String),
@@ -93,8 +96,23 @@ pub enum StoreError {
     /// A read was given up.
     #[error("the answer took longer than it may")]
     Slow,
+    /// It is the oldest, and not even by itself did it leave the history in time. Nothing was changed.
+    #[error("run {run} of the flow {flow:?} alone takes too long to remove")]
+    LargeRun { run: ostro_core::model::RunId, flow: String },
     #[error("a journal in memory has no roles")]
     NoRoles,
+}
+
+impl StoreError {
+    /// A lock was not waited for any longer: somebody else has the table or the row. Nothing was changed.
+    pub fn locked(&self) -> bool {
+        matches!(self, Self::Database(sqlx::Error::Database(error)) if error.code().as_deref() == Some("55P03"))
+    }
+
+    /// Postgres ended the statement, as it took longer than it may. Nothing was changed.
+    pub fn cancelled(&self) -> bool {
+        matches!(self, Self::Database(sqlx::Error::Database(error)) if error.code().as_deref() == Some(audit::CANCELLED))
+    }
 }
 
 #[derive(Debug, Clone)]

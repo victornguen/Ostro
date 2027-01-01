@@ -1,5 +1,6 @@
 //! Who did what: a row beside each change that a caller asked for, in the same transaction. Rows beside the journal: no
-//! fact of it, and no part of the core's state. They are only ever added and read.
+//! fact of it, and no part of the core's state. No row is ever changed, and rows leave only by
+//! whole days, once they are older than they are kept.
 
 use std::time::Duration;
 
@@ -21,7 +22,7 @@ const FETCH: usize = 50;
 const ANSWER: Duration = Duration::from_secs(5);
 
 /// `query_canceled`, by which Postgres ends what takes longer than `statement_timeout`.
-const CANCELLED: &str = "57014";
+pub(crate) const CANCELLED: &str = "57014";
 
 /// The end of the year 9999.
 const LAST_MS: Ms = 253_402_300_799_999;

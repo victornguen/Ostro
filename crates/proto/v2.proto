@@ -55,9 +55,17 @@ service Control {
   // seconds. UNAVAILABLE while the node has not read the roles, or if the service that decides in their place does not
   // answer, unless its settings make the caller an administrator.
   rpc GetMyAccess(GetMyAccessRequest) returns (MyAccess);
-  // Who did what: a row for each change that a caller made, the newest first. No call changes or removes one. What a
-  // leader of an older build changed has none.
+  // Who did what: a row for each change that a caller made, the newest first. No call changes one. They leave by whole
+  // days, once those are older than the record is kept. What a leader of an older build changed has none.
   rpc GetAudit(GetAuditRequest) returns (Audit);
+
+  // Removes what is older than it is kept, which the leader does each hour by itself, now. Only the leader answers. It
+  // goes on for about 10 s with each kind of data, and then ends what is under way: the days of a kind may take 35 s
+  // more, and the history more than that if its runs are very large. So set no short deadline. Where the answer says
+  // `more`, call again. ABORTED while another call or the leader's own removal is under way. That a caller asked for it
+  // is on the record before anything is removed, and nothing is removed if that cannot be written. After UNAVAILABLE
+  // the row may be there.
+  rpc Cleanup(CleanupRequest) returns (CleanupReply);
 }
 
 message Done {}
@@ -433,4 +441,33 @@ message AuditRow {
   string target = 9;
   // A JSON object of what was asked and what came of it. It differs by action, and newer builds may add to it.
   string details_json = 10;
+}
+
+message CleanupRequest {
+  // Removes nothing and leaves no row: the answer says what would go if it were called until nothing is left.
+  bool dry_run = 1;
+  // How many days to go by in this call, in place of the leader's settings. INVALID_ARGUMENT for the journal below 30
+  // and for the others below 1, and above 3650.
+  optional uint32 journal_days = 2;
+  optional uint32 history_days = 3;
+  optional uint32 audit_days = 4;
+}
+
+message CleanupReply {
+  Cleaned journal = 1;
+  Cleaned history = 2;
+  Cleaned audit = 3;
+}
+
+message Cleaned {
+  // What this call went by. Not there: this kind is kept for ever, and was left alone.
+  optional uint32 days = 1;
+  // Days of the journal or of the record, or runs of the history: removed, or what would be.
+  uint64 removed = 2;
+  // Days of the journal that are old enough and stay until a snapshot covers them or they are archived.
+  uint64 waiting = 3;
+  // The time for one call ran out.
+  bool more = 4;
+  // Why it stopped before it was done, such as somebody who reads the table. The other kinds went on. Empty: it did not.
+  string stopped = 5;
 }

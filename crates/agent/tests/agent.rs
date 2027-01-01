@@ -190,6 +190,11 @@ impl Control for Fake {
     async fn get_audit(&self, _: Request<proto::GetAuditRequest>) -> Answer<proto::Audit> {
         Err(Status::unimplemented("not in tests"))
     }
+
+    async fn cleanup(&self, _: Request<proto::CleanupRequest>) -> Answer<proto::CleanupReply> {
+        Err(Status::unimplemented("not in tests"))
+    }
+
     async fn get_run(&self, _: Request<proto::GetRunRequest>) -> Answer<proto::GetRunReply> {
         Err(Status::unimplemented("not in tests"))
     }

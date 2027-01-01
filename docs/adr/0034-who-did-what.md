@@ -1,6 +1,7 @@
 # 0034. Who did what
 
-Status: accepted, 2027-01-01. Amends 0028 and 0031, whose lines in the log were the only trace of who made a change.
+Status: accepted, 2027-01-01; amended the same day by 0035, by which old days of the record can leave. Amends 0028 and
+0031, whose lines in the log were the only trace of who made a change.
 
 Servers know who calls (0028, 0029, 0033) and what each may do (0031, 0032). Nothing said afterwards who did what. The
 calls that change the journal dropped the caller before the leader decided, and a change of roles was a line in the log,
@@ -9,11 +10,12 @@ which a server that stops can lose.
 ## Decision
 
 **A table `audit` in the journal's Postgres has a row for each change that a caller made, written in the transaction of
-the change itself.** A change that is committed has its row, and a row is there only for a change that is committed.
+the change itself.** A change that is committed has its row, and a row is there only for a change that is committed. The
+exceptions are `AgentGone`, below, and `Cleanup` (0035).
 
 ### What has a row
 
-Twelve calls, over `Control` or the console:
+Twelve calls, over `Control` or the console, and `Cleanup`, which 0035 added:
 
 | Call | `target` | `details` |
 | --- | --- | --- |
@@ -28,6 +30,7 @@ Twelve calls, over `Control` or the console:
 | `PutRole` | the role | `before` (`null` if there was none) and `after`, its permissions; `grants`, how many have it |
 | `DeleteRole` | the role | `before` |
 | `Grant`, `Revoke` | the subject | `role` |
+| `Cleanup` | `data` | `journal_days`, `history_days`, `audit_days`: the ages it goes by, `null` for a kind that is left alone |
 
 Each row also has `id`, `at`, `shard`, `epoch`, and of the caller:
 
@@ -51,6 +54,11 @@ is recorded also if the agent was idle or unknown. Its row goes with the facts t
 own. It does not say how many attempts the agent held: what the leader decides at that moment can belong to other runs
 too, and the rest of a large agent's attempts follow in later batches.
 
+**`Cleanup` is the other exception (0035).** It removes old data in many transactions, so its row is written first and
+alone, under the same check of the epoch, and nothing is removed before it is committed. So the row says who asked and
+with what ages. It may stand for a run that then removed less, or nothing: what went is in the answer and in the log. A
+dry run has no row.
+
 ### How a journal call is written
 
 The caller travels with the command to the leader's loop, beside the input. The core does not see it, and no fact has
@@ -67,8 +75,8 @@ The line in the log stays.
 ### What cannot be recorded is not done
 
 The file of tokens can have names and groups of any length, and so can what another server says. If those of a caller
-would make a row of a batch larger than 256 KiB, or have a zero character, which Postgres has no place for, each of the
-twelve calls is refused with `FAILED_PRECONDITION`. The message says which it is and not what the name was. Names and
+would make a row of a batch larger than 256 KiB, or have a zero character, which Postgres has no place for, each of
+these calls is refused with `FAILED_PRECONDITION`. The message says which it is and not what the name was. Names and
 groups from a provider or a service are short and plain already (0029). The table itself checks nothing: a batch that
 Postgres refuses would be tried again until the leader loses its lease.
 
@@ -86,7 +94,9 @@ reader stays. What still stops changes is a missing today: the day began, none o
 still reads. The leader's batches are then refused until its lease runs out, and no term begins until the reader is
 done.
 
-**No call of a server changes or removes a row.** Whoever can write to the database can, and nothing would show it.
+**No call of a server changes a row.** Rows leave only as whole days, once they are older than `OSTRO_KEEP_AUDIT_DAYS`
+or than a `Cleanup` asks for, which is itself on record (0035). Whoever can write to the database can change and remove
+any row, and nothing would show it.
 
 ### Reading it
 
@@ -126,13 +136,13 @@ characters are in it, as an entry of an index has room for about 2,700 bytes, an
   [audit-cost.md](../evidence/audit-cost.md).
 - **A filter that matches few rows looks into the index of every day,** back to the first or to `since`. In the same
   table one for 12 rows of 600,000 looked into all 60 and read 124 blocks.
-- **The table only grows.** Nothing removes old days yet.
+- **The table only grows unless an age is set for it** (0035). None is by default.
 - **A page takes a lock on every day that is kept,** and on each of its indexes, before it reads any: five for a day.
   With 60 days a page took 305 locks, and with 365 days 1,830, and its plan took 117 ms the first time in a session and
   10 to 14 ms after. `--since` spares none of them: with the last day alone asked for they were as many. The room for
   locks is the database's, shared by all its sessions, 6,400 by Postgres's own settings. Reckoned and not run: after a
   year about four pages at once would fill it, and after three and a half years one. Postgres then refuses whoever needs
-  one more, which may be the leader.
+  one more, which may be the leader. An age for the record (0035) bounds the days, and with them the locks.
 - **A leader of an older build writes no rows,** also for a change that a newer server's console passes on to it. So
   while servers are replaced, and after a roll-back, the record has gaps, and nothing in it says so.
 - **The actor is as good as the proof.** A server's token can speak for anybody (0028), and the record then has the name
@@ -141,7 +151,7 @@ characters are in it, as an entry of an index has room for about 2,700 bytes, an
   says that it was made.
 - **Rows of two kinds can be out of order by a little.** A role's `at` is the database's clock and a run's the leader's.
   The order of commits is that of `id`.
-- **Names of people are kept** with what they did, for as long as the rows are.
+- **Names of people are kept** with what they did, for as long as the rows are: for ever, if no age is set.
 
 ## Not done
 
@@ -151,7 +161,6 @@ characters are in it, as an entry of an index has room for about 2,700 bytes, an
 - **Calls that changed nothing,** for the same reasons.
 - **What the system does by itself:** schedules, retries, a worker lost by its lease, and agents that connect. The
   journal has what follows from them, and nobody asked for it.
-- How long rows are kept, and removing old days.
 - A page of the console, and who started a run on the run's page.
 - Sending the record to another system, and signing rows so that a change by a database administrator would show.
 

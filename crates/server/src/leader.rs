@@ -30,6 +30,7 @@ use tracing::{info, warn};
 use crate::clock::Clock;
 use crate::hub::{Answer, Command, Hub, Read, Reply};
 use crate::identity::MOST_AUDIT_BYTES;
+use crate::keep::Keep;
 use crate::node::stopped;
 use crate::standby::{self, Built, Follower, Recent};
 use crate::wire;
@@ -40,8 +41,8 @@ const IDLE: Duration = Duration::from_secs(1);
 const BATCH: Duration = Duration::from_millis(10);
 /// After a batch failed before `COMMIT`: nothing was written, so the same batch is tried again.
 const RETRY: Duration = Duration::from_millis(50);
-const UPKEEP: Duration = Duration::from_secs(3600);
-/// After the days ahead could not be made, as somebody was reading.
+pub const UPKEEP: Duration = Duration::from_secs(3600);
+/// After the days ahead could not be made, as somebody was reading, or while there is more to remove.
 const UPKEEP_AGAIN: Duration = Duration::from_secs(60);
 // One output is one batch. Besides its facts it writes an audit row, and a key row per run it creates, and the core
 // starts another run only while room for a whole one is left: a few hundred at most, within the difference.
@@ -155,7 +156,7 @@ struct Leading<'a> {
 /// Leads until the term ends. `Ok` after a planned hand-off; an error says why the node stepped down.
 pub async fn lead(
     term: Term,
-    plain: &Store,
+    (plain, keep): (&Store, &Keep),
     follower: Follower,
     hub: &Hub,
     reads: &mut mpsc::Receiver<Read>,
@@ -168,8 +169,8 @@ pub async fn lead(
     timeout_at(valid_until, plain.check_schema()).await.context("reading what the schema has took too long")??;
     // Before the first batch, which needs a partition for today. The days ahead can wait for who reads the tables now.
     timeout_at(valid_until, plain.keep_today()).await.context("making partitions took too long")??;
-    let mut upkeep = JoinSet::new(); // stops its task when the term ends
-    upkeep.spawn(keep_partitions(plain.clone()));
+    let mut tasks = JoinSet::new(); // stops its task when the term ends
+    tasks.spawn(upkeep(plain.clone(), keep.clone(), held.epoch));
 
     let leader = Leader::take_over(follower.state, held.epoch, seed().context("no seed for tokens")?, clock.now());
     let runs = leader.state().runs().len();
@@ -465,17 +466,15 @@ fn seed() -> std::io::Result<u64> {
     Ok(u64::from_le_bytes(bytes))
 }
 
-async fn keep_partitions(store: Store) {
+/// Makes the days ahead and removes what is older than it is kept, for as long as the term lasts.
+async fn upkeep(store: Store, keep: Keep, epoch: i64) {
     loop {
         let made = store.keep_partitions().await;
-        let pause = if made.is_ok() { UPKEEP } else { UPKEEP_AGAIN };
-        if let Err(error) = made {
+        if let Err(error) = &made {
             warn!("journal partitions: {error}");
         }
-        sleep(pause).await;
-        if let Err(error) = store.drop_old_fact_partitions().await {
-            warn!("journal partitions: {error}");
-        }
+        let again = keep.upkeep(&store, epoch).await || made.is_err();
+        sleep(if again { UPKEEP_AGAIN } else { UPKEEP }).await;
     }
 }
 
@@ -502,7 +501,8 @@ mod tests {
         let (reads, mut asked) = mpsc::channel(1);
         let (hub, (_stop, mut stopping)) = (Hub::new(reads), watch::channel(false));
         let term = Term { own: store.clone(), held, asked_at };
-        let led = lead(term, &store, follower, &hub, &mut asked, &mut stopping);
+        let keep = Keep::default();
+        let led = lead(term, (&store, &keep), follower, &hub, &mut asked, &mut stopping);
 
         let test = async {
             while hub.leader().is_none() {

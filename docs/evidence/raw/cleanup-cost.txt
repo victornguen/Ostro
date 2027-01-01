@@ -1,0 +1,33 @@
+# Raw output of docs/evidence/cleanup-cost.md
+
+Made with
+
+    TEST_DATABASE_URL=(a Postgres of one's own) \
+        cargo test --release -p ostro-store --locked --test history removal_cost -- --ignored --nocapture
+
+Load averages: 9.95 8.15 7.67 at the start, 6.18 7.40 7.42 at the end.
+
+running 1 test
+PostgreSQL 17.12 on aarch64-unknown-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit, shared_buffers 128MB, synchronous_commit on, fsync on
+200 at a time: 200000 runs in 8.5 s, 23618 runs a second; 1000 transactions, the longest of the first ten 24.2ms, of the last ten 11.7ms
+  a transaction: median 5.1ms, 99 of 100 within 87.9ms, the longest 168.2ms
+  with all runs there: to count them 31.0ms, to look for unused versions 88.4ms
+  the database had 739522227 bytes before and 739522227 after, before any vacuum was waited for
+1000 at a time: 200000 runs in 5.3 s, 37385 runs a second; 200 transactions, the longest of the first ten 18.3ms, of the last ten 25.7ms
+  a transaction: median 15.2ms, 99 of 100 within 416.1ms, the longest 849.2ms
+  with all runs there: to count them 24.5ms, to look for unused versions 83.7ms
+  the database had 739522227 bytes before and 739522227 after, before any vacuum was waited for
+4000 at a time: 200000 runs in 3.6 s, 55471 runs a second; 50 transactions, the longest of the first ten 1.2s, of the last ten 47.9ms
+  a transaction: median 42.8ms, 99 of 100 within 1.2s, the longest 1.2s
+  with all runs there: to count them 22.0ms, to look for unused versions 101.8ms
+  the database had 739522227 bytes before and 739522227 after, before any vacuum was waited for
+test removal_cost has been running for over 60 seconds
+1000 at a time: 200000 runs in 5.7 s, 35239 runs a second; 200 transactions, the longest of the first ten 29.3ms, of the last ten 20.0ms
+  a transaction: median 15.4ms, 99 of 100 within 288.0ms, the longest 383.9ms
+  with all runs there: to count them 21.2ms, to look for unused versions 76.1ms
+  the database had 739530419 bytes before and 739530419 after, before any vacuum was waited for
+test removal_cost ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 41 filtered out; finished in 60.33s
+
+An earlier start stopped before it removed anything: in the data as first written a flow had a version without a run,
+and the test checks that there is none.

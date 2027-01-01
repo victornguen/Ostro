@@ -24,7 +24,7 @@ description: Шесть разрешений, роли, в которых они
 | `run` | `trigger`, `cancel` | `Trigger`, `Cancel` |
 | `operate` | `pause`, `resume`, `set-limit`, `agent-gone` | `SetPaused`, `SetLimit`, `AgentGone` |
 | `publish` | `put-flow`, `deactivate` | `PutFlow`, `Deactivate` |
-| `admin` | `put-role`, `delete-role`, `grant`, `revoke`, `access`, `enable-feature`, `audit` | `PutRole`, `DeleteRole`, `Grant`, `Revoke`, `GetAccess`, `GetAudit`, `EnableFeature`, `GetState` |
+| `admin` | `put-role`, `delete-role`, `grant`, `revoke`, `access`, `enable-feature`, `audit`, `cleanup` | `PutRole`, `DeleteRole`, `Grant`, `Revoke`, `GetAccess`, `GetAudit`, `EnableFeature`, `GetState`, `Cleanup` |
 
 Для `leader` и `whoami` разрешение не нужно. Не нужно оно и [вызову консоли `WhoAmI`](/ru/guides/browser-sign-in#вызов-whoami): на него отвечают и тому, кто не вошел.
 

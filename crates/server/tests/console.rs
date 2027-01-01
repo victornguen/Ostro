@@ -165,9 +165,12 @@ async fn older_node() -> String {
 async fn the_command_line_says_what_an_older_build_cannot_do() {
     let older = older_node().await;
     let pause = "pause a schedule";
-    for (arguments, cannot) in
-        [(&["pause", "f"][..], pause), (&["resume", "f"], pause), (&["audit"], "say who did what")]
-    {
+    for (arguments, cannot) in [
+        (&["pause", "f"][..], pause),
+        (&["resume", "f"], pause),
+        (&["audit"], "say who did what"),
+        (&["cleanup", "--dry-run"], "remove old data on request"),
+    ] {
         let (succeeded, told) = command(std::slice::from_ref(&older), arguments);
         let why = format!("the leader runs an older build, which cannot {cannot}");
         assert!(!succeeded && told.contains(&why), "{told}");

@@ -9,6 +9,7 @@ use ostro_core::model::RunId;
 use ostro_proto::v2::control_server::Control;
 use ostro_proto::v2::{self as proto, from_agent};
 use ostro_store::{AccessChange, Actor, AuditFilter, Store, StoreError};
+use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 use tokio_stream::wrappers::ReceiverStream;
@@ -19,6 +20,7 @@ use tracing::{error, info, warn};
 use crate::access::{self, Access};
 use crate::hub::{Answer, Command, Hub, Opened, Read, Reply};
 use crate::identity::{self, Principal, Proven};
+use crate::keep::{Ages, Keep, Pass, Went};
 use crate::wire;
 
 /// Messages an agent may leave unread before it is cut off.
@@ -34,6 +36,7 @@ pub struct Gateway {
     /// Not the leader's connection: reads here never hold up a commit.
     pub store: Store,
     pub hub: Arc<Hub>,
+    pub keep: Keep,
 }
 
 type Answered<T> = Result<Response<T>, Status>;
@@ -192,6 +195,33 @@ async fn make_change(
         return Ok(());
     }
     Err(Status::unavailable("the change was made, and this server has not read it yet"))
+}
+
+/// The row first and alone, and then what it says was asked for: nothing goes for a caller who is not on record. Without
+/// `by` nothing goes at all.
+async fn clean_up((store, keep): (&Store, &Keep), epoch: i64, ages: &Ages, by: Option<&Actor>) -> Result<Pass, Status> {
+    let Some(by) = by else { return Ok(keep.pass((store, Some(epoch)), ages, true).await) };
+    let details = json!({"journal_days": ages.journal, "history_days": ages.history, "audit_days": ages.audit});
+    match store.record_cleanup(epoch, by, details).await {
+        Ok(()) => {}
+        Err(StoreError::Fenced(_)) => return Err(ostro_proto::standby()), // since a moment ago
+        Err(StoreError::Unknown(error)) => {
+            warn!(caller = by.name, "the outcome of recording a cleanup is unknown: {error}");
+            return Err(Status::unavailable("nothing was removed; the record may say that it was asked for"));
+        }
+        Err(error) => {
+            warn!("cannot record a cleanup: {error}");
+            return Err(Status::unavailable("the journal's database did not answer, and nothing was removed"));
+        }
+    }
+    info!(caller = by.name, proven = by.proven, ?ages, "asked to remove what is older than it is kept");
+    Ok(keep.pass((store, Some(epoch)), ages, false).await)
+}
+
+fn cleaned(went: Went) -> proto::Cleaned {
+    let stopped = went.why();
+    let Went { days, gone, waiting, more, .. } = went;
+    proto::Cleaned { days, removed: gone, waiting, more, stopped }
 }
 
 /// Who makes a request, and what this server knows of who may do what.
@@ -446,6 +476,25 @@ impl Control for Gateway {
             details_json: row.details.to_string(),
         });
         Ok(Response::new(proto::Audit { rows: rows.collect(), more: page.more }))
+    }
+
+    async fn cleanup(&self, request: Request<proto::CleanupRequest>) -> Answered<proto::CleanupReply> {
+        let caller = by(&request);
+        let asked = request.into_inner();
+        let ages = self.keep.ages.or(&asked).map_err(Status::invalid_argument)?;
+        let by = if asked.dry_run { None } else { Some(caller?) };
+        let (epoch, _) = self.term().await?;
+        // Also for a dry run: many at once would be in the way of the server's other work.
+        let turn = self.keep.turn().ok_or_else(|| Status::aborted("a cleanup is under way"))?;
+        let (store, keep) = (self.store.clone(), self.keep.clone());
+        // A task of its own, as for a change of roles: what is on record as asked for is also done.
+        let done = tokio::spawn(async move {
+            let _turn = turn;
+            clean_up((&store, &keep), epoch, &ages, by.as_ref()).await
+        });
+        let Pass { journal, history, audit } = done.await.map_err(|_| stepped_down())??;
+        let [journal, history, audit] = [journal, history, audit].map(|went| Some(cleaned(went)));
+        Ok(Response::new(proto::CleanupReply { journal, history, audit }))
     }
 
     async fn get_my_access(&self, request: Request<proto::GetMyAccessRequest>) -> Answered<proto::MyAccess> {

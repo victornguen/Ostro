@@ -1508,7 +1508,11 @@ mod tests {
         let (reads, asked) = tokio::sync::mpsc::channel(100);
         // The node's journal is gone: a call that needed the lease could not answer as below.
         let journal = Scratch::new("past_calls_journal").await.unwrap();
-        let gateway = Gateway { store: journal.store().await, hub: Arc::new(crate::hub::Hub::new(reads)) };
+        let gateway = Gateway {
+            store: journal.store().await,
+            hub: Arc::new(crate::hub::Hub::new(reads)),
+            keep: Default::default(),
+        };
         journal.drop().await;
 
         let silent = silent_database().await;
@@ -1611,7 +1615,11 @@ mod tests {
         let (scratch, history) = kept(node, name).await?;
         let db = sqlx::PgPool::connect(&scratch.url).await.unwrap();
         let (reads, _) = tokio::sync::mpsc::channel(1);
-        let gateway = Gateway { store: scratch.store().await, hub: Arc::new(crate::hub::Hub::new(reads)) };
+        let gateway = Gateway {
+            store: scratch.store().await,
+            hub: Arc::new(crate::hub::Hub::new(reads)),
+            keep: Default::default(),
+        };
         let pages = super::Pages::new(gateway, "http://node.test".into(), Some(history), None);
         Some((scratch, db, pages))
     }
@@ -1625,7 +1633,7 @@ mod tests {
             }
         });
         let store = pages.gateway.store.clone();
-        let gateway = Gateway { store, hub: Arc::new(crate::hub::Hub::new(reads)) };
+        let gateway = Gateway { store, hub: Arc::new(crate::hub::Hub::new(reads)), keep: Default::default() };
         super::Pages::new(gateway, "http://node.test".into(), history, None)
     }
 
@@ -1813,7 +1821,11 @@ mod tests {
     async fn source_is_given_as_stored_under_its_hash_or_not_at_all() {
         let Some(scratch) = Scratch::new("source").await else { return };
         let (reads, _asked) = tokio::sync::mpsc::channel(1);
-        let gateway = Gateway { store: scratch.store().await, hub: Arc::new(crate::hub::Hub::new(reads)) };
+        let gateway = Gateway {
+            store: scratch.store().await,
+            hub: Arc::new(crate::hub::Hub::new(reads)),
+            keep: Default::default(),
+        };
         let pages = |storage: Option<Storage>| {
             super::Pages::new(gateway.clone(), "http://node.test".into(), None, storage.map(Arc::new))
         };
@@ -2400,7 +2412,8 @@ mod tests {
 
         let (reads, mut asked) = tokio::sync::mpsc::channel(100);
         let hub = Arc::new(crate::hub::Hub::new(reads));
-        let pages = super::Pages::new(Gateway { store, hub }, "http://node.test".into(), None, None);
+        let pages =
+            super::Pages::new(Gateway { store, hub, keep: Default::default() }, "http://node.test".into(), None, None);
         let overview = || {
             let pages = pages.clone();
             tokio::spawn(async move { pages.get_overview(Request::new(console::GetOverviewRequest {})).await })

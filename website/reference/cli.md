@@ -8,7 +8,7 @@ description: Every command and option of python -m ostro, ostro-server and ostro
 | Program | Commands |
 | --- | --- |
 | [`python -m ostro`](#python-m-ostro) | [compile](#compile), [run](#run) |
-| [`ostro-server`](#ostro-server) | [serve](#serve), [check-flow](#check-flow), [local](#local), [put-flow](#put-flow), [deactivate](#deactivate), [pause](#pause), [resume](#resume), [set-limit](#set-limit), [trigger](#trigger), [cancel](#cancel), [get-run](#get-run), [agent-gone](#agent-gone), [enable-feature](#enable-feature), [leader](#leader), [put-role](#put-role), [delete-role](#delete-role), [grant](#grant), [revoke](#revoke), [access](#access), [whoami](#whoami), [audit](#audit) |
+| [`ostro-server`](#ostro-server) | [serve](#serve), [check-flow](#check-flow), [local](#local), [put-flow](#put-flow), [deactivate](#deactivate), [pause](#pause), [resume](#resume), [set-limit](#set-limit), [trigger](#trigger), [cancel](#cancel), [get-run](#get-run), [agent-gone](#agent-gone), [enable-feature](#enable-feature), [leader](#leader), [put-role](#put-role), [delete-role](#delete-role), [grant](#grant), [revoke](#revoke), [access](#access), [whoami](#whoami), [audit](#audit), [cleanup](#cleanup) |
 | [`ostro-agent`](#ostro-agent) | takes the runner host's command |
 
 A program built with the Rust or Go SDK has two commands of its own, `ostro compile` and `ostro task`. See [Write a flow in Rust or Go](/guides/rust-and-go#build-publish-and-run).
@@ -368,7 +368,7 @@ Prints who changed what, the newest first, one line for each change: the number,
 | --- | --- |
 | `--actor NAME` | of this name, whatever the proof. `--actor ""` gives the rows without a name |
 | `--action CALL` | of this call, as `Trigger` |
-| `--target TEXT` | of this target: a flow, `run:ID`, a limit, an agent, a feature, a role or a subject |
+| `--target TEXT` | of this target: a flow, `run:ID`, a limit, an agent, a feature, a role, a subject or `data` |
 | `--since TIME` | from this time on, as `2027-01-31T09:00:00Z`; an offset such as `+03:00` may stand for the `Z` |
 | `--limit N` | at most this many: 1 to 1,000, and 100 without the option |
 | `--before PLACE` | the page that follows |
@@ -380,6 +380,44 @@ Prints who changed what, the newest first, one line for each change: the number,
 | `limit: must be 1 to 1000` | the number is outside these limits |
 | `--before is what the last line of an answer says` | the value is not one that `audit` printed |
 | `the answer took too long: narrow the question, with another filter or a later time to begin at` | reading took longer than 5 seconds: give a later `--since` or a smaller `--limit`; a filter that matches few rows still reads every day |
+
+### cleanup
+
+```sh
+ostro-server cleanup [--dry-run] [--journal-days N] [--history-days N] [--audit-days N]
+```
+
+Removes now what is older than it is kept, which the leader does each hour by itself. It needs `admin`, and only the leader answers: the command tries the servers in `OSTRO_SERVERS` until one takes it. One cleanup runs on a server at a time. Every run that the leader takes up, and that is not a dry run, is on [the record of who did what](/guides/audit). See [How long data is kept](/guides/retention).
+
+| Option | What it does |
+| --- | --- |
+| `--dry-run` | removes nothing and leaves no row: says what would go if the command ran until nothing is left |
+| `--journal-days N` | goes by `N` days for the journal in this call, 30 to 3650, in place of `OSTRO_KEEP_JOURNAL_DAYS` |
+| `--history-days N` | the same for runs in the history, 1 to 3650, in place of `OSTRO_KEEP_HISTORY_DAYS` |
+| `--audit-days N` | the same for the record, 1 to 3650, in place of `OSTRO_KEEP_AUDIT_DAYS` |
+
+It prints a line for `journal`, `history` and `audit`, with tabs between the parts: the age in days, or `for ever` for a kind that was left alone; how many days or runs were removed, or `would go`; then, where it applies, `N days wait for a snapshot or an archive`, `more` and `stopped:` with the reason. A call gives each kind about 10 seconds, and the transaction that is under way then still has to end, so a call can take more than 30 seconds. With `more`, run it again. If a line says `stopped`, the exit status is `1`, in a dry run too, after all lines are printed. A line that only says `more` is no failure: the exit status is `0`.
+
+| `stopped:` | When |
+| --- | --- |
+| `this server has no history database` | an age is set or asked for the history, and the server has no `OSTRO_HISTORY_URL`. So with `OSTRO_KEEP_HISTORY_DAYS` set and no history, every `cleanup` ends with exit status `1`, a dry run too |
+| `somebody reads it in a transaction that stays open, or has another lock on it: try again later` | the days of the journal or of the record could not be locked |
+| `its database did not answer as it should, and the log of this server says how` | the database failed |
+| `the clock of its database and that of this server are more than a day apart: set the wrong one right` | the two clocks differ by more than a day, either way |
+| `this server no longer leads` | another server took the lead during the call |
+| `run N of the flow "FLOW" alone takes too long to remove, most likely for the size of its outputs or the number of its tasks and attempts, and the runs that ended after it wait for it` | one run of the history cannot be removed in time; `N` and `FLOW` are that run and its flow. The later ones wait until it is [removed by hand](/guides/retention#remove-a-run-by-hand). The log warns with the same words, and the leader then leaves the history alone for an hour; `cleanup` tries at once |
+
+| Message | When |
+| --- | --- |
+| `journal_days: must be 30 to 3650` | the number for the journal is outside these limits |
+| `history_days: must be 1 to 3650`, `audit_days: must be 1 to 3650` | the number for the history or the record is outside these limits |
+| `--journal-days is a number of days`, `--history-days is a number of days`, `--audit-days is a number of days` | the value is not a whole number from 0 |
+| the usage text | another option, or an option without its value |
+| `a cleanup is under way` | another call, or the leader's own pass, is under way on the server (`ABORTED`); nothing is recorded |
+| ``not everything that is old could go: the lines with `stopped` say why`` | printed after the lines when a kind stopped |
+| `the journal's database did not answer, and nothing was removed` | that the command was asked for could not be put on the record |
+| `nothing was removed; the record may say that it was asked for` | it is not known whether the row was written |
+| `the leader runs an older build, which cannot remove old data on request` | the leader does not know the command |
 
 In the local stack of `compose.yaml`, these commands run in a container of their own, for example
 `docker compose run --rm cli leader`. See [Local stack](/guides/local-stack).

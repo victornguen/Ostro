@@ -1,7 +1,7 @@
 # 0008. One leader, fenced writes, takeover
 
-Status: accepted, 2026-12-19; amended by 0028, for servers that ask who calls. The point marked provisional below is
-not yet confirmed by the owner.
+Status: accepted, 2026-12-19; amended by 0028, for servers that ask who calls, and by 0035, for how long the journal is
+kept. The point marked provisional below is not yet confirmed by the owner.
 
 ## Decision
 
@@ -127,11 +127,11 @@ tests and operators.
 
 Every standby writes a snapshot of its folded state every 300 s (`OSTRO_SNAPSHOT_SECS`) into the `snapshot` table as
 `bytea`; the latest three stay. A fresh node starts from the latest snapshot plus the tail. A node that runs alone
-writes none. Fact partitions are made 7 days ahead and dropped whole after 30 days, and only behind the oldest kept
-snapshot. Partitions are cut on UTC days and the upkeep names them by the session's date, so it relies on the driver
-opening every session in UTC, which sqlx does whatever the database's zone
-(`a_database_time_zone_does_not_move_the_partitions`). Run by hand from a session in another zone, the upkeep would
-make the wrong days.
+writes none. Fact partitions are made 7 days ahead and dropped whole once they are older than `OSTRO_KEEP_JOURNAL_DAYS`,
+30 by default and at least, and only behind the oldest kept snapshot: at most 8 in one transaction (0035). Partitions
+are cut on UTC days and the upkeep names them by the session's date, so it relies on the driver opening every session in
+UTC, which sqlx does whatever the database's zone (`a_database_time_zone_does_not_move_the_partitions`). Run by hand
+from a session in another zone, the upkeep would make the wrong days.
 
 - If reversed: the table keeps a pointer to an object, and a data plane (not built) holds the body. Electing one
   snapshot writer is also left for later.

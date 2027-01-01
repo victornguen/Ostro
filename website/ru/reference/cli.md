@@ -8,7 +8,7 @@ description: Все команды и параметры python -m ostro, ostro-
 | Программа | Команды |
 | --- | --- |
 | [`python -m ostro`](#python-m-ostro) | [compile](#compile), [run](#run) |
-| [`ostro-server`](#ostro-server) | [serve](#serve), [check-flow](#check-flow), [local](#local), [put-flow](#put-flow), [deactivate](#deactivate), [pause](#pause), [resume](#resume), [set-limit](#set-limit), [trigger](#trigger), [cancel](#cancel), [get-run](#get-run), [agent-gone](#agent-gone), [enable-feature](#enable-feature), [leader](#leader), [put-role](#put-role), [delete-role](#delete-role), [grant](#grant), [revoke](#revoke), [access](#access), [whoami](#whoami), [audit](#audit) |
+| [`ostro-server`](#ostro-server) | [serve](#serve), [check-flow](#check-flow), [local](#local), [put-flow](#put-flow), [deactivate](#deactivate), [pause](#pause), [resume](#resume), [set-limit](#set-limit), [trigger](#trigger), [cancel](#cancel), [get-run](#get-run), [agent-gone](#agent-gone), [enable-feature](#enable-feature), [leader](#leader), [put-role](#put-role), [delete-role](#delete-role), [grant](#grant), [revoke](#revoke), [access](#access), [whoami](#whoami), [audit](#audit), [cleanup](#cleanup) |
 | [`ostro-agent`](#ostro-agent) | принимает команду запуска раннера |
 
 У программы, собранной с SDK для Rust или Go, есть две собственные команды: `ostro compile` и `ostro task`. См. [«Написать поток на Rust или Go»](/ru/guides/rust-and-go#собрать-опубликовать-и-запустить).
@@ -327,7 +327,7 @@ ostro-server audit [--actor NAME] [--action CALL] [--target TEXT] [--since TIME]
 | --- | --- |
 | `--actor NAME` | с этим именем, как бы оно ни было подтверждено. `--actor ""` дает строки без имени |
 | `--action CALL` | этого вызова, например `Trigger` |
-| `--target TEXT` | с этой целью: поток, `run:ID`, лимит, агент, возможность, роль или субъект |
+| `--target TEXT` | с этой целью: поток, `run:ID`, лимит, агент, возможность, роль, субъект или `data` |
 | `--since TIME` | начиная с этого времени, например `2027-01-31T09:00:00Z`; вместо `Z` можно указать смещение, например `+03:00` |
 | `--limit N` | не больше стольких: от 1 до 1 000, без параметра — 100 |
 | `--before PLACE` | следующая страница |
@@ -339,6 +339,44 @@ ostro-server audit [--actor NAME] [--action CALL] [--target TEXT] [--since TIME]
 | `limit: must be 1 to 1000` | число вне этих границ |
 | `--before is what the last line of an answer says` | такого значения `audit` не выводил |
 | `the answer took too long: narrow the question, with another filter or a later time to begin at` | чтение заняло больше 5 секунд: укажите в `--since` более позднее время или меньший `--limit`; фильтр, под который подходит мало строк, все равно читает каждый день |
+
+### cleanup
+
+```sh
+ostro-server cleanup [--dry-run] [--journal-days N] [--history-days N] [--audit-days N]
+```
+
+Сразу удаляет то, что старше срока хранения; сам лидер делает это раз в час. Нужно `admin`, и отвечает только лидер: команда пробует серверы из `OSTRO_SERVERS`, пока один не примет ее. На одном сервере одновременно идет только одна очистка. Каждый запуск команды, за который взялся лидер и который не пробный прогон, попадает в [запись о том, кто что сделал](/ru/guides/audit). См. [«Сколько хранятся данные»](/ru/guides/retention).
+
+| Параметр | Что делает |
+| --- | --- |
+| `--dry-run` | ничего не удаляет и не оставляет строки: говорит, что было бы удалено, если запускать команду, пока ничего не останется |
+| `--journal-days N` | в этом вызове берет для журнала `N` дней, от 30 до 3650, вместо `OSTRO_KEEP_JOURNAL_DAYS` |
+| `--history-days N` | то же для запусков в истории, от 1 до 3650, вместо `OSTRO_KEEP_HISTORY_DAYS` |
+| `--audit-days N` | то же для записи, от 1 до 3650, вместо `OSTRO_KEEP_AUDIT_DAYS` |
+
+Команда выводит по строке для `journal`, `history` и `audit`, части разделены табуляцией: срок в днях или `for ever`, если этот вид не трогали; сколько дней или запусков удалено (`would go` — было бы удалено); затем, если есть что сказать, `N days wait for a snapshot or an archive`, `more` и `stopped:` с причиной. На каждый вид вызов тратит около 10 секунд, а идущая в этот момент транзакция еще должна завершиться, поэтому вызов может идти дольше 30 секунд. Если есть `more`, запустите команду еще раз. Если в какой-то строке есть `stopped`, код выхода `1`, в пробном прогоне тоже, после вывода всех строк. Строка, в которой есть только `more`, — не ошибка: код выхода `0`.
+
+| `stopped:` | Когда |
+| --- | --- |
+| `this server has no history database` | срок для истории задан или запрошен, а у сервера нет `OSTRO_HISTORY_URL`. Поэтому, если `OSTRO_KEEP_HISTORY_DAYS` задана, а истории нет, каждый `cleanup` завершается с кодом выхода `1`, пробный прогон тоже |
+| `somebody reads it in a transaction that stays open, or has another lock on it: try again later` | не удалось взять блокировку на дни журнала или записи |
+| `its database did not answer as it should, and the log of this server says how` | ошибка базы данных |
+| `the clock of its database and that of this server are more than a day apart: set the wrong one right` | часы расходятся больше чем на сутки в любую сторону |
+| `this server no longer leads` | во время вызова лидером стал другой сервер |
+| `run N of the flow "FLOW" alone takes too long to remove, most likely for the size of its outputs or the number of its tasks and attempts, and the runs that ended after it wait for it` | один запуск в истории не удается удалить вовремя; `N` и `FLOW` — этот запуск и его поток. Более поздние ждут, пока его [не удалят вручную](/ru/guides/retention#удалить-запуск-вручную). Лог предупреждает теми же словами, и лидер после этого на час оставляет историю в покое; `cleanup` пробует сразу |
+
+| Сообщение | Когда |
+| --- | --- |
+| `journal_days: must be 30 to 3650` | число для журнала вне этих границ |
+| `history_days: must be 1 to 3650`, `audit_days: must be 1 to 3650` | число для истории или записи вне этих границ |
+| `--journal-days is a number of days`, `--history-days is a number of days`, `--audit-days is a number of days` | значение — не целое число от 0 |
+| текст справки по командам | другой параметр или параметр без значения |
+| `a cleanup is under way` | на сервере идет другой вызов или проход самого лидера (`ABORTED`); в запись ничего не попадает |
+| ``not everything that is old could go: the lines with `stopped` say why`` | выводится после строк, когда какой-то вид остановился |
+| `the journal's database did not answer, and nothing was removed` | не удалось записать, что команду запросили |
+| `nothing was removed; the record may say that it was asked for` | неизвестно, записана ли строка |
+| `the leader runs an older build, which cannot remove old data on request` | лидер не знает этой команды |
 
 В локальном стеке из `compose.yaml` эти команды выполняются в отдельном контейнере, например `docker compose run --rm cli leader`. См. [«Запустить локальный стек»](/ru/guides/local-stack).
 

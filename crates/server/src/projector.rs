@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::Context;
 use ostro_core::fact::{self, Feature};
 use ostro_core::ir::Flow;
-use ostro_store::{Entry, History, Page, Projector, Store};
+use ostro_store::{Entry, History, Page, Projector, Store, StoreError};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
@@ -72,7 +72,7 @@ async fn project(journal: &Store, history: &History, heard: &mut HashSet<String>
     let (seen, mut moved) = watch::channel(end);
     let mut tail = JoinSet::new(); // ends its task when it is dropped
     tail.spawn(standby::tail(journal.clone(), seen));
-    while within(step(journal, &mut projector)).await? {}
+    while write(journal, &mut projector).await? {}
     // The outage, if there was one, is over: the next one is to be heard of again.
     heard.clear();
     info!(seq = projector.cursor(), "this server writes history, which has caught up with the journal");
@@ -81,7 +81,7 @@ async fn project(journal: &Store, history: &History, heard: &mut HashSet<String>
             Ok(()) = moved.changed() => {}
             () = sleep(POLL) => {}
         }
-        while within(step(journal, &mut projector)).await? {}
+        while write(journal, &mut projector).await? {}
     }
 }
 
@@ -93,7 +93,28 @@ where
 }
 
 /// Writes the next page of the journal. `false`: there is none yet.
-async fn step(journal: &Store, projector: &mut Projector) -> Result<bool, Stop> {
+///
+/// A flow's older version leaves history with its last run, and the journal does not say again that it is registered
+/// when it is made current and has a run. So the page is written anew with the versions of the whole state, which keeps
+/// them all. To fold that takes as long as the start of a node, so it has no limit as a step has, and the history's lock is
+/// held meanwhile; it is rare. Were the version not in the state either, which no journal can bring about, each try would
+/// load the whole state again.
+async fn write(journal: &Store, projector: &mut Projector) -> anyhow::Result<bool> {
+    let error = match within(step(journal, projector, &[])).await {
+        Err(error) if matches!(error.downcast_ref(), Some(Stop::Store(StoreError::NoVersion))) => error,
+        written => return written,
+    };
+    info!("{error}: it is put back");
+    let mut follower = Follower::load(journal).await?;
+    if follower.applied < projector.cursor() {
+        follower.catch_up(journal, Some(projector.cursor())).await?;
+    }
+    let versions: Vec<&Flow> = follower.state.flows().values().flat_map(|entry| entry.versions.values()).collect();
+    within(step(journal, projector, &versions)).await
+}
+
+/// As [`write`], with these versions of flows at hand.
+async fn step(journal: &Store, projector: &mut Projector, versions: &[&Flow]) -> Result<bool, Stop> {
     let Page { before, facts: page } = journal.read_page(projector.cursor(), PAGE).await?;
     let Some(first) = page.first() else { return Ok(false) };
     // Looked at with every page: a journal that was set back is soon longer than history again, and this server may
@@ -123,7 +144,7 @@ async fn step(journal: &Store, projector: &mut Projector) -> Result<bool, Stop> 
         }
     }
     // The facts before it are good, and a newer binary goes on right at it.
-    projector.apply(&facts).await?;
+    projector.apply_with(&facts, versions).await?;
     fault.map_or(Ok(true), |fault| Err(Stop::Fault(fault)))
 }
 
@@ -365,6 +386,35 @@ mod tests {
         kept.drop().await;
     }
 
+    /// A flow goes back to a version whose last run left history long ago. The journal says only that it is current.
+    #[tokio::test]
+    async fn a_version_that_left_with_its_last_run_comes_back_with_the_next_one() {
+        let Some(mut kept) = Kept::new("version_again").await else { return };
+        kept.add(&kept.flow()).await;
+        kept.add(&kept.run(1)).await;
+        let mut newer = flow("f", &[task("a", json!({})), task("b", json!({}))], json!({})).ir().clone();
+        newer.version = "2".into();
+        kept.at += 1;
+        let (at, newer) = (kept.at, Flow::new(newer).unwrap());
+        kept.add(&[Fact::FlowRegistered { at, flow: newer }]).await;
+        let running = tokio::spawn(run(kept.plain.clone(), kept.history()));
+        let pool = PgPool::connect(&kept.history.url).await.unwrap();
+        // From the journal's start the first time, and then from a snapshot and what is after it.
+        for next in [2, 3] {
+            assert_eq!(kept.caught_up().await, [next - 1]);
+            sqlx::raw_sql("update history.run set ended_at_ms = 1").execute(&pool).await.unwrap();
+            assert_eq!(kept.history().remove_old_runs(1, 10).await.unwrap().gone, 1);
+            assert_eq!(kept.history().remove_unused_versions().await.unwrap(), 1);
+            kept.add(&kept.run(next)).await;
+            assert_eq!(kept.caught_up().await, [next]);
+            assert_eq!(kept.history().past(next).await.unwrap().1.unwrap().version, "1");
+            kept.plain.put_snapshot(kept.seq, &serde_json::to_vec(&kept.state).unwrap()).await.unwrap();
+        }
+        running.abort();
+        drop(running.await);
+        kept.drop().await;
+    }
+
     #[tokio::test]
     async fn a_commit_is_heard_of_before_the_next_poll() {
         let Some(mut kept) = Kept::new("heard").await else { return };
@@ -480,7 +530,7 @@ mod tests {
         }
         let mut projector = kept.history().projector().await.unwrap().unwrap();
         let mut cursors = vec![];
-        while step(&kept.plain, &mut projector).await.unwrap() {
+        while step(&kept.plain, &mut projector, &[]).await.unwrap() {
             cursors.push(projector.cursor());
         }
         assert_eq!(cursors, [2, 4, 5], "two of them fit the bound, and a third does not");

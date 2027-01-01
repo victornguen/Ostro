@@ -5,11 +5,11 @@ description: The record of changes that the servers keep, what a row of it holds
 
 # Who did what
 
-The servers keep a record of who changed what. It is a table in the journal's Postgres, with a row for each change that a caller made. The row is written in the same transaction as the change. So a change that is committed has its row, and there is no row for a change that is not committed. No call of a server changes or removes a row. Read the record with `ostro-server audit`. There is no page of the console for it yet.
+The servers keep a record of who changed what. It is a table in the journal's Postgres, with a row for each change that a caller made. The row is written in the same transaction as the change. So a change that is committed has its row, and there is no row for a change that is not committed. Two calls are exceptions: [`AgentGone` and `Cleanup`](#what-is-not-recorded). No call of a server changes a row. Rows leave only as whole days, once they are older than [the age set for the record](/guides/retention), or than a `cleanup` asks for; by default they stay. Read the record with `ostro-server audit`. There is no page of the console for it yet.
 
 ## What is recorded
 
-Twelve calls. A call has the same name whether it comes from the command line or from the console:
+Thirteen calls. A call has the same name whether it comes from the command line or from the console:
 
 | Call | Command | Target of the row | Details of the row |
 | --- | --- | --- | --- |
@@ -25,15 +25,18 @@ Twelve calls. A call has the same name whether it comes from the command line or
 | `DeleteRole` | `delete-role` | the role | `before`: its permissions |
 | `Grant` | `grant` | the subject | `role` |
 | `Revoke` | `revoke` | the subject | `role` |
+| `Cleanup` | `cleanup` | `data` | `journal_days`, `history_days`, `audit_days`: the ages it goes by, `null` for a kind that is left alone |
 
 ## What is not recorded
 
 - A call that changed nothing. It was refused, or things were so already: a limit with this capacity, a flow published again as it is, a pause of a paused schedule, a grant that is there, a trigger with a key that has its run, a cancel of a run that is being cancelled.
-- What the system does by itself: runs that a schedule creates, retries, a worker that is lost because its lease ran out, agents that connect.
-- Signing in, and reads.
+- What the system does by itself: runs that a schedule creates, retries, a worker that is lost because its lease ran out, agents that connect, data that the leader removes because it is old.
+- Signing in, reads, and a dry run of `cleanup`.
 - Refusals. A refusal by a permission stays a line in the server's log, which starts with `refused a call:`.
 
-`AgentGone` is the one exception. It always has a row, also when the agent held nothing or the servers do not know it. Which agents are connected is not in the journal, and the call is a person's word that a worker is dead. The row does not say how many attempts the agent held.
+`AgentGone` and `Cleanup` are the two exceptions. `AgentGone` always has a row, also when the agent held nothing or the servers do not know it. Which agents are connected is not in the journal, and the call is a person's word that a worker is dead. The row does not say how many attempts the agent held.
+
+`Cleanup` removes in many transactions, so its row is written first and alone, and nothing is removed before it is committed. The row says who asked and with what ages. It can stand for a run that removed less, or nothing: what went is in the answer and in the log.
 
 A change can be made and its caller not told, when the connection breaks or the leader steps down. The record then has it.
 
@@ -90,7 +93,7 @@ ostro-server audit --limit 4 --before 1801385927005-28
 | --- | --- |
 | `--actor NAME` | of this name, whatever the proof. `--actor ""` gives the rows without a name |
 | `--action CALL` | of this call, as `Trigger` |
-| `--target TEXT` | of this target: a flow, `run:ID`, a limit, an agent, a feature, a role or a subject |
+| `--target TEXT` | of this target: a flow, `run:ID`, a limit, an agent, a feature, a role, a subject or `data` |
 | `--since TIME` | from this time on, as `2027-01-31T09:00:00Z`; an offset such as `+03:00` may stand for the `Z` |
 | `--limit N` | at most this many: 1 to 1,000, and 100 without the option |
 | `--before PLACE` | the page that follows |
@@ -127,7 +130,7 @@ A server of an older build does not answer `audit`. The command line asks the ne
 
 ## When a change cannot be recorded
 
-What cannot be recorded is not done. If a caller's name and groups cannot be held by a row, each of the twelve calls is refused with `FAILED_PRECONDITION`, and nothing changes. The message does not repeat the name. Names and groups from a provider or a webhook are short and plain already, so look at [the file of tokens](/guides/tokens), or at the server that passed the call on.
+What cannot be recorded is not done. If a caller's name and groups cannot be held by a row, each of these calls is refused with `FAILED_PRECONDITION`, and nothing changes. The message does not repeat the name. Names and groups from a provider or a webhook are short and plain already, so look at [the file of tokens](/guides/tokens), or at the server that passed the call on.
 
 | Message | What to do |
 | --- | --- |
@@ -147,18 +150,17 @@ The cost of writing was measured with 20,000 `Trigger` calls, by distinct keys, 
 
 That is about 3 % fewer calls. The runs of one build differ from each other by more than that, so these figures say that the cost is small, and not exactly what it is. Other calls, a longer run, writing to a large table and Postgres on a machine of its own were not measured. The method and the raw output are in `docs/evidence/audit-cost.md`.
 
-Rows are kept for ever, and so are the names of people in them, with what they did. Whoever can write to the database can change or remove rows, and nothing would show it.
+Unless `OSTRO_KEEP_AUDIT_DAYS` is [set](/guides/retention) or a `cleanup` asks for an age, rows are kept for ever, and so are the names of people in them, with what they did. Whoever can write to the database can change or remove rows, and nothing would show it.
 
 The table is cut by days. A list without a filter reads the newest days first and stops when the page is full. A filter that matches few rows looks into every day, back to the first one or to `--since`. On a table of 600,000 rows over 60 days, the newest page without a filter looked into 5 days and read 16 blocks, and a list for a name with 12 rows looked into all 60 days and read 124 blocks, or 132 as the server asks, by a cursor. Times of these plans were not measured. Give `--since` when you can.
 
-A page also takes a lock on every day that is kept, and on each of its indexes, before it reads any: five for a day. With 60 days a page took 305 locks, and with 365 days 1,830. At 365 days the plan of a page took 117 ms the first time in a session and 10 to 14 ms after. `--since` spares none of them: with the last day alone asked for they were as many. These tables had 100 rows a day, and the load average was 7 to 8. The room for locks is the database's, shared by all its sessions, 6,400 by Postgres's own settings. Reckoned and not run: after a year about four pages at once would fill it, and after three and a half years one. Postgres then refuses whoever needs one more, which may be the leader. Many pages at once were not run, and neither was a database that has no room for more locks.
+A page also takes a lock on every day that is kept, and on each of its indexes, before it reads any: five for a day. With 60 days a page took 305 locks, and with 365 days 1,830. At 365 days the plan of a page took 117 ms the first time in a session and 10 to 14 ms after. `--since` spares none of them: with the last day alone asked for they were as many. These tables had 100 rows a day, and the load average was 7 to 8. The room for locks is the database's, shared by all its sessions, 6,400 by Postgres's own settings. Reckoned and not run: after a year about four pages at once would fill it, and after three and a half years one. Postgres then refuses whoever needs one more, which may be the leader. Many pages at once were not run, and neither was a database that has no room for more locks. An [age for the record](/guides/retention) bounds the days, and with them the locks.
 
 A new leader needs only today's part of the table. The 7 days ahead are made right after, beside its work, then every hour, and after a minute if they could not be made. A new day needs the whole table for a moment. So whoever reads the table from outside in a transaction that stays open, as a dump or a report does, delays the days ahead and does not stop a server from leading. The leader's writes to the table wait behind each try, so a change can take 200 ms longer, once a minute while the reader stays. One case still stops changes: today's part is missing, none of the tries before could make it, and somebody still reads. The leader's writes are then refused until its lease runs out, and no server takes the lead until the reader is done.
 
 ## What is not built
 
 - There is no page of the console for the record, and the page of a run does not say who started or cancelled it.
-- Nothing removes old rows, and there is no setting for how long they are kept.
 - The record is not sent to another system, and rows are not signed.
 - Sign-ins, reads and refusals are not recorded.
 

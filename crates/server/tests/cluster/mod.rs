@@ -42,6 +42,9 @@ use tower::Layer as _;
 /// The server built from these sources.
 pub const SERVER: &str = env!("CARGO_BIN_EXE_ostro-server");
 
+/// How long data is kept.
+pub const KEEP: [&str; 3] = ["OSTRO_KEEP_JOURNAL_DAYS", "OSTRO_KEEP_HISTORY_DAYS", "OSTRO_KEEP_AUDIT_DAYS"];
+
 /// Who calls and who may: each test's to say, not that of whoever runs it.
 pub const CALLERS: [&str; 32] = [
     "OSTRO_ADMINS",
@@ -175,9 +178,9 @@ impl Cluster {
     /// Server `number` from another build of `ostro-server`, as in an upgrade.
     pub fn server_from(&self, number: usize, binary: &str) -> Process {
         let mut command = Command::new(binary);
-        // One of whoever runs the tests would have every cluster write to one history.
+        // One of whoever runs the tests would have every cluster write to one history, or remove what a test looks at.
         command.env_remove("OSTRO_HISTORY_URL");
-        for name in ostro_blob::VARIABLES.iter().chain(&CALLERS) {
+        for name in ostro_blob::VARIABLES.iter().chain(&CALLERS).chain(&KEEP) {
             command.env_remove(name);
         }
         let console = format!("127.0.0.1:{}", self.consoles[number]);
@@ -708,7 +711,7 @@ pub fn refused<T: std::fmt::Debug>(answer: Result<T, Status>, code: Code) -> Sta
 /// `serve` with these settings, which ends by itself before it looks for a database.
 pub fn not_started(env: &[(&str, &str)]) -> String {
     let mut command = Command::new(SERVER);
-    for name in ostro_blob::VARIABLES.iter().chain(&CALLERS) {
+    for name in ostro_blob::VARIABLES.iter().chain(&CALLERS).chain(&KEEP) {
         command.env_remove(name);
     }
     command.arg("serve").env("OSTRO_DATABASE_URL", "postgres://127.0.0.1:1/none").envs(env.iter().copied());

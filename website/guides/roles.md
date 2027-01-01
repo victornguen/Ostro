@@ -24,7 +24,7 @@ There are six. Find the command that was refused:
 | `run` | `trigger`, `cancel` | `Trigger`, `Cancel` |
 | `operate` | `pause`, `resume`, `set-limit`, `agent-gone` | `SetPaused`, `SetLimit`, `AgentGone` |
 | `publish` | `put-flow`, `deactivate` | `PutFlow`, `Deactivate` |
-| `admin` | `put-role`, `delete-role`, `grant`, `revoke`, `access`, `enable-feature`, `audit` | `PutRole`, `DeleteRole`, `Grant`, `Revoke`, `GetAccess`, `GetAudit`, `EnableFeature`, `GetState` |
+| `admin` | `put-role`, `delete-role`, `grant`, `revoke`, `access`, `enable-feature`, `audit`, `cleanup` | `PutRole`, `DeleteRole`, `Grant`, `Revoke`, `GetAccess`, `GetAudit`, `EnableFeature`, `GetState`, `Cleanup` |
 
 `leader` and `whoami` need no permission. Neither does the console's [`WhoAmI` call](/guides/browser-sign-in#the-whoami-call), which is also answered to somebody who is not signed in.
 

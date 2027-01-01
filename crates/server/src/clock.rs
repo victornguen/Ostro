@@ -5,7 +5,8 @@ use std::time::Duration;
 use ostro_core::model::Ms;
 use tokio::time::Instant;
 
-/// This machine's clock, for people to read. Nothing is decided by it. 0 if it is set before 1970.
+/// This machine's clock, for people to read. The only thing decided by it is that nothing old is removed while it is far
+/// from the database's. 0 if it is set before 1970.
 pub fn wall() -> Ms {
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     Ms::try_from(since.as_millis()).unwrap_or(Ms::MAX)
