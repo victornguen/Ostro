@@ -4,7 +4,8 @@
 
 use std::time::Duration;
 
-use ostro_store::{Access, AccessChange, Changed, Store, StoreError};
+use ostro_store::{Access, AccessChange, Actor, AuditFilter, Changed, Store, StoreError};
+use serde_json::{Value as Json, json};
 use sqlx::PgPool;
 
 const LEASE: Duration = Duration::from_secs(60);
@@ -29,6 +30,7 @@ async fn led(name: &str) -> Option<(String, Store, Store)> {
     let url = format!("{}/{name}", url.rsplit_once('/').unwrap().0);
     let plain = Store::connect(&url, 0, 4).await.unwrap();
     plain.create().await.unwrap();
+    plain.keep_partitions().await.unwrap(); // for the audit rows, as a leader does
     let leader = Store::connect_as(&url, 0, HOLDER).await.unwrap();
     assert_eq!(leader.take_over(HOLDER, "a:1", LEASE).await.unwrap().unwrap().epoch, 1);
     Some((url, plain, leader))
@@ -39,6 +41,17 @@ async fn drop_database(url: &str) {
     let admin = PgPool::connect(&format!("{server}/postgres")).await.unwrap();
     let sql = format!("drop database {name} with (force)");
     sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&admin).await.unwrap();
+}
+
+fn asker() -> Actor {
+    Actor { name: "alice".into(), proven: "oidc".into(), groups: words(&["data-eng", "ops"]), via: String::new() }
+}
+
+/// The rows about roles and grants, the newest first.
+async fn rows(store: &Store) -> Vec<(String, String, Json)> {
+    let rows = store.audit(&AuditFilter::default(), 1_000).await.unwrap().rows;
+    assert!(rows.iter().all(|row| row.by == asker() && row.epoch == 1), "{rows:?}");
+    rows.into_iter().map(|row| (row.action, row.target, row.details)).collect()
 }
 
 fn words(words: &[&str]) -> Vec<String> {
@@ -97,9 +110,10 @@ async fn the_counter_moves_once_for_each_change_that_changed_something() {
     ];
     let mut version = 0;
     for (change, changes) in steps {
-        assert_eq!(plain.change_access(1, &change).await.unwrap().anything, changes, "{change:?}");
+        assert_eq!(plain.change_access(1, &change, &asker()).await.unwrap().anything, changes, "{change:?}");
         version += i64::from(changes);
         assert_eq!(plain.access_version().await.unwrap(), version, "{change:?}");
+        assert_eq!(rows(&plain).await.len() as i64, version, "one row for each change, none for a no-op: {change:?}");
     }
     let there = plain.access().await.unwrap();
     assert_eq!(there.version, version);
@@ -108,19 +122,20 @@ async fn the_counter_moves_once_for_each_change_that_changed_something() {
     assert_eq!(there.grants, [named(team), named(alice)]);
 
     // A role that somebody has stays, and one that is not there is given to nobody.
-    let granted = plain.change_access(1, &delete("nightly")).await;
+    let granted = plain.change_access(1, &delete("nightly"), &asker()).await;
     assert!(matches!(granted, Err(StoreError::Granted { grants: 2, .. })), "{granted:?}");
     for unknown in [grant(alice, "nobody-made-it", false), revoke(alice, "nobody-made-it", false)] {
-        let unknown = plain.change_access(1, &unknown).await;
+        let unknown = plain.change_access(1, &unknown, &asker()).await;
         assert!(matches!(&unknown, Err(StoreError::NoRole(name)) if name == "nobody-made-it"), "{unknown:?}");
     }
     assert_eq!(plain.access().await.unwrap(), there);
+    assert_eq!(rows(&plain).await.len() as i64, version, "what is refused leaves no row");
 
     for subject in [alice, team] {
-        assert!(plain.change_access(1, &revoke(subject, "nightly", false)).await.unwrap().anything);
+        assert!(plain.change_access(1, &revoke(subject, "nightly", false), &asker()).await.unwrap().anything);
     }
     for changes in [true, false] {
-        let deleted = plain.change_access(1, &delete("nightly")).await;
+        let deleted = plain.change_access(1, &delete("nightly"), &asker()).await;
         assert_eq!(deleted.unwrap().anything, changes);
     }
     let empty = Access { version: version + 3, ..Access::default() };
@@ -131,13 +146,32 @@ async fn the_counter_moves_once_for_each_change_that_changed_something() {
 #[tokio::test]
 async fn a_replaced_role_comes_with_what_it_was_and_how_many_have_it() {
     let Some((url, plain, _leader)) = led("replaced").await else { return };
-    let put = async |permissions: &[&str]| plain.change_access(1, &put("nightly", permissions)).await.unwrap();
+    let put =
+        async |permissions: &[&str]| plain.change_access(1, &put("nightly", permissions), &asker()).await.unwrap();
     assert_eq!(put(&["read"]).await, Changed { anything: true, role: Some((vec![], 0)) });
     for subject in ["group:a", "group:b"] {
-        let granted = plain.change_access(1, &grant(subject, "nightly", false)).await.unwrap();
+        let granted = plain.change_access(1, &grant(subject, "nightly", false), &asker()).await.unwrap();
         assert_eq!(granted, Changed { anything: true, role: None });
     }
     assert_eq!(put(&["run", "admin"]).await, Changed { anything: true, role: Some((words(&["read"]), 2)) });
+
+    // The same is in the rows, with what a role that goes could do.
+    for subject in ["group:a", "group:b"] {
+        plain.change_access(1, &revoke(subject, "nightly", false), &asker()).await.unwrap();
+    }
+    plain.change_access(1, &delete("nightly"), &asker()).await.unwrap();
+    let row = |action: &str, target: &str, details| (action.to_owned(), target.to_owned(), details);
+    let role = || json!({"role": "nightly"});
+    let wanted = [
+        row("DeleteRole", "nightly", json!({"before": ["run", "admin"]})),
+        row("Revoke", "group:b", role()),
+        row("Revoke", "group:a", role()),
+        row("PutRole", "nightly", json!({"before": ["read"], "after": ["run", "admin"], "grants": 2})),
+        row("Grant", "group:b", role()),
+        row("Grant", "group:a", role()),
+        row("PutRole", "nightly", json!({"before": null, "after": ["read"], "grants": 0})),
+    ];
+    assert_eq!(rows(&plain).await, wanted);
     drop_database(&url).await;
 }
 
@@ -150,12 +184,12 @@ async fn there_are_so_many_roles_and_grants_and_no_more() {
                   insert into access_role select 1, 'r' || n, array['read'] from generate_series(1, 5) n";
     sqlx::raw_sql(nearly).execute(&pool).await.unwrap();
     for last in [put("last", &["read"]), grant("group:last", "last", false)] {
-        assert!(plain.change_access(1, &last).await.unwrap().anything);
+        assert!(plain.change_access(1, &last, &asker()).await.unwrap().anything);
     }
     let before = plain.access().await.unwrap();
     assert_eq!((before.roles.len(), before.grants.len()), (1_000, 10_000));
     for (more, most) in [(put("more", &["read"]), 1_000), (grant("group:more", "last", false), 10_000)] {
-        let refused = plain.change_access(1, &more).await;
+        let refused = plain.change_access(1, &more, &asker()).await;
         assert!(matches!(refused, Err(StoreError::Full { most: of, .. }) if of == most), "{more:?}: {refused:?}");
     }
     assert_eq!(plain.access().await.unwrap(), before);
@@ -166,7 +200,7 @@ async fn there_are_so_many_roles_and_grants_and_no_more() {
         (revoke("group:last", "last", false), true),
         (grant("group:more", "last", false), true),
     ] {
-        assert_eq!(plain.change_access(1, &change).await.unwrap().anything, changes, "{change:?}");
+        assert_eq!(plain.change_access(1, &change, &asker()).await.unwrap().anything, changes, "{change:?}");
     }
     drop_database(&url).await;
 }
@@ -175,8 +209,8 @@ async fn there_are_so_many_roles_and_grants_and_no_more() {
 #[tokio::test]
 async fn a_grant_of_a_role_that_is_unknown_now_can_be_revoked() {
     let Some((url, plain, _leader)) = led("unknown").await else { return };
-    plain.change_access(1, &grant("group:data-eng", "auditor", true)).await.unwrap();
-    assert!(plain.change_access(1, &revoke("group:data-eng", "auditor", false)).await.unwrap().anything);
+    plain.change_access(1, &grant("group:data-eng", "auditor", true), &asker()).await.unwrap();
+    assert!(plain.change_access(1, &revoke("group:data-eng", "auditor", false), &asker()).await.unwrap().anything);
     assert_eq!(plain.access().await.unwrap().grants, []);
     drop_database(&url).await;
 }
@@ -186,9 +220,10 @@ async fn inv3_a_change_of_roles_with_an_old_epoch_writes_nothing() {
     let Some((url, plain, leader)) = led("fence").await else { return };
     let grant = grant("group:data-eng", "nightly", false);
     for change in [put("nightly", &["read"]), grant] {
-        assert!(plain.change_access(1, &change).await.unwrap().anything);
+        assert!(plain.change_access(1, &change, &asker()).await.unwrap().anything);
     }
-    let before = plain.access().await.unwrap();
+    let (before, recorded) = (plain.access().await.unwrap(), rows(&plain).await);
+    assert_eq!(recorded.len(), 2);
     leader.release(1).await.unwrap();
     let next = Store::connect_as(&url, 0, "access-b").await.unwrap();
     assert_eq!(next.take_over("access-b", "b:1", LEASE).await.unwrap().unwrap().epoch, 2);
@@ -201,21 +236,21 @@ async fn inv3_a_change_of_roles_with_an_old_epoch_writes_nothing() {
     ];
     for epoch in [0, 1, 3] {
         for change in &changes {
-            let refused = plain.change_access(epoch, change).await;
+            let refused = plain.change_access(epoch, change, &asker()).await;
             assert!(matches!(refused, Err(StoreError::Fenced(of)) if of == epoch), "{change:?}: {refused:?}");
         }
     }
     // Nor of a shard that nobody leads.
     let other = Store::connect(&url, 1, 1).await.unwrap();
-    assert!(matches!(other.change_access(2, &super_user()).await, Err(StoreError::Fenced(2))));
+    assert!(matches!(other.change_access(2, &super_user(), &asker()).await, Err(StoreError::Fenced(2))));
     assert_eq!(plain.access().await.unwrap(), before);
 
     // One that waits for the lease row while another core takes it finds the new epoch there.
     let pool = PgPool::connect(&url).await.unwrap();
     let mut takeover = pool.begin().await.unwrap();
     sqlx::query("update core_lease set epoch = 3").execute(&mut *takeover).await.unwrap();
-    let change = super_user();
-    let (late, ()) = tokio::join!(plain.change_access(2, &change), async {
+    let (change, by) = (super_user(), asker());
+    let (late, ()) = tokio::join!(plain.change_access(2, &change, &by), async {
         let sql = "select exists (select from pg_stat_activity where datname = current_database() \
                    and wait_event_type = 'Lock')";
         for _ in 0..1000 {
@@ -227,7 +262,7 @@ async fn inv3_a_change_of_roles_with_an_old_epoch_writes_nothing() {
         panic!("the change did not wait for the lease row");
     });
     assert!(matches!(late, Err(StoreError::Fenced(2))), "{late:?}");
-    assert_eq!(plain.access().await.unwrap(), before);
+    assert_eq!((plain.access().await.unwrap(), rows(&plain).await), (before, recorded));
     drop_database(&url).await;
 }
 
@@ -239,10 +274,10 @@ fn super_user() -> AccessChange {
 #[tokio::test]
 async fn a_role_is_not_deleted_beside_a_grant_of_it() {
     let Some((url, plain, _leader)) = led("race").await else { return };
-    let (given, gone) = (grant("group:g", "r", false), delete("r"));
+    let (given, gone, by) = (grant("group:g", "r", false), delete("r"), asker());
     for _ in 0..50 {
-        plain.change_access(1, &put("r", &["read"])).await.unwrap();
-        let (granted, deleted) = tokio::join!(plain.change_access(1, &given), plain.change_access(1, &gone));
+        plain.change_access(1, &put("r", &["read"]), &asker()).await.unwrap();
+        let (granted, deleted) = tokio::join!(plain.change_access(1, &given, &by), plain.change_access(1, &gone, &by));
         let there = plain.access().await.unwrap();
         match (&granted, &deleted) {
             (Ok(Changed { anything: true, .. }), Err(StoreError::Granted { grants: 1, .. })) => {
@@ -251,7 +286,7 @@ async fn a_role_is_not_deleted_beside_a_grant_of_it() {
             (Err(StoreError::NoRole(_)), Ok(Changed { anything: true, .. })) => assert!(there.grants.is_empty()),
             other => panic!("{other:?}"),
         }
-        drop(plain.change_access(1, &revoke("group:g", "r", false)).await);
+        drop(plain.change_access(1, &revoke("group:g", "r", false), &asker()).await);
     }
     drop_database(&url).await;
 }
@@ -261,5 +296,5 @@ async fn a_journal_in_memory_has_no_roles_and_takes_none() {
     let memory = Store::memory();
     assert_eq!(memory.access().await.unwrap(), Access::default());
     assert_eq!(memory.access_version().await.unwrap(), 0);
-    assert!(matches!(memory.change_access(0, &super_user()).await, Err(StoreError::NoRoles)));
+    assert!(matches!(memory.change_access(0, &super_user(), &asker()).await, Err(StoreError::NoRoles)));
 }

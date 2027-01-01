@@ -24,7 +24,7 @@ description: Шесть разрешений, роли, в которых они
 | `run` | `trigger`, `cancel` | `Trigger`, `Cancel` |
 | `operate` | `pause`, `resume`, `set-limit`, `agent-gone` | `SetPaused`, `SetLimit`, `AgentGone` |
 | `publish` | `put-flow`, `deactivate` | `PutFlow`, `Deactivate` |
-| `admin` | `put-role`, `delete-role`, `grant`, `revoke`, `access`, `enable-feature` | `PutRole`, `DeleteRole`, `Grant`, `Revoke`, `GetAccess`, `EnableFeature`, `GetState` |
+| `admin` | `put-role`, `delete-role`, `grant`, `revoke`, `access`, `enable-feature`, `audit` | `PutRole`, `DeleteRole`, `Grant`, `Revoke`, `GetAccess`, `GetAudit`, `EnableFeature`, `GetState` |
 
 Для `leader` и `whoami` разрешение не нужно. Не нужно оно и [вызову консоли `WhoAmI`](/ru/guides/browser-sign-in#вызов-whoami): на него отвечают и тому, кто не вошел.
 
@@ -86,7 +86,7 @@ ostro-server grant user:token:ci-publisher publisher
 ostro-server revoke user:token:ci-publisher publisher
 ```
 
-Сервер, который не лидирует, отправляет командную строку к лидеру. Каждое изменение — строка `changed who may do what` в логе лидера: кто его сделал и что именно.
+Сервер, который не лидирует, отправляет командную строку к лидеру. Каждое изменение — строка `changed who may do what` в логе лидера: кто его сделал и что именно. У него есть и строка в [записи о том, кто что сделал](/ru/guides/audit): она пишется вместе с изменением.
 
 ## Посмотреть, что есть
 
@@ -221,7 +221,6 @@ Error: code: 'The caller does not have permission to execute the specified opera
 
 - Ограничений по потокам нет. Роль действует на все потоки: кому дано `run`, тот может запускать любой, а кому `read`, тот видит все.
 - Вместо ролей может решать ваш сервис: см. [«Сервис, который решает»](/ru/guides/policy-service). Ограничений по потокам нет и у него.
-- Записи о том, кто что сделал, нет, кроме строк в логах.
 - Страницы для ролей и выдач в консоли нет: создавайте и выдавайте роли из командной строки. Зато консоль [говорит, что человеку нельзя](/ru/guides/console#вход-и-права).
 - Токен агента не привязан ни к имени, ни к пулу.
 

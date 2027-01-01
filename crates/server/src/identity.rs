@@ -15,6 +15,7 @@ use axum::http::header::AUTHORIZATION;
 use axum::middleware::{self, Next};
 use axum::response::Response as HttpResponse;
 use ostro_blob::{is_sha256, sha256};
+use ostro_store::Actor;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use tokio::sync::watch;
@@ -42,6 +43,13 @@ pub const FOR: &str = "x-ostro-for";
 
 /// On a refusal of the server that passed a request on, and not of the person it was from.
 pub const OF_SERVER: &str = "x-ostro-refused-server";
+
+/// The most that one row of the record of who did what takes in a batch of the leader's.
+pub const MOST_AUDIT_BYTES: usize = 256 * 1024;
+/// How much of it is left for what was done. Only the rows that are written in a batch need it, and those have names of
+/// 250 bytes at most, two in the details and one as the target, of which JSON may write a byte as six. `Revoke` takes a
+/// role and a subject of 4,096 bytes each, so its row can be larger, but that is no part of a batch.
+const WHAT_WAS_DONE: usize = 8 * 1024;
 
 /// How long after a look at the file of tokens the next one is.
 const LOOK: Duration = Duration::from_secs(1);
@@ -141,6 +149,35 @@ impl Principal {
     /// Whether this caller's word for who somebody else is counts.
     fn may_speak_for_others(&self) -> bool {
         self.has_token_in(SERVERS)
+    }
+
+    /// Who the record of who did what says made a change. An error must stop the change: what cannot be recorded is not
+    /// done. The file of tokens and another server may say more, and other things, than is taken from outside.
+    pub fn actor(&self) -> Result<Actor, Status> {
+        let via = match &self.proven {
+            Proven::OnBehalfOf { by, .. } => by.clone(),
+            _ => String::new(),
+        };
+        let actor = if self.proven.by_nobody() {
+            Actor { via, ..Actor::default() }
+        } else {
+            Actor { name: self.name.clone(), proven: self.proven.word().into(), groups: self.groups.clone(), via }
+        };
+        let texts = [&actor.name, &actor.proven, &actor.via];
+        if texts.into_iter().chain(&actor.groups).any(|text| text.contains('\0')) {
+            return Err(Status::failed_precondition(
+                "nothing was changed: the name of this caller, of one of its groups or of the server that passed the \
+                 call on has a zero character, which the record of who did what cannot hold",
+            ));
+        }
+        let (bytes, most) = (actor.bytes(), MOST_AUDIT_BYTES - WHAT_WAS_DONE);
+        if bytes > most {
+            return Err(Status::failed_precondition(format!(
+                "nothing was changed: the name and the groups of this caller have {bytes} bytes, and the record of who \
+                 did what holds {most}"
+            )));
+        }
+        Ok(actor)
     }
 
     /// The value of [`FOR`] with which a server passes this caller's request on. An error must keep the request here,
@@ -509,13 +546,15 @@ pub fn is_name(name: &str) -> bool {
     !name.trim().is_empty()
 }
 
+/// Those that take no room, those that end a line for some readers, and those that turn the direction of the text around
+/// them.
+pub fn unseen(one: char) -> bool {
+    one.is_control()
+        || matches!(one, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+}
+
 /// Whether a name from outside is one that a reader sees whole, and as it is, wherever it is written.
 pub fn is_plain(name: &str) -> bool {
-    // Those that take no room, and those that turn the direction of the text around them.
-    let unseen = |one: char| {
-        one.is_control()
-            || matches!(one, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
-    };
     is_name(name) && name.trim() == name && name.len() <= LONGEST_NAME && !name.contains(unseen)
 }
 
@@ -900,7 +939,7 @@ mod tests {
             ["", " ", " zoe", "zoe ", "\u{a0}zoe", "zoe\n", "z\noe", "zoe\0", "zoe\u{1b}[31m", "zoe\u{85}x"]
                 .map(str::to_owned)
                 .to_vec();
-        for (first, last) in [('\u{200b}', '\u{200f}'), ('\u{202a}', '\u{202e}'), ('\u{2060}', '\u{2069}')] {
+        for (first, last) in [('\u{200b}', '\u{200f}'), ('\u{2028}', '\u{202e}'), ('\u{2060}', '\u{2069}')] {
             wrong.extend((first..=last).map(|unseen| format!("zoe{unseen}x")));
         }
         wrong.extend(["zoe\u{feff}x".into(), "x".repeat(257), "\u{eb}".repeat(129)]);
@@ -1000,5 +1039,46 @@ mod tests {
         let (group, unasked) = (of(&callers).await, of(&open).await);
         assert!(group.contains("\"client\"") && group.contains(SERVERS) && !group.contains("OSTRO_TOKENS"), "{group}");
         assert!(unasked.contains("OSTRO_TOKENS") && !unasked.contains(SERVERS), "{unasked}");
+    }
+
+    #[test]
+    fn the_record_names_a_caller_as_it_is_or_not_at_all() {
+        let of = |name: &str, groups: &[&str], proven| Principal {
+            name: name.into(),
+            groups: groups.iter().map(|&group| group.into()).collect(),
+            proven,
+        };
+        let by = |by: &str, proven| Proven::OnBehalfOf { by: by.into(), proven: Box::new(proven) };
+        let other = || Proven::Other(serde_json::json!({"mtls": {"serial": "not-for-the-record"}}));
+        let actor = |name: &str, proven: &str, groups: &[&str], via: &str| Actor {
+            name: name.into(),
+            proven: proven.into(),
+            groups: groups.iter().map(|&group| group.into()).collect(),
+            via: via.into(),
+        };
+        for (caller, wanted) in [
+            (Principal::anonymous(), actor("", "", &[], "")),
+            (of("anonymous", &[], by("s2", Proven::Anonymous)), actor("", "", &[], "s2")),
+            (of("anonymous", &["g"], Proven::Token), actor("anonymous", "token", &["g"], "")),
+            (of("alice", &["g", "h"], other()), actor("alice", "mtls", &["g", "h"], "")),
+            (of("alice", &["g"], by("s2", by("s1", other()))), actor("alice", "mtls", &["g"], "s2")),
+        ] {
+            assert_eq!(caller.actor().unwrap(), wanted);
+        }
+        let groups = ["g", "h\0"];
+        for zero in [
+            of("a\0", &[], Proven::Token),
+            of("a", &groups, Proven::Token),
+            of("a", &[], by("s\0", Proven::Token)),
+            of("a", &[], Proven::Other("w\0".into())),
+        ] {
+            let status = zero.actor().unwrap_err();
+            assert!(status.code() == Code::FailedPrecondition && status.message().contains("zero"), "{status}");
+        }
+        // To the byte: with what was done the row is as large as a batch keeps room for.
+        let most = MOST_AUDIT_BYTES - WHAT_WAS_DONE - "token".len();
+        assert!(of(&"n".repeat(most), &[], Proven::Token).actor().is_ok());
+        let status = of(&"n".repeat(most + 1), &[], Proven::Token).actor().unwrap_err();
+        assert!(status.message().contains("253953 bytes") && !status.message().contains("nn"), "{status}");
     }
 }

@@ -62,6 +62,8 @@ The journal is split into one partition for each day, in UTC. The leader makes t
 
 A server that runs alone writes no snapshots, so nothing is dropped for it.
 
+A new leader needs only the partition of the day in which it begins. It makes the days ahead beside its work. So a long transaction that reads the journal from outside, such as a dump, delays them, and does not stop a server from leading while today's partition is there.
+
 The database can also record which days have been archived. Once archiving has begun, a day that is not recorded as archived is not dropped. No server or command of %product% archives yet.
 
 Run keys are not dropped. They stay for good, so a key is not used twice even when its run is long gone.

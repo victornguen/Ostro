@@ -15,11 +15,12 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use ostro_core::fact::{self, Fact};
+use ostro_core::fact::{self, Fact, Trigger};
 use ostro_core::leader::{Input, Leader, MAX_FACTS, Output, PARAMS_ROOM, Refusal, Reply as CoreReply};
 use ostro_core::model::{Ms, RunId};
 use ostro_proto::v2::ToAgent;
-use ostro_store::{Held, MOST_BYTES, MOST_ROWS, NewFact, NewKey, Store, StoreError};
+use ostro_store::{Actor, Held, MOST_BYTES, MOST_ROWS, NewAudit, NewFact, NewKey, Store, StoreError};
+use serde_json::json;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, sleep_until, timeout_at};
@@ -28,6 +29,7 @@ use tracing::{info, warn};
 
 use crate::clock::Clock;
 use crate::hub::{Answer, Command, Hub, Read, Reply};
+use crate::identity::MOST_AUDIT_BYTES;
 use crate::node::stopped;
 use crate::standby::{self, Built, Follower, Recent};
 use crate::wire;
@@ -39,14 +41,16 @@ const BATCH: Duration = Duration::from_millis(10);
 /// After a batch failed before `COMMIT`: nothing was written, so the same batch is tried again.
 const RETRY: Duration = Duration::from_millis(50);
 const UPKEEP: Duration = Duration::from_secs(3600);
-// One output is one batch. Besides its facts it writes a key row per run it creates, and the core starts another
-// run only while room for a whole one is left: a few hundred at most, within the difference.
+/// After the days ahead could not be made, as somebody was reading.
+const UPKEEP_AGAIN: Duration = Duration::from_secs(60);
+// One output is one batch. Besides its facts it writes an audit row, and a key row per run it creates, and the core
+// starts another run only while room for a whole one is left: a few hundred at most, within the difference.
 const _: () = assert!(MAX_FACTS + 500 <= MOST_ROWS, "an output must fit one batch");
 // In bytes: the large fact of its input (an IR at most, or a run's params with its flow's defaults, which are part
 // of an IR), the runs a schedule creates up to `PARAMS_ROOM` and the one that passes it (its defaults, again part
-// of an IR), and every other fact under 1 KiB.
+// of an IR), every other fact under 1 KiB, and its audit row.
 const _: () = assert!(
-    2 * wire::MOST_IR_BYTES + wire::MOST_PARAMS_BYTES + PARAMS_ROOM + MAX_FACTS * 1024 <= MOST_BYTES,
+    2 * wire::MOST_IR_BYTES + wire::MOST_PARAMS_BYTES + PARAMS_ROOM + MAX_FACTS * 1024 + MOST_AUDIT_BYTES <= MOST_BYTES,
     "an output must fit one batch"
 );
 /// Commands the gateway may queue for the leader before it has to wait.
@@ -77,6 +81,18 @@ struct Key {
 struct Rows {
     facts: Vec<Encoded>,
     keys: Vec<Key>,
+    audit: Vec<NewAudit>,
+}
+
+impl Rows {
+    fn count(&self) -> usize {
+        self.facts.len() + self.keys.len() + self.audit.len()
+    }
+
+    /// As the journal counts them.
+    fn bytes(&self) -> usize {
+        self.facts.iter().map(|fact| fact.payload.len()).chain(self.audit.iter().map(NewAudit::bytes)).sum()
+    }
 }
 
 /// What leaves once an output's facts are committed.
@@ -99,10 +115,6 @@ struct Batch {
 impl Batch {
     fn new() -> Self {
         Self { rows: Rows::default(), bytes: 0, releases: Vec::new(), due: Instant::now() + BATCH, failed: false }
-    }
-
-    fn count(&self) -> usize {
-        self.rows.facts.len() + self.rows.keys.len()
     }
 }
 
@@ -154,8 +166,8 @@ pub async fn lead(
     let clock = Clock::new(held.now, Instant::now());
     // The node looked before it asked for the lease. Nothing is changed here: a change may take longer than the lease.
     timeout_at(valid_until, plain.check_schema()).await.context("reading what the schema has took too long")??;
-    // Before the first batch, which needs a partition for today.
-    timeout_at(valid_until, plain.keep_fact_partitions()).await.context("making partitions took too long")??;
+    // Before the first batch, which needs a partition for today. The days ahead can wait for who reads the tables now.
+    timeout_at(valid_until, plain.keep_today()).await.context("making partitions took too long")??;
     let mut upkeep = JoinSet::new(); // stops its task when the term ends
     upkeep.spawn(keep_partitions(plain.clone()));
 
@@ -193,12 +205,12 @@ pub async fn lead(
             () = stopped(stop) => break,
             done = written(&mut term.writing) => term.written(done)?,
             () = sleep_until(write_at.unwrap_or(now)), if write_at.is_some() => term.write(),
-            () = sleep_until(wakeup.unwrap_or(now)), if wakeup.is_some() && room => term.decide(Input::Tick, None)?,
+            () = sleep_until(wakeup.unwrap_or(now)), if wakeup.is_some() && room => term.decide(Input::Tick, None, None)?,
             read = reads.recv(), if room => term.read(read.context("the gateway is gone")?)?,
             command = commands.recv(), if room => {
-                let Command { input, reply, session } = command.context("the gateway is gone")?;
+                let Command { input, reply, session, by } = command.context("the gateway is gone")?;
                 term.follow(&input, session);
-                term.decide(input, reply)?;
+                term.decide(input, reply, by)?;
             }
         }
     }
@@ -230,7 +242,11 @@ impl Leading<'_> {
         }
     }
 
-    fn decide(&mut self, input: Input, reply: Option<Reply>) -> anyhow::Result<()> {
+    fn decide(&mut self, input: Input, reply: Option<Reply>, by: Option<Actor>) -> anyhow::Result<()> {
+        let gone = match &input {
+            Input::AgentGone { agent } if by.is_some() => Some(agent.clone()),
+            _ => None,
+        };
         let output = self.leader.decide(input, self.clock.now());
         if let Some(fault) = output.fault {
             bail!("the core made a fact it cannot fold: {fault}");
@@ -239,6 +255,15 @@ impl Leading<'_> {
         self.leader.ids_left()?;
         let answer = reply.map(|reply| (reply, answer(&output)));
         let Output { facts, effects, ended, .. } = output;
+        // The time of its facts, which is one, or else what the core would give one now.
+        let at = facts.last().map_or_else(|| self.clock.now().max(self.leader.state().time()), Fact::at);
+        let audit = by.and_then(|by| {
+            // Recorded also if it says nothing new or the agent had nothing: which agents there are is no fact, and a
+            // person has said that a worker is dead.
+            let gone = gone.map(|agent| ("AgentGone", agent, json!({})));
+            let (action, target, details) = gone.or_else(|| facts.iter().find_map(done))?;
+            Some(NewAudit { at, by, action, target, details })
+        });
         for fact in &facts {
             self.recent.note(fact);
         }
@@ -252,22 +277,22 @@ impl Leading<'_> {
             Some((agent, session, message))
         });
         let messages = messages.collect();
-        self.queue(facts, Release { messages, reply: answer })
+        self.queue(facts, audit, Release { messages, reply: answer })
     }
 
     /// Answers from the state as it will be once everything decided so far is committed.
     fn read(&mut self, read: Read) -> anyhow::Result<()> {
         let state = (self.leader.state(), self.decided);
         let (reply, answer) = standby::answer(read, state, &self.recent, Some(&self.leader), &mut self.built);
-        self.queue(Vec::new(), Release { messages: Vec::new(), reply: Some((reply, answer)) })
+        self.queue(Vec::new(), None, Release { messages: Vec::new(), reply: Some((reply, answer)) })
     }
 
-    fn queue(&mut self, facts: Vec<Fact>, release: Release) -> anyhow::Result<()> {
-        if facts.is_empty() && self.open.is_empty() && self.writing.is_none() {
+    fn queue(&mut self, facts: Vec<Fact>, audit: Option<NewAudit>, release: Release) -> anyhow::Result<()> {
+        if facts.is_empty() && audit.is_none() && self.open.is_empty() && self.writing.is_none() {
             // Everything it may depend on is committed.
             return self.release(vec![release]);
         }
-        let mut rows = Rows::default();
+        let mut rows = Rows { audit: audit.into_iter().collect(), ..Rows::default() };
         for fact in &facts {
             if let Fact::RunCreated { run, flow, key, .. } = fact {
                 rows.keys.push(Key { flow: flow.clone(), key: key.clone(), run: *run });
@@ -275,20 +300,20 @@ impl Leading<'_> {
             let (kind, payload) = fact::encode(fact).context("a fact cannot be encoded")?;
             rows.facts.push(Encoded { at: fact.at(), kind, payload });
         }
-        let (count, bytes) =
-            (rows.facts.len() + rows.keys.len(), rows.facts.iter().map(|f| f.payload.len()).sum::<usize>());
-        // Its facts must be committed together, and the journal takes no larger batch.
+        let (count, bytes) = (rows.count(), rows.bytes());
+        // Its rows must be committed together, and the journal takes no larger batch.
         if count > MOST_ROWS || bytes > MOST_BYTES {
             bail!("an output of {count} rows and {bytes} bytes does not fit in a batch");
         }
         self.decided += i64::try_from(rows.facts.len())?;
-        let fits = |batch: &Batch| batch.count() + count <= MOST_ROWS && batch.bytes + bytes <= MOST_BYTES;
+        let fits = |batch: &Batch| batch.rows.count() + count <= MOST_ROWS && batch.bytes + bytes <= MOST_BYTES;
         if !self.open.back().is_some_and(fits) {
             self.open.push_back(Batch::new());
         }
         if let Some(batch) = self.open.back_mut() {
             batch.rows.facts.append(&mut rows.facts);
             batch.rows.keys.append(&mut rows.keys);
+            batch.rows.audit.append(&mut rows.audit);
             batch.bytes += bytes;
             batch.releases.push(release);
         }
@@ -315,7 +340,7 @@ impl Leading<'_> {
                 rows.facts.iter().map(|f| NewFact { at: f.at, kind: f.kind, payload: &f.payload }).collect();
             let keys: Vec<NewKey<'_>> =
                 rows.keys.iter().map(|k| NewKey { flow: &k.flow, key: &k.key, run: k.run, generation: 1 }).collect();
-            let result = own.append(epoch, prev_seq, &facts, &keys, LEASE).await;
+            let result = own.append(epoch, prev_seq, &facts, &keys, &rows.audit, LEASE).await;
             drop((facts, keys));
             (sent, rows, result)
         });
@@ -338,7 +363,7 @@ impl Leading<'_> {
                     // Ids only: values and params may hold secrets.
                     warn!(epoch = self.epoch, facts = %describe(&rows), "the journal refused a batch: {error}");
                 }
-                let bytes = rows.facts.iter().map(|f| f.payload.len()).sum();
+                let bytes = rows.bytes();
                 let batch = Batch { rows, bytes, releases, due: Instant::now(), failed: true };
                 self.open.push_front(batch);
                 self.retry_at = Some(Instant::now() + RETRY);
@@ -364,6 +389,25 @@ impl Leading<'_> {
         }
         Ok(())
     }
+}
+
+/// What a fact says a caller did: the name of the call, what it was done to, and the details. `None` for a fact that
+/// the system makes by itself. Each of the others comes of its own call alone, once at most, and only if that changed
+/// something; an output also has facts of whatever was due by then.
+fn done(fact: &Fact) -> Option<(&'static str, String, serde_json::Value)> {
+    Some(match fact {
+        Fact::FlowActivated { flow, version, .. } => ("PutFlow", flow.clone(), json!({"version": version})),
+        Fact::FlowDeactivated { flow, .. } => ("Deactivate", flow.clone(), json!({})),
+        Fact::SchedulePaused { flow, paused, .. } => ("SetPaused", flow.clone(), json!({"paused": paused})),
+        Fact::LimitSet { name, capacity, .. } => ("SetLimit", name.clone(), json!({"capacity": capacity})),
+        // Never the parameters: they may be large, or secret.
+        Fact::RunCreated { run, flow, key, trigger: Trigger::Manual, .. } => {
+            ("Trigger", format!("run:{run}"), json!({"flow": flow, "key": key, "run": run}))
+        }
+        Fact::RunCancelling { run, .. } => ("Cancel", format!("run:{run}"), json!({})),
+        Fact::FeatureEnabled { feature, .. } => ("EnableFeature", feature.name().into(), json!({})),
+        _ => return None,
+    })
 }
 
 fn answer(output: &Output) -> Result<Answer, Status> {
@@ -410,7 +454,8 @@ async fn written(writing: &mut Option<Writing>) -> (Instant, Rows, Result<i64, S
 fn describe(rows: &Rows) -> String {
     let facts = rows.facts.iter().map(|fact| fact.kind.to_owned());
     let keys = rows.keys.iter().map(|key| format!("run {} {}/{}", key.run, key.flow, key.key));
-    facts.chain(keys).collect::<Vec<_>>().join(", ")
+    let audit = rows.audit.iter().map(|row| format!("who did {} of {}", row.action, row.target));
+    facts.chain(keys).chain(audit).collect::<Vec<_>>().join(", ")
 }
 
 /// Tokens carry a nonce from this, so a token is never issued twice, even after lost writes.
@@ -422,11 +467,14 @@ fn seed() -> std::io::Result<u64> {
 
 async fn keep_partitions(store: Store) {
     loop {
-        sleep(UPKEEP).await;
-        for result in [store.keep_fact_partitions().await, store.drop_old_fact_partitions().await] {
-            if let Err(error) = result {
-                warn!("journal partitions: {error}");
-            }
+        let made = store.keep_partitions().await;
+        let pause = if made.is_ok() { UPKEEP } else { UPKEEP_AGAIN };
+        if let Err(error) = made {
+            warn!("journal partitions: {error}");
+        }
+        sleep(pause).await;
+        if let Err(error) = store.drop_old_fact_partitions().await {
+            warn!("journal partitions: {error}");
         }
     }
 }
@@ -471,7 +519,7 @@ mod tests {
             };
             let ask = |input| {
                 let (reply, answer) = oneshot::channel();
-                assert!(inbox.try_send(Command { input, reply: Some(reply), session: None }).is_ok());
+                assert!(inbox.try_send(Command { input, reply: Some(reply), session: None, by: None }).is_ok());
                 answer
             };
 
@@ -497,6 +545,54 @@ mod tests {
         tokio::select! {
             ended = led => panic!("the term ended: {ended:?}"),
             done = tokio::time::timeout(Duration::from_secs(10), test) => done.unwrap(),
+        }
+    }
+
+    /// An output also has facts of what was due by then, so that there are facts says nothing of the call.
+    #[test]
+    fn a_call_that_changed_nothing_has_no_row_when_a_schedule_was_due() {
+        let schedule = json!({"schedule": {"kind": "every", "ms": 1000, "anchor": 0, "interval": false}});
+        let limit = |capacity| Input::SetLimit { name: "l".into(), capacity };
+        let mut leader = Leader::take_over(ostro_core::state::State::default(), 1, 7, 0);
+        leader.decide(limit(1), 0);
+        leader.decide(Input::PutFlow(flow("f", &[task("a", json!({}))], schedule)), 0);
+        for (capacity, at, wanted) in
+            [(1, 1000, None), (2, 2000, Some(("SetLimit", "l".to_owned(), json!({"capacity": 2}))))]
+        {
+            let facts = leader.decide(limit(capacity), at).facts;
+            assert!(facts.iter().any(|fact| matches!(fact, Fact::RunCreated { .. })), "{facts:?}");
+            assert_eq!(facts.iter().filter_map(done).collect::<Vec<_>>(), Vec::from_iter(wanted));
+        }
+    }
+    /// The journal refuses a batch over its limits for good, and a leader that had counted less would step down.
+    #[tokio::test]
+    async fn a_batch_with_audit_rows_is_counted_as_the_journal_counts_it() {
+        let row = |bytes| NewAudit {
+            at: 1,
+            by: Actor { name: "a".repeat(bytes - 2), ..Actor::default() }, // the details have two
+            action: "",
+            target: String::new(),
+            details: json!({}),
+        };
+        let fact = || Encoded { at: 1, kind: "test", payload: vec![0; 10] };
+        let key = || Key { flow: "f".into(), key: "k".into(), run: 1 };
+        let most_rows = (0..MOST_ROWS - 2).map(|_| row(2)).collect();
+        for (audit, over) in [(most_rows, 2), (vec![row(MOST_BYTES - 12), row(2)], 3)] {
+            let store = Store::memory();
+            store.take_over("node", "http://node.test", LEASE).await.unwrap().unwrap();
+            let mut rows = Rows { facts: vec![fact()], keys: vec![key()], audit };
+            assert!(rows.count() == MOST_ROWS || rows.bytes() == MOST_BYTES, "{} {}", rows.count(), rows.bytes());
+            rows.audit.push(row(over));
+            let facts = [NewFact { at: 1, kind: "test", payload: &rows.facts[0].payload }];
+            let keys = [NewKey { flow: "f", key: "k", run: 1, generation: 1 }];
+            let refused = store.append(1, 0, &facts, &keys, &rows.audit, LEASE).await;
+            let counted = (rows.count(), rows.bytes());
+            assert!(
+                matches!(refused, Err(StoreError::TooBig { rows, bytes }) if (rows, bytes) == counted),
+                "{refused:?}"
+            );
+            rows.audit.pop();
+            assert_eq!(store.append(1, 0, &facts, &keys, &rows.audit, LEASE).await.unwrap(), 1);
         }
     }
 }

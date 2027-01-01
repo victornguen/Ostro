@@ -8,7 +8,7 @@ description: Все команды и параметры python -m ostro, ostro-
 | Программа | Команды |
 | --- | --- |
 | [`python -m ostro`](#python-m-ostro) | [compile](#compile), [run](#run) |
-| [`ostro-server`](#ostro-server) | [serve](#serve), [check-flow](#check-flow), [local](#local), [put-flow](#put-flow), [deactivate](#deactivate), [pause](#pause), [resume](#resume), [set-limit](#set-limit), [trigger](#trigger), [cancel](#cancel), [get-run](#get-run), [agent-gone](#agent-gone), [enable-feature](#enable-feature), [leader](#leader), [put-role](#put-role), [delete-role](#delete-role), [grant](#grant), [revoke](#revoke), [access](#access), [whoami](#whoami) |
+| [`ostro-server`](#ostro-server) | [serve](#serve), [check-flow](#check-flow), [local](#local), [put-flow](#put-flow), [deactivate](#deactivate), [pause](#pause), [resume](#resume), [set-limit](#set-limit), [trigger](#trigger), [cancel](#cancel), [get-run](#get-run), [agent-gone](#agent-gone), [enable-feature](#enable-feature), [leader](#leader), [put-role](#put-role), [delete-role](#delete-role), [grant](#grant), [revoke](#revoke), [access](#access), [whoami](#whoami), [audit](#audit) |
 | [`ostro-agent`](#ostro-agent) | принимает команду запуска раннера |
 
 У программы, собранной с SDK для Rust или Go, есть две собственные команды: `ostro compile` и `ostro task`. См. [«Написать поток на Rust или Go»](/ru/guides/rust-and-go#собрать-опубликовать-и-запустить).
@@ -102,6 +102,7 @@ python -m ostro run MODULE[:FLOW] [--param NAME=VALUE]... [--params FILE] [--par
 | Сообщение | Когда |
 | --- | --- |
 | `… may not call …: it needs the permission …` | Серверы спрашивают, кто обращается, и ни одна ваша [роль](/ru/guides/roles) или [сервис, который решает](/ru/guides/policy-service), не разрешает эту команду. |
+| `nothing was changed: the name … of this caller …` | [Запись о том, кто что сделал](/ru/guides/audit#когда-изменение-нельзя-записать), не может вместить имя и группы вызывающего. |
 | `this node is a standby` | Ни один сервер из списка не лидер. |
 | `the leader stepped down; the change may or may not have been made` | Тем временем сменился лидер. Проверьте, затем повторите. |
 
@@ -313,6 +314,31 @@ ostro-server whoami
 ```
 
 Выводит ваше имя, как оно подтверждено, ваши группы, роли и разрешения, по строке на каждое, и последней строкой `decided by`: `roles` или [`webhook`](/ru/guides/policy-service). Роль не нужна.
+
+### audit
+
+```sh
+ostro-server audit [--actor NAME] [--action CALL] [--target TEXT] [--since TIME] [--limit N] [--before PLACE]
+```
+
+Выводит, кто что изменил, начиная с самого нового, по строке на изменение: номер, время, кто, как подтверждено имя, сервер, передавший вызов, вызов, цель и подробности, разделенные табуляцией. Каждый фильтр сравнивает весь текст. `--since` — это время, например `2027-01-31T09:00:00Z`. Без `--limit` строк не больше 100, а сам лимит — от 1 до 1 000. Последняя строка `more` подсказывает параметр `--before` для следующей страницы. Нужно `admin`. См. [«Кто что сделал»](/ru/guides/audit).
+
+| Параметр | Какие строки |
+| --- | --- |
+| `--actor NAME` | с этим именем, как бы оно ни было подтверждено. `--actor ""` дает строки без имени |
+| `--action CALL` | этого вызова, например `Trigger` |
+| `--target TEXT` | с этой целью: поток, `run:ID`, лимит, агент, возможность, роль или субъект |
+| `--since TIME` | начиная с этого времени, например `2027-01-31T09:00:00Z`; вместо `Z` можно указать смещение, например `+03:00` |
+| `--limit N` | не больше стольких: от 1 до 1 000, без параметра — 100 |
+| `--before PLACE` | следующая страница |
+
+| Сообщение | Когда |
+| --- | --- |
+| `--since is a time as 2027-01-31T09:00:00Z` | у времени другой вид |
+| `--limit is a number` | значение `--limit` — не число |
+| `limit: must be 1 to 1000` | число вне этих границ |
+| `--before is what the last line of an answer says` | такого значения `audit` не выводил |
+| `the answer took too long: narrow the question, with another filter or a later time to begin at` | чтение заняло больше 5 секунд: укажите в `--since` более позднее время или меньший `--limit`; фильтр, под который подходит мало строк, все равно читает каждый день |
 
 В локальном стеке из `compose.yaml` эти команды выполняются в отдельном контейнере, например `docker compose run --rm cli leader`. См. [«Запустить локальный стек»](/ru/guides/local-stack).
 

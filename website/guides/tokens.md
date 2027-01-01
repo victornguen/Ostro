@@ -15,13 +15,12 @@ A token says who calls, not what the caller may do: that is decided by [roles](/
 
 ## What you get and what you do not
 
-You get a name for every caller. The server logs each refused request as a warning, with the call and the reason, never the token. When an agent connects, the log line has its caller's name.
+You get a name for every caller. The server logs each refused request as a warning, with the call and the reason, never the token. When an agent connects, the log line has its caller's name. [The record of who did what](/guides/audit) has the name with each change that a caller makes.
 
 You do not get:
 
 - a sign-in with people's own accounts by the file alone: [connect your sign-in](/guides/sign-in) for that;
-- a tie between a token and an agent's name or pool;
-- a record of who did what.
+- a tie between a token and an agent's name or pool.
 
 The console's own files are served without a token. A [local run](/reference/cli#local) asks nobody.
 

@@ -8,6 +8,7 @@ use ostro_core::leader::Input;
 use ostro_core::model::RunId;
 use ostro_proto::console;
 use ostro_proto::v2::{Agents, GetRunReply, ToAgent};
+use ostro_store::Actor;
 use tokio::sync::{mpsc, oneshot};
 use tonic::Status;
 
@@ -43,6 +44,8 @@ pub struct Command {
     pub reply: Option<Reply>,
     /// The agent's stream that said it, by its number; `None` if no agent did.
     pub session: Option<u64>,
+    /// Who asked, for the record of who did what; `None` if no caller did.
+    pub by: Option<Actor>,
 }
 
 /// Questions any node answers from what it has folded, except `Agents`, which only a leader does.
@@ -154,7 +157,7 @@ impl Hub {
         let inner = self.lock();
         let current = Self::current(&inner, agent, session);
         if current {
-            room.send(Command { input, reply: None, session: Some(session) });
+            room.send(Command { input, reply: None, session: Some(session), by: None });
         }
         current
     }
@@ -166,7 +169,7 @@ impl Hub {
         if current {
             inner.sessions.remove(agent);
             let input = Input::AgentCut { agent: agent.to_owned() };
-            room.send(Command { input, reply: None, session: Some(session) });
+            room.send(Command { input, reply: None, session: Some(session), by: None });
         }
         current
     }

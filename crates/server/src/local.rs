@@ -332,17 +332,17 @@ async fn trigger(gateway: &Gateway, asked: Asked) -> anyhow::Result<RunId> {
     let features = FEATURES.map(|feature| Input::EnableFeature { name: feature.name().into() });
     let limits = asked.limits.into_iter().map(|(name, capacity)| Input::SetLimit { name, capacity });
     for input in features.into_iter().chain(limits).chain([Input::PutFlow(asked.flow)]) {
-        gateway.decide(input).await.map_err(refusal)?;
+        gateway.decide(input, None).await.map_err(refusal)?;
     }
     let key = format!("local-{}-{}", clock::wall(), std::process::id());
-    let (run, _) = gateway.create(id, key, &asked.params_json, asked.partition).await.map_err(refusal)?;
+    let (run, _) = gateway.create(id, key, &asked.params_json, asked.partition, None).await.map_err(refusal)?;
     Ok(run)
 }
 
 /// Whether the run is being cancelled or has ended. If not, the node does not lead at the moment, as after this machine
 /// slept, and the caller asks again.
 async fn cancel(gateway: &Gateway, run: RunId) -> bool {
-    match gateway.decide(Input::Cancel { run }).await {
+    match gateway.decide(Input::Cancel { run }, None).await {
         Ok(_) => true,
         Err(status) => status.code() == Code::NotFound,
     }

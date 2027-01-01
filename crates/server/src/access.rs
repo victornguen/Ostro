@@ -96,7 +96,7 @@ fn needs(path: &str) -> Option<Needs> {
         // The whole state has what tasks returned and what runs were given, and nothing is left out of it for anybody.
         (
             "ostro.v2.Control",
-            "GetState" | "EnableFeature" | "PutRole" | "DeleteRole" | "Grant" | "Revoke" | "GetAccess",
+            "GetState" | "EnableFeature" | "PutRole" | "DeleteRole" | "Grant" | "Revoke" | "GetAccess" | "GetAudit",
         ) => Admin,
         _ => return None,
     };

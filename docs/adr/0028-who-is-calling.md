@@ -5,6 +5,7 @@ that stays true of a server without `OSTRO_TOKENS`. Amended by 0029, which adds 
 what is said below of a server with the file holds for one with either of them.
 Amended by 0031, which says what a caller may do: a known caller has only the rights that a role gives.
 Amended by 0033, with which a session in the browser counts at the console too.
+Amended by 0034, which records who made a change.
 
 A server took every request from whoever reached its port. A client could act as an agent, declare an agent dead or
 publish a flow, and nothing could say afterwards who had done it. Roles and a record of who did what both need one thing
@@ -119,7 +120,7 @@ line that says that an agent connected has the caller's name. A request that is 
 - Signing in: OpenID Connect and a check by another service over HTTP, which 0029 adds, and a session for the browser.
   Each is one more way to prove a principal, beside the token.
 - Roles, that is, what a group may do, which 0031 adds, and tying an agent's name and pool to its token.
-- A record of who did what. The principal reaches the handlers, and no fact of the journal has it.
+- A record of who did what, which 0034 adds beside the journal. No fact of the journal has the principal.
 - TLS. Until then, tokens belong on a network that nobody else listens to, or behind a proxy that encrypts.
 
 ## Checked by

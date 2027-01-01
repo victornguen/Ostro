@@ -10,11 +10,13 @@ use tokio::time::{sleep, timeout};
 
 mod access;
 mod archive;
+mod audit;
 mod history;
 mod journal;
 mod memory;
 pub use access::{Access, AccessChange, Changed};
 pub use archive::{ArchivedDay, Archiver, Day};
+pub use audit::{Actor, AuditFilter, AuditPage, AuditRow, NewAudit};
 pub use history::{
     Blame, EndedRun, FailedTask, Gap, History, MOST_ATTEMPTS, MOST_OUTPUT_BYTES, Outcome, PastAttempt, PastOutputs,
     PastRun, PastTask, Pinned, Projector, Reach, Wanted,
@@ -85,6 +87,9 @@ pub enum StoreError {
     /// Nothing was written.
     #[error("there are {most} {what} already, which is as many as there can be")]
     Full { what: &'static str, most: i64 },
+    /// A read was given up.
+    #[error("the answer took longer than it may")]
+    Slow,
     #[error("a journal in memory has no roles")]
     NoRoles,
 }

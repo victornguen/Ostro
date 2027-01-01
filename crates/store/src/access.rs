@@ -1,6 +1,9 @@
 //! Roles and grants, which say who may do what. Rows beside the journal: no fact of it, and no part of the core's
 //! state. What a role, a permission or a subject may be is for the caller to check: here they are text.
 
+use serde_json::json;
+
+use crate::audit::{self, Actor};
 use crate::{Journal, Store, StoreError};
 
 /// All roles that somebody made, and all grants, in the order of their names.
@@ -65,9 +68,10 @@ impl Store {
         Ok(sqlx::query_scalar(VERSION).bind(self.shard).fetch_one(pool).await?)
     }
 
-    /// Makes the change if the lease is still of `epoch`. Not for a store from [`Store::connect_as`], whose one
+    /// Makes the change if the lease is still of `epoch`, and records in the same transaction that `by` asked for it. One
+    /// that changes nothing leaves no row. Not for a store from [`Store::connect_as`], whose one
     /// connection is for the journal.
-    pub async fn change_access(&self, epoch: i64, change: &AccessChange) -> Result<Changed, StoreError> {
+    pub async fn change_access(&self, epoch: i64, change: &AccessChange, by: &Actor) -> Result<Changed, StoreError> {
         let Journal::Postgres(pool) = &self.journal else { return Err(StoreError::NoRoles) };
         let mut writes = pool.begin().await?;
         // The leader's batches wait for the row that is locked next, and so does the next takeover, which does not know
@@ -84,7 +88,8 @@ impl Store {
         let there = "select exists (select from access_role where shard = $1 and name = $2)";
         // What there can be too many of after this change, and what `PutRole` replaced.
         let (mut more, mut replaced) = (None, None);
-        let done = match change {
+        // Whether anything is changed, and the row about it.
+        let (anything, row) = match change {
             AccessChange::PutRole { name, permissions } => {
                 let sql = "select permissions from access_role where shard = $1 and name = $2";
                 let before: Option<Vec<String>> =
@@ -93,19 +98,24 @@ impl Store {
                     more = Some(("roles", "select count(*) from access_role where shard = $1", MOST_ROLES));
                 }
                 let grants = sqlx::query_scalar(GRANTS).bind(self.shard).bind(name).fetch_one(&mut *writes).await?;
+                // No `before` is a role that was not there.
+                let details = json!({"before": before, "after": permissions, "grants": grants});
                 replaced = Some((before.unwrap_or_default(), grants));
                 let sql = "insert into access_role as r (shard, name, permissions) values ($1, $2, $3)
                            on conflict (shard, name) do update set permissions = excluded.permissions
                            where r.permissions <> excluded.permissions";
-                sqlx::query(sql).bind(self.shard).bind(name).bind(permissions).execute(&mut *writes).await?
+                let done = sqlx::query(sql).bind(self.shard).bind(name).bind(permissions).execute(&mut *writes).await?;
+                (done.rows_affected() > 0, ("PutRole", name, details))
             }
             AccessChange::DeleteRole { name } => {
                 let grants = sqlx::query_scalar(GRANTS).bind(self.shard).bind(name).fetch_one(&mut *writes).await?;
                 if grants > 0 {
                     return Err(StoreError::Granted { role: name.clone(), grants });
                 }
-                let sql = "delete from access_role where shard = $1 and name = $2";
-                sqlx::query(sql).bind(self.shard).bind(name).execute(&mut *writes).await?
+                let sql = "delete from access_role where shard = $1 and name = $2 returning permissions";
+                let before: Option<Vec<String>> =
+                    sqlx::query_scalar(sql).bind(self.shard).bind(name).fetch_optional(&mut *writes).await?;
+                (before.is_some(), ("DeleteRole", name, json!({"before": before})))
             }
             AccessChange::Grant { subject, role, built_in } => {
                 if !built_in && !sqlx::query_scalar(there).bind(self.shard).bind(role).fetch_one(&mut *writes).await? {
@@ -113,7 +123,8 @@ impl Store {
                 }
                 more = Some(("grants", "select count(*) from access_grant where shard = $1", MOST_GRANTS));
                 let sql = "insert into access_grant (shard, subject, role) values ($1, $2, $3) on conflict do nothing";
-                sqlx::query(sql).bind(self.shard).bind(subject).bind(role).execute(&mut *writes).await?
+                let done = sqlx::query(sql).bind(self.shard).bind(subject).bind(role).execute(&mut *writes).await?;
+                (done.rows_affected() > 0, ("Grant", subject, json!({"role": role})))
             }
             AccessChange::Revoke { subject, role, built_in } => {
                 let sql = "delete from access_grant where shard = $1 and subject = $2 and role = $3";
@@ -124,10 +135,10 @@ impl Store {
                 {
                     return Err(StoreError::NoRole(role.clone()));
                 }
-                done
+                (done.rows_affected() > 0, ("Revoke", subject, json!({"role": role})))
             }
         };
-        let changed = Changed { anything: done.rows_affected() > 0, role: replaced };
+        let changed = Changed { anything, role: replaced };
         if !changed.anything {
             return Ok(changed);
         }
@@ -139,6 +150,8 @@ impl Store {
         let sql = "insert into access_version as v (shard, version) values ($1, 1)
                    on conflict (shard) do update set version = v.version + 1";
         sqlx::query(sql).bind(self.shard).execute(&mut *writes).await?;
+        let (action, target, details) = row;
+        audit::add(&mut writes, (self.shard, epoch), by, (action, target, details)).await?;
         writes.commit().await.map_err(StoreError::Unknown)?;
         Ok(changed)
     }

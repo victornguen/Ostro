@@ -162,11 +162,15 @@ async fn older_node() -> String {
 
 /// In the middle of an upgrade. The end-to-end test below has such a node before the one that leads.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_command_line_says_that_an_older_build_cannot_pause() {
+async fn the_command_line_says_what_an_older_build_cannot_do() {
     let older = older_node().await;
-    for name in ["pause", "resume"] {
-        let (succeeded, told) = command(std::slice::from_ref(&older), &[name, "f"]);
-        assert!(!succeeded && told.contains("the leader runs an older build, which cannot pause a schedule"), "{told}");
+    let pause = "pause a schedule";
+    for (arguments, cannot) in
+        [(&["pause", "f"][..], pause), (&["resume", "f"], pause), (&["audit"], "say who did what")]
+    {
+        let (succeeded, told) = command(std::slice::from_ref(&older), arguments);
+        let why = format!("the leader runs an older build, which cannot {cannot}");
+        assert!(!succeeded && told.contains(&why), "{told}");
     }
 }
 

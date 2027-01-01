@@ -8,7 +8,7 @@ description: Every command and option of python -m ostro, ostro-server and ostro
 | Program | Commands |
 | --- | --- |
 | [`python -m ostro`](#python-m-ostro) | [compile](#compile), [run](#run) |
-| [`ostro-server`](#ostro-server) | [serve](#serve), [check-flow](#check-flow), [local](#local), [put-flow](#put-flow), [deactivate](#deactivate), [pause](#pause), [resume](#resume), [set-limit](#set-limit), [trigger](#trigger), [cancel](#cancel), [get-run](#get-run), [agent-gone](#agent-gone), [enable-feature](#enable-feature), [leader](#leader), [put-role](#put-role), [delete-role](#delete-role), [grant](#grant), [revoke](#revoke), [access](#access), [whoami](#whoami) |
+| [`ostro-server`](#ostro-server) | [serve](#serve), [check-flow](#check-flow), [local](#local), [put-flow](#put-flow), [deactivate](#deactivate), [pause](#pause), [resume](#resume), [set-limit](#set-limit), [trigger](#trigger), [cancel](#cancel), [get-run](#get-run), [agent-gone](#agent-gone), [enable-feature](#enable-feature), [leader](#leader), [put-role](#put-role), [delete-role](#delete-role), [grant](#grant), [revoke](#revoke), [access](#access), [whoami](#whoami), [audit](#audit) |
 | [`ostro-agent`](#ostro-agent) | takes the runner host's command |
 
 A program built with the Rust or Go SDK has two commands of its own, `ostro compile` and `ostro task`. See [Write a flow in Rust or Go](/guides/rust-and-go#build-publish-and-run).
@@ -112,6 +112,7 @@ Where a command refuses, the message is the server's. These can come from any co
 | Message | When |
 | --- | --- |
 | `… may not call …: it needs the permission …` | The servers ask who calls, and no [role](/guides/roles) of yours, or [the service that decides](/guides/policy-service), allows the command. |
+| `nothing was changed: the name … of this caller …` | [The record of who did what](/guides/audit#when-a-change-cannot-be-recorded) cannot hold the caller's name and groups. |
 | `this node is a standby` | No server in the list leads. |
 | `the leader stepped down; the change may or may not have been made` | The leader changed meanwhile. Look, then ask again. |
 
@@ -354,6 +355,31 @@ ostro-server whoami
 ```
 
 Prints your name, how it was proven, your groups, roles and permissions, one line each, and last `decided by`: `roles` or [`webhook`](/guides/policy-service). It needs no role.
+
+### audit
+
+```sh
+ostro-server audit [--actor NAME] [--action CALL] [--target TEXT] [--since TIME] [--limit N] [--before PLACE]
+```
+
+Prints who changed what, the newest first, one line for each change: the number, the time, the actor, how the name was proven, the server that passed the call on, the call, the target and the details, separated by tabs. Each filter takes the whole text. `--since` is a time such as `2027-01-31T09:00:00Z`. Without `--limit` there are at most 100 lines, and the limit is 1 to 1,000. A last line `more` gives the `--before` option for the next page. It needs `admin`. See [Who did what](/guides/audit).
+
+| Option | Which rows |
+| --- | --- |
+| `--actor NAME` | of this name, whatever the proof. `--actor ""` gives the rows without a name |
+| `--action CALL` | of this call, as `Trigger` |
+| `--target TEXT` | of this target: a flow, `run:ID`, a limit, an agent, a feature, a role or a subject |
+| `--since TIME` | from this time on, as `2027-01-31T09:00:00Z`; an offset such as `+03:00` may stand for the `Z` |
+| `--limit N` | at most this many: 1 to 1,000, and 100 without the option |
+| `--before PLACE` | the page that follows |
+
+| Message | When |
+| --- | --- |
+| `--since is a time as 2027-01-31T09:00:00Z` | the time has another form |
+| `--limit is a number` | the value of `--limit` is not a number |
+| `limit: must be 1 to 1000` | the number is outside these limits |
+| `--before is what the last line of an answer says` | the value is not one that `audit` printed |
+| `the answer took too long: narrow the question, with another filter or a later time to begin at` | reading took longer than 5 seconds: give a later `--since` or a smaller `--limit`; a filter that matches few rows still reads every day |
 
 In the local stack of `compose.yaml`, these commands run in a container of their own, for example
 `docker compose run --rm cli leader`. See [Local stack](/guides/local-stack).

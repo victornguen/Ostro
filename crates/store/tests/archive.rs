@@ -46,7 +46,7 @@ impl Journal {
         let url = format!("{}/{name}", url.rsplit_once('/').unwrap().0);
         let plain = Store::connect(&url, 0, 2).await.unwrap();
         plain.create().await.unwrap();
-        plain.keep_fact_partitions().await.unwrap();
+        plain.keep_partitions().await.unwrap();
         let (leader, now) = lead(&url, 0).await;
         Some(Self { db: PgPool::connect(&url).await.unwrap(), url, leader, plain, now })
     }
@@ -118,7 +118,7 @@ async fn lead(url: &str, shard: i16) -> (Store, i64) {
 
 async fn append(leader: &Store, times: &[i64]) -> i64 {
     let facts: Vec<_> = times.iter().map(|&at| NewFact { at, kind: "test", payload: b"{}" }).collect();
-    leader.append(1, leader.last_seq().await.unwrap(), &facts, &[], LEASE).await.unwrap()
+    leader.append(1, leader.last_seq().await.unwrap(), &facts, &[], &[], LEASE).await.unwrap()
 }
 
 /// What an archiver does with the next day that is due, without writing it anywhere.
@@ -555,7 +555,7 @@ async fn the_facts_of_a_day_come_in_pages_and_as_they_were_written() {
         (journal.now, b"7"),
     ];
     for (seq, (at, payload)) in (0..).zip(written) {
-        journal.leader.append(1, seq, &[NewFact { at, kind: "test", payload }], &[], LEASE).await.unwrap();
+        journal.leader.append(1, seq, &[NewFact { at, kind: "test", payload }], &[], &[], LEASE).await.unwrap();
     }
     let mut archiver = journal.archiver().await;
     assert_eq!(archive(&mut archiver).await.unwrap(), done("2020-01-01", 1, 1));

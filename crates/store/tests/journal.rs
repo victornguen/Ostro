@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use ostro_store::{MOST_BYTES, NewFact, NewKey, Store, StoreError};
+use ostro_store::{Actor, AuditFilter, MOST_BYTES, NewAudit, NewFact, NewKey, Store, StoreError};
 use sqlx::postgres::PgConnectOptions;
 
 const LEASE: Duration = Duration::from_secs(10);
@@ -20,7 +20,7 @@ async fn database_in(name: &str, zone: Option<&str>) -> Option<String> {
     let url = empty_database(name, zone).await?;
     let store = Store::connect(&url, 0, 1).await.unwrap();
     store.migrate().await.unwrap();
-    store.keep_fact_partitions().await.unwrap();
+    store.keep_partitions().await.unwrap();
     Some(url)
 }
 
@@ -61,6 +61,11 @@ fn fact(at: i64, payload: &[u8]) -> NewFact<'_> {
     NewFact { at, kind: "test", payload }
 }
 
+fn row(at: i64, actor: &str) -> NewAudit {
+    let by = Actor { name: actor.into(), ..Actor::default() };
+    NewAudit { at, by, action: "Trigger", target: "run:1".into(), details: serde_json::json!({}) }
+}
+
 async fn last_seq(store: &Store) -> i64 {
     store.read_after(0, 1_000_000).await.unwrap().last().map_or(0, |entry| entry.seq)
 }
@@ -87,7 +92,7 @@ async fn waiting(observer: &sqlx::PgPool, holders: &[&str]) {
 #[tokio::test]
 async fn a_database_time_zone_does_not_move_the_partitions() {
     const DAY: i64 = 24 * 60 * 60 * 1000;
-    /// As `FACT_DAYS_AHEAD` in the store.
+    /// As in the store.
     const DAYS_AHEAD: i64 = 7;
     for (name, zone) in [("zone_east", "Etc/GMT-14"), ("zone_west", "Etc/GMT+12")] {
         let Some(url) = database_in(name, Some(zone)).await else { return };
@@ -96,7 +101,8 @@ async fn a_database_time_zone_does_not_move_the_partitions() {
         let today = held.now - held.now % DAY;
         let last = today + (DAYS_AHEAD + 1) * DAY - 1;
         let facts = [fact(held.now, b"now"), fact(last, b"last day ahead")];
-        assert_eq!(store.append(held.epoch, 0, &facts, &[], LEASE).await.unwrap(), 2, "{zone}");
+        let rows = facts.each_ref().map(|fact| row(fact.at, "alice"));
+        assert_eq!(store.append(held.epoch, 0, &facts, &[], &rows, LEASE).await.unwrap(), 2, "{zone}");
     }
 }
 
@@ -107,14 +113,14 @@ async fn inv3_a_batch_is_fenced_by_epoch_and_previous_seq() {
     let held = a.take_over("journal-fence-a", "a:1", LEASE).await.unwrap().unwrap();
     assert_eq!((held.epoch, held.last_seq), (1, 0));
     let now = held.now;
-    assert_eq!(a.append(1, 0, &[fact(now, b"1"), fact(now, b"2")], &[], LEASE).await.unwrap(), 2);
-    assert!(matches!(a.append(1, 0, &[fact(now, b"x")], &[], LEASE).await, Err(StoreError::Fenced(1))));
-    assert!(matches!(a.append(1, 5, &[fact(now, b"x")], &[], LEASE).await, Err(StoreError::Fenced(1))));
+    assert_eq!(a.append(1, 0, &[fact(now, b"1"), fact(now, b"2")], &[], &[], LEASE).await.unwrap(), 2);
+    assert!(matches!(a.append(1, 0, &[fact(now, b"x")], &[], &[], LEASE).await, Err(StoreError::Fenced(1))));
+    assert!(matches!(a.append(1, 5, &[fact(now, b"x")], &[], &[], LEASE).await, Err(StoreError::Fenced(1))));
 
     a.release(1).await.unwrap();
     let held = b.take_over("journal-fence-b", "b:1", LEASE).await.unwrap().unwrap();
     assert_eq!((held.epoch, held.last_seq), (2, 2));
-    assert!(matches!(a.append(1, 2, &[fact(now, b"x")], &[], LEASE).await, Err(StoreError::Fenced(1))));
+    assert!(matches!(a.append(1, 2, &[fact(now, b"x")], &[], &[], LEASE).await, Err(StoreError::Fenced(1))));
 
     // Two writers with the same epoch and the same previous seq, both waiting for the lease row when it comes free:
     // the second re-reads the row and finds the journal moved.
@@ -123,16 +129,17 @@ async fn inv3_a_batch_is_fenced_by_epoch_and_previous_seq() {
     let facts = [fact(now, b"3"), fact(now, b"4")];
     let mut row = observer.begin().await.unwrap();
     sqlx::query("select from core_lease for update").execute(&mut *row).await.unwrap();
-    let (one, two, ()) = tokio::join!(b.append(2, 2, &facts, &[], LEASE), c.append(2, 2, &facts, &[], LEASE), async {
-        waiting(&observer, &["journal-fence-b", "journal-fence-c"]).await;
-        row.rollback().await.unwrap();
-    });
+    let (one, two, ()) =
+        tokio::join!(b.append(2, 2, &facts, &[], &[], LEASE), c.append(2, 2, &facts, &[], &[], LEASE), async {
+            waiting(&observer, &["journal-fence-b", "journal-fence-c"]).await;
+            row.rollback().await.unwrap();
+        });
     let won = [&one, &two].iter().filter(|outcome| matches!(outcome, Ok(4))).count();
     let fenced = [&one, &two].iter().filter(|outcome| matches!(outcome, Err(StoreError::Fenced(2)))).count();
     assert_eq!((won, fenced), (1, 1), "{one:?} {two:?}");
 
     // Two standbys taking over at the same moment: the second re-reads the row and finds the lease held.
-    assert_eq!(b.append(2, 4, &[], &[], Duration::ZERO).await.unwrap(), 4);
+    assert_eq!(b.append(2, 4, &[], &[], &[], Duration::ZERO).await.unwrap(), 4);
     let (d, e) = (leader(&url, "journal-fence-d").await, leader(&url, "journal-fence-e").await);
     let mut row = observer.begin().await.unwrap();
     sqlx::query("select from core_lease for update").execute(&mut *row).await.unwrap();
@@ -160,16 +167,16 @@ async fn inv8_a_run_key_is_stored_once() {
     let a = leader(&url, "journal-run-key-a").await;
     let now = a.take_over("journal-run-key-a", "a:1", LEASE).await.unwrap().unwrap().now;
     let key = |run| NewKey { flow: "f", key: "k", run, generation: 1 };
-    assert_eq!(a.append(1, 0, &[fact(now, b"1")], &[key(7)], LEASE).await.unwrap(), 1);
+    assert_eq!(a.append(1, 0, &[fact(now, b"1")], &[key(7)], &[], LEASE).await.unwrap(), 1);
     assert_eq!(a.find_key("f", "k").await.unwrap(), Some(7));
     assert_eq!(a.find_key("f", "other").await.unwrap(), None);
 
-    let clash = a.append(1, 1, &[fact(now, b"2")], &[key(8)], LEASE).await;
+    let clash = a.append(1, 1, &[fact(now, b"2")], &[key(8)], &[], LEASE).await;
     assert!(matches!(clash, Err(StoreError::KeyClash(_))), "{clash:?}");
     assert_eq!(a.find_key("f", "k").await.unwrap(), Some(7));
     assert_eq!(a.read_after(0, 100).await.unwrap().len(), 1, "the batch's facts are not there");
     assert_eq!(a.leader().await.unwrap().unwrap().last_seq, 1);
-    assert_eq!(a.append(1, 1, &[fact(now, b"2")], &[], LEASE).await.unwrap(), 2, "the journal did not move");
+    assert_eq!(a.append(1, 1, &[fact(now, b"2")], &[], &[], LEASE).await.unwrap(), 2, "the journal did not move");
 }
 
 #[tokio::test]
@@ -177,7 +184,7 @@ async fn the_lease_is_taken_only_after_it_expires() {
     let Some(url) = database("lease").await else { return };
     let (a, b) = (leader(&url, "journal-lease-a").await, leader(&url, "journal-lease-b").await);
     let held = a.take_over("journal-lease-a", "a:1", Duration::from_millis(300)).await.unwrap().unwrap();
-    assert_eq!(a.append(1, 0, &[fact(held.now, b"1")], &[], LEASE).await.unwrap(), 1);
+    assert_eq!(a.append(1, 0, &[fact(held.now, b"1")], &[], &[], LEASE).await.unwrap(), 1);
     let observer = sqlx::PgPool::connect(&url).await.unwrap();
     let session = "select pid from pg_stat_activity where application_name = 'journal-lease-a'";
     let pid: i32 = sqlx::query_scalar(session).fetch_one(&observer).await.unwrap();
@@ -198,7 +205,7 @@ async fn the_lease_is_taken_only_after_it_expires() {
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(b.take_over("journal-lease-b", "b:1", LEASE).await.unwrap().is_none());
     // An empty batch only renews; this one until now.
-    assert_eq!(a.append(1, 1, &[], &[], Duration::ZERO).await.unwrap(), 1);
+    assert_eq!(a.append(1, 1, &[], &[], &[], Duration::ZERO).await.unwrap(), 1);
     assert!(b.leader().await.unwrap().is_none());
     let held = b.take_over("journal-lease-b", "b:1", LEASE).await.unwrap().unwrap();
     assert_eq!((held.epoch, held.last_seq), (2, 1));
@@ -231,7 +238,7 @@ async fn a_takeover_ends_a_stalled_holder() {
     let observer = sqlx::PgPool::connect(&url).await.unwrap();
     assert_eq!(sqlx::query_scalar::<_, i64>(sessions).fetch_one(&observer).await.unwrap(), 0);
     assert!(batch.commit().await.is_err());
-    assert!(matches!(a.append(1, 0, &[], &[], LEASE).await, Err(StoreError::Fenced(1))));
+    assert!(matches!(a.append(1, 0, &[], &[], &[], LEASE).await, Err(StoreError::Fenced(1))));
 }
 
 /// The connection ends while `COMMIT` waits: the caller cannot know the outcome. Before `COMMIT` it can.
@@ -245,7 +252,7 @@ async fn an_error_during_commit_is_an_unknown_outcome() {
     // Before `COMMIT`: the lease row is locked by another transaction, so the batch fails on its lock timeout.
     let mut lock = test.begin().await.unwrap();
     sqlx::query("select from core_lease for update").execute(&mut *lock).await.unwrap();
-    let early = a.append(1, 0, &[fact(now, b"1")], &[], LEASE).await;
+    let early = a.append(1, 0, &[fact(now, b"1")], &[], &[], LEASE).await;
     assert!(matches!(early, Err(StoreError::Database(_))), "{early:?}");
     lock.rollback().await.unwrap();
 
@@ -263,7 +270,7 @@ async fn an_error_during_commit_is_an_unknown_outcome() {
     sqlx::query("select pg_advisory_lock(7)").execute(&mut *gate).await.unwrap();
     let append = tokio::spawn({
         let a = a.clone();
-        async move { a.append(1, 0, &[fact(now, b"1")], &[], LEASE).await }
+        async move { a.append(1, 0, &[fact(now, b"1")], &[], &[], LEASE).await }
     });
     let at_commit = "select pid from pg_stat_activity
                      where application_name = 'journal-unknown-a' and query = 'COMMIT' and wait_event_type = 'Lock'";
@@ -285,7 +292,7 @@ async fn facts_are_read_in_order_with_their_bytes() {
     let now = a.take_over("journal-read-a", "a:1", LEASE).await.unwrap().unwrap().now;
     let bodies: [&[u8]; 4] = [b"", b"\x00\xff", b"{\"a\":1}", &[7; 3000]];
     let facts: Vec<_> = bodies.iter().enumerate().map(|(n, body)| fact(now + n as i64, body)).collect();
-    assert_eq!(a.append(1, 0, &facts, &[], LEASE).await.unwrap(), 4);
+    assert_eq!(a.append(1, 0, &facts, &[], &[], LEASE).await.unwrap(), 4);
     let entries = a.read_after(1, 2).await.unwrap();
     let read: Vec<_> = entries.iter().map(|e| (e.seq, e.at, e.kind.as_str(), e.payload.as_slice())).collect();
     assert_eq!(read, [(2, now + 1, "test", bodies[1]), (3, now + 2, "test", bodies[2])]);
@@ -303,10 +310,10 @@ async fn a_page_ends_before_the_fact_that_takes_it_over_the_bound() {
     let mut seq = 0;
     // As many bytes as one batch may have, then one more; two halves, which fill a page to the byte; small ones.
     for (n, payload) in [&most[..], b"z", &half, &half, b"", b"", &most].into_iter().enumerate() {
-        seq = a.append(1, seq, &[fact(held.now + n as i64, payload)], &[], LEASE).await.unwrap();
+        seq = a.append(1, seq, &[fact(held.now + n as i64, payload)], &[], &[], LEASE).await.unwrap();
     }
     let small = vec![fact(held.now + 7, b"small"); 1000];
-    a.append(1, seq, &small, &[], LEASE).await.unwrap();
+    a.append(1, seq, &small, &[], &[], LEASE).await.unwrap();
     let page = async |after| {
         let page = a.read_page(after, 1000).await.unwrap();
         let bytes: usize = page.facts.iter().map(|entry| entry.payload.len()).sum();
@@ -335,10 +342,10 @@ async fn a_standby_hears_of_a_commit() {
     // Another shard's commit is not this standby's business.
     let other = Store::connect_as(&url, 1, "journal-listen-other").await.unwrap();
     let now = other.take_over("journal-listen-other", "o:1", LEASE).await.unwrap().unwrap().now;
-    other.append(1, 0, &[fact(now, b"1"), fact(now, b"2"), fact(now, b"3")], &[], LEASE).await.unwrap();
+    other.append(1, 0, &[fact(now, b"1"), fact(now, b"2"), fact(now, b"3")], &[], &[], LEASE).await.unwrap();
     let a = leader(&url, "journal-listen-a").await;
     a.take_over("journal-listen-a", "a:1", LEASE).await.unwrap().unwrap();
-    a.append(1, 0, &[fact(now, b"1")], &[], LEASE).await.unwrap();
+    a.append(1, 0, &[fact(now, b"1")], &[], &[], LEASE).await.unwrap();
     assert_eq!(tokio::time::timeout(Duration::from_secs(5), tail.recv()).await.unwrap().unwrap(), 1);
 }
 
@@ -347,7 +354,7 @@ async fn only_the_latest_three_snapshots_stay() {
     let Some(url) = database("snapshot").await else { return };
     let store = leader(&url, "journal-snapshot-a").await;
     let now = store.take_over("journal-snapshot-a", "a:1", LEASE).await.unwrap().unwrap().now;
-    assert_eq!(store.append(1, 0, &[fact(now, b"1"); 5], &[], LEASE).await.unwrap(), 5);
+    assert_eq!(store.append(1, 0, &[fact(now, b"1"); 5], &[], &[], LEASE).await.unwrap(), 5);
     assert_eq!(store.latest_snapshot().await.unwrap(), None);
     for seq in 1..=5 {
         store.put_snapshot(seq, format!("state at {seq}").as_bytes()).await.unwrap();
@@ -376,7 +383,7 @@ async fn fact_partitions_are_made_ahead_and_dropped_only_behind_a_snapshot() {
     let a = leader(&url, "journal-partitions-a").await;
     let now = a.take_over("journal-partitions-a", "a:1", LEASE).await.unwrap().unwrap().now;
     let facts = [fact(LONG_AGO, b"1"), fact(LONG_AGO, b"2"), fact(now, b"3"), fact(now, b"4"), fact(now, b"5")];
-    a.append(1, 0, &facts, &[], LEASE).await.unwrap();
+    a.append(1, 0, &facts, &[], &[], LEASE).await.unwrap();
     let old = "select count(*) from pg_class where relname = 'fact_20200101'";
     // Every kept snapshot must stay usable, so the oldest kept one decides: it passes seq 2 only with the fourth.
     for (snapshot, left) in [(None, 1), (Some(1), 1), (Some(2), 1), (Some(3), 1), (Some(4), 0)] {
@@ -398,7 +405,7 @@ async fn partition_upkeep_leaves_other_partitions_alone() {
     let store = Store::connect(&url, 0, 1).await.unwrap();
     let pool = sqlx::PgPool::connect(&url).await.unwrap();
     sqlx::raw_sql("create table fact_default partition of fact default").execute(&pool).await.unwrap();
-    store.keep_fact_partitions().await.unwrap();
+    store.keep_partitions().await.unwrap();
     store.drop_old_fact_partitions().await.unwrap();
     let left = "select count(*) from pg_class where relname = 'fact_default'";
     assert_eq!(sqlx::query_scalar::<_, i64>(left).fetch_one(&pool).await.unwrap(), 1);
@@ -416,7 +423,7 @@ async fn a_standby_does_not_wait_for_a_batch() {
     sqlx::query("select from core_lease for update").execute(&mut *row).await.unwrap();
     let batch = tokio::spawn({
         let a = a.clone();
-        async move { a.append(1, 0, &[fact(held.now, b"1")], &[], LEASE).await }
+        async move { a.append(1, 0, &[fact(held.now, b"1")], &[], &[], LEASE).await }
     });
     waiting(&observer, &["journal-poll-a"]).await;
     let asked = tokio::time::timeout(Duration::from_secs(2), b.take_over("journal-poll-b", "b:1", LEASE)).await;
@@ -437,7 +444,7 @@ async fn a_partition_is_not_dropped_under_a_batch_that_writes_into_it() {
         .unwrap();
     let a = leader(&url, "journal-drop-race-a").await;
     a.take_over("journal-drop-race-a", "a:1", LEASE).await.unwrap().unwrap();
-    a.append(1, 0, &[fact(LONG_AGO, b"1"), fact(LONG_AGO, b"2")], &[], LEASE).await.unwrap();
+    a.append(1, 0, &[fact(LONG_AGO, b"1"), fact(LONG_AGO, b"2")], &[], &[], LEASE).await.unwrap();
     a.put_snapshot(2, b"state").await.unwrap();
 
     // The next batch has written its fact and waits in `COMMIT` until the test lets it go.
@@ -454,7 +461,7 @@ async fn a_partition_is_not_dropped_under_a_batch_that_writes_into_it() {
     sqlx::query("select pg_advisory_lock(7)").execute(&mut *gate).await.unwrap();
     let append = tokio::spawn({
         let a = a.clone();
-        async move { a.append(1, 2, &[fact(LONG_AGO, b"3")], &[], LEASE).await }
+        async move { a.append(1, 2, &[fact(LONG_AGO, b"3")], &[], &[], LEASE).await }
     });
     waiting(&test, &["journal-drop-race-a"]).await;
     let upkeep = Store::connect(&url, 0, 1).await.unwrap();
@@ -482,19 +489,20 @@ async fn a_batch_over_the_caps_is_refused_before_it_is_sent() {
     let a = leader(&url, "journal-caps-a").await;
     let now = a.take_over("journal-caps-a", "a:1", LEASE).await.unwrap().unwrap().now;
     let many = vec![fact(now, b"1"); ostro_store::MOST_ROWS + 1];
-    assert!(matches!(a.append(1, 0, &many, &[], LEASE).await, Err(StoreError::TooBig { .. })));
+    assert!(matches!(a.append(1, 0, &many, &[], &[], LEASE).await, Err(StoreError::TooBig { .. })));
     let large = vec![0; ostro_store::MOST_BYTES + 1];
-    assert!(matches!(a.append(1, 0, &[fact(now, &large)], &[], LEASE).await, Err(StoreError::TooBig { .. })));
+    assert!(matches!(a.append(1, 0, &[fact(now, &large)], &[], &[], LEASE).await, Err(StoreError::TooBig { .. })));
     assert_eq!(last_seq(&a).await, 0);
-    assert_eq!(a.append(1, 0, &many[1..], &[], LEASE).await.unwrap(), ostro_store::MOST_ROWS as i64);
+    assert_eq!(a.append(1, 0, &many[1..], &[], &[], LEASE).await.unwrap(), ostro_store::MOST_ROWS as i64);
 }
 
 /// Runs the first migration as every build from before `changes/` does at the start of each term: it refuses a table of
-/// migrations with a row that it does not know, and waits for sqlx's lock.
+/// migrations with a row that it does not know, and waits for sqlx's lock. Then it makes the partitions it knows of.
 async fn strict(pool: &sqlx::PgPool) {
     // Shorter than a term may wait for it.
     let run = tokio::time::timeout(Duration::from_secs(3), async { sqlx::migrate!("./migrations").run(pool).await });
     run.await.unwrap().unwrap();
+    sqlx::query("select keep_fact_partitions(7)").execute(pool).await.unwrap();
 }
 
 /// From now on `body` runs inside the change that makes `fact_archive`, in its transaction, as if it were part of it.
@@ -535,7 +543,7 @@ async fn a_change_this_build_does_not_know_does_not_stop_it() {
     store.check_schema().await.unwrap();
     let a = leader(&url, "journal-unknown-change-a").await;
     let held = a.take_over("journal-unknown-change-a", "a:1", LEASE).await.unwrap().unwrap();
-    assert_eq!(a.append(held.epoch, 0, &[fact(held.now, b"1")], &[], LEASE).await.unwrap(), 1);
+    assert_eq!(a.append(held.epoch, 0, &[fact(held.now, b"1")], &[], &[], LEASE).await.unwrap(), 1);
     drop_database(&url).await;
 }
 
@@ -576,7 +584,6 @@ async fn a_change_longer_than_the_lease_completes() {
     strict(&pool).await;
     inside_the_change(&pool, "perform pg_sleep(6);").await;
     let store = Store::connect(&url, 0, 1).await.unwrap();
-    store.keep_fact_partitions().await.unwrap();
     let start = Instant::now();
     let change = tokio::spawn(async move { store.migrate().await });
     let sleeping =
@@ -593,7 +600,7 @@ async fn a_change_longer_than_the_lease_completes() {
     let (mut seq, mut slowest) = (0, Duration::ZERO);
     while !change.is_finished() {
         let sent = Instant::now();
-        seq = a.append(held.epoch, seq, &[fact(held.now, b"1")], &[], LEASE).await.unwrap();
+        seq = a.append(held.epoch, seq, &[fact(held.now, b"1")], &[], &[], LEASE).await.unwrap();
         slowest = slowest.max(sent.elapsed());
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -614,7 +621,6 @@ async fn a_change_does_not_wait_behind_the_leaders_writes_for_ever() {
     strict(&pool).await;
     inside_the_change(&pool, "lock table core_lease in access exclusive mode;").await;
     let store = Store::connect(&url, 0, 1).await.unwrap();
-    store.keep_fact_partitions().await.unwrap();
     let a = leader(&url, "journal-locked-change-a").await;
     let held = a.take_over("journal-locked-change-a", "a:1", LEASE).await.unwrap().unwrap();
     let gives_up = |tried: Result<(), StoreError>| {
@@ -642,7 +648,7 @@ async fn a_change_does_not_wait_behind_the_leaders_writes_for_ever() {
         });
         waiting(&pool, &["ostro"]).await;
         let sent = Instant::now();
-        a.append(held.epoch, seq, &[fact(held.now, b"1")], &[], LEASE).await.unwrap();
+        a.append(held.epoch, seq, &[fact(held.now, b"1")], &[], &[], LEASE).await.unwrap();
         delays.push(sent.elapsed());
         let (tried, gone) = change.await.unwrap();
         gives_up(tried);
@@ -654,7 +660,7 @@ async fn a_change_does_not_wait_behind_the_leaders_writes_for_ever() {
     dump.rollback().await.unwrap();
 
     store.migrate().await.unwrap();
-    assert_eq!(a.append(held.epoch, 5, &[fact(held.now, b"1")], &[], LEASE).await.unwrap(), 6);
+    assert_eq!(a.append(held.epoch, 5, &[fact(held.now, b"1")], &[], &[], LEASE).await.unwrap(), 6);
     drop_database(&url).await;
 }
 
@@ -698,5 +704,131 @@ async fn two_nodes_that_start_together_apply_each_change_once() {
     two.unwrap();
     let tries: (i64, bool) = sqlx::query_as("select last_value, is_called from tries").fetch_one(&pool).await.unwrap();
     assert_eq!(tries, (1, true));
+    drop_database(&url).await;
+}
+
+/// Newest days first, and no further than the page needs: a list that read every day would be slow on a large table.
+#[tokio::test]
+async fn a_page_of_the_audit_reads_only_the_days_it_needs() {
+    let Some(url) = database("audit_plan").await else { return };
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    // The 60 days from 2020-01-01, 1,000 rows each.
+    sqlx::raw_sql(
+        "do $$ begin for n in 0..59 loop
+             execute format('create table audit_%s partition of audit for values from (%L) to (%L)', n,
+                            timestamptz '2020-01-01Z' + n * interval '1 day',
+                            timestamptz '2020-01-02Z' + n * interval '1 day');
+         end loop; end $$;
+         insert into audit (shard, at, epoch, actor, proven, groups, via, action, target, details)
+             select 0, timestamptz '2020-01-01Z' + n * interval '86.4 seconds', 1, 'a' || n % 20, 'token', '{}', '',
+                    'Trigger', 'run:' || n, '{}' from generate_series(0, 59999) n;
+         analyze audit;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Postgres counts the looks into each partition, and tells of a session's when it ends at the latest.
+    let looked_into = async |filter: AuditFilter| {
+        sqlx::query("select pg_stat_reset()").execute(&pool).await.unwrap();
+        let store = Store::connect(&url, 0, 1).await.unwrap();
+        assert_eq!(store.audit(&filter, 100).await.unwrap().rows.len(), 100);
+        drop(store);
+        let sql = "select relname::text from pg_stat_user_tables
+                   where relname ~ '^audit_' and coalesce(idx_scan, 0) + coalesce(seq_scan, 0) > 0";
+        let counted = async {
+            loop {
+                let days: Vec<String> = sqlx::query_scalar(sql).fetch_all(&pool).await.unwrap();
+                if !days.is_empty() {
+                    return days;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), counted).await.unwrap()
+    };
+    // The days made ahead are empty, and are looked into first.
+    let days = looked_into(AuditFilter::default()).await;
+    assert!(days.contains(&"audit_59".to_owned()) && !days.contains(&"audit_58".to_owned()), "{days:?}");
+    assert!(days.len() <= 9, "{days:?}");
+    // In the middle of day 30.
+    let before = Some((1_577_836_800_000 + 30 * 86_400_000 + 43_200_000, 0));
+    assert_eq!(looked_into(AuditFilter { before, ..AuditFilter::default() }).await, ["audit_30"]);
+    drop_database(&url).await;
+}
+
+/// Rows that fill an answer end the reading: the ones after them would be read, sent and kept for nothing.
+#[tokio::test]
+async fn a_full_page_of_large_audit_rows_reads_few_more_than_it_gives() {
+    let Some(url) = database("audit_large").await else { return };
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    // 400 rows of 200,000 bytes: 15 of them fill an answer.
+    sqlx::raw_sql(
+        "create table audit_long_ago partition of audit for values from ('2020-01-01Z') to ('2020-01-02Z');
+         insert into audit (shard, at, epoch, actor, proven, groups, via, action, target, details)
+             select 0, timestamptz '2020-01-01Z' + n * interval '1 second', 1, 'a', 'token',
+                    array[repeat('g', 200000)], '', 'Trigger', 'run:' || n, '{}' from generate_series(1, 400) n;
+         analyze audit;
+         select pg_stat_reset();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let store = Store::connect(&url, 0, 1).await.unwrap();
+    let page = store.audit(&AuditFilter::default(), 1000).await.unwrap();
+    assert_eq!((page.rows.len(), page.more), (15, true));
+    assert_eq!(page.rows[14].target, "run:386");
+    drop(store);
+    // Postgres tells of a session's reads when it ends at the latest.
+    let sql = "select coalesce(idx_tup_fetch, 0) + coalesce(seq_tup_read, 0) from pg_stat_user_tables
+               where relname = 'audit_long_ago'";
+    let counted = async {
+        loop {
+            let read: i64 = sqlx::query_scalar(sql).fetch_one(&pool).await.unwrap();
+            if read > 0 {
+                return read;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let read = tokio::time::timeout(Duration::from_secs(10), counted).await.unwrap();
+    assert!((16..=50).contains(&read), "{read} rows were read");
+    drop_database(&url).await;
+}
+
+/// A question that takes too long is ended at both ends, and the connection is good for the next one.
+#[tokio::test]
+async fn a_slow_answer_from_the_audit_is_given_up() {
+    let Some(url) = database("audit_slow").await else { return };
+    let pool = sqlx::PgPool::connect(&url).await.unwrap();
+    let store = Store::connect(&url, 0, 1).await.unwrap();
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("lock table audit in access exclusive mode").execute(&mut *held).await.unwrap();
+    let asked = Instant::now();
+    let answer = store.audit(&AuditFilter::default(), 1).await;
+    assert!(matches!(answer, Err(StoreError::Slow)), "{answer:?}");
+    assert!((4..8).contains(&asked.elapsed().as_secs()), "{:?}", asked.elapsed());
+    held.rollback().await.unwrap();
+    assert!(store.audit(&AuditFilter::default(), 1).await.unwrap().rows.is_empty());
+    drop_database(&url).await;
+}
+
+/// A leader makes today's as its term begins, and then, at once and every hour, those of the days ahead. Without a
+/// partition for its day no batch can be committed.
+#[tokio::test]
+async fn upkeep_makes_the_days_of_both_tables() {
+    let Some(url) = empty_database("both_days", None).await else { return };
+    let (store, pool) = (Store::connect(&url, 0, 1).await.unwrap(), sqlx::PgPool::connect(&url).await.unwrap());
+    store.migrate().await.unwrap();
+    let days = async |table| {
+        let sql = "select array_agg(day::date - current_date order by day)
+                   from generate_series(current_date - 9, current_date + 9, interval '1 day') day
+                   where to_regclass($1 || '_' || to_char(day, 'YYYYMMDD')) is not null";
+        sqlx::query_scalar::<_, Option<Vec<i32>>>(sql).bind(table).fetch_one(&pool).await.unwrap()
+    };
+    store.keep_today().await.unwrap();
+    assert_eq!((days("fact").await, days("audit").await), (Some(vec![0]), Some(vec![0])));
+    store.keep_partitions().await.unwrap();
+    let all = Some(Vec::from_iter(0..=7));
+    assert_eq!((days("fact").await, days("audit").await), (all.clone(), all));
     drop_database(&url).await;
 }

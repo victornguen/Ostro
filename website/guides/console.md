@@ -148,7 +148,7 @@ Beside a task that waits, the console says why in one sentence:
 
 ## What the console does not do
 
-- It has no page for [roles](/guides/roles) and grants, and it keeps no record of who triggered or cancelled. It has no list of who is signed in, and it does not renew a session.
+- It has no page for [roles](/guides/roles) and grants, or for [the record of who did what](/guides/audit), and the page of a run does not say who triggered or cancelled it. It has no list of who is signed in, and it does not renew a session.
 - It does not publish flows or set limits. Use the [command line](/guides/publish-and-run).
 - The Pools and Limits pages show the present only, with no history.
 - It asks for data at intervals. No server pushes changes to it.

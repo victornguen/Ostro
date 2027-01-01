@@ -188,7 +188,7 @@ mod tests {
             let journal = Scratch::new(name).await?;
             let history = Scratch::new(&format!("{name}_history")).await?;
             let plain = journal.store().await;
-            plain.keep_fact_partitions().await.unwrap();
+            plain.keep_partitions().await.unwrap();
             let own = Store::connect_as(&journal.url, 0, "holder").await.unwrap();
             let held = own.take_over("holder", "http://node.test", Duration::from_secs(300)).await.unwrap().unwrap();
             let state = State::default();
@@ -205,7 +205,8 @@ mod tests {
 
         async fn write(&mut self, kind: &str, payload: &[u8]) {
             let fact = NewFact { at: self.at, kind, payload };
-            self.seq = self.own.append(self.epoch, self.seq, &[fact], &[], Duration::from_secs(300)).await.unwrap();
+            self.seq =
+                self.own.append(self.epoch, self.seq, &[fact], &[], &[], Duration::from_secs(300)).await.unwrap();
         }
 
         /// Flow `f` of one task `a`: 2 facts.

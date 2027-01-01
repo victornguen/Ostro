@@ -24,7 +24,7 @@ There are six. Find the command that was refused:
 | `run` | `trigger`, `cancel` | `Trigger`, `Cancel` |
 | `operate` | `pause`, `resume`, `set-limit`, `agent-gone` | `SetPaused`, `SetLimit`, `AgentGone` |
 | `publish` | `put-flow`, `deactivate` | `PutFlow`, `Deactivate` |
-| `admin` | `put-role`, `delete-role`, `grant`, `revoke`, `access`, `enable-feature` | `PutRole`, `DeleteRole`, `Grant`, `Revoke`, `GetAccess`, `EnableFeature`, `GetState` |
+| `admin` | `put-role`, `delete-role`, `grant`, `revoke`, `access`, `enable-feature`, `audit` | `PutRole`, `DeleteRole`, `Grant`, `Revoke`, `GetAccess`, `GetAudit`, `EnableFeature`, `GetState` |
 
 `leader` and `whoami` need no permission. Neither does the console's [`WhoAmI` call](/guides/browser-sign-in#the-whoami-call), which is also answered to somebody who is not signed in.
 
@@ -86,7 +86,7 @@ ostro-server grant user:token:ci-publisher publisher
 ostro-server revoke user:token:ci-publisher publisher
 ```
 
-A server that does not lead sends the command line on to the leader. Each change is a line in the leader's log, `changed who may do what`, with who made it and what it was.
+A server that does not lead sends the command line on to the leader. Each change is a line in the leader's log, `changed who may do what`, with who made it and what it was. It also has a row in [the record of who did what](/guides/audit), written with the change.
 
 ## See what there is
 
@@ -221,7 +221,6 @@ A server that knows of a change and cannot read it refuses whatever needs a perm
 
 - There are no limits by flow. A role counts for all flows: whoever has `run` may run every one, and whoever has `read` sees all of them.
 - A service of your own can decide in place of the roles: see [A service that decides](/guides/policy-service). It has no limits by flow either.
-- There is no record of who did what, beyond the lines in the logs.
 - The console has no page for roles and grants: make and give them with the command line. It does [say what a person may not do](/guides/console#signing-in-and-rights).
 - An agent's token is not tied to a name or a pool.
 

@@ -1,0 +1,971 @@
+# Raw output of docs/evidence/audit-cost.md
+
+## Trigger calls, both builds in turn
+
+`before` is the release build of commit 659a3fc, `after` the same with the audit record. Made with
+
+    TRIGGER_RUNS=20000 TRIGGER_IN_FLIGHT=1 (and 16) TRIGGER_SERVER=(the build, unset for this one) \
+        cargo test --release --locked -q -p ostro-server --test trigger_rate -- --nocapture
+
+Load averages: 12.37 10.51 9.35 at the start, 14.06 11.43 9.79 at the end.
+
+before, run 1: 20000 calls, 64 connections, 1 at once on each: 3831/s, p50 15.53 ms, p95 18.86 ms, max 113.0 ms; 0 audit rows, the database has 19707571 bytes
+after, run 1: 20000 calls, 64 connections, 1 at once on each: 3409/s, p50 16.39 ms, p95 20.79 ms, max 295.5 ms; 20000 audit rows, the database has 27907763 bytes
+before, run 1: 20000 calls, 64 connections, 16 at once on each: 6823/s, p50 142.59 ms, p95 231.76 ms, max 402.6 ms; 0 audit rows, the database has 19699379 bytes
+after, run 1: 20000 calls, 64 connections, 16 at once on each: 7200/s, p50 142.76 ms, p95 153.31 ms, max 160.2 ms; 20000 audit rows, the database has 27899571 bytes
+before, run 2: 20000 calls, 64 connections, 1 at once on each: 4260/s, p50 14.99 ms, p95 16.08 ms, max 27.6 ms; 0 audit rows, the database has 19691187 bytes
+after, run 2: 20000 calls, 64 connections, 1 at once on each: 3994/s, p50 15.80 ms, p95 17.59 ms, max 37.3 ms; 20000 audit rows, the database has 27874995 bytes
+before, run 2: 20000 calls, 64 connections, 16 at once on each: 7281/s, p50 142.47 ms, p95 143.88 ms, max 174.1 ms; 0 audit rows, the database has 19682995 bytes
+after, run 2: 20000 calls, 64 connections, 16 at once on each: 7050/s, p50 143.04 ms, p95 153.99 ms, max 175.1 ms; 20000 audit rows, the database has 27866803 bytes
+before, run 3: 20000 calls, 64 connections, 1 at once on each: 4034/s, p50 15.08 ms, p95 19.95 ms, max 116.0 ms; 0 audit rows, the database has 19691187 bytes
+after, run 3: 20000 calls, 64 connections, 1 at once on each: 3899/s, p50 15.82 ms, p95 19.17 ms, max 47.1 ms; 20000 audit rows, the database has 27899571 bytes
+before, run 3: 20000 calls, 64 connections, 16 at once on each: 7234/s, p50 142.41 ms, p95 154.67 ms, max 170.6 ms; 0 audit rows, the database has 19682995 bytes
+after, run 3: 20000 calls, 64 connections, 16 at once on each: 6562/s, p50 142.47 ms, p95 328.86 ms, max 536.3 ms; 20000 audit rows, the database has 27883187 bytes
+
+## The build before alone, about 20 minutes earlier
+
+Load averages at the end: 12.17 11.01 8.51.
+
+before run 1: 20000 calls, 64 connections, 1 at once on each: 4227/s, p50 15.13 ms, p95 16.30 ms, max 31.6 ms; 0 audit rows, the database has 19691187 bytes
+before run 1: 20000 calls, 64 connections, 16 at once on each: 7364/s, p50 135.16 ms, p95 144.07 ms, max 171.0 ms; 0 audit rows, the database has 19707571 bytes
+before run 2: 20000 calls, 64 connections, 1 at once on each: 3935/s, p50 15.73 ms, p95 20.79 ms, max 29.4 ms; 0 audit rows, the database has 19723955 bytes
+before run 2: 20000 calls, 64 connections, 16 at once on each: 7332/s, p50 140.73 ms, p95 144.88 ms, max 188.0 ms; 0 audit rows, the database has 19723955 bytes
+before run 3: 20000 calls, 64 connections, 1 at once on each: 4043/s, p50 15.14 ms, p95 21.28 ms, max 48.5 ms; 0 audit rows, the database has 19707571 bytes
+before run 3: 20000 calls, 64 connections, 16 at once on each: 7306/s, p50 142.15 ms, p95 153.12 ms, max 172.4 ms; 0 audit rows, the database has 19674803 bytes
+
+## Plans of the list
+
+By psql on the same Postgres. The statements:
+
+-- The table and the indexes of 0005_audit.sql as temporary ones, with 60 days of 10,800 rows or fewer: one each 8 s.
+create temp table audit (
+    shard smallint not null, at timestamptz not null, id bigserial not null, epoch bigint not null,
+    actor text not null, proven text not null, groups text[] not null, via text not null, action text not null,
+    target text not null, details jsonb not null, primary key (shard, at, id)
+) partition by range (at);
+create index audit_actor on audit (shard, left(actor, 256), at, id);
+create index audit_target on audit (shard, left(target, 256), at, id);
+create index audit_action on audit (shard, action, at, id);
+do $$ begin for d in 0..59 loop
+    execute format('create temp table audit_%s partition of audit for values from (%L) to (%L)',
+                   to_char(date '2026-01-01' + d, 'YYYYMMDD'), timestamptz '2026-01-01Z' + d * interval '1 day',
+                   timestamptz '2026-01-02Z' + d * interval '1 day');
+end loop; end $$;
+insert into audit (shard, at, epoch, actor, proven, groups, via, action, target, details)
+    select 0, timestamptz '2026-01-01Z' + n * interval '8 seconds', 1,
+           case when n % 50000 = 7 then 'rare' else 'a' || n % 20 end, 'token', '{data-eng}', '', 'Trigger', 'run:' || n,
+           jsonb_build_object('flow', 'f', 'key', 'k' || n, 'run', n)
+    from generate_series(1, 600000) n;
+vacuum analyze audit;
+\echo == the newest page, no filter
+explain (analyze, buffers, costs off, timing off, summary off)
+    select * from audit where shard = 0 order by at desc, id desc limit 101;
+\echo == a page from the middle
+explain (analyze, buffers, costs off, timing off, summary off)
+    select * from audit where shard = 0 and at <= '2026-01-30 12:00Z' and (at, id) < ('2026-01-30 12:00Z', 300000)
+    order by at desc, id desc limit 101;
+\echo == an actor with 12 rows
+explain (analyze, buffers, costs off, timing off, summary off)
+    select * from audit where shard = 0 and left(actor, 256) = left('rare', 256) and actor = 'rare'
+    order by at desc, id desc limit 101;
+\echo == an actor with one row in twenty
+explain (analyze, buffers, costs off, timing off, summary off)
+    select * from audit where shard = 0 and left(actor, 256) = left('a3', 256) and actor = 'a3'
+    order by at desc, id desc limit 101;
+\echo == by id alone, no filter
+explain (analyze, buffers, costs off, timing off, summary off)
+    select * from audit where shard = 0 order by id desc limit 101;
+
+What they printed:
+
+== the newest page, no filter
+                                                   QUERY PLAN
+----------------------------------------------------------------------------------------------------------------
+ Limit (actual rows=101 loops=1)
+   Buffers: shared hit=3, local hit=11 read=2 written=2
+   ->  Append (actual rows=101 loops=1)
+         Buffers: shared hit=3, local hit=11 read=2 written=2
+         ->  Index Scan Backward using audit_20260301_pkey on audit_20260301 audit_60 (actual rows=0 loops=1)
+               Index Cond: (shard = 0)
+               Buffers: shared hit=3, local hit=2
+         ->  Index Scan Backward using audit_20260228_pkey on audit_20260228 audit_59 (actual rows=0 loops=1)
+               Index Cond: (shard = 0)
+               Buffers: local hit=2
+         ->  Index Scan Backward using audit_20260227_pkey on audit_20260227 audit_58 (actual rows=0 loops=1)
+               Index Cond: (shard = 0)
+               Buffers: local hit=2
+         ->  Index Scan Backward using audit_20260226_pkey on audit_20260226 audit_57 (actual rows=0 loops=1)
+               Index Cond: (shard = 0)
+               Buffers: local hit=2
+         ->  Index Scan Backward using audit_20260225_pkey on audit_20260225 audit_56 (actual rows=101 loops=1)
+               Index Cond: (shard = 0)
+               Buffers: local hit=3 read=2 written=2
+         ->  Index Scan Backward using audit_20260224_pkey on audit_20260224 audit_55 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260223_pkey on audit_20260223 audit_54 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260222_pkey on audit_20260222 audit_53 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260221_pkey on audit_20260221 audit_52 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260220_pkey on audit_20260220 audit_51 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260219_pkey on audit_20260219 audit_50 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260218_pkey on audit_20260218 audit_49 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260217_pkey on audit_20260217 audit_48 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260216_pkey on audit_20260216 audit_47 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260215_pkey on audit_20260215 audit_46 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260214_pkey on audit_20260214 audit_45 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260213_pkey on audit_20260213 audit_44 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260212_pkey on audit_20260212 audit_43 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260211_pkey on audit_20260211 audit_42 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260210_pkey on audit_20260210 audit_41 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260209_pkey on audit_20260209 audit_40 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260208_pkey on audit_20260208 audit_39 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260207_pkey on audit_20260207 audit_38 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260206_pkey on audit_20260206 audit_37 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260205_pkey on audit_20260205 audit_36 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260204_pkey on audit_20260204 audit_35 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260203_pkey on audit_20260203 audit_34 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260202_pkey on audit_20260202 audit_33 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260201_pkey on audit_20260201 audit_32 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260131_pkey on audit_20260131 audit_31 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260130_pkey on audit_20260130 audit_30 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260129_pkey on audit_20260129 audit_29 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260128_pkey on audit_20260128 audit_28 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260127_pkey on audit_20260127 audit_27 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260126_pkey on audit_20260126 audit_26 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260125_pkey on audit_20260125 audit_25 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260124_pkey on audit_20260124 audit_24 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260123_pkey on audit_20260123 audit_23 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260122_pkey on audit_20260122 audit_22 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260121_pkey on audit_20260121 audit_21 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260120_pkey on audit_20260120 audit_20 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260119_pkey on audit_20260119 audit_19 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260118_pkey on audit_20260118 audit_18 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260117_pkey on audit_20260117 audit_17 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260116_pkey on audit_20260116 audit_16 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260115_pkey on audit_20260115 audit_15 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260114_pkey on audit_20260114 audit_14 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260113_pkey on audit_20260113 audit_13 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260112_pkey on audit_20260112 audit_12 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260111_pkey on audit_20260111 audit_11 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260110_pkey on audit_20260110 audit_10 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260109_pkey on audit_20260109 audit_9 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260108_pkey on audit_20260108 audit_8 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260107_pkey on audit_20260107 audit_7 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260106_pkey on audit_20260106 audit_6 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260105_pkey on audit_20260105 audit_5 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260104_pkey on audit_20260104 audit_4 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260103_pkey on audit_20260103 audit_3 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260102_pkey on audit_20260102 audit_2 (never executed)
+               Index Cond: (shard = 0)
+         ->  Index Scan Backward using audit_20260101_pkey on audit_20260101 audit_1 (never executed)
+               Index Cond: (shard = 0)
+ Planning:
+   Buffers: shared hit=3543, local hit=24 read=216 written=211
+(131 rows)
+
+== a page from the middle
+                                                                                         QUERY PLAN
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Limit (actual rows=101 loops=1)
+   Buffers: local read=5 written=5
+   ->  Append (actual rows=101 loops=1)
+         Buffers: local read=5 written=5
+         ->  Index Scan Backward using audit_20260130_pkey on audit_20260130 audit_30 (actual rows=101 loops=1)
+               Index Cond: ((shard = 0) AND (at <= '2026-01-30 12:00:00+00'::timestamp with time zone) AND (ROW(at, id) < ROW('2026-01-30 12:00:00+00'::timestamp with time zone, 300000)))
+               Buffers: local read=5 written=5
+         ->  Index Scan Backward using audit_20260129_pkey on audit_20260129 audit_29 (never executed)
+               Index Cond: ((shard = 0) AND (at <= '2026-01-30 12:00:00+00'::timestamp with time zone) AND (ROW(at, id) < ROW('2026-01-30 12:00:00+00'::timestamp with time zone, 300000)))
+         ->  Index Scan Backward using audit_20260128_pkey on audit_20260128 audit_28 (never executed)
+               Index Cond: ((shard = 0) AND (at <= '2026-01-30 12:00:00+00'::timestamp with time zone) AND (ROW(at, id) < ROW('2026-01-30 12:00:00+00'::timestamp with time zone, 300000)))
+         ->  Index Scan Backward using audit_20260127_pkey on audit_20260127 audit_27 (never executed)
+               Index Cond: ((shard = 0) AND (at <= '2026-01-30 12:00:00+00'::timestamp with time zone) AND (ROW(at, id) < ROW('2026-01-30 12:00:00+00'::timestamp with time zone, 300000)))
+         ->  Index Scan Backward using audit_20260126_pkey on audit_20260126 audit_26 (never executed)
+               Index Cond: ((shard = 0) AND (at <= '2026-01-30 12:00:00+00'::timestamp with time zone) AND (ROW(at, id) < ROW('2026-01-30 12:00:00+00'::timestamp with time zone, 300000)))
+         ->  Index Scan Backward using audit_20260125_pkey on audit_20260125 audit_25 (never executed)
+               Index Cond: ((shard = 0) AND (at <= '2026-01-30 12:00:00+00'::timestamp with time zone) AND (ROW(at, id) < ROW('2026-01-30 12:00:00+00'::timestamp with time zone, 300000)))
+         ->  Index Scan Backward using audit_20260124_pkey on audit_20260124 audit_24 (never executed)
+               Index Cond: ((shard = 0) AND (at <= '2026-01-30 12:00:00+00'::timestamp with time zone) AND (ROW(at, id) < ROW('2026-01-30 12:00:00+00'::timestamp with time zone, 300000)))
+         ->  Index Scan Backward using audit_20260123_pkey on audit_20260123 audit_23 (never executed)
+               Index Cond: ((shard = 0) AND (at <= '2026-01-30 12:00:00+00'::timestamp with time zone) AND (ROW(at, id) < ROW('2026-01-30 12:00:00+00'::timestamp with time zone, 300000)))
+         ->  Index Scan Backward using audit_20260122_pkey on audit_20260122 audit_22 (never executed)
+               Index Cond: ((shard = 0) AND (at <= '2026-01-30 12:00:00+00'::timestamp with time zone) AND (ROW(at, id) < ROW('2026-01-30 12:00:00+00'::timestamp with time zone, 300000)))
+         ->  Index Scan Backward using audit_20260121_pkey on audit_20260121 audit_21 (never executed)
+               Index Cond: ((shard = 0) AND (at <= '2026-01-30 12:00:00+00'::timestamp with time zone) AND (ROW(at, id) < ROW('2026-01-30 12:00:00+00'::timestamp with time zone, 300000)))
+         ->  Index Scan Backward using audit_20260120_pkey on audit_20260120 audit_20 (never executed)
+               Index Cond: ((shard = 0) AND (at <= '2026-01-30 12:00:00+00'::timestamp with time zone) AND (ROW(at, id) < ROW('2026-01-30 12:00:00+00'::timestamp with time zone, 300000)))
+         ->  Index Scan Backward using audit_20260119_pkey on audit_20260119 audit_19 (never executed)
+               Index Cond: ((shard = 0) AND (at <= '2026-01-30 12:00:00+00'::timestamp with time zone) AND (ROW(at, id) < ROW('2026-01-30 12:00:00+00'::timestamp with time zone, 300000)))
+         ->  Index Scan Backward using audit_20260118_pkey on audit_20260118 audit_18 (never executed)
+               Index Cond: ((shard = 0) AND (at <= '2026-01-30 12:00:00+00'::timestamp with time zone) AND (ROW(at, id) < ROW('2026-01-30 12:00:00+00'::timestamp with time zone, 300000)))
+         ->  Index Scan Backward using audit_20260117_pkey on audit_20260117 audit_17 (never executed)
+               Index Cond: ((shard = 0) AND (at <= '2026-01-30 12:00:00+00'::timestamp with time zone) AND (ROW(at, id) < ROW('2026-01-30 12:00:00+00'::timestamp with time zone, 300000)))
+         ->  Index Scan Backward using audit_20260116_pkey on audit_20260116 audit_16 (never executed)
+               Index Cond: ((shard = 0) AND (at <= '2026-01-30 12:00:00+00'::timestamp with time zone) AND (ROW(at, id) < ROW('2026-01-30 12:00:00+00'::timestamp with time zone, 300000)))
+         ->  Index Scan Backward using audit_20260115_pkey on audit_20260115 audit_15 (never executed)
+               Index Cond: ((shard = 0) AND (at <= '2026-01-30 12:00:00+00'::timestamp with time zone) AND (ROW(at, id) < ROW('2026-01-30 12:00:00+00'::timestamp with time zone, 300000)))
+         ->  Index Scan Backward using audit_20260114_pkey on audit_20260114 audit_14 (never executed)
+               Index Cond: ((shard = 0) AND (at <= '2026-01-30 12:00:00+00'::timestamp with time zone) AND (ROW(at, id) < ROW('2026-01-30 12:00:00+00'::timestamp with time zone, 300000)))
+         ->  Index Scan Backward using audit_20260113_pkey on audit_20260113 audit_13 (never executed)
+               Index Cond: ((shard = 0) AND (at <= '2026-01-30 12:00:00+00'::timestamp with time zone) AND (ROW(at, id) < ROW('2026-01-30 12:00:00+00'::timestamp with time zone, 300000)))
+         ->  Index Scan Backward using audit_20260112_pkey on audit_20260112 audit_12 (never executed)
+               Index Cond: ((shard = 0) AND (at <= '2026-01-30 12:00:00+00'::timestamp with time zone) AND (ROW(at, id) < ROW('2026-01-30 12:00:00+00'::timestamp with time zone, 300000)))
+         ->  Index Scan Backward using audit_20260111_pkey on audit_20260111 audit_11 (never executed)
+               Index Cond: ((shard = 0) AND (at <= '2026-01-30 12:00:00+00'::timestamp with time zone) AND (ROW(at, id) < ROW('2026-01-30 12:00:00+00'::timestamp with time zone, 300000)))
+         ->  Index Scan Backward using audit_20260110_pkey on audit_20260110 audit_10 (never executed)
+               Index Cond: ((shard = 0) AND (at <= '2026-01-30 12:00:00+00'::timestamp with time zone) AND (ROW(at, id) < ROW('2026-01-30 12:00:00+00'::timestamp with time zone, 300000)))
+         ->  Index Scan Backward using audit_20260109_pkey on audit_20260109 audit_9 (never executed)
+               Index Cond: ((shard = 0) AND (at <= '2026-01-30 12:00:00+00'::timestamp with time zone) AND (ROW(at, id) < ROW('2026-01-30 12:00:00+00'::timestamp with time zone, 300000)))
+         ->  Index Scan Backward using audit_20260108_pkey on audit_20260108 audit_8 (never executed)
+               Index Cond: ((shard = 0) AND (at <= '2026-01-30 12:00:00+00'::timestamp with time zone) AND (ROW(at, id) < ROW('2026-01-30 12:00:00+00'::timestamp with time zone, 300000)))
+         ->  Index Scan Backward using audit_20260107_pkey on audit_20260107 audit_7 (never executed)
+               Index Cond: ((shard = 0) AND (at <= '2026-01-30 12:00:00+00'::timestamp with time zone) AND (ROW(at, id) < ROW('2026-01-30 12:00:00+00'::timestamp with time zone, 300000)))
+         ->  Index Scan Backward using audit_20260106_pkey on audit_20260106 audit_6 (never executed)
+               Index Cond: ((shard = 0) AND (at <= '2026-01-30 12:00:00+00'::timestamp with time zone) AND (ROW(at, id) < ROW('2026-01-30 12:00:00+00'::timestamp with time zone, 300000)))
+         ->  Index Scan Backward using audit_20260105_pkey on audit_20260105 audit_5 (never executed)
+               Index Cond: ((shard = 0) AND (at <= '2026-01-30 12:00:00+00'::timestamp with time zone) AND (ROW(at, id) < ROW('2026-01-30 12:00:00+00'::timestamp with time zone, 300000)))
+         ->  Index Scan Backward using audit_20260104_pkey on audit_20260104 audit_4 (never executed)
+               Index Cond: ((shard = 0) AND (at <= '2026-01-30 12:00:00+00'::timestamp with time zone) AND (ROW(at, id) < ROW('2026-01-30 12:00:00+00'::timestamp with time zone, 300000)))
+         ->  Index Scan Backward using audit_20260103_pkey on audit_20260103 audit_3 (never executed)
+               Index Cond: ((shard = 0) AND (at <= '2026-01-30 12:00:00+00'::timestamp with time zone) AND (ROW(at, id) < ROW('2026-01-30 12:00:00+00'::timestamp with time zone, 300000)))
+         ->  Index Scan Backward using audit_20260102_pkey on audit_20260102 audit_2 (never executed)
+               Index Cond: ((shard = 0) AND (at <= '2026-01-30 12:00:00+00'::timestamp with time zone) AND (ROW(at, id) < ROW('2026-01-30 12:00:00+00'::timestamp with time zone, 300000)))
+         ->  Index Scan Backward using audit_20260101_pkey on audit_20260101 audit_1 (never executed)
+               Index Cond: ((shard = 0) AND (at <= '2026-01-30 12:00:00+00'::timestamp with time zone) AND (ROW(at, id) < ROW('2026-01-30 12:00:00+00'::timestamp with time zone, 300000)))
+ Planning:
+   Buffers: shared hit=3
+(67 rows)
+
+== an actor with 12 rows
+                                                             QUERY PLAN
+------------------------------------------------------------------------------------------------------------------------------------
+ Limit (actual rows=12 loops=1)
+   Buffers: local read=124 written=124
+   ->  Sort (actual rows=12 loops=1)
+         Sort Key: audit.at DESC, audit.id DESC
+         Sort Method: quicksort  Memory: 28kB
+         Buffers: local read=124 written=124
+         ->  Append (actual rows=12 loops=1)
+               Buffers: local read=124 written=124
+               ->  Index Scan Backward using audit_20260101_shard_left_at_id_idx on audit_20260101 audit_1 (actual rows=1 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=3 written=3
+               ->  Index Scan Backward using audit_20260102_shard_left_at_id_idx on audit_20260102 audit_2 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260103_shard_left_at_id_idx on audit_20260103 audit_3 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260104_shard_left_at_id_idx on audit_20260104 audit_4 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260105_shard_left_at_id_idx on audit_20260105 audit_5 (actual rows=1 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=3 written=3
+               ->  Index Scan Backward using audit_20260106_shard_left_at_id_idx on audit_20260106 audit_6 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260107_shard_left_at_id_idx on audit_20260107 audit_7 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260108_shard_left_at_id_idx on audit_20260108 audit_8 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260109_shard_left_at_id_idx on audit_20260109 audit_9 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260110_shard_left_at_id_idx on audit_20260110 audit_10 (actual rows=1 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=3 written=3
+               ->  Index Scan Backward using audit_20260111_shard_left_at_id_idx on audit_20260111 audit_11 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260112_shard_left_at_id_idx on audit_20260112 audit_12 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260113_shard_left_at_id_idx on audit_20260113 audit_13 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260114_shard_left_at_id_idx on audit_20260114 audit_14 (actual rows=1 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=3 written=3
+               ->  Index Scan Backward using audit_20260115_shard_left_at_id_idx on audit_20260115 audit_15 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260116_shard_left_at_id_idx on audit_20260116 audit_16 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260117_shard_left_at_id_idx on audit_20260117 audit_17 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260118_shard_left_at_id_idx on audit_20260118 audit_18 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260119_shard_left_at_id_idx on audit_20260119 audit_19 (actual rows=1 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=3 written=3
+               ->  Index Scan Backward using audit_20260120_shard_left_at_id_idx on audit_20260120 audit_20 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260121_shard_left_at_id_idx on audit_20260121 audit_21 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260122_shard_left_at_id_idx on audit_20260122 audit_22 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260123_shard_left_at_id_idx on audit_20260123 audit_23 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260124_shard_left_at_id_idx on audit_20260124 audit_24 (actual rows=1 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=3 written=3
+               ->  Index Scan Backward using audit_20260125_shard_left_at_id_idx on audit_20260125 audit_25 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260126_shard_left_at_id_idx on audit_20260126 audit_26 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260127_shard_left_at_id_idx on audit_20260127 audit_27 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260128_shard_left_at_id_idx on audit_20260128 audit_28 (actual rows=1 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=3 written=3
+               ->  Index Scan Backward using audit_20260129_shard_left_at_id_idx on audit_20260129 audit_29 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260130_shard_left_at_id_idx on audit_20260130 audit_30 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260131_shard_left_at_id_idx on audit_20260131 audit_31 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260201_shard_left_at_id_idx on audit_20260201 audit_32 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260202_shard_left_at_id_idx on audit_20260202 audit_33 (actual rows=1 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=3 written=3
+               ->  Index Scan Backward using audit_20260203_shard_left_at_id_idx on audit_20260203 audit_34 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260204_shard_left_at_id_idx on audit_20260204 audit_35 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260205_shard_left_at_id_idx on audit_20260205 audit_36 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260206_shard_left_at_id_idx on audit_20260206 audit_37 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260207_shard_left_at_id_idx on audit_20260207 audit_38 (actual rows=1 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=3 written=3
+               ->  Index Scan Backward using audit_20260208_shard_left_at_id_idx on audit_20260208 audit_39 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260209_shard_left_at_id_idx on audit_20260209 audit_40 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260210_shard_left_at_id_idx on audit_20260210 audit_41 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260211_shard_left_at_id_idx on audit_20260211 audit_42 (actual rows=1 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=3 written=3
+               ->  Index Scan Backward using audit_20260212_shard_left_at_id_idx on audit_20260212 audit_43 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260213_shard_left_at_id_idx on audit_20260213 audit_44 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260214_shard_left_at_id_idx on audit_20260214 audit_45 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260215_shard_left_at_id_idx on audit_20260215 audit_46 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260216_shard_left_at_id_idx on audit_20260216 audit_47 (actual rows=1 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=3 written=3
+               ->  Index Scan Backward using audit_20260217_shard_left_at_id_idx on audit_20260217 audit_48 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260218_shard_left_at_id_idx on audit_20260218 audit_49 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260219_shard_left_at_id_idx on audit_20260219 audit_50 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260220_shard_left_at_id_idx on audit_20260220 audit_51 (actual rows=1 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=3 written=3
+               ->  Index Scan Backward using audit_20260221_shard_left_at_id_idx on audit_20260221 audit_52 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260222_shard_left_at_id_idx on audit_20260222 audit_53 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260223_shard_left_at_id_idx on audit_20260223 audit_54 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260224_shard_left_at_id_idx on audit_20260224 audit_55 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Index Scan Backward using audit_20260225_shard_left_at_id_idx on audit_20260225 audit_56 (actual rows=0 loops=1)
+                     Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'rare'::text))
+                     Filter: (actor = 'rare'::text)
+                     Buffers: local read=2 written=2
+               ->  Seq Scan on audit_20260226 audit_57 (actual rows=0 loops=1)
+                     Filter: ((shard = 0) AND (actor = 'rare'::text) AND ("left"(actor, 256) = 'rare'::text))
+               ->  Seq Scan on audit_20260227 audit_58 (actual rows=0 loops=1)
+                     Filter: ((shard = 0) AND (actor = 'rare'::text) AND ("left"(actor, 256) = 'rare'::text))
+               ->  Seq Scan on audit_20260228 audit_59 (actual rows=0 loops=1)
+                     Filter: ((shard = 0) AND (actor = 'rare'::text) AND ("left"(actor, 256) = 'rare'::text))
+               ->  Seq Scan on audit_20260301 audit_60 (actual rows=0 loops=1)
+                     Filter: ((shard = 0) AND (actor = 'rare'::text) AND ("left"(actor, 256) = 'rare'::text))
+ Planning:
+   Buffers: shared hit=176, local hit=16
+(242 rows)
+
+== an actor with one row in twenty
+                                                           QUERY PLAN
+--------------------------------------------------------------------------------------------------------------------------------
+ Limit (actual rows=101 loops=1)
+   Buffers: local hit=57 read=1 written=1
+   ->  Append (actual rows=101 loops=1)
+         Buffers: local hit=57 read=1 written=1
+         ->  Index Scan Backward using audit_20260301_shard_left_at_id_idx on audit_20260301 audit_60 (actual rows=0 loops=1)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+               Buffers: local hit=2
+         ->  Index Scan Backward using audit_20260228_shard_left_at_id_idx on audit_20260228 audit_59 (actual rows=0 loops=1)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+               Buffers: local hit=2
+         ->  Index Scan Backward using audit_20260227_shard_left_at_id_idx on audit_20260227 audit_58 (actual rows=0 loops=1)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+               Buffers: local hit=2
+         ->  Index Scan Backward using audit_20260226_shard_left_at_id_idx on audit_20260226 audit_57 (actual rows=0 loops=1)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+               Buffers: local hit=2
+         ->  Index Scan Backward using audit_20260225_shard_left_at_id_idx on audit_20260225 audit_56 (actual rows=101 loops=1)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+               Buffers: local hit=49 read=1 written=1
+         ->  Index Scan Backward using audit_20260224_shard_left_at_id_idx on audit_20260224 audit_55 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260223_shard_left_at_id_idx on audit_20260223 audit_54 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260222_shard_left_at_id_idx on audit_20260222 audit_53 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260221_shard_left_at_id_idx on audit_20260221 audit_52 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260220_shard_left_at_id_idx on audit_20260220 audit_51 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260219_shard_left_at_id_idx on audit_20260219 audit_50 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260218_shard_left_at_id_idx on audit_20260218 audit_49 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260217_shard_left_at_id_idx on audit_20260217 audit_48 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260216_shard_left_at_id_idx on audit_20260216 audit_47 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260215_shard_left_at_id_idx on audit_20260215 audit_46 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260214_shard_left_at_id_idx on audit_20260214 audit_45 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260213_shard_left_at_id_idx on audit_20260213 audit_44 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260212_shard_left_at_id_idx on audit_20260212 audit_43 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260211_shard_left_at_id_idx on audit_20260211 audit_42 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260210_shard_left_at_id_idx on audit_20260210 audit_41 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260209_shard_left_at_id_idx on audit_20260209 audit_40 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260208_shard_left_at_id_idx on audit_20260208 audit_39 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260207_shard_left_at_id_idx on audit_20260207 audit_38 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260206_shard_left_at_id_idx on audit_20260206 audit_37 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260205_shard_left_at_id_idx on audit_20260205 audit_36 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260204_shard_left_at_id_idx on audit_20260204 audit_35 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260203_shard_left_at_id_idx on audit_20260203 audit_34 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260202_shard_left_at_id_idx on audit_20260202 audit_33 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260201_shard_left_at_id_idx on audit_20260201 audit_32 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260131_shard_left_at_id_idx on audit_20260131 audit_31 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260130_shard_left_at_id_idx on audit_20260130 audit_30 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260129_shard_left_at_id_idx on audit_20260129 audit_29 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260128_shard_left_at_id_idx on audit_20260128 audit_28 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260127_shard_left_at_id_idx on audit_20260127 audit_27 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260126_shard_left_at_id_idx on audit_20260126 audit_26 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260125_shard_left_at_id_idx on audit_20260125 audit_25 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260124_shard_left_at_id_idx on audit_20260124 audit_24 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260123_shard_left_at_id_idx on audit_20260123 audit_23 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260122_shard_left_at_id_idx on audit_20260122 audit_22 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260121_shard_left_at_id_idx on audit_20260121 audit_21 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260120_shard_left_at_id_idx on audit_20260120 audit_20 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260119_shard_left_at_id_idx on audit_20260119 audit_19 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260118_shard_left_at_id_idx on audit_20260118 audit_18 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260117_shard_left_at_id_idx on audit_20260117 audit_17 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260116_shard_left_at_id_idx on audit_20260116 audit_16 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260115_shard_left_at_id_idx on audit_20260115 audit_15 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260114_shard_left_at_id_idx on audit_20260114 audit_14 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260113_shard_left_at_id_idx on audit_20260113 audit_13 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260112_shard_left_at_id_idx on audit_20260112 audit_12 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260111_shard_left_at_id_idx on audit_20260111 audit_11 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260110_shard_left_at_id_idx on audit_20260110 audit_10 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260109_shard_left_at_id_idx on audit_20260109 audit_9 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260108_shard_left_at_id_idx on audit_20260108 audit_8 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260107_shard_left_at_id_idx on audit_20260107 audit_7 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260106_shard_left_at_id_idx on audit_20260106 audit_6 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260105_shard_left_at_id_idx on audit_20260105 audit_5 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260104_shard_left_at_id_idx on audit_20260104 audit_4 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260103_shard_left_at_id_idx on audit_20260103 audit_3 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260102_shard_left_at_id_idx on audit_20260102 audit_2 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+         ->  Index Scan Backward using audit_20260101_shard_left_at_id_idx on audit_20260101 audit_1 (never executed)
+               Index Cond: ((shard = 0) AND ("left"(actor, 256) = 'a3'::text))
+               Filter: (actor = 'a3'::text)
+ Planning:
+   Buffers: local hit=16
+(191 rows)
+
+== by id alone, no filter
+                                    QUERY PLAN
+-----------------------------------------------------------------------------------
+ Limit (actual rows=101 loops=1)
+   Buffers: local hit=1 read=13888 written=646
+   ->  Sort (actual rows=101 loops=1)
+         Sort Key: audit.id DESC
+         Sort Method: top-N heapsort  Memory: 77kB
+         Buffers: local hit=1 read=13888 written=646
+         ->  Append (actual rows=600000 loops=1)
+               Buffers: local hit=1 read=13888 written=646
+               ->  Seq Scan on audit_20260101 audit_1 (actual rows=10799 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local hit=1 read=239 written=238
+               ->  Seq Scan on audit_20260102 audit_2 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=240 written=225
+               ->  Seq Scan on audit_20260103 audit_3 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=240 written=110
+               ->  Seq Scan on audit_20260104 audit_4 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=240 written=19
+               ->  Seq Scan on audit_20260105 audit_5 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=240 written=3
+               ->  Seq Scan on audit_20260106 audit_6 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=240 written=46
+               ->  Seq Scan on audit_20260107 audit_7 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=240
+               ->  Seq Scan on audit_20260108 audit_8 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=240 written=4
+               ->  Seq Scan on audit_20260109 audit_9 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=240 written=1
+               ->  Seq Scan on audit_20260110 audit_10 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=249
+               ->  Seq Scan on audit_20260111 audit_11 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260112 audit_12 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260113 audit_13 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260114 audit_14 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260115 audit_15 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260116 audit_16 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260117 audit_17 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260118 audit_18 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260119 audit_19 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260120 audit_20 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260121 audit_21 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260122 audit_22 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260123 audit_23 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260124 audit_24 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260125 audit_25 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260126 audit_26 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260127 audit_27 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260128 audit_28 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260129 audit_29 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260130 audit_30 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260131 audit_31 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260201 audit_32 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260202 audit_33 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260203 audit_34 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260204 audit_35 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260205 audit_36 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260206 audit_37 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260207 audit_38 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260208 audit_39 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260209 audit_40 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260210 audit_41 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260211 audit_42 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260212 audit_43 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260213 audit_44 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260214 audit_45 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260215 audit_46 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260216 audit_47 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260217 audit_48 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260218 audit_49 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260219 audit_50 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260220 audit_51 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260221 audit_52 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260222 audit_53 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260223 audit_54 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260224 audit_55 (actual rows=10800 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=252
+               ->  Seq Scan on audit_20260225 audit_56 (actual rows=6001 loops=1)
+                     Filter: (shard = 0)
+                     Buffers: local read=140
+               ->  Seq Scan on audit_20260226 audit_57 (actual rows=0 loops=1)
+                     Filter: (shard = 0)
+               ->  Seq Scan on audit_20260227 audit_58 (actual rows=0 loops=1)
+                     Filter: (shard = 0)
+               ->  Seq Scan on audit_20260228 audit_59 (actual rows=0 loops=1)
+                     Filter: (shard = 0)
+               ->  Seq Scan on audit_20260301 audit_60 (actual rows=0 loops=1)
+                     Filter: (shard = 0)
+ Planning:
+   Buffers: local hit=16
+(186 rows)
+
+## Locks of a page
+
+On databases with the whole schema and no other day in the table than these 60 or 365, from 2020-01-01:
+
+do $$ begin for n in 0..59 loop      -- 0..364
+    execute format('create table audit_%s partition of audit for values from (%L) to (%L)', n,
+                   timestamptz '2020-01-01Z' + n * interval '1 day', timestamptz '2020-01-02Z' + n * interval '1 day');
+    commit;
+end loop; end $$;
+insert into audit (shard, at, epoch, actor, proven, groups, via, action, target, details)
+    select 0, timestamptz '2020-01-01Z' + n * interval '864 seconds', 1, 'a' || n % 20, 'token', '{}', '', 'Trigger',
+           'run:' || n, '{}' from generate_series(0, 60 * 100 - 1) n;      -- 365 * 100
+analyze audit;
+
+Then in a new session for each question, three times. Asked by a short program over the driver that the servers use,
+which printed of each plan its two times and how many days were looked into:
+
+begin;
+explain (analyze, summary, costs off, timing off)
+    select * from audit where shard = 0 order by at desc, id desc limit 101;
+    -- or: where shard = 0 and at >= from_ms(the start of the last day)
+select count(*) from pg_locks
+    where pid = pg_backend_pid() and locktype = 'relation' and relation::regclass::text like 'audit%';
+rollback;
+
+Load averages: 7.67 7.44 7.10.
+
+60 days, no filter, run 1 of a session: 305 locks, ["Planning Time: 18.868 ms", "Execution Time: 0.271 ms"], looked into 2
+60 days, no filter, run 2 of a session: 305 locks, ["Planning Time: 0.903 ms", "Execution Time: 0.158 ms"], looked into 2
+60 days, no filter, run 3 of a session: 305 locks, ["Planning Time: 0.596 ms", "Execution Time: 0.126 ms"], looked into 2
+60 days, since the last day, run 1 of a session: 305 locks, ["Planning Time: 20.491 ms", "Execution Time: 0.096 ms"], looked into 1
+60 days, since the last day, run 2 of a session: 305 locks, ["Planning Time: 1.075 ms", "Execution Time: 0.034 ms"], looked into 1
+60 days, since the last day, run 3 of a session: 305 locks, ["Planning Time: 1.024 ms", "Execution Time: 0.041 ms"], looked into 1
+365 days, no filter, run 1 of a session: 1830 locks, ["Planning Time: 117.205 ms", "Execution Time: 1.663 ms"], looked into 2
+365 days, no filter, run 2 of a session: 1830 locks, ["Planning Time: 11.440 ms", "Execution Time: 1.676 ms"], looked into 2
+365 days, no filter, run 3 of a session: 1830 locks, ["Planning Time: 10.345 ms", "Execution Time: 1.222 ms"], looked into 2
+365 days, since the last day, run 1 of a session: 1830 locks, ["Planning Time: 120.094 ms", "Execution Time: 0.099 ms"], looked into 1
+365 days, since the last day, run 2 of a session: 1830 locks, ["Planning Time: 13.543 ms", "Execution Time: 0.066 ms"], looked into 1
+365 days, since the last day, run 3 of a session: 1830 locks, ["Planning Time: 12.222 ms", "Execution Time: 0.070 ms"], looked into 1
+
+## The blocks of the list by a cursor
+
+The statements of "Plans of the list", on the same kind of table, each as
+`explain (...) declare page no scroll cursor for select ...`. Shared and local blocks together, hit and read:
+
+the newest page, no filter: 13
+a page from the middle: 5
+an actor with 12 rows: 132
+an actor with one row in twenty: 58

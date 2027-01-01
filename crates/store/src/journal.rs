@@ -4,19 +4,32 @@
 use std::time::Duration;
 
 use ostro_core::model::{Ms, RunId};
-use sqlx::ConnectOptions;
 use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
+use sqlx::{AssertSqlSafe, ConnectOptions};
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 use tracing::warn;
 
+use crate::audit::{NewAudit, as_json};
 use crate::{Journal, PLAIN_NAME, Store, StoreError, journal_options, millis};
 
 /// A batch with more rows than this would take long enough to write to cost the lease.
 pub const MOST_ROWS: usize = 5_000;
-/// Payload bytes of one batch, for the same reason.
+/// Bytes of one batch, in payloads and audit rows, for the same reason.
 pub const MOST_BYTES: usize = 16 * 1024 * 1024;
-const FACT_DAYS_AHEAD: i32 = 7;
+/// The part of [`Store::append`] that writes the audit rows.
+const AUDITED: &str = ", audited as (
+                       insert into audit (shard, at, epoch, actor, proven, groups, via, action, target, details)
+                       select l.shard, from_ms(a.at), $2, a.actor, a.proven, a.groups, a.via, a.action, a.target,
+                              a.details
+                       from lease l,
+                            rows from (jsonb_to_recordset($12::jsonb) as (at bigint, actor text, proven text,
+                                groups text[], via text, action text, target text, details jsonb))
+                            with ordinality as a (at, actor, proven, groups, via, action, target, details, n)
+                       order by a.n
+                   )";
+/// Of the journal and of the audit record alike.
+const DAYS_AHEAD: i32 = 7;
 const FACT_DAYS_KEPT: i32 = 30;
 const CHANNEL: &str = "ostro_journal";
 /// How long one notification may take, a new session for it included. sqlx sets no limit, and a host may vanish.
@@ -198,8 +211,8 @@ impl Store {
 
     /// Commits a batch in one transaction: the lease statement checks the epoch and that the journal still ends at
     /// `prev_seq`, moves it to `prev_seq + facts.len()` and renews the lease; then the facts with the seqs after
-    /// `prev_seq` and the run keys. An empty batch only renews. Returns the new `last_seq`; the notification of it
-    /// follows by itself ([`tell`]).
+    /// `prev_seq`, the run keys and the audit rows. An empty batch only renews, and one may have audit rows alone.
+    /// Returns the new `last_seq`; the notification of it follows by itself ([`tell`]).
     ///
     /// [`StoreError::Unknown`] means the batch may or may not be in the journal: the caller must step down and must
     /// not assume either. A caller that stops waiting for this call has to treat that the same way.
@@ -209,18 +222,23 @@ impl Store {
         prev_seq: i64,
         facts: &[NewFact<'_>],
         keys: &[NewKey<'_>],
+        audit: &[NewAudit],
         lasts: Duration,
     ) -> Result<i64, StoreError> {
-        let (rows, bytes) = (facts.len() + keys.len(), facts.iter().map(|fact| fact.payload.len()).sum());
+        let rows = facts.len() + keys.len() + audit.len();
+        let bytes = facts.iter().map(|fact| fact.payload.len()).chain(audit.iter().map(NewAudit::bytes)).sum();
         if rows > MOST_ROWS || bytes > MOST_BYTES {
             return Err(StoreError::TooBig { rows, bytes });
         }
         let pool = match &self.journal {
             Journal::Postgres(pool) => pool,
-            Journal::Memory(memory) => return memory.append(epoch, prev_seq, facts, keys, lasts),
+            Journal::Memory(memory) => return memory.append(epoch, prev_seq, facts, keys, audit, lasts),
         };
         // Seqs and the new `last_seq` come from the same array, in SQL: no caller can commit a gap or a repeat.
-        let sql = "with lease as (
+        // Most batches have no audit row, and leave that table and its locks alone.
+        let audited = if audit.is_empty() { "" } else { AUDITED };
+        let sql = format!(
+            "with lease as (
                        update core_lease
                        set last_seq = $3 + cardinality($5::bigint[]),
                            expires_at = clock_timestamp() + $4 * interval '1 millisecond'
@@ -237,9 +255,10 @@ impl Store {
                        from lease l,
                             unnest($8::text[], $9::text[], $10::bigint[], $11::integer[])
                                 as k (flow, key, run, generation)
-                   )
-                   select last_seq from lease";
-        let query = sqlx::query_scalar(sql)
+                   ){audited}
+                   select last_seq from lease"
+        );
+        let mut query = sqlx::query_scalar(AssertSqlSafe(sql))
             .bind(self.shard)
             .bind(epoch)
             .bind(prev_seq)
@@ -251,6 +270,9 @@ impl Store {
             .bind(keys.iter().map(|key| key.key).collect::<Vec<_>>())
             .bind(keys.iter().map(|key| key.run).collect::<Vec<_>>())
             .bind(keys.iter().map(|key| key.generation).collect::<Vec<_>>());
+        if !audit.is_empty() {
+            query = query.bind(as_json(audit));
+        }
         // Until `COMMIT` is sent, a failure leaves nothing behind: the transaction cannot commit without it.
         let mut batch = pool.begin().await?;
         let last_seq: Option<i64> = query.fetch_optional(&mut *batch).await.map_err(|error| match error {
@@ -378,11 +400,25 @@ impl Store {
         Ok(sqlx::query_as(sql).bind(self.shard).fetch_optional(pool).await?)
     }
 
-    /// Creates partitions for the coming days. Without one for a fact's day, its batch cannot be committed.
-    pub async fn keep_fact_partitions(&self) -> Result<(), StoreError> {
-        // In memory the facts are not split by day.
+    /// Creates the partitions of today and of the coming days, of the journal and of the audit record. Without one for
+    /// the day of a fact or of an audit row, its batch cannot be committed. Whoever reads one of the tables meanwhile, in
+    /// a transaction that stays open, makes this fail if a day is missing.
+    pub async fn keep_partitions(&self) -> Result<(), StoreError> {
+        self.make_partitions(DAYS_AHEAD).await
+    }
+
+    /// The same for today alone, which is all that a term needs to begin. It takes no lock if they are there.
+    pub async fn keep_today(&self) -> Result<(), StoreError> {
+        self.make_partitions(0).await
+    }
+
+    async fn make_partitions(&self, days_ahead: i32) -> Result<(), StoreError> {
+        // In memory nothing is split by day.
         let Journal::Postgres(pool) = &self.journal else { return Ok(()) };
-        sqlx::query("select keep_fact_partitions($1)").bind(FACT_DAYS_AHEAD).execute(pool).await?;
+        // Each in a transaction of its own: while one waits for a lock, the other's must not be held.
+        for sql in ["select keep_fact_partitions($1)", "select keep_audit_partitions($1)"] {
+            sqlx::query(sql).bind(days_ahead).execute(pool).await?;
+        }
         Ok(())
     }
 

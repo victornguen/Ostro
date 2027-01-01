@@ -1518,11 +1518,11 @@ async fn history_and_the_journal_can_share_a_database() {
         assert_eq!(store.last_seq().await.unwrap(), 0, "nobody has led yet");
         let holder = format!("history-{journal_first}");
         let leader = Store::connect_as(&scratch.url, 0, &holder).await.unwrap();
-        leader.keep_fact_partitions().await.unwrap();
+        leader.keep_partitions().await.unwrap();
         let lease = Duration::from_secs(10);
         let held = leader.take_over(&holder, "a:1", lease).await.unwrap().unwrap();
         let fact = NewFact { at: held.now, kind: "test", payload: b"" };
-        leader.append(held.epoch, 0, &[fact, fact], &[], lease).await.unwrap();
+        leader.append(held.epoch, 0, &[fact, fact], &[], &[], lease).await.unwrap();
         assert_eq!(store.last_seq().await.unwrap(), 2);
 
         let mut projector = scratch.projector(0).await;

@@ -231,7 +231,7 @@ pub mod tests {
     async fn decide(hub: &Hub, input: Input) -> Answer {
         let (_, inbox) = hub.leader().unwrap();
         let (reply, answer) = oneshot::channel();
-        inbox.send(Command { input, reply: Some(reply), session: None }).await.ok().unwrap();
+        inbox.send(Command { input, reply: Some(reply), session: None, by: None }).await.ok().unwrap();
         answer.await.unwrap().unwrap()
     }
 
@@ -443,13 +443,13 @@ pub mod tests {
     async fn a_follower_with_reads_waiting_folds_the_journal_first() {
         let Some(scratch) = Scratch::new("busy").await else { return };
         let plain = scratch.store().await;
-        plain.keep_fact_partitions().await.unwrap();
+        plain.keep_partitions().await.unwrap();
         let own = Store::connect_as(&scratch.url, 0, "holder").await.unwrap();
         let held = own.take_over("holder", "http://node.test", LEASE).await.unwrap().unwrap();
         let mut follower = Follower::load(&plain).await.unwrap();
         let (kind, payload) = fact::encode(&Fact::LimitSet { at: held.now, name: "x".into(), capacity: 1 }).unwrap();
         let (fact, lasts) = (NewFact { at: held.now, kind, payload: &payload }, Duration::from_millis(1));
-        own.append(held.epoch, 0, &[fact], &[], lasts).await.unwrap();
+        own.append(held.epoch, 0, &[fact], &[], &[], lasts).await.unwrap();
 
         let (reads, mut waiting) = mpsc::channel(10);
         let answers = asks::<10>(&reads);
@@ -479,14 +479,14 @@ pub mod tests {
     async fn a_follower_that_has_not_read_the_journal_yet_does_so_before_it_answers() {
         let Some(scratch) = Scratch::new("first").await else { return };
         let plain = scratch.store().await;
-        plain.keep_fact_partitions().await.unwrap();
+        plain.keep_partitions().await.unwrap();
         // A lease that cannot run out under the test, however slow the machine: `follow` would end to ask for it.
         let lease = Duration::from_secs(300);
         let own = Store::connect_as(&scratch.url, 0, "holder").await.unwrap();
         let held = own.take_over("holder", "http://node.test", lease).await.unwrap().unwrap();
         let mut follower = Follower::load(&plain).await.unwrap();
         let (kind, payload) = fact::encode(&Fact::LimitSet { at: held.now, name: "x".into(), capacity: 1 }).unwrap();
-        own.append(held.epoch, 0, &[NewFact { at: held.now, kind, payload: &payload }], &[], lease).await.unwrap();
+        own.append(held.epoch, 0, &[NewFact { at: held.now, kind, payload: &payload }], &[], &[], lease).await.unwrap();
         for seq in answered::<3>(&mut follower, &plain, Duration::ZERO, Duration::from_secs(30)).await {
             assert_eq!(seq, 1, "it was answered from the state it had loaded");
         }

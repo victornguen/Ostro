@@ -59,7 +59,7 @@ async fn database(name: &str) -> Option<(String, MutexGuard<'static, ()>)> {
     let url = format!("{}/{name}", url.rsplit_once('/').unwrap().0);
     let store = Store::connect(&url, 0, 1).await.unwrap();
     store.migrate().await.unwrap();
-    store.keep_fact_partitions().await.unwrap();
+    store.keep_partitions().await.unwrap();
     Some((url, turn))
 }
 
@@ -86,7 +86,7 @@ async fn heard(leader: &Store, last_seq: i64, tail: &mut Tail) -> i64 {
         if let Ok(seq) = tokio::time::timeout(Duration::from_millis(500), tail.recv()).await {
             return seq.unwrap();
         }
-        leader.append(1, last_seq, &[], &[], LEASE).await.unwrap();
+        leader.append(1, last_seq, &[], &[], &[], LEASE).await.unwrap();
     }
     panic!("nobody told the standby")
 }
@@ -138,7 +138,7 @@ async fn commits_with_notifications_in_another_database_do_not_hold_up_a_batch()
     let mut busy = noise(&observer).await;
     let batches = tokio::spawn(async move {
         for seq in 0..5 {
-            a.append(1, seq, &[fact(now, b"1")], &[], LEASE).await.unwrap();
+            a.append(1, seq, &[fact(now, b"1")], &[], &[], LEASE).await.unwrap();
         }
         a
     });
@@ -174,7 +174,7 @@ async fn a_notification_that_waits_too_long_is_given_up_and_a_later_one_arrives(
     let start = Instant::now();
     while waits.len() < 2 {
         assert!(start.elapsed() < Duration::from_secs(20), "it never gave up: {waits:?}");
-        a.append(1, 0, &[], &[], LEASE).await.unwrap();
+        a.append(1, 0, &[], &[], &[], LEASE).await.unwrap();
         for _ in 0..20 {
             let sql = "select pid, extract(epoch from clock_timestamp() - query_start)::float8 from pg_stat_activity
                        where datname = current_database() and application_name = 'ostro' and wait_event_type = 'Lock'
@@ -225,7 +225,7 @@ async fn a_notifier_whose_connection_falls_silent_makes_a_new_one_and_says_so_on
     let a = leader(&through, "journal-silent-a").await;
     a.take_over("journal-silent-a", "a:1", LEASE).await.unwrap().unwrap();
     assert_eq!(connections.load(Ordering::SeqCst), 1, "the next must be the notifier's");
-    a.append(1, 0, &[], &[], LEASE).await.unwrap();
+    a.append(1, 0, &[], &[], &[], LEASE).await.unwrap();
     assert_eq!(heard(&a, 0, &mut tail).await, 0);
     assert!(connections.load(Ordering::SeqCst) >= 4, "it heard through a connection that passes nothing on");
     let log = String::from_utf8(LOG.take()).unwrap();

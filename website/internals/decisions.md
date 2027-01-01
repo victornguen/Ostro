@@ -5,7 +5,7 @@ description: The decision records behind the current design, each with what was 
 
 # Decisions
 
-Each decision of the design has a record in `docs/adr` in the repository. A record says what was decided, why, and what was left out. This page lists records 0007 to 0026 and 0028 to 0033, which describe the current design. Records 0002 to 0006 describe an earlier one, which ran Airflow's Task SDK in the workers.
+Each decision of the design has a record in `docs/adr` in the repository. A record says what was decided, why, and what was left out. This page lists records 0007 to 0026 and 0028 to 0034, which describe the current design. Records 0002 to 0006 describe an earlier one, which ran Airflow's Task SDK in the workers.
 
 Some records mark single points as provisional: they are built, and not yet confirmed. Where a record and the code differ, the code is what runs.
 
@@ -54,3 +54,4 @@ Some records mark single points as provisional: they are built, and not yet conf
 | 0031 | Who may do what | A server that asks who calls allows only what a role gives, since a token made for one job could do every other. Roles are rows of Postgres, which the leader writes |
 | 0032 | A service that decides | A server can ask a service of yours about each call in place of the roles, since some keep such rules elsewhere already. No answer refuses the call |
 | 0033 | Sign-in in the browser | A server runs the provider's sign-in itself, or takes a token of the file, and the browser keeps a signed cookie, since the console's page could not say who used it. No server keeps a session |
+| 0034 | Who did what | Each change that a caller made has a row in Postgres, written in the transaction of the change, since a line in a log can be lost |

@@ -3,6 +3,7 @@
 Status: accepted, 2026-12-31. Amends 0028 and 0029, where whoever is known may call anything.
 Amended by 0032, with which a service can decide in place of the roles.
 Amended by 0033, whose call `WhoAmI` needs no permission and no caller.
+Amended by 0034, which records who made a change, of roles too.
 
 With 0028 and 0029 each call has a known caller, and every known caller had the same rights. A token made for one
 schedule could publish a flow, and a person who was to look at runs could declare an agent dead.
@@ -23,7 +24,7 @@ check off, or a mode that only warned, would be left on in some deployment, and 
 | `run` | start a run and cancel one | `Trigger`, `Cancel` | `Trigger`, `Cancel` |
 | `operate` | pause a schedule, set a limit, declare an agent dead | `SetPaused`, `SetLimit`, `AgentGone` | `SetPaused` |
 | `publish` | change which code runs | `PutFlow`, `Deactivate` | |
-| `admin` | change who may do what, switch on a feature, and read the whole state | `GetState`, `EnableFeature`, `PutRole`, `DeleteRole`, `Grant`, `Revoke`, `GetAccess` | |
+| `admin` | change who may do what, switch on a feature, and read the whole state | `GetState`, `EnableFeature`, `PutRole`, `DeleteRole`, `Grant`, `Revoke`, `GetAccess`, `GetAudit` (0034) | |
 
 `Leader` and `GetMyAccess` need none. The lines are drawn where the harm differs. `read-data` is apart from `read`,
 since a table or a log may hold what a list of runs does not. `publish` is apart from `run`: whoever publishes chooses
@@ -179,8 +180,8 @@ A server that asks nobody takes these too, as it takes everything, so roles can 
 - **A subject with a comma cannot stand in `OSTRO_ADMINS`,** which is separated by them, for example a name from LDAP.
   It stops the start. Grant the role `admin` to it instead.
 - **A change can be made and not logged when the server stops.** If its commit is under way when the server is told to
-  stop, or dies, the change is made, and the line may not be written. Only a record written in the change's own
-  transaction closes this, and that is not built.
+  stop, or dies, the change is made, and the line may not be written. The record of 0034 has it all the same: its row is
+  written in the change's own transaction.
 - **Every refusal is a warning in the log,** as in 0028, so a page that is refused and asks again fills it at its own
   pace.
 
@@ -188,7 +189,7 @@ A server that asks nobody takes these too, as it takes everything, so roles can 
 
 - Roles for some flows only, and lists that leave out the others.
 - A service of the deployment's own that decides about each call, as one can say whose a token is (0029). 0032 adds it.
-- A record of who did what, beyond the lines in the log.
+- A record of who did what, beyond the lines in the log. 0034 adds it.
 - Pages of the console for roles, and hiding there what a person may not do.
 - Tying an agent's name and pool to its token.
 

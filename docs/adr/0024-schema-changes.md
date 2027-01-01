@@ -95,6 +95,8 @@ builds from before either. The rule for dropping lives there from now on, and no
 
 `0004_roles_and_grants.sql` makes the tables of who may do what (0031), and changes none.
 
+`0005_audit.sql` makes the table of who did what (0034) and the function that makes its days, and changes none.
+
 ## Not built
 
 - A step behind a feature, and the command for it.

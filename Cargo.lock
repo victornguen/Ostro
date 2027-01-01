@@ -1549,6 +1549,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hmac",
  "hyper-util",
+ "jiff",
  "jsonwebtoken",
  "ostro-blob",
  "ostro-core",

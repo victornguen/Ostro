@@ -164,8 +164,8 @@ const USAGE: &str = r#"usage:
   ostro-server put-role NAME PERMISSION ... makes a role, or replaces it: that changes the rights of everybody who has
                                         it, at once. The permissions are read; read-data (what tasks wrote, their source
                                         and logs); run (trigger and cancel); operate (pause, limits and agent-gone);
-                                        publish (put-flow and deactivate); admin (roles, grants and enable-feature). The
-                                        roles viewer, operator, publisher and admin are built in
+                                        publish (put-flow and deactivate); admin (roles, grants, enable-feature and
+                                        audit). The roles viewer, operator, publisher and admin are built in
   ostro-server delete-role NAME             once nobody has it
   ostro-server grant SUBJECT ROLE           to group:NAME, or to user:PROOF:NAME where PROOF is token (of OSTRO_TOKENS),
                                         oidc or webhook. Every server knows of it within seconds
@@ -174,6 +174,12 @@ const USAGE: &str = r#"usage:
                                         whether the roles decide or a service (OSTRO_AUTHZ)
   ostro-server whoami                       the caller's own name, groups, roles and permissions, and what decides;
                                         needs no role
+  ostro-server audit [--actor NAME] [--action CALL] [--target TEXT] [--since TIME] [--limit N] [--before PLACE]
+                                        who changed what, the newest first, N at most (100, up to 1000): its number, the
+                                        time, who, how the name was proven, the server that passed it on, the call as
+                                        Trigger, what it was done to (a flow, run:ID, a limit, an agent, a feature, a
+                                        role or a subject) and details. TIME is as 2027-01-31T09:00:00Z. Each filter is
+                                        the whole text. If there are more, the last line has the PLACE to go on from
 The others talk to the nodes in OSTRO_SERVERS (http://127.0.0.1:7400), separated by commas. To those that ask who
 calls they present the token in the file OSTRO_TOKEN_FILE, without the line end, or else the one in OSTRO_TOKEN."#;
 
@@ -630,6 +636,7 @@ async fn control(command: &str, arguments: &[&str]) -> anyhow::Result<()> {
     // What builds from before do not have.
     let lacks = match command {
         "pause" | "resume" => Some("pause a schedule"),
+        "audit" => Some("say who did what"),
         "put-role" | "delete-role" | "grant" | "revoke" | "access" | "whoami" => Some("say who may do what"),
         _ => None,
     };
@@ -661,6 +668,38 @@ async fn control(command: &str, arguments: &[&str]) -> anyhow::Result<()> {
 /// What says who may do what at a server that says this of it. One of an older build says nothing, and goes by roles.
 fn decided_by(said: &str) -> &str {
     if said.is_empty() { "roles" } else { said }
+}
+
+/// The text with every character that a reader does not see written out.
+fn seen(text: &str) -> String {
+    let shown = |one: char| if identity::unseen(one) { one.escape_unicode().to_string() } else { one.into() };
+    text.chars().map(shown).collect()
+}
+
+fn audit_request(mut filters: &[&str]) -> anyhow::Result<proto::GetAuditRequest> {
+    let mut request = proto::GetAuditRequest::default();
+    while let [name, value, rest @ ..] = filters {
+        let text = Some((*value).to_owned());
+        match *name {
+            "--actor" => request.actor = text,
+            "--action" => request.action = text,
+            "--target" => request.target = text,
+            "--since" => {
+                let at: jiff::Timestamp = value.parse().context("--since is a time as 2027-01-31T09:00:00Z")?;
+                request.since_ms = Some(at.as_millisecond());
+            }
+            "--limit" => request.limit = Some(value.parse().context("--limit is a number")?),
+            "--before" => {
+                let place = value.split_once('-').and_then(|(at, id)| Some((at.parse().ok()?, id.parse().ok()?)));
+                let (at_ms, id) = place.context("--before is what the last line of an answer says")?;
+                request.before = Some(proto::AuditPlace { at_ms, id });
+            }
+            _ => bail!(USAGE),
+        }
+        filters = rest;
+    }
+    ensure!(filters.is_empty(), USAGE);
+    Ok(request)
 }
 
 #[expect(clippy::print_stdout, reason = "this is a command line")]
@@ -732,6 +771,18 @@ async fn ask(
             }
             println!("OSTRO_ADMINS\t{} there\nchanges\t{}", access.admins, access.version);
             println!("decided by\t{}", decided_by(&access.decided_by));
+        }
+        ("audit", filters) => {
+            let audit = client.get_audit(audit_request(filters)?).await?.into_inner();
+            for row in &audit.rows {
+                let at = jiff::Timestamp::from_millisecond(row.at_ms)?;
+                // As it was written, but that a name cannot make a line or a column of its own.
+                let texts = [&row.actor, &row.proven, &row.via, &row.action, &row.target, &row.details_json];
+                println!("{}\t{at:.3}\t{}", row.id, texts.map(|text| seen(text)).join("\t"));
+            }
+            if let Some(last) = audit.rows.last().filter(|_| audit.more) {
+                println!("more\t--before {}-{}", last.at_ms, last.id);
+            }
         }
         ("whoami", []) => {
             let mine = client.get_my_access(proto::GetMyAccessRequest {}).await?.into_inner();

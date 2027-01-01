@@ -8,7 +8,7 @@ use ostro_core::leader::Input;
 use ostro_core::model::RunId;
 use ostro_proto::v2::control_server::Control;
 use ostro_proto::v2::{self as proto, from_agent};
-use ostro_store::{AccessChange, Store, StoreError};
+use ostro_store::{AccessChange, Actor, AuditFilter, Store, StoreError};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 use tokio_stream::wrappers::ReceiverStream;
@@ -23,6 +23,9 @@ use crate::wire;
 
 /// Messages an agent may leave unread before it is cut off.
 const UNREAD: usize = 10_000;
+/// The most rows of the audit record in one answer, and how many there are if nobody says.
+const MOST_AUDIT: u32 = 1_000;
+const AUDIT: u32 = 100;
 /// How long a new stream may stay silent before its `Up`: each one holds a task and a connection.
 const FIRST: Duration = Duration::from_secs(5);
 
@@ -55,16 +58,17 @@ impl Gateway {
         })
     }
 
-    /// Returns once the leader has committed what follows from the input.
-    pub async fn decide(&self, input: Input) -> Result<Answer, Status> {
+    /// Returns once the leader has committed what follows from the input, and the record that `by` asked for it. Without
+    /// a caller there is none.
+    pub async fn decide(&self, input: Input, by: Option<Actor>) -> Result<Answer, Status> {
         let inbox = self.inbox().await?;
         let (reply, answer) = oneshot::channel();
-        inbox.send(Command { input, reply: Some(reply), session: None }).await.map_err(|_| stepped_down())?;
+        inbox.send(Command { input, reply: Some(reply), session: None, by }).await.map_err(|_| stepped_down())?;
         answer.await.map_err(|_| stepped_down())?
     }
 
-    async fn done(&self, input: Input) -> Answered<proto::Done> {
-        self.decide(input).await?;
+    async fn done(&self, input: Input, by: Actor) -> Answered<proto::Done> {
+        self.decide(input, Some(by)).await?;
         Ok(Response::new(proto::Done {}))
     }
 
@@ -74,11 +78,12 @@ impl Gateway {
         (caller, access): (Principal, Access),
         change: AccessChange,
     ) -> Answered<proto::Done> {
+        let by = caller.actor()?;
         let (epoch, _) = self.term().await?;
         let store = self.store.clone();
         // A task of its own, since a client that goes away ends its request: the change could be made and nobody told
         // of it, neither the log nor this server's copy.
-        let made = tokio::spawn(async move { make_change(&store, epoch, &caller, &access, change).await });
+        let made = tokio::spawn(async move { make_change(&store, epoch, (&caller, &by), &access, change).await });
         made.await.map_err(|_| stepped_down())??;
         Ok(Response::new(proto::Done {}))
     }
@@ -91,6 +96,7 @@ impl Gateway {
         key: String,
         params_json: &str,
         partition: Option<String>,
+        by: Option<Actor>,
     ) -> Result<(RunId, bool), Status> {
         wire::check_name("flow", &flow)?;
         wire::check_name("key", &key)?;
@@ -102,7 +108,7 @@ impl Gateway {
             warn!("cannot read the run keys: {error}");
             Status::unavailable("the journal's database did not answer, and nothing was changed")
         })?;
-        match self.decide(Input::Trigger { flow, key, params, existing, partition }).await? {
+        match self.decide(Input::Trigger { flow, key, params, existing, partition }, by).await? {
             Answer::Run { run, existed } => Ok((run, existed)),
             other => Err(unexpected(other)),
         }
@@ -143,14 +149,14 @@ impl Drop for Cut {
 async fn make_change(
     store: &Store,
     epoch: i64,
-    caller: &Principal,
+    (caller, by): (&Principal, &Actor),
     access: &Access,
     change: AccessChange,
 ) -> Result<(), Status> {
     let (name, proven) = (&caller.name, caller.proven.word());
     // A server that asks nobody has no use for one, nor has one where a service decides.
     let keeps_copy = caller.proven != Proven::Anonymous && access.decider().is_none();
-    let changed = match store.change_access(epoch, &change).await {
+    let changed = match store.change_access(epoch, &change, by).await {
         Ok(changed) => changed,
         Err(StoreError::Fenced(_)) => return Err(ostro_proto::standby()), // since a moment ago
         Err(error @ StoreError::NoRole(_)) => return Err(Status::invalid_argument(error.to_string())),
@@ -191,6 +197,11 @@ async fn make_change(
 /// Who makes a request, and what this server knows of who may do what.
 fn asked<T>(request: &Request<T>) -> Result<(Principal, Access), Status> {
     Ok((identity::caller(request)?, access::known(request)?))
+}
+
+/// Whom the record of a change names, or why there can be none and no change.
+fn by<T>(request: &Request<T>) -> Result<Actor, Status> {
+    identity::caller(request)?.actor()
 }
 
 pub fn unexpected(answer: Answer) -> Status {
@@ -251,48 +262,56 @@ impl Control for Gateway {
     }
 
     async fn put_flow(&self, request: Request<proto::PutFlowRequest>) -> Answered<proto::Done> {
+        let by = by(&request)?;
         let flow = wire::flow(&request.into_inner().ir_json)?;
-        self.done(Input::PutFlow(flow)).await
+        self.done(Input::PutFlow(flow), by).await
     }
 
     async fn deactivate(&self, request: Request<proto::DeactivateRequest>) -> Answered<proto::Done> {
+        let by = by(&request)?;
         let flow = request.into_inner().flow;
         wire::check_name("flow", &flow)?;
-        self.done(Input::Deactivate { flow }).await
+        self.done(Input::Deactivate { flow }, by).await
     }
 
     async fn set_paused(&self, request: Request<proto::SetPausedRequest>) -> Answered<proto::Done> {
+        let by = by(&request)?;
         let proto::SetPausedRequest { flow, paused } = request.into_inner();
         wire::check_name("flow", &flow)?;
-        self.done(Input::SetPaused { flow, paused }).await
+        self.done(Input::SetPaused { flow, paused }, by).await
     }
 
     async fn set_limit(&self, request: Request<proto::SetLimitRequest>) -> Answered<proto::Done> {
+        let by = by(&request)?;
         let proto::SetLimitRequest { name, capacity } = request.into_inner();
         wire::check_name("limit", &name)?;
-        self.done(Input::SetLimit { name, capacity }).await
+        self.done(Input::SetLimit { name, capacity }, by).await
     }
 
     async fn trigger(&self, request: Request<proto::TriggerRequest>) -> Answered<proto::TriggerReply> {
+        let by = by(&request)?;
         let proto::TriggerRequest { flow, key, params_json } = request.into_inner();
-        let (run, existed) = self.create(flow, key, &params_json, None).await?;
+        let (run, existed) = self.create(flow, key, &params_json, None, Some(by)).await?;
         Ok(Response::new(proto::TriggerReply { run, existed }))
     }
 
     async fn cancel(&self, request: Request<proto::CancelRequest>) -> Answered<proto::Done> {
-        self.done(Input::Cancel { run: request.into_inner().run }).await
+        let by = by(&request)?;
+        self.done(Input::Cancel { run: request.into_inner().run }, by).await
     }
 
     async fn agent_gone(&self, request: Request<proto::AgentGoneRequest>) -> Answered<proto::Done> {
+        let by = by(&request)?;
         let agent = request.into_inner().agent;
         wire::check_name("agent", &agent)?;
-        self.done(Input::AgentGone { agent }).await
+        self.done(Input::AgentGone { agent }, by).await
     }
 
     async fn enable_feature(&self, request: Request<proto::EnableFeatureRequest>) -> Answered<proto::Done> {
+        let by = by(&request)?;
         let name = request.into_inner().name;
         wire::check_name("feature", &name)?;
-        self.done(Input::EnableFeature { name }).await
+        self.done(Input::EnableFeature { name }, by).await
     }
 
     async fn get_agents(&self, _: Request<proto::GetAgentsRequest>) -> Answered<proto::Agents> {
@@ -381,6 +400,44 @@ impl Control for Gateway {
             version: there.version,
             decided_by: access.decided_by().into(),
         }))
+    }
+
+    /// Any server answers: the record is in the database, and is nothing that the leader holds.
+    async fn get_audit(&self, request: Request<proto::GetAuditRequest>) -> Answered<proto::Audit> {
+        let proto::GetAuditRequest { actor, action, target, since_ms, before, limit } = request.into_inner();
+        for (what, text) in [("actor", &actor), ("action", &action), ("target", &target)] {
+            if text.as_ref().is_some_and(|text| text.contains('\0')) {
+                return Err(Status::invalid_argument(format!("{what}: has a zero character")));
+            }
+        }
+        let limit = limit.unwrap_or(AUDIT);
+        if !(1..=MOST_AUDIT).contains(&limit) {
+            return Err(Status::invalid_argument(format!("limit: must be 1 to {MOST_AUDIT}")));
+        }
+        let before = before.map(|place| (place.at_ms, place.id));
+        let filter = AuditFilter { actor, action, target, since: since_ms, before };
+        let page = self.store.audit(&filter, limit).await.map_err(|error| {
+            warn!("cannot read the record of who did what: {error}");
+            match error {
+                StoreError::Slow => Status::deadline_exceeded(
+                    "the answer took too long: narrow the question, with another filter or a later time to begin at",
+                ),
+                _ => Status::unavailable("the journal's database did not answer"),
+            }
+        })?;
+        let rows = page.rows.into_iter().map(|row| proto::AuditRow {
+            id: row.id,
+            at_ms: row.at,
+            epoch: row.epoch,
+            actor: row.by.name,
+            proven: row.by.proven,
+            groups: row.by.groups,
+            via: row.by.via,
+            action: row.action,
+            target: row.target,
+            details_json: row.details.to_string(),
+        });
+        Ok(Response::new(proto::Audit { rows: rows.collect(), more: page.more }))
     }
 
     async fn get_my_access(&self, request: Request<proto::GetMyAccessRequest>) -> Answered<proto::MyAccess> {

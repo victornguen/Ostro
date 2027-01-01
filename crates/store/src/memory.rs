@@ -1,7 +1,7 @@
 //! The journal in this process's memory, for a run on one machine. It gives the answers of the SQL in `journal.rs`, and
 //! `tests/memory.rs` holds both to the same cases.
-// ponytail: it keeps every fact and key until the process ends, behind one lock. That is for one node and a run that a
-// person waits for; let go of what a snapshot covers when something longer runs on it.
+// ponytail: it keeps every fact, key and audit row until the process ends, behind one lock. That is for one node and a
+// run that a person waits for; let go of what a snapshot covers when something longer runs on it.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -11,7 +11,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ostro_core::model::{Ms, RunId};
 
 use crate::journal::check_holder;
-use crate::{Entry, Held, LeaderInfo, MOST_BYTES, NewFact, NewKey, Page, StoreError};
+use crate::{
+    AuditFilter, AuditPage, AuditRow, Entry, Held, LeaderInfo, MOST_BYTES, NewAudit, NewFact, NewKey, Page, StoreError,
+};
 
 #[derive(Clone, Default)]
 pub(crate) struct Memory(Arc<Mutex<State>>);
@@ -24,6 +26,8 @@ struct State {
     facts: Vec<Entry>,
     /// By flow and key. Nothing reads a key's generation back, so it is not kept.
     keys: HashMap<(String, String), RunId>,
+    /// The one with id `n` is at `n - 1`.
+    audit: Vec<AuditRow>,
     /// Only the latest: the older ones in Postgres are for a person to recover from.
     snapshot: Option<(i64, Vec<u8>)>,
 }
@@ -91,6 +95,7 @@ impl Memory {
         prev_seq: i64,
         facts: &[NewFact<'_>],
         keys: &[NewKey<'_>],
+        audit: &[NewAudit],
         lasts: Duration,
     ) -> Result<i64, StoreError> {
         let mut state = self.state();
@@ -113,9 +118,15 @@ impl Memory {
             payload: fact.payload.to_owned(),
         });
         let facts: Vec<_> = facts.collect();
+        let audit = (state.audit.len() as i64 + 1..).zip(audit.iter().cloned()).map(|(id, row)| {
+            let NewAudit { at, by, action, target, details } = row;
+            AuditRow { id, at, epoch, by, action: action.into(), target, details }
+        });
+        let audit: Vec<_> = audit.collect();
         state.lease_of(epoch)?.renew(lasts);
         state.facts.extend(facts);
         state.keys.extend(new);
+        state.audit.extend(audit);
         Ok(state.last_seq())
     }
 
@@ -140,6 +151,13 @@ impl Memory {
         };
         let facts: Vec<_> = rest.iter().take(usize::try_from(limit).unwrap_or(0)).take_while(fits).cloned().collect();
         Page { before: read.last().filter(|_| !facts.is_empty()).map(|entry| entry.at), facts }
+    }
+
+    pub fn audit(&self, filter: &AuditFilter, limit: usize) -> AuditPage {
+        let mut rows: Vec<_> = self.state().audit.iter().filter(|row| filter.takes(row)).cloned().collect();
+        rows.sort_by_key(|row| std::cmp::Reverse((row.at, row.id)));
+        rows.truncate(limit + 1);
+        AuditPage::of(rows, limit)
     }
 
     pub fn find_key(&self, flow: &str, key: &str) -> Option<RunId> {

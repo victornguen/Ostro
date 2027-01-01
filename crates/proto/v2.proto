@@ -55,6 +55,9 @@ service Control {
   // seconds. UNAVAILABLE while the node has not read the roles, or if the service that decides in their place does not
   // answer, unless its settings make the caller an administrator.
   rpc GetMyAccess(GetMyAccessRequest) returns (MyAccess);
+  // Who did what: a row for each change that a caller made, the newest first. No call changes or removes one. What a
+  // leader of an older build changed has none.
+  rpc GetAudit(GetAuditRequest) returns (Audit);
 }
 
 message Done {}
@@ -385,4 +388,49 @@ message MyAccess {
   // As in `Access`. With `webhook` there are no roles, but for whom the server's settings make an administrator, and
   // the permissions are what the service said of each.
   string decided_by = 6;
+}
+
+// The rows for which each field that is there holds, in its whole text.
+message GetAuditRequest {
+  // Empty: of whom nobody asked who they are.
+  optional string actor = 1;
+  optional string action = 2;
+  optional string target = 3;
+  // None before this time, in milliseconds since 1970 UTC.
+  optional int64 since_ms = 4;
+  // Only those after this one in the order of the answer: for the next page, the last row of this one.
+  AuditPlace before = 5;
+  // 1 to 1,000. 100 if it is not there. An answer has fewer if its rows are large.
+  optional uint32 limit = 6;
+}
+
+message AuditPlace {
+  int64 at_ms = 1;
+  int64 id = 2;
+}
+
+message Audit {
+  repeated AuditRow rows = 1;
+  // There are older ones.
+  bool more = 2;
+}
+
+message AuditRow {
+  // A later change has a higher one.
+  int64 id = 1;
+  int64 at_ms = 2;
+  // Of the leader that made the change.
+  int64 epoch = 3;
+  // The caller, how the name was proven, and their groups at that time. Empty at a server that asks nobody who calls.
+  string actor = 4;
+  string proven = 5;
+  repeated string groups = 6;
+  // The server that passed the call on to the leader, by its name. Empty if the caller asked the leader itself.
+  string via = 7;
+  // The name of the call, as `Trigger`.
+  string action = 8;
+  // The flow, `run:ID`, the limit, the agent, the feature, the role, or the subject of a grant.
+  string target = 9;
+  // A JSON object of what was asked and what came of it. It differs by action, and newer builds may add to it.
+  string details_json = 10;
 }

@@ -293,7 +293,7 @@ At start:
 - `OSTRO_CONSOLE_URL` is one address. A person who opens the console by another of its hosts cannot sign in there, by either way.
 - Anybody can begin a sign-in and end it with a made-up code. That costs the provider a request and takes one of the 64 places.
 - The log has no line for a sign-in that succeeded.
-- Not built: signing out at the provider, renewing a session or asking the provider during one, several providers, a list of who is signed in, names and groups from the provider's userinfo endpoint, and a limit on tries of a token. The console has no page for roles and grants, and none for a record of who did what.
+- Not built: signing out at the provider, renewing a session or asking the provider during one, several providers, a list of who is signed in, names and groups from the provider's userinfo endpoint, and a limit on tries of a token. The console has no page for roles and grants, and none for [the record of who did what](/guides/audit).
 - Not tried in a browser by the project's tests: a sign-in at a provider, and the `__Host-` cookie names of an `https` address, which tests of the server check.
 
 The record behind this is `docs/adr/0033-browser-sign-in.md`.
