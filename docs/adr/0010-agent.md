@@ -1,7 +1,7 @@
 # 0010. The agent
 
-Status: accepted, 2026-12-19; amended 2027-01-02, for how the agent sends signals (at the end). Two points marked
-provisional below are not yet confirmed by the owner.
+Status: accepted, 2026-12-19; amended twice on 2027-01-02, for how the agent sends signals and for what a task can read
+of its agent (both at the end). Two points marked provisional below are not yet confirmed by the owner.
 
 **The agent's process handling is still being revised.** What may change: how an attempt whose start record is not on
 disk yet is listed in `Up`; how the process table is read when one entry cannot be read or a process shows as ended
@@ -216,3 +216,59 @@ minute for all ends together. It changes nothing else: only the process table sa
 
 On macOS the system answers "not permitted" for a group whose members have all ended and wait for their parents, so
 that line can appear there without a fault.
+
+## Amended, 2027-01-02: what a task can read of its agent
+
+On Linux the agent makes itself not dumpable (`prctl`, through `rustix`) before it reads any setting. Another process
+of its user, which every task is, can then read neither its environment (`/proc/<pid>/environ`) nor its memory, and
+cannot trace it. If the call fails, the agent does not start and says why.
+
+Why now: tasks are to get secrets that the agent fetches for them, so the agent will hold values that only some tasks
+may have. Before this, a task needed one `cat` to read the storage secret.
+
+What this replaces above: in "Known gaps", a task no longer reads the storage secret in the agent's own environment
+(`a_task_of_the_agents_user_cannot_read_the_storage_secret_from_the_agent_on_linux`). The other ways stay open, below.
+
+**A reserved prefix.** No variable whose name starts with `OSTRO_SECRET` reaches the runner host or a task, like the
+storage settings and the agent's token before. Everything else of the agent's environment still does: a worker's tasks
+count on what its operator gives it, so this is a list of what is held back and not a list of what is allowed. A secret
+that an operator puts in a variable of another name is given to every task, as before.
+
+What it costs: the agent leaves no core dump. A debugger, `strace`, or a look at its open files (`/proc/<pid>/fd`) needs
+`CAP_SYS_PTRACE`, which root in a container does not have by default. What the agent reads itself does not change: the
+`stat` files of all processes and the list of mounts are readable by everyone, whoever owns them. The setting ends with
+`execve`, so the runner host and the tasks are as they were.
+
+**What stays open.** All tasks of one agent run as one user, so a task can still:
+
+- read the environment of any other process of that user that was given the same variables. The init that this
+  record asks for is one: under `docker run --init`, or `init: true` as in `compose.yaml`, `/proc/1/environ` has the
+  storage keys, the token and every `OSTRO_SECRET` variable that was given to the container. **So in a container with
+  such an init this change does not yet keep the secrets in variables from a task**; secrets that reach the agent in
+  another way are not there. A test shows it with a shell that stands in for the init
+  (`known_gap_a_task_can_read_the_environment_of_the_init_that_started_its_agent_on_linux`); `docker run --init`
+  itself was not tried. Without an init, a process that `docker exec` or a health check starts in the container shows
+  them while it lives.
+- change every file that this user can write, and end the agent. Where the agent's own program is one of them, as it
+  is for root, what the container starts next is the task's and gets all the variables. So the image of this
+  repository runs as a user that cannot write the programs in it.
+- read every file that this user can read: the file of `OSTRO_TOKEN_FILE`, and what is in the agent's directory.
+- read the environment of the runner host and of other tasks, and their memory where the kernel lets one process of a
+  user trace another.
+- answer for another running attempt: on the runner socket, if it gets the attempt's id and connects before the
+  attempt's own process does (an id is good for one connection), or by a result written into `results/` with the token
+  that the name of a file in `running/` shows, as said above.
+- read the agent if it may trace any process (`CAP_SYS_PTRACE`), or if it opens the agent's environment or memory
+  in the moment between the start of the agent and the call, as a task left by an agent before could. The kernel asks for
+  the right when the file is opened, so what was opened then stays readable for as long as that agent runs.
+
+Only another user or a container for each task closes these: not built.
+
+`ostro-server serve` does not make the call, and a process of its user can read its environment on Linux. It runs no
+tasks. It does not use `rustix`, so this is more than the one call and was left.
+
+Tried on 2027-01-02 on Linux, in a container with one processor and as a user without capabilities: both tests named
+here passed in three runs of the agent's suite. Without the call the first one failed in both runs, with "a task read the
+storage secret in the agent's environment".
+
+Not tried: a sandbox that refuses the call.

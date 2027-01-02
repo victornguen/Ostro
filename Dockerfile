@@ -34,3 +34,7 @@ COPY --chmod=755 examples/add-one.sh /usr/local/bin/
 COPY --from=console /src/ui/dist /usr/share/ostro/console
 COPY python/ostro /opt/ostro/ostro
 ENV PYTHONPATH=/opt/ostro PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+# Not root, which could replace the programs above: a task runs as the agent's user, and what it put in the agent's place
+# would get the agent's keys at the next start. The directory is the agent's, and a new volume there takes its owner.
+RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin ostro && install -d -o ostro -g ostro /var/lib/ostro
+USER ostro

@@ -63,7 +63,7 @@ A worker runs such code only if its operator sets `OSTRO_CODE=yes` on the agent.
 With the setting off, tasks of such a flow [wait for a worker that has it](/learn/agents#what-an-agent-says-when-it-connects).
 
 ::: warning The setting moves who decides
-Without it, whoever starts the worker decides what Python runs there. With it, whoever can publish a flow and write to the bucket runs any Python on the worker, as the agent's user. A task can read the bucket's keys on Linux, so whoever has run one task can write to the bucket.
+Without it, whoever starts the worker decides what Python runs there. With it, whoever can publish a flow and write to the bucket runs any Python on the worker, as the agent's user. If an init process of the same user started the agent, as under `docker run --init`, a task can read the bucket's keys in the environment of that process. Then whoever has run one task can write to the bucket.
 :::
 
 That is why the setting is off by default, and why each worker has its own. Turn it on only where everyone who may publish may do anything that the worker can: that is everyone who reaches the server, or, where it asks who calls, everyone with the permission `publish`. A role counts for all flows, and signed code is not built.

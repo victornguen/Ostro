@@ -43,11 +43,12 @@ which could not be fetched when this was built.
 none. An agent without them works as before. An error names a setting, never its value. The key and the secret are
 held in a type whose `Debug` prints nothing. The secret is never given to a task process, logged at any level, put in
 an error, spooled, or sent: the runner host, and so every task process it forks, is started without any of the five
-variables. But a task runs as the agent's user, and on Linux a process of that user can read the agent's environment
-(`/proc/<pid>/environ`), the secret in it. So the scope of a URL holds only against a task that does not do that. It
-is closed only by running tasks as another user, which is not built (0010); the agent's suite measures the gap on
-Linux (`known_gap_a_task_of_the_agents_user_can_read_the_storage_secret_on_linux`). The access key id is not secret:
-SigV4 puts it in every presigned URL (`X-Amz-Credential`), so a task sees it there.
+variables. But a task runs as the agent's user. Since 2027-01-02 the agent hides its environment from that user's
+other processes on Linux
+(`a_task_of_the_agents_user_cannot_read_the_storage_secret_from_the_agent_on_linux`), but an init of the same user that
+started the agent with the same variables still shows the secret (0010). There the scope of a URL holds only against a
+task that does not look. It is closed only by running tasks as another user, which is not built. The access key id is
+not secret: SigV4 puts it in every presigned URL (`X-Amz-Credential`), so a task sees it there.
 
 **The bucket must keep versions, and a missing key must answer 404.** Without versions "the accepted version cannot
 change" is false. When storage is set, the agent asks `GET /{bucket}?versioning` once at start and refuses to start

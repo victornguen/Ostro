@@ -22,8 +22,9 @@ With it, it is whoever may publish: a publisher runs any Python as the agent's u
 
 - Nobody is asked who they are. Whoever reaches the control port can publish (0008), and code runs once it is in the
   bucket too, so a publisher needs both.
-- The second comes with the first task. A task runs as the agent's user and, on Linux, can read the bucket's keys in
-  the agent's environment (0010, 0013), so whoever has run one task can write code. It cannot take the place of
+- The second may come with the first task. A task runs as the agent's user and, on Linux, can read the bucket's keys in
+  the environment of an init of that user that started the agent, though since 2027-01-02 no longer in the agent's own
+  (0010). Whoever has run one task there can write code. It cannot take the place of
   another version's: the digest is checked, below. But it can store code of its own, for a flow that it then
   publishes.
 - So this is for workers whose publishers are all trusted with everything the worker can reach. Before workers are

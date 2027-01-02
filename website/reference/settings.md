@@ -473,8 +473,9 @@ with only some of them the program does not start. What the store is for is on [
 keeps values by reference and task logs there; at its start it checks the store and does not start if the check
 fails.
 
-The agent removes these five from the environment of the runner host and so of tasks. A task still runs as the agent's
-user and, on Linux, can read them from the agent's own environment.
+The agent removes these five from the environment of the runner host and so of tasks. On Linux the agent
+also hides its own environment and memory from them. But if an init process of the same user started the agent, as
+under `docker run --init`, a task can read them in the environment of that process.
 
 ### OSTRO_S3_ENDPOINT
 
@@ -653,8 +654,8 @@ is for one worker on one machine. Nothing removes the values.
 ## Runner host
 
 The runner host is the program that the agent starts and in which tasks run: `python -m ostro.runner MODULE...`. It gets the
-agent's environment without the storage and token settings. Of the settings it reads [`OSTRO_AGENT_DIR`](#ostro-agent-dir), for
-the directories of command tasks (without it, the system's temporary directory), and
+agent's environment without the storage and token settings and without every variable whose name starts with
+`OSTRO_SECRET`. Of the settings it reads [`OSTRO_AGENT_DIR`](#ostro-agent-dir), for the directories of command tasks (without it, the system's temporary directory), and
 [`OSTRO_KILL_AFTER_MS`](#ostro-kill-after-ms), for how long it waits, with 30 seconds more, for a task's processes to
 end before it leaves their directory for its next start.
 

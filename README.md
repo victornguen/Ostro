@@ -38,9 +38,10 @@ A worker whose operator sets `OSTRO_CODE=yes` for the agent also runs code that 
 MODULE --code DIR` packs the modules under DIR, `put-flow` stores them in the bucket, and the agent fetches them for
 each version. It needs the `OSTRO_S3_*` settings, with keys that may read `code/`. Start the runner host of such a worker
 with libraries only: a flow whose module the host has itself loaded fails there. **Whoever may publish and write in the
-bucket then runs any Python as the agent's user**, and a task can read the bucket's keys from the agent's environment.
-There is no sign-in yet, so set it only where everyone who reaches the control port may do that. It is off by default,
-and tasks of such flows then wait for a worker that has it (`docs/adr/0026-published-code-on-a-worker.md`).
+bucket then runs any Python as the agent's user**, and a task may find the bucket's keys in the environment of an init
+that started the agent. Where the servers ask nobody who they are, that is everyone who reaches the control port. It is
+off by default, and tasks of such flows then wait for a worker that has it
+(`docs/adr/0026-published-code-on-a-worker.md`).
 
 A command task names a program that the worker's image holds. A worker runs only the programs that its operator lists
 in the agent's `OSTRO_COMMANDS`, names or absolute paths separated by spaces, each matched as the flow writes it; unset

@@ -98,7 +98,7 @@ A disk that hangs while the agent looks at the file or writes it holds up that c
 With `OSTRO_CODE=yes`, whoever may publish decides what Python runs on the worker. Without it, whoever starts the worker decides.
 
 - Where the servers ask nobody, whoever reaches the control port can publish. Where they ask who calls, everyone with the permission [`publish`](/guides/roles) can. It counts for all flows.
-- Publishing code also needs write access to the bucket. That comes with the first task: a task runs as the agent's user and, on Linux, can read the bucket's keys in the agent's environment.
+- Publishing code also needs write access to the bucket. Where an init process of the same user started the agent, as under `docker run --init`, that comes with the first task: it can read the bucket's keys in the environment of that process.
 - A task cannot put other code in the place of an existing version, because the agent checks the digest. It can store code of its own.
 - Nothing stops a task that replaces the file on the worker between the check and the import.
 - Such a task can also end the agent, or write results in its name, also for other running attempts. Only another user for tasks would close that, and it is not built.

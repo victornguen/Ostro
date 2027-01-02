@@ -62,6 +62,8 @@ use crate::procs::{self, Proc};
 pub const LONGEST_LINE: u64 = 1024 * 1024;
 /// The runner host finds the socket here.
 pub const SOCKET_VARIABLE: &str = "OSTRO_RUNNER_SOCKET";
+/// Every variable whose name starts so is the agent's alone: it holds a secret for tasks, or says where they are.
+const SECRET_PREFIX: &[u8] = b"OSTRO_SECRET";
 /// The pause before the runner host is started again doubles from this, up to `RESTART_MAX`.
 const RESTART: Duration = Duration::from_millis(200);
 const RESTART_MAX: Duration = Duration::from_secs(10);
@@ -347,6 +349,11 @@ pub async fn supervise(
             // Its tasks get URLs, never the agent's storage settings, and nothing by which they could pass for it.
             for variable in crate::storage::VARIABLES.iter().chain(&ostro_proto::TOKEN_VARIABLES) {
                 command.env_remove(variable);
+            }
+            for (variable, _) in std::env::vars_os() {
+                if variable.as_encoded_bytes().starts_with(SECRET_PREFIX) {
+                    command.env_remove(variable);
+                }
             }
             command.stdout(output.try_clone()?).stderr(output.try_clone()?);
             // Its own group, so that Ctrl+C reaches only the agent, which then ends it.

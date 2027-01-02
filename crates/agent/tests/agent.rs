@@ -26,6 +26,9 @@ use tonic::{Request, Response, Status, Streaming};
 
 const EPOCH: i64 = 5;
 const WAIT: Duration = Duration::from_secs(10);
+/// What an agent runs, and what it keeps and stops on, is each test's to say, not that of whoever runs it.
+const OWN: [&str; 5] =
+    ["OSTRO_COMMANDS", "OSTRO_CODE", "OSTRO_KEEP_LOGS", "OSTRO_STOP_WITH_STDIN", "OSTRO_LOCAL_STORAGE"];
 /// What ending a task's processes may take, soft signal included, with six copies of this suite on one machine.
 const KILL_ALLOWANCE: Duration = Duration::from_secs(5);
 /// Between the soft signal and the kill: a process that ignores the soft signal lives at least this long after it.
@@ -268,9 +271,7 @@ impl Agent {
         for variable in ["OSTRO_TEST_S3", "OSTRO_TEST_S3_KEY", "OSTRO_TEST_S3_SECRET"] {
             agent.env_remove(variable);
         }
-        // What an agent runs, and what it keeps and stops on, is each test's to say, not that of whoever runs it.
-        let own = ["OSTRO_COMMANDS", "OSTRO_CODE", "OSTRO_KEEP_LOGS", "OSTRO_STOP_WITH_STDIN", "OSTRO_LOCAL_STORAGE"];
-        for variable in own.iter().chain(&ostro_proto::TOKEN_VARIABLES) {
+        for variable in OWN.iter().chain(&ostro_proto::TOKEN_VARIABLES) {
             agent.env_remove(variable);
         }
         agent.envs(env.iter().copied()).stdin(stdin).stderr(log);
@@ -2081,6 +2082,34 @@ async fn the_runner_host_does_not_get_the_agents_token() {
     assert!(!seen.contains("OSTRO_TOKEN") && !seen.contains("given-alone"), "the host got the agent's token");
 }
 
+/// What starts with `OSTRO_SECRET` is the agent's, whatever follows. The rest of its environment stays the tasks': they
+/// count on what the operator gives the worker.
+#[tokio::test]
+async fn the_runner_host_gets_no_variable_of_the_reserved_prefix_and_keeps_the_others() {
+    let directory = directory("hostsecrets");
+    let leader = Leader::start().await;
+    let dumped = directory.join("env");
+    let command = format!("env > {}.part && mv {0}.part {0}; sleep 345", dumped.display());
+    let env = [
+        ("OSTRO_SECRET", "held-back"),
+        ("OSTRO_SECRETS", "held-back"),
+        ("OSTRO_SECRETS_DIR", "held-back"),
+        ("OSTRO_SECRET_N__CRM", "held-back"),
+        ("OSTRO_SECRE", "given"),
+        ("OPERATORS_OWN", "given"),
+        ("OPERATORS_OSTRO_SECRET", "given"),
+    ];
+    let agent = Agent::start(&directory, &[&leader.address], &env, &["sh", "-c", &command]);
+    let seen = dumped_environment(&dumped).await;
+    drop(agent);
+    drop(std::fs::remove_dir_all(directory));
+    let leaked: Vec<&str> = seen.lines().filter(|line| line.contains("held-back")).collect();
+    assert_eq!(leaked, [] as [&str; 0], "the host got what is the agent's");
+    for (name, value) in env.iter().filter(|(_, value)| *value == "given") {
+        assert!(seen.lines().any(|line| line == format!("{name}={value}")), "the host did not get {name}");
+    }
+}
+
 /// A stand-in for the store, for what the local one cannot be made to do: it answers the agent's start-up checks, and
 /// HEADs of `slow` keys after `delay`, as stored. Notifies `asked` when such a HEAD arrives.
 async fn slow_store(slow: &'static str, delay: Duration, asked: std::sync::Arc<tokio::sync::Notify>) -> String {
@@ -2202,15 +2231,14 @@ async fn a_task_that_floods_its_queue_before_its_process_is_identified_fails_on_
     assert_eq!(reason(&result), "the task left more than 4096 answers unread");
 }
 
-/// Known gap, not a wanted property. A task runs as the agent's user, and on Linux a process of that user reads the
-/// agent's environment, the storage secret in it, although the runner host and its tasks are started without it.
-/// So a URL's scope holds only against a task that does not do that. The runner host stands in for a task here: it
-/// is what reads. Turn this test around (the read must fail) once tasks run as another user. If only the tasks the
-/// host forks move to that user and the host stays the agent's, this test stays green and proves nothing about
-/// them: the read must then come from a process of the tasks' user, forked as a task is.
+/// A task runs as the agent's user, and on Linux a process of that user reads the environment and the memory of another
+/// one of it, unless that one is not dumpable, which the agent makes itself first of all. Without that the storage
+/// secret is a `cat` away, although the runner host and its tasks are started without it, and the scope of a URL holds
+/// only against a task that does not look. The runner host stands in for a task here: it is what reads, and the test
+/// below reads another process in the same way with success. It holds for a reader without `CAP_SYS_PTRACE`.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn known_gap_a_task_of_the_agents_user_can_read_the_storage_secret_on_linux() {
+async fn a_task_of_the_agents_user_cannot_read_the_storage_secret_from_the_agent_on_linux() {
     let Some(store) = store() else { return };
     let (_, env) = storage_env(&store, "gap");
     let directory = directory("gap");
@@ -2218,27 +2246,65 @@ async fn known_gap_a_task_of_the_agents_user_can_read_the_storage_secret_on_linu
     // The runner host stands in for a task: the same user, started by the agent, without the agent's variables.
     let (parent, environ) = (directory.join("parent"), directory.join("environ"));
     let command = format!(
-        "echo $PPID > {0}.part; mv {0}.part {0}; cat /proc/$PPID/environ > {1}.part; mv {1}.part {1}; sleep 347",
+        "echo $PPID > {0}.part; mv {0}.part {0}; LC_ALL=C cat /proc/$PPID/environ > {1}.part 2>&1; \
+         echo \"cat ended with $?\" >> {1}.part; mv {1}.part {1}; sleep 347",
         parent.display(),
         environ.display()
     );
     let agent = Agent::start(&directory, &[&leader.address], &borrowed(&env), &["sh", "-c", &command]);
-    let deadline = Instant::now() + WAIT;
-    let read = loop {
-        if let Ok(read) = std::fs::read(&environ) {
-            break read;
-        }
-        assert!(Instant::now() < deadline, "the runner host did not start: {}", agent.directory.display());
-        sleep(Duration::from_millis(20)).await;
-    };
+    let read = dumped_environment(&environ).await;
     let agent_pid = agent.child.as_ref().unwrap().id();
+    // Asked by this test, which is the agent's parent: a kernel that lets a process trace only what it started (Yama)
+    // would refuse the runner host whatever the agent does. At its settings 2 and 3 it refuses this test too.
+    let memory = std::fs::File::open(format!("/proc/{agent_pid}/mem")).map(|_| ()).map_err(|error| error.kind());
     let parent: u32 = std::fs::read_to_string(&parent).unwrap().trim().parse().unwrap();
     drop(agent);
     drop(std::fs::remove_dir_all(directory));
     assert_eq!(parent, agent_pid, "the runner host's parent is not the agent");
-    let secret = format!("OSTRO_S3_SECRET={}", store.2);
-    let found = read.split(|byte| *byte == 0).any(|variable| variable == secret.as_bytes());
-    assert!(found, "the agent's environment was not readable: the gap may be closed, so turn this test around");
+    // Not printed: it may hold the whole environment.
+    assert!(!read.contains(store.2.as_str()), "a task read the storage secret in the agent's environment");
+    assert!(read.contains("Permission denied") && read.contains("cat ended with 1"), "read for another reason");
+    assert_eq!(memory, Err(std::io::ErrorKind::PermissionDenied), "the agent's memory can be opened");
+}
+
+/// Known gap, not a wanted property. The agent hides its own environment only. A process of the same user that started
+/// it with the same variables, as the init of a container does (`docker run --init`), still shows them to every task.
+/// A shell stands in for that init: it is not process 1 here. Turn this test around once tasks run as another user.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn known_gap_a_task_can_read_the_environment_of_the_init_that_started_its_agent_on_linux() {
+    let directory = directory("initgap");
+    let leader = Leader::start().await;
+    let (own, environ) = (directory.join("own"), directory.join("environ"));
+    let task = format!(
+        "env > {0}.part; mv {0}.part {0}; cat /proc/$INIT/environ > {1}.part; mv {1}.part {1}; sleep 346",
+        own.display(),
+        environ.display()
+    );
+    // As an init does, it passes SIGTERM on and ends after the agent.
+    let init = "export INIT=$$; trap 'kill $agent' TERM; \"$0\" \"$@\" & agent=$!; wait; wait";
+    let log = std::fs::File::create(directory.join("agent.log")).unwrap();
+    let mut command = Command::new("sh");
+    for variable in OWN {
+        command.env_remove(variable);
+    }
+    let child = command
+        .args(["-c", init, env!("CARGO_BIN_EXE_ostro-agent"), "sh", "-c", &task])
+        .env("OSTRO_AGENT_DIR", directory.join("a"))
+        .env("OSTRO_AGENT", "a1")
+        .env("OSTRO_SERVERS", &leader.address)
+        .env("OSTRO_SECRET_N__CRM", "made-up")
+        .stdin(Stdio::null())
+        .stderr(log)
+        .spawn()
+        .unwrap();
+    let init = Agent { child: Some(child), directory: directory.clone() };
+    let (own, read) = (dumped_environment(&own).await, dumped_environment(&environ).await);
+    drop(init);
+    drop(std::fs::remove_dir_all(directory));
+    assert!(own.contains("INIT=") && !own.contains("made-up"), "the runner host was given the secret");
+    let found = read.split('\0').any(|variable| variable == "OSTRO_SECRET_N__CRM=made-up");
+    assert!(found, "the init's environment was not readable: the gap may be closed, so turn this test around");
 }
 
 // Logs.

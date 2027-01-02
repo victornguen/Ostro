@@ -190,5 +190,7 @@ services:
 volumes:
   journal:
   objects:
+  # These belong to the image's user. In one that an image from before 2027-01-02 made, which ran as root, the agent
+  # cannot write: with the stack stopped, give it up once, and the next start makes a new one.
   agent-1:
   agent-2:

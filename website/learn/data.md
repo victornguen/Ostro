@@ -62,7 +62,7 @@ The writer returns any iterable of rows. The runner writes each row before it ta
 5. The leader records the success with the reference.
 6. The reader asks its agent for a URL, and gets exactly the version that was recorded.
 
-The agent never gives a task the storage secret: the task works with URLs that the agent signs, and each URL shows the key id. But a task runs as the agent's user, and on Linux it can read the secret from the agent's environment. So the limits of a URL hold only against a task that does not do that.
+The agent never gives a task the storage secret: the task works with URLs that the agent signs, and each URL shows the key id. On Linux the agent also hides its own environment and memory from tasks. But if an init process of the same user started the agent, as under `docker run --init`, a task can read the secret from the environment of that process. So there the limits of a URL hold only against a task that does not do that.
 
 ## What the journal holds
 

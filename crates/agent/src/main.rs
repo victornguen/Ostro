@@ -57,10 +57,10 @@ Settings, from the environment:
   OSTRO_CODE            not set                 `yes`: this worker runs the code that flows are published with
                                                 (`compile --code`), fetched from the bucket. Whoever may publish and
                                                 write in the bucket then runs any Python here as the agent's user, and
-                                                a task can read the bucket's keys. Needs OSTRO_S3_*, with keys that may
-                                                read code/, and an ostro package that is not older than published code;
-                                                start the runner host with libraries only. The code is kept in
-                                                code/ of OSTRO_AGENT_DIR, which is emptied at each start. Without the
+                                                a task may find the bucket's keys (see below). Needs OSTRO_S3_*, with
+                                                keys that may read code/, and an ostro package that is not older than
+                                                published code; start the runner host with libraries only. The code is
+                                                kept in code/ of OSTRO_AGENT_DIR, emptied at each start. Without the
                                                 setting such a task is not run here, and Python tasks run only from
                                                 modules that the runner host was started with
   OSTRO_AGAIN_MS        3000                    an unanswered AskStart or renewal is repeated this often
@@ -102,8 +102,12 @@ Settings, from the environment:
                                                 them, a task with a value by reference is refused as the platform's
                                                 failure (but see OSTRO_LOCAL_STORAGE), and what tasks print stays in
                                                 the file `processes` of OSTRO_AGENT_DIR (but see OSTRO_KEEP_LOGS). The
-                                                settings are not given to tasks, but a task runs as the agent's user
-                                                and on Linux can read them from the agent's environment.
+                                                settings are not given to tasks
+What a task can read: no variable above that holds a key or a token is given to the runner host or to tasks, nor is any
+whose name starts with OSTRO_SECRET; every other variable of the agent is. On Linux the agent also keeps its environment
+and memory from other processes of its user, unless they may trace any process (CAP_SYS_PTRACE). A process of the same
+user that was given these variables too still shows them to a task: the init of a container that started the agent, or
+one that `docker exec` or a health check starts there.
 Requirements: the agent must be able to read every process in the process table, process 1 included. On Linux,
 /proc is mounted without hidepid (or with hidepid=0 or off); a capability to read past hidepid is not supported.
 The agent's process group must be in its pid namespace, as it is in a session of its own (setsid). On Linux the soft
@@ -133,6 +137,12 @@ const FIRST_LINE: Duration = Duration::from_secs(10);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // First of all: until then a process of this user, a task of the agent before this one say, can open what this
+    // process was started with and its memory, and what it opened stays readable to it.
+    #[cfg(target_os = "linux")]
+    rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+        .map_err(|error| std::io::Error::from_raw_os_error(error.raw_os_error()))
+        .context("cannot keep other processes of this user from reading the agent's environment and memory (prctl)")?;
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
     tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
     let command: Vec<String> = std::env::args().skip(1).collect();

@@ -163,7 +163,7 @@ A local run differs from a cluster in these points:
 - **Another machine.** A worker has its own Python, packages and list of programs. It runs only modules that its runner host loaded, unless its operator lets it [run published code](/learn/what-a-worker-runs).
 - **Other runs.** No other run competes for a limit or for a place on a worker. Limits have the capacities the module declares, not those an operator set.
 - **Failures of the system.** No worker is lost and the leader never changes.
-- **Object storage.** Values by reference are files here. A cluster keeps them in a bucket, where a task is given a URL for one object for 15 minutes. That is no barrier against a task that goes after other objects: it runs as the agent's user, and on Linux it can read the storage secret from the agent's environment. Running tasks as another user, which would close this, is not built.
+- **Object storage.** Values by reference are files here. A cluster keeps them in a bucket, where a task is given a URL for one object for 15 minutes. That is no barrier against a task that goes after other objects: it runs as the agent's user, and if an init process of that user started the agent, as under `docker run --init`, it can read the storage secret in the environment of that process. Running tasks as another user, which would close this, is not built.
 - **The same features.** Every [feature](/learn/leader-and-standbys#features-and-roll-back) is on here. A cluster has those its operators enabled.
 
 A task has no terminal, so `breakpoint()` fails it. A retry waits as long as on a cluster: one minute unless the task sets another delay.

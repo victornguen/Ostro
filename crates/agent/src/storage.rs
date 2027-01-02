@@ -6,8 +6,8 @@
 //! `file:` URLs and asks the file system. What that does not give is in 0013.
 //!
 //! The secret is not spooled, and not passed to a task process (the runner host is started without the storage
-//! settings). It stays in the agent's own environment, though, which a task of the agent's user can read on Linux
-//! (see 0013).
+//! settings). It stays in the agent's own environment, which the agent hides from other processes of its user on Linux;
+//! another process that was given the same variables, such as an init, does not (see 0010).
 
 use std::fs::{self, DirBuilder};
 use std::io;

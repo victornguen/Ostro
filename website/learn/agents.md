@@ -65,7 +65,7 @@ The agent ends a task on a cancel, past its `timeout` (none by default), when it
 The design assumes that a task is gone within 30 seconds of the end of its lease. In a measurement, one agent ended 1,000 attempts at once on an order to stop, which runs the same code as a lease that ends. All ignored SIGTERM. From the first order to the last result it took 10.6 to 11.2 seconds, 10 of them the wait, on 20 December 2026 in a Debian 12 container (14 CPUs, 4.06 GiB; Docker Desktop on an Apple M4 Pro) with up to 9,005 processes. [Measurements](/internals/measurements) says what was not measured.
 
 ::: warning What the agent cannot end
-A process that detaches itself from its task, as a daemon does, outlives it and is not tracked. Tasks also run as the agent's own user. A task can stop or end its agent, and on Linux it can read the agent's environment. There is no isolation between tasks.
+A process that detaches itself from its task, as a daemon does, outlives it and is not tracked. Tasks also run as the agent's own user. A task can stop or end its agent and read every file that the agent's user can read. There is no isolation between tasks.
 :::
 
 ## When the connection breaks

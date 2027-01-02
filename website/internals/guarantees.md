@@ -106,7 +106,7 @@ A value [passed by reference](/learn/data) keeps reading the version that the ta
 
 Held by `inv13_an_accepted_reference_reads_the_version_that_was_accepted`, which needs an object store.
 
-The limit: this holds against tasks that use only the URLs they are given. On Linux a task can read the storage keys of its agent and delete a version.
+The limit: this holds against tasks that use only the URLs they are given. If an init process of the same user started the agent, as under `docker run --init`, a task can read the storage keys in the environment of that process and delete a version.
 
 ## Across failures
 
