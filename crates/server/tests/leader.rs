@@ -454,6 +454,8 @@ async fn a_starting_node_changes_the_schema_while_the_leader_leads() {
     let addresses = cluster.addresses();
     put_flow(&addresses, flow("f", &ONE, None)).await;
     let (leader, epoch) = cluster.lease().await.unwrap();
+    // A node that is still making the new database's schema when one leads would make the undone change again at once.
+    cluster.up("").await;
     undo_a_change(&cluster.db).await;
     slow_down_the_change(&cluster.db, 7).await; // longer than the lease
     let standby = (leader + 1) % 3;
