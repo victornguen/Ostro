@@ -403,6 +403,8 @@ async fn inv5_inv6_after_a_cleanup_a_key_stays_taken_and_the_state_is_rebuilt_th
     let agent = TestAgent::start("w", 10, addresses.clone(), |_| Duration::from_millis(10), cluster.db.clone());
     let first = trigger(&addresses, "f", "long ago").await;
     assert!(!first.existed);
+    // History's tables are made by the server that writes it, beside its start: they may not be there yet.
+    history.reaches(1).await;
     let deadline = Instant::now() + Duration::from_secs(60);
     while !history.ends().await.contains_key(&first.run) {
         assert!(Instant::now() < deadline, "the run does not end");

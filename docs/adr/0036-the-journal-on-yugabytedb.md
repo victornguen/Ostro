@@ -100,10 +100,10 @@ Seven tests of the store and half of one need a session that listens or tells, a
 
 `crates/store/src/database.rs` has the tests of what is refused. `crates/store/tests/journal.rs`:
 `inv3_of_a_batch_and_a_takeover_that_meet_the_later_sees_the_earlier`,
-`inv3_a_batch_is_fenced_by_epoch_and_previous_seq`,
-`inv3_a_change_of_roles_with_an_old_epoch_writes_nothing`, `nobody_waits_for_the_row_of_the_lease_without_end`,
+`inv3_a_batch_is_fenced_by_epoch_and_previous_seq`, `nobody_waits_for_the_row_of_the_lease_without_end`,
 `a_follower_has_a_commit_within_the_time_of_its_poll`, `a_yugabyte_database_that_is_not_colocated_is_refused` and the
-tests of the three tries. To run the suite there:
+tests of the three tries; `crates/store/tests/access.rs`: `inv3_a_change_of_roles_with_an_old_epoch_writes_nothing`.
+To run the suite there:
 
 ```sh
 TEST_DATABASE_URL=postgres://USER:PASSWORD@localhost:5433/yugabyte \
