@@ -70,7 +70,7 @@ The text of a secret that you read with `ostro.connection` is what Airflow reads
 {"conn_type": "postgres", "host": "db.example.com", "port": 5432, "login": "USER", "password": "PASSWORD", "schema": "shop"}
 ```
 
-In a URI, percent-encode what is special, in the password for instance. The rules of reading are those of the Airflow Task SDK, in the version that the project pins.
+In a URI, percent-encode what is special, in the password for instance. The rules of reading are those of the Airflow Task SDK, in the version that the project pins. One thing is stricter: JSON that only Python accepts, such as `NaN`, and a password that is neither text nor a whole number of 64 bits are refused, because the agent could not hide such a password.
 
 The name may have to change. `AIRFLOW_CONN_WAREHOUSE` becomes the secret `warehouse`. An id with a dot or another character that a name cannot have, or one that does not start with a letter, needs a new name.
 

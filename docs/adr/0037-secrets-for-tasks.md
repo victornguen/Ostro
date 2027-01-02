@@ -130,8 +130,11 @@ prints past Python's own streams, and for a process that ends in the middle of a
     each in digits of upper and of lower case; and of a connection that is a URI, the password as it stands there.
 
   Not, for example: a space as `+`, other escapes of a URL or of JSON, base64, hexadecimal, or a part of a value. A task
-  that writes a value in two pieces and has its log emptied between them leaves such a part. The password is not looked
-  for by itself in a JSON connection that only Python reads, with `NaN`, a number like `1e400` or half a surrogate pair.
+  that writes a value in two pieces and has its log emptied between them leaves such a part.
+- The agent and `ostro.connection` read a connection each with code of their own, and a text that only the SDK could
+  read would have a password that the agent does not know. So the SDK refuses what the agent cannot read: JSON with `NaN`, a
+  number like `1e400`, half a surrogate pair or more than 127 levels, and a password that is no text and no whole number
+  of 64 bits. Airflow takes these. The recorded connections are tested on both sides.
 - A chunk of a log ends where no value is cut in two, and the end of a log that is still being written is held back
   while it may be the beginning of one. So a value that is printed slowly or over the border of two chunks is found as
   well. A beginning of a value of 6 bytes or more at the very end of a log or a reason is replaced too: the runner cuts

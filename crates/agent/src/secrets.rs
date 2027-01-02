@@ -654,7 +654,8 @@ fn open(found: &mut Vec<(usize, usize)>, begun: usize) -> usize {
 /// The password of a secret that is a connection, in the forms that Airflow reads: a URI, or a JSON object that has it
 /// or the URI as a field. As it is and, of a URI, as it is written there.
 fn passwords(text: &str) -> Vec<String> {
-    let text = text.trim();
+    // What Python's `strip` takes away.
+    let text = text.trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c));
     if !text.starts_with('{') {
         return of_uri(text);
     }
@@ -1130,6 +1131,27 @@ mod tests {
         ] {
             assert_eq!(masks.hide_text(shown), "***", "{shown}");
         }
+    }
+
+    /// The agent and the SDK read a connection each with code of their own.
+    #[test]
+    fn every_password_that_the_sdk_reads_from_a_connection_is_looked_for() {
+        let recorded = concat!(env!("CARGO_MANIFEST_DIR"), "/../../python/tests/fixtures/connections.json");
+        let recorded: Value = serde_json::from_slice(&std::fs::read(recorded).unwrap()).unwrap();
+        let mut seen = 0;
+        for row in recorded["rows"].as_array().unwrap() {
+            let Some(password) = row["connection"]["password"].as_str().filter(|password| !password.is_empty()) else {
+                continue;
+            };
+            let text = row["text"].as_str().unwrap();
+            for text in [text.to_owned(), format!("\u{1c}\u{85} {text}\n")] {
+                assert!(passwords(&text).iter().any(|found| found == password), "{text}");
+            }
+            seen += 1;
+        }
+        assert!(seen > 10, "{seen}");
+        let deep = format!(r#"{{"password": "made-up", "extra": {{"a": {}{}}}}}"#, "[".repeat(125), "]".repeat(125));
+        assert_eq!(passwords(&deep), ["made-up"]);
     }
 
     #[test]

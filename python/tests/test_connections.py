@@ -32,6 +32,16 @@ class Connections(unittest.TestCase):
             '{"uri": "x://h", "login": "made-up"}',
             '{"conn_type": ["made-up"]}',
             '{"extra":' * 100_000,
+            # The agent could not read these, and so not hide the password by itself.
+            '{"password": "made-up", "extra": {"a": NaN}}',
+            '{"password": "made-up", "extra": {"a": 1e400}}',
+            '{"password": "made-up", "extra": {"a": 1%s}}' % ("0" * 400),
+            '{"password": "made-up", "host": "\\ud800"}',
+            '{"password": "made-up", "extra": {"a": %s}}' % ("[" * 126 + "]" * 126),
+            '{"password": ["made-up"]}',
+            '{"password": 1e16, "login": "made-up"}',
+            '{"password": 123456789012345678901, "login": "made-up"}',
+            '{"password": true, "login": "made-up"}',
         ):
             with self.subTest(text[:60]):
                 with self.assertRaises(ValueError) as caught:

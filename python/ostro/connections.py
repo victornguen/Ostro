@@ -3,16 +3,21 @@ from a variable `AIRFLOW_CONN_...`.
 
 The rules are those of `Connection` and `BaseSecretsBackend` in the Airflow Task SDK (Apache-2.0),
 its version as pinned in `pyproject.toml`, and are tested against what that code answered
-(`oracle/connections.py`). A connection that worked there is so the same here.
+(`oracle/connections.py`). A connection that worked there is so the same here, but for JSON that
+only Python takes: the agent reads the text too, to hide the password, and what it cannot read is
+refused.
 """
 
 import json
+import math
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import SplitResult, parse_qsl, unquote, urlsplit
 
 FIELDS = ("conn_type", "description", "host", "login", "password", "schema", "port", "extra", "uri")
 EXTRA = "__extra__"  # of a URI's query: all of `extra` as JSON
+DEEPEST = 127  # lists and objects in one another that the agent reads
+WHOLE = range(-(2**63), 2**64)  # the numbers that the agent writes as Python does
 
 
 @dataclass(frozen=True)
@@ -41,8 +46,12 @@ def parse(text: str) -> Connection:
 def _of_json(text: str) -> Connection:
     # `from None`: the errors of these calls quote what they were given.
     try:
-        given: dict[str, Any] = json.loads(text)
-    except (ValueError, RecursionError):
+        given: dict[str, Any] = json.loads(
+            text, parse_constant=_finite, parse_float=_finite, parse_int=_whole
+        )
+        json.dumps(given, ensure_ascii=False).encode()  # half a surrogate pair is no text
+        _depth(given, DEEPEST)
+    except (ValueError, OverflowError, RecursionError):
         raise ValueError("it begins as JSON and does not parse as that") from None
     if not given.keys() <= set(FIELDS):
         raise ValueError("it has other fields than " + ", ".join(FIELDS))
@@ -56,6 +65,10 @@ def _of_json(text: str) -> Connection:
         return _of_uri(uri)
     if kind and not isinstance(kind, str):
         raise ValueError("its `conn_type` is not text")
+    password = given.get("password")
+    whole = type(password) is int and password in WHOLE
+    if not (password is None or isinstance(password, str) or whole):
+        raise ValueError("its `password` is not text")
     try:
         port = None if port is None else int(port)
     except (TypeError, ValueError, OverflowError):  # the last of one as large as 1e400
@@ -65,10 +78,29 @@ def _of_json(text: str) -> Connection:
         host=given.get("host"),
         port=port,
         login=given.get("login"),
-        password=given.get("password"),
+        password=password,
         schema=given.get("schema"),
         extra=_extra(extra) if isinstance(extra, str) else extra or {},
     )
+
+
+def _finite(text: str) -> float:
+    if not math.isfinite(number := float(text)):
+        raise ValueError
+    return number
+
+
+def _whole(text: str) -> int:
+    _finite(text)
+    return int(text)
+
+
+def _depth(value: object, left: int) -> None:
+    if isinstance(value, dict | list):
+        if left == 0:
+            raise ValueError
+        for inner in value.values() if isinstance(value, dict) else value:
+            _depth(inner, left - 1)
 
 
 def _of_uri(uri: str) -> Connection:
