@@ -1,6 +1,7 @@
 """Python files read into modules, and the small AST helpers everything else uses."""
 
 import ast
+import warnings
 from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
@@ -30,6 +31,25 @@ def names_stored(node: ast.AST) -> list[str]:
         child.id
         for child in ast.walk(node)
         if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store)
+    ]
+
+
+def nodes_of(scope: ast.AST) -> Iterator[ast.AST]:
+    """The nodes that run with a module, function or class, without the functions inside it."""
+    pending: list[ast.AST] = [scope]
+    while pending:
+        node = pending.pop()
+        yield node
+        if node is scope or not isinstance(node, DefinitionNode | ast.Lambda):
+            pending.extend(reversed(list(ast.iter_child_nodes(node))))
+
+
+def stored_in(scope: ast.AST) -> list[str]:
+    """The names a module or function assigns itself."""
+    return [
+        node.id
+        for node in nodes_of(scope)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
     ]
 
 
@@ -102,8 +122,10 @@ class Module:
             str, DefinitionNode
         ] = {}  # at any depth; the last definition of a name wins
         self.constants: dict[str, ast.expr] = {}
+        self.hints = self._only_in_annotations()  # imported names that only say a type
         # What `resolve.Scope.const` found each constant to be, so that it is read once.
         self.constant_values: dict[str, object] = {}
+        self.changed: set[str] = set()  # dicts that a function was given and that it changes
         for statement in tree.body:
             for node in self._runtime_nodes(statement):
                 self._collect(node)
@@ -151,9 +173,24 @@ class Module:
         package = package[: len(package) - node.level + 1]
         return ".".join([*package, *([node.module] if node.module else [])])
 
+    def _only_in_annotations(self) -> frozenset[str]:
+        """Names used in annotations and nowhere else: importing them gives the code nothing."""
+        hinted: set[str] = set()
+        hints: set[ast.AST] = set()
+        for node in ast.walk(self.tree):
+            for hint in (getattr(node, "annotation", None), getattr(node, "returns", None)):
+                if isinstance(hint, ast.expr):
+                    hinted.update(names_in(hint))
+                    hints.update(ast.walk(hint))
+        used = {n.id for n in ast.walk(self.tree) if isinstance(n, ast.Name) and n not in hints}
+        return frozenset(hinted - used)
+
     def _collect_constants(self) -> None:
-        """Module-level `NAME = value`, for names that are assigned nowhere else in the file."""
-        stores = Counter(names_stored(self.tree))
+        """Module-level `NAME = value`, for names that the module assigns once."""
+        stores = Counter(stored_in(self.tree))
+        for node in ast.walk(self.tree):
+            if isinstance(node, ast.Global):  # a function assigns these too
+                stores.update(node.names * 2)
         for statement in self.tree.body:
             assignment = simple_assignment(statement)
             if assignment is None:
@@ -190,20 +227,43 @@ class Project:
     def __init__(self, root: Path) -> None:
         self.root = root
         self.modules: dict[Path, Module] = {}
+        # What was looked for on the disk: names by the file that imports them, and heads of names.
+        self.located: dict[tuple[str, Path], tuple[Path, str] | None] = {}
+        self.holds: dict[tuple[Path, str], bool] = {}
+        self.resolving: set[tuple[int, str]] = set()  # constants that are being looked up
 
     def load(self, path: Path) -> Module:
         if path not in self.modules:
-            tree = ast.parse(path.read_bytes(), filename=str(path))
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")  # a warning prints the line that it is about
+                tree = ast.parse(path.read_bytes(), filename=str(path))
             self.modules[path] = Module(path, self.root, tree)
         return self.modules[path]
 
     def locate(self, name: str, importer: Module) -> Located | None:
         """The module in the scanned tree that `name` points into, or None when it is not there."""
-        parts = name.split(".")
-        for base in dict.fromkeys((self.root, importer.path.parent)):
+        key = (name, importer.path)
+        if key not in self.located:
+            self.located[key] = self._find(name.split("."), importer)
+        found = self.located[key]
+        return Located(self.load(found[0]), found[1]) if found else None
+
+    def _find(self, parts: list[str], importer: Module) -> tuple[Path, str] | None:
+        # Airflow puts `dags` and `plugins` on the path; the tree may be a folder above them.
+        above = [p for p in importer.path.parents if p.is_relative_to(self.root)]
+        for base in dict.fromkeys([self.root, *above, *(base / "plugins" for base in above)]):
+            if not self._holds(base, parts[0]):
+                continue
             for cut in range(len(parts), 0, -1):
                 stem = base.joinpath(*parts[:cut])
                 for candidate in (stem.with_suffix(".py"), stem / "__init__.py"):
                     if candidate.is_file() and candidate != importer.path:
-                        return Located(self.load(candidate), ".".join(parts[cut:]))
+                        return candidate, ".".join(parts[cut:])
         return None
+
+    def _holds(self, base: Path, name: str) -> bool:
+        """Whether a folder has a package or a module of that name."""
+        key = (base, name)
+        if key not in self.holds:
+            self.holds[key] = (base / name).is_dir() or (base / f"{name}.py").is_file()
+        return self.holds[key]

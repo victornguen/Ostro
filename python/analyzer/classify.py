@@ -8,7 +8,7 @@ from typing import NamedTuple
 
 from . import rules
 from .model import Severity, TaskKind, Verdict
-from .project import Definition, FunctionNode, decorator_target
+from .project import Definition, FunctionNode, decorator_target, dotted
 from .resolve import LOCAL_PREFIX, MAX_INHERITANCE_DEPTH, UNRESOLVED, Scope
 
 
@@ -37,10 +37,53 @@ def import_verdict(name: str) -> Verdict | None:
         return Verdict(Severity.MANUAL, f"imports {name}: {manual}")
     uncovered = matches(name, rules.UNCOVERED)
     if uncovered:
-        return Verdict(Severity.UNKNOWN, f"uses {uncovered}, which no design decision covers yet")
+        return Verdict(Severity.BLOCKED, f"uses {uncovered}, which the prototype does not have")
     if is_airflow(name) and not _is_known_airflow(name):
-        return Verdict(Severity.UNKNOWN, f"imports {name}: not known to work through the Task SDK")
+        message = f"imports {name}: not a module of Airflow that the analyzer knows"
+        return Verdict(Severity.UNKNOWN, message)
     return None
+
+
+def provider_of(name: str) -> str | None:
+    """The provider package of a qualified name, or the old Airflow module of its kind."""
+    parts = name.split(".")
+    if parts[:2] == ["airflow", "providers"] and parts[2:]:
+        return ".".join(parts[: 4 if parts[2] in rules.PROVIDER_NAMESPACES else 3])
+    if name.startswith(rules.OLD_OPERATOR_MODULES):
+        standard = parts[-1] in rules.STANDARD_CLASSES
+        return "airflow.providers.standard" if standard else rules.OLD_PATH
+    return None
+
+
+def takes_a_connection(name: str) -> bool:
+    """A provider's operator or sensor uses a connection, its default one when none is named."""
+    package, label = provider_of(name), name.rpartition(".")[2]
+    if label in rules.STANDARD_WITH_CONNECTION:
+        return package is not None
+    return (
+        package is not None
+        and label.endswith(rules.OPERATOR_SUFFIXES)
+        and package not in rules.PROVIDERS_WITHOUT_CONNECTION
+        and label not in rules.OPERATORS_WITHOUT_CONNECTION
+        and not label.startswith("Base")
+    )
+
+
+def airflow_classes(scope: Scope, name: str | None, depth: int = 0) -> list[str]:
+    """`name` when it is Airflow's; for a class of the tree, what it derives from in Airflow."""
+    if name is None:
+        return []
+    if name.startswith("airflow."):
+        return [name]
+    found = scope.definition(name)
+    if found is None or not isinstance(found.node, ast.ClassDef) or depth > MAX_INHERITANCE_DEPTH:
+        return []
+    inside = scope.in_module(found.module)
+    return [
+        base
+        for parent in found.node.bases
+        for base in airflow_classes(inside, inside.qualify(parent), depth + 1)
+    ]
 
 
 def _is_known_airflow(name: str) -> bool:
@@ -101,14 +144,16 @@ def inherits(scope: Scope, definition: Definition, suffix: str, depth: int = 0) 
     return False
 
 
-def task_kind(scope: Scope, name: str | None) -> TaskKind | None:
+def task_kind(scope: Scope, name: str | None, *, has_task_id: bool) -> TaskKind | None:
     """What calling `name` creates, or None when it is not a task."""
     if name is None:
         return None
     label = name.rpartition(".")[2]
     operator_like = label.endswith(rules.OPERATOR_SUFFIXES)
     if name.startswith("airflow."):
-        return TaskKind(label, "Sensor" in label, trusted=True) if operator_like else None
+        # A class that is given a `task_id` is a task whatever its name says.
+        is_task = operator_like or (has_task_id and label[:1].isupper())
+        return TaskKind(label, "Sensor" in label, trusted=True) if is_task else None
     found = scope.definition(name)
     if found is None:
         outside_the_tree = operator_like and "." in name
@@ -142,54 +187,76 @@ def _kind_from_decorated_function(scope: Scope, function: FunctionNode) -> TaskK
     return None
 
 
+def makes_tasks(node: ast.AST) -> bool:
+    """Whether anything in a piece of source looks as if it makes a task, by its names alone."""
+    for child in ast.walk(node):
+        if isinstance(child, ast.Call):
+            name = (dotted(child.func) or "").rpartition(".")[2]
+            if name.endswith(rules.OPERATOR_SUFFIXES) or any(
+                keyword.arg == "task_id" for keyword in child.keywords
+            ):
+                return True
+        elif isinstance(child, FunctionNode) and child is not node:
+            names = [dotted(decorator_target(one)) or "" for one in child.decorator_list]
+            if any("task" in name.split(".") for name in names):
+                return True
+    return False
+
+
 class Schedule(NamedTuple):
     label: str  # how the schedule is counted under "timetables"
-    problem: str | None = None  # why it limits the DAG, when it does
+    problem: Verdict | None = None  # why it limits the DAG, when it does
 
 
 def classify_schedule(scope: Scope, node: ast.expr | None) -> Schedule:
     if node is None:
         return Schedule("none")
+    node, scope = _behind(scope, node)
     value = scope.const(node)
     if value is None or isinstance(value, str):
         return _literal_schedule(value)
     return _computed_schedule(scope, node)
 
 
+def _behind(scope: Scope, node: ast.expr) -> tuple[ast.expr, Scope]:
+    """What a name, an attribute or an entry stands for, also in another file of the tree."""
+    if isinstance(node, ast.Name | ast.Attribute | ast.Subscript) and (found := scope.single(node)):
+        return found.value, found.scope
+    return node, scope
+
+
 def _literal_schedule(value: str | None) -> Schedule:
     if value is None:
         return Schedule("none")
     if value == "@continuous":
-        return Schedule(value, "uses the @continuous schedule, which the prototype does not have")
+        message = "uses the @continuous schedule, which the prototype does not have"
+        return Schedule(value, Verdict(Severity.BLOCKED, message))
     return Schedule(value if value.startswith("@") else "cron")
 
 
 def _computed_schedule(scope: Scope, node: ast.expr) -> Schedule:
     name = scope.qualify(node.func if isinstance(node, ast.Call) else node) or ""
     if name.startswith(rules.TIMEDELTA_PREFIXES):
-        return Schedule("timedelta")
+        given = [keyword.arg for keyword in node.keywords] if isinstance(node, ast.Call) else []
+        fixed = rules.CALENDAR_ARGUMENTS.isdisjoint(filter(None, given))
+        return Schedule("timedelta" if fixed else "calendar interval")
     if name.startswith("airflow.timetables.") or (
         name.startswith("airflow.sdk.") and "Timetable" in name
     ):
         return Schedule(name.rpartition(".")[2])
     if is_asset_schedule(scope, node):
-        return Schedule(
-            "assets", "its schedule depends on assets, which the prototype does not have"
-        )
+        message = "its schedule depends on assets, which the prototype does not have"
+        return Schedule("assets", Verdict(Severity.BLOCKED, message))
     found = scope.definition(name)
-    if found is not None and inherits(scope, found, "Timetable"):
+    if name.endswith("Timetable") or (found and inherits(scope, found, "Timetable")):
         return Schedule("custom timetable")
-    return Schedule("unknown", "schedule cannot be determined statically")
+    unread = Verdict(Severity.UNKNOWN, "schedule cannot be determined statically")
+    return Schedule("unknown", unread)
 
 
 def is_asset_schedule(scope: Scope, node: ast.expr) -> bool:
     """Whether a schedule is built only from assets: `Asset(...)`, a list of them, or `a | b`."""
-    if (
-        isinstance(node, ast.Name)
-        and node.id in scope.module.constants
-        and node.id not in scope.env
-    ):
-        node = scope.module.constants[node.id]
+    node, scope = _behind(scope, node)
     if isinstance(node, ast.List | ast.Tuple):
         return bool(node.elts) and all(is_asset_schedule(scope, item) for item in node.elts)
     if isinstance(node, ast.BinOp):
