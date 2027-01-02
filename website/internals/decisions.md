@@ -5,7 +5,7 @@ description: The decision records behind the current design, each with what was 
 
 # Decisions
 
-Each decision of the design has a record in `docs/adr` in the repository. A record says what was decided, why, and what was left out. This page lists records 0007 to 0026 and 0028 to 0035, which describe the current design. Records 0002 to 0006 describe an earlier one, which ran Airflow's Task SDK in the workers.
+Each decision of the design has a record in `docs/adr` in the repository. A record says what was decided, why, and what was left out. This page lists records 0007 to 0026 and 0028 to 0036, which describe the current design. Records 0002 to 0006 describe an earlier one, which ran Airflow's Task SDK in the workers.
 
 Some records mark single points as provisional: they are built, and not yet confirmed. Where a record and the code differ, the code is what runs.
 
@@ -56,3 +56,4 @@ Some records mark single points as provisional: they are built, and not yet conf
 | 0033 | Sign-in in the browser | A server runs the provider's sign-in itself, or takes a token of the file, and the browser keeps a signed cookie, since the console's page could not say who used it. No server keeps a session |
 | 0034 | Who did what | Each change that a caller made has a row in Postgres, written in the transaction of the change, since a line in a log can be lost |
 | 0035 | How long data is kept | Old journal days, ended runs and days of the record leave the databases by ages that you set, and the journal keeps at least 30 days, since history is written from it |
+| 0036 | The journal on YugabyteDB | The journal and its lease can be in YugabyteDB, through the code that works with Postgres; shown on one node only, so nothing yet says that the system runs across regions |

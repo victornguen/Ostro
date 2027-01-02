@@ -4,6 +4,8 @@
 //! never writes, and what is not foldable cannot be asserted by mistake.
 #![allow(clippy::unwrap_used)]
 
+mod kit;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -22,8 +24,6 @@ use sqlx::PgPool;
 /// A database of its own for each test, named apart from the other suites'. A test that fails leaves it to be looked
 /// at; the next run of the test drops it.
 struct Scratch {
-    admin: PgPool,
-    name: String,
     url: String,
     pool: PgPool,
 }
@@ -41,17 +41,14 @@ impl Scratch {
         };
         let name = format!("ostro_test_history_{name}");
         let admin = PgPool::connect(&admin_url).await.unwrap();
-        for sql in [format!("drop database if exists {name} with (force)"), format!("create database {name}")] {
-            sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&admin).await.unwrap();
-        }
+        kit::create(&admin, &name).await;
         let url = format!("{}/{name}", admin_url.rsplit_once('/').unwrap().0);
         let pool = PgPool::connect(&url).await.unwrap();
-        Some(Self { admin, name, url, pool })
+        Some(Self { url, pool })
     }
 
     async fn drop(self) {
-        let sql = format!("drop database {} with (force)", self.name);
-        sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&self.admin).await.unwrap();
+        kit::drop(&self.url).await;
     }
 
     /// The right to write, as soon as the session that had it is gone.
@@ -548,6 +545,31 @@ async fn nothing_leaves_while_a_batch_of_the_writer_is_open() {
     batch.commit().await.unwrap();
     assert_eq!(history.remove_unused_versions().await.unwrap(), 0);
     assert_eq!(history.past(2).await.unwrap().1.unwrap().version, "1");
+    scratch.drop().await;
+}
+
+/// Somebody ends a removal while it waits for the writer. In Postgres that says nothing of a lock, which has a limit of
+/// its own. YugabyteDB ends the wait by the statement's limit, and its error is the same as this one.
+#[tokio::test]
+async fn a_removal_that_is_cancelled_while_it_waits_was_kept_out_only_in_yugabyte() {
+    let Some(scratch) = Scratch::new("removed_cancelled").await else { return };
+    drop(scratch.projector(0).await);
+    let history = History::new(&scratch.url, 0).unwrap();
+    let yugabyte = kit::yugabyte(&scratch.pool).await;
+    let mut batch = scratch.pool.begin().await.unwrap();
+    sqlx::query("select from history.projected for update").execute(&mut *batch).await.unwrap();
+    let removal = tokio::spawn(async move { history.remove_old_runs(1, 10).await });
+    let removing = "query like 'select from projected%'";
+    kit::until_waiting(&scratch.pool, removing, 1).await;
+    let cancel = format!(
+        "select count(pg_cancel_backend(pid)) from pg_stat_activity
+                          where datname = current_database() and pid <> pg_backend_pid() and {removing}"
+    );
+    let cancelled: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(cancel)).fetch_one(&scratch.pool).await.unwrap();
+    assert_eq!(cancelled, 1);
+    let refused = removal.await.unwrap().unwrap_err();
+    assert_eq!((refused.locked(), refused.cancelled()), (yugabyte, !yugabyte), "{refused:?}");
+    batch.rollback().await.unwrap();
     scratch.drop().await;
 }
 

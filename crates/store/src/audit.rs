@@ -200,7 +200,12 @@ impl Store {
         let (mut rows, mut bytes) = (Vec::new(), 0);
         let read = async {
             // So that Postgres gives up too. It ends with the transaction, and the connection is used again.
-            let limit = format!("set local statement_timeout = {}", ANSWER.as_millis());
+            let mut limit = format!("set local statement_timeout = {}", ANSWER.as_millis());
+            if self.yugabyte() {
+                // YugabyteDB looks for the newest rows of every day, whatever order the days are in, and reads 1,024 at
+                // a time of each, however large they are and however few are asked for.
+                limit.push_str(&format!("; set local yb_fetch_row_limit = {FETCH}"));
+            }
             sqlx::raw_sql(AssertSqlSafe(limit)).execute(&mut *reads).await?;
             sql.build().execute(&mut *reads).await?;
             // By a cursor: of a plain query Postgres sends every row, also to one that has stopped listening.

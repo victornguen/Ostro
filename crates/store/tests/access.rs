@@ -2,6 +2,8 @@
 //! missing.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+mod kit;
+
 use std::time::Duration;
 
 use ostro_store::{Access, AccessChange, Actor, AuditFilter, Changed, Store, StoreError};
@@ -24,9 +26,7 @@ async fn led(name: &str) -> Option<(String, Store, Store)> {
     };
     let name = format!("ostro_test_access_{name}");
     let admin = PgPool::connect(&url).await.unwrap();
-    for sql in [format!("drop database if exists {name} with (force)"), format!("create database {name}")] {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&admin).await.unwrap();
-    }
+    kit::create(&admin, &name).await;
     let url = format!("{}/{name}", url.rsplit_once('/').unwrap().0);
     let plain = Store::connect(&url, 0, 4).await.unwrap();
     plain.create().await.unwrap();
@@ -37,10 +37,7 @@ async fn led(name: &str) -> Option<(String, Store, Store)> {
 }
 
 async fn drop_database(url: &str) {
-    let (server, name) = url.rsplit_once('/').unwrap();
-    let admin = PgPool::connect(&format!("{server}/postgres")).await.unwrap();
-    let sql = format!("drop database {name} with (force)");
-    sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&admin).await.unwrap();
+    kit::drop(url).await;
 }
 
 fn asker() -> Actor {
@@ -251,15 +248,8 @@ async fn inv3_a_change_of_roles_with_an_old_epoch_writes_nothing() {
     sqlx::query("update core_lease set epoch = 3").execute(&mut *takeover).await.unwrap();
     let (change, by) = (super_user(), asker());
     let (late, ()) = tokio::join!(plain.change_access(2, &change, &by), async {
-        let sql = "select exists (select from pg_stat_activity where datname = current_database() \
-                   and wait_event_type = 'Lock')";
-        for _ in 0..1000 {
-            if sqlx::query_scalar(sql).fetch_one(&pool).await.unwrap() {
-                return takeover.commit().await.unwrap();
-            }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        panic!("the change did not wait for the lease row");
+        kit::until_waiting(&pool, "query like 'select from core_lease%'", 1).await;
+        takeover.commit().await.unwrap();
     });
     assert!(matches!(late, Err(StoreError::Fenced(2))), "{late:?}");
     assert_eq!((plain.access().await.unwrap(), rows(&plain).await), (before, recorded));

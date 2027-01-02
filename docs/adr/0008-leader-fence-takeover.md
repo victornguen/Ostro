@@ -1,7 +1,7 @@
 # 0008. One leader, fenced writes, takeover
 
-Status: accepted, 2026-12-19; amended by 0028, for servers that ask who calls, and by 0035, for how long the journal is
-kept. The point marked provisional below is not yet confirmed by the owner.
+Status: accepted, 2026-12-19; amended by 0028, for servers that ask who calls, by 0035, for how long the journal is
+kept, and by 0036, for a journal in YugabyteDB. The point marked provisional below is not yet confirmed by the owner.
 
 ## Decision
 

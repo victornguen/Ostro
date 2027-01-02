@@ -34,6 +34,9 @@ const CLOCKS: &str =
 const TOO_LARGE: &str = "alone takes too long to remove, most likely for the size of its outputs or the number of its \
                          tasks and attempts, and the runs that ended after it wait for it";
 const HELD: &str = "somebody reads it in a transaction that stays open, or has another lock on it: try again later";
+/// The same in YugabyteDB, where a lock may take longer than it is waited for with nobody in the way.
+const HELD_OR_SLOW: &str = "its tables could not be locked in time: somebody reads it in a transaction that stays \
+                            open, or has another lock on it, or its database was slow to answer: try again later";
 const SILENT: &str = "its database did not answer as it should, and the log of this server says how";
 
 /// How many days each kind is kept after the day, or the end of the run. `None`: for ever.
@@ -185,8 +188,15 @@ impl Keep {
         all.into_iter().any(|went| went.large.is_none() && (went.more || went.stopped.is_some()))
     }
 
-    /// What a standby lets go of once its snapshot is written: a few days of the journal, by its own age.
+    /// What a standby lets go of once its snapshot is written: a few days of the journal, by its own age. Nothing in
+    /// YugabyteDB: servers do not know of each other's drops, and a batch that is behind those of all three in a row
+    /// waits for longer than its lease. There the leader alone lets go of them, by its age and within the hour, unless
+    /// something stops it. While its clock and the database's are more than a day apart no day goes at all, and it warns
+    /// of that at each pass.
     pub async fn after_snapshot(&self, store: &Store) {
+        if store.database().is_some_and(|database| database.yugabyte) {
+            return;
+        }
         let once = Self { pass: Duration::ZERO, ..self.clone() };
         warn_of_clocks(&[once.days((store, None), Days::Journal, Some(self.ages.journal), false).await]);
     }
@@ -289,11 +299,12 @@ impl Keep {
         went
     }
 
-    /// A few days in each transaction, whose locks are gone with it: the leader's next batch need not wait for the next one.
+    /// A few days in each transaction, whose locks are gone with it: the leader's next batch need not wait for the next
+    /// one, and has [`Store::room`] before it, of this kind or another.
     async fn days(&self, lease: Lease<'_>, kind: Days, age: Option<u32>, dry: bool) -> Went {
         let Some(days) = age else { return Went::default() };
         let mut went = Went { days: age, ..Went::default() };
-        let (until, mut up_to) = (Instant::now() + self.pass, None);
+        let (until, mut up_to, mut tries) = (Instant::now() + self.pass, None, lease.0.tries());
         loop {
             let old = match self.barred(lease, None).await {
                 Ok(Some(why)) => {
@@ -309,14 +320,23 @@ impl Keep {
                     went.waiting = old.waiting.cast_unsigned().into();
                     went.more = old.more > 0;
                     up_to = old.up_to.or(up_to);
+                    tries = lease.0.tries();
                 }
                 Err(error) => {
+                    // Nothing of it was done. Who leads is asked again before the next try, too.
+                    let Err(error) = tries.again(error).await else { continue };
                     warn!("cannot drop old days of {}: {error}", kind.name());
-                    went.stopped = Some(if error.locked() { HELD } else { SILENT });
-                    break;
+                    went.stopped = Some(match lease.0.database() {
+                        _ if !error.locked() => SILENT,
+                        Some(database) if database.yugabyte => HELD_OR_SLOW,
+                        _ => HELD,
+                    });
                 }
             }
-            if !went.more || Instant::now() >= until {
+            if !dry {
+                lease.0.room().await;
+            }
+            if !went.more || went.stopped.is_some() || Instant::now() >= until {
                 break;
             }
         }
@@ -359,7 +379,7 @@ mod tests {
 
     use ostro_proto::v2::control_server::Control as _;
     use ostro_proto::v2::{CleanupReply, CleanupRequest};
-    use ostro_store::AuditFilter;
+    use ostro_store::{Actor, AuditFilter, NewAudit, NewFact};
     use sqlx::PgPool;
     use tokio::sync::mpsc;
     use tonic::{Code, Status};
@@ -368,6 +388,7 @@ mod tests {
     use crate::gateway::Gateway;
     use crate::hub::Hub;
     use crate::identity::{self, Principal, Proven};
+    use crate::leader::LEASE;
     use crate::node::tests::Scratch;
 
     fn ages(of: &str, value: &str) -> anyhow::Result<Ages> {
@@ -578,6 +599,97 @@ mod tests {
         old.drop().await;
     }
 
+    /// Somebody reads both tables in a transaction that stays open, as a dump does, and the leader's batches have a row
+    /// for each. Its lease counts from when it sent the last batch that was written. In YugabyteDB each drop keeps a
+    /// batch for about two seconds, so two in a row would cost an idle leader its term.
+    #[tokio::test]
+    async fn a_pass_leaves_the_leader_room_to_renew_its_lease() {
+        let Some(old) = Old::new("cleanup_room").await else { return };
+        let own = Store::connect_as(&old.journal.url, 0, "holder").await.unwrap();
+        let store = old.gateway.store.clone();
+        let mut dump = old.pool.begin().await.unwrap();
+        sqlx::raw_sql("lock table only fact, only audit in access share mode").execute(&mut *dump).await.unwrap();
+        let mut seq = 0;
+        for (batches, pause) in [("one after the other", Duration::ZERO), ("one a second", Duration::from_secs(1))] {
+            let pass = tokio::spawn({
+                let (store, keep) = (store.clone(), old.gateway.keep.clone());
+                let ages = Ages { audit: Some(1), ..Ages::default() };
+                async move { keep.pass((&store, Some(1)), &ages, false).await }
+            });
+            // The two other servers have written their snapshots just now.
+            let standbys = [old.journal.store().await, old.journal.store().await].map(|store| {
+                let keep = old.gateway.keep.clone();
+                tokio::spawn(async move { keep.after_snapshot(&store).await })
+            });
+            let (mut renewed, mut longest) = (Instant::now(), Duration::ZERO);
+            while !pass.is_finished() {
+                let at = clock::wall();
+                let fact = [NewFact { at, kind: "test", payload: b"{}" }];
+                let by = Actor { name: "a".into(), ..Actor::default() };
+                let row = [NewAudit { at, by, action: "Trigger", target: "t".into(), details: serde_json::json!({}) }];
+                let sent = loop {
+                    let sent = Instant::now();
+                    match own.append(1, seq, &fact, &[], &row, Duration::from_secs(300)).await {
+                        Ok(_) => break sent,
+                        // As the leader does.
+                        Err(refused) => assert!(refused.locked(), "{refused}"),
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                };
+                seq += 1;
+                longest = longest.max(renewed.elapsed());
+                renewed = sent;
+                tokio::time::sleep(pause).await;
+            }
+            for standby in standbys {
+                standby.await.unwrap();
+            }
+            let Pass { journal, audit, .. } = pass.await.unwrap();
+            println!("{batches}: {longest:?} at most from sending a batch until the next one was written");
+            assert!(journal.why().contains("somebody reads it") && audit.why().contains("somebody reads it"));
+            assert!(longest < LEASE, "{batches}: {longest:?}");
+        }
+        dump.rollback().await.unwrap();
+        old.drop().await;
+    }
+
+    /// In YugabyteDB a drop is tried a few times, as its locks may be late with nobody in the way. Each time the epoch
+    /// is looked at again. In Postgres there is one try.
+    #[tokio::test]
+    async fn inv3_a_drop_is_not_tried_again_for_a_leader_that_was_replaced() {
+        let Some(old) = Old::new("cleanup_tries").await else { return };
+        let (store, keep) = (old.gateway.store.clone(), old.gateway.keep.clone());
+        let yugabyte = store.database().unwrap().yugabyte;
+        // (whether another leads when the first try is over, what became of it in YugabyteDB)
+        for (replaced, gone, stopped) in [(true, 0, Some(REPLACED)), (false, 1, None)] {
+            let mut dump = old.pool.begin().await.unwrap();
+            sqlx::query("select from audit").execute(&mut *dump).await.unwrap();
+            let pass = tokio::spawn({
+                let (store, keep) = (store.clone(), keep.clone());
+                async move { keep.days((&store, Some(1)), Days::Audit, Some(1), false).await }
+            });
+            let under_way = "select exists (select from pg_stat_activity where datname = current_database()
+                                            and state = 'active' and query like 'select dropped%')";
+            // The one try of Postgres may be over before it is seen.
+            let seen = async || sqlx::query_scalar::<_, bool>(under_way).fetch_one(&old.pool).await.unwrap();
+            while !pass.is_finished() && !seen().await {}
+            if replaced {
+                sqlx::raw_sql("update core_lease set epoch = 2").execute(&old.pool).await.unwrap();
+            }
+            // Until the first try is over. Of the others only the last has to find the reader gone.
+            while !pass.is_finished() && seen().await {}
+            dump.rollback().await.unwrap();
+            let went = pass.await.unwrap();
+            if yugabyte {
+                assert_eq!((went.gone, went.stopped), (gone, stopped));
+            } else {
+                assert_eq!((went.gone, went.stopped), (0, Some(HELD)));
+            }
+            sqlx::raw_sql("update core_lease set epoch = 1").execute(&old.pool).await.unwrap();
+        }
+        old.drop().await;
+    }
+
     /// What one pass has no time for, the next one goes on with, and who asked is told that there is more.
     #[tokio::test]
     async fn a_pass_ends_when_its_time_is_over_and_the_next_one_goes_on() {
@@ -705,7 +817,8 @@ mod tests {
         old.gateway.keep.wall = || clock::wall() - HOUR;
         old.gateway.keep.ages = Ages::default();
         old.gateway.keep.after_snapshot(&store).await;
-        assert_eq!(old.left().await, (false, true, true), "a standby lets go of the journal alone");
+        let yugabyte = store.database().unwrap().yugabyte;
+        assert_eq!(old.left().await, (yugabyte, true, true), "a standby lets go of the journal alone, if at all");
         old.gateway.keep.ages = all;
         assert!(!old.gateway.keep.upkeep(&store, 1).await);
         assert_eq!(old.left().await, (false, false, false));

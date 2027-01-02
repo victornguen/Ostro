@@ -17,7 +17,7 @@ use sqlx::query::QueryAs;
 use sqlx::{AssertSqlSafe, ConnectOptions, Connection, FromRow};
 
 use crate::pool::Pool;
-use crate::{PLAIN_NAME, StoreError};
+use crate::{Database, PLAIN_NAME, StoreError};
 
 /// The first half of the lock's key, the shard being the second. Two integers never meet the one big integer that
 /// sqlx locks for the journal's migrations. The number itself means nothing.
@@ -492,8 +492,14 @@ impl History {
     /// Whoever writes history begins each batch with this row. With it held no fact can bring back a part of a run that
     /// goes, nor a run come that needs a version that goes. Writers of older builds do the same.
     async fn stop_the_writer(&self, batch: &mut PgConnection) -> Result<(), StoreError> {
-        sqlx::query("select from projected where shard = $1 for update").bind(self.shard).execute(batch).await?;
-        Ok(())
+        let yugabyte = Database::kind(&mut *batch).await?.yugabyte;
+        let sql = "select from projected where shard = $1 for update";
+        match sqlx::query(sql).bind(self.shard).execute(batch).await.map_err(StoreError::from) {
+            // YugabyteDB does not count `lock_timeout` while it waits for a row, so the statement's own limit ends the
+            // wait. Taken for a removal of too many runs, it would have the caller ask for ever fewer.
+            Err(error) if yugabyte && error.cancelled() => Err(StoreError::RowHeld),
+            held => held.map(drop),
+        }
     }
 
     /// The time of this database, by which a run is old.
@@ -556,12 +562,16 @@ impl History {
             ("synchronous_commit", "off"),
         ]);
         let mut connection = options.connect().await?;
+        // Before the lock, which an older one may not have. It is one question, and no error there.
+        Database::known(&mut connection).await?;
         // ponytail: a node that froze between two batches but is still there keeps the lock until it wakes, and history
         // waits. Give the lock a lease, as the core's, if that ever takes too long.
         let sql = "select pg_try_advisory_lock($1, $2)";
         if !sqlx::query_scalar(sql).bind(LOCK).bind(i32::from(self.shard)).fetch_one(&mut connection).await? {
             return Ok(None);
         }
+        // Before anything is made in it, and only by whoever writes: the others ask for the lock again and again.
+        Database::of(&mut connection).await?;
         // Our lock is enough. With sqlx's own, a leader that migrates its journal in the same database would wait.
         // ponytail: the lock is per shard. Two shards that migrate at once may make one fail, and it tries again.
         let mut migrator = sqlx::migrate!("./history");
@@ -1303,11 +1313,9 @@ mod tests {
         };
         let admin = sqlx::PgPool::connect(&admin_url).await.unwrap();
         let name = "ostro_test_history_idle";
-        let sql = [format!("drop database if exists {name} with (force)"), format!("create database {name}")];
-        for sql in sql {
-            sqlx::raw_sql(AssertSqlSafe(sql)).execute(&admin).await.unwrap();
-        }
-        let history = History::new(&format!("{}/{name}", admin_url.rsplit_once('/').unwrap().0), 0).unwrap();
+        crate::kit::create(&admin, name).await;
+        let url = format!("{}/{name}", admin_url.rsplit_once('/').unwrap().0);
+        let history = History::new(&url, 0).unwrap();
         let mut projector = history.projector().await.unwrap().unwrap();
         let show = "show idle_in_transaction_session_timeout";
         let read: String = history.pool.run(async |c| sqlx::query_scalar(show).fetch_one(c).await).await.unwrap();
@@ -1320,8 +1328,7 @@ mod tests {
         let write: Vec<String> = sqlx::query_scalar(sql).fetch_one(&mut projector.connection).await.unwrap();
         assert_eq!([read, write], [["5", "1", "3"], ["5", "1", "3"]]);
         drop(projector);
-        let sql = format!("drop database {name} with (force)");
-        sqlx::raw_sql(AssertSqlSafe(sql)).execute(&admin).await.unwrap();
+        crate::kit::drop(&url).await;
     }
 
     /// Each would be a warning with the whole text of the statement: several for one batch of a slow database, for as

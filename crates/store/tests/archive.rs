@@ -2,11 +2,13 @@
 //! and says so when it is missing.
 #![allow(clippy::unwrap_used)]
 
+mod kit;
+
 use std::cell::RefCell;
 use std::sync::Once;
 use std::time::{Duration, Instant};
 
-use ostro_store::{ArchivedDay, Archiver, Day, MOST_BYTES, NewFact, OldDays, Store, StoreError};
+use ostro_store::{Actor, ArchivedDay, Archiver, Day, MOST_BYTES, NewAudit, NewFact, OldDays, Store, StoreError};
 use sqlx::PgPool;
 use tracing_subscriber::filter::LevelFilter;
 
@@ -15,6 +17,9 @@ const DAY: i64 = 24 * 60 * 60 * 1000;
 /// 2020-01-01 00:00:01 UTC, and the day after: long before any partition that upkeep makes.
 const FIRST: i64 = 1_577_836_801_000;
 const SECOND: i64 = FIRST + DAY;
+
+/// The sessions that drop days.
+const DROPS: &str = "query like '%drop_old_fact_days%'";
 
 /// A journal that somebody leads, in a database of its own.
 struct Journal {
@@ -40,9 +45,7 @@ impl Journal {
         listen();
         let admin = PgPool::connect(&url).await.unwrap();
         let name = format!("ostro_test_archive_{name}");
-        for sql in [format!("drop database if exists {name} with (force)"), format!("create database {name}")] {
-            sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&admin).await.unwrap();
-        }
+        kit::create(&admin, &name).await;
         let url = format!("{}/{name}", url.rsplit_once('/').unwrap().0);
         let plain = Store::connect(&url, 0, 2).await.unwrap();
         plain.create().await.unwrap();
@@ -52,10 +55,7 @@ impl Journal {
     }
 
     async fn drop(self) {
-        let (server, name) = self.url.rsplit_once('/').unwrap();
-        let admin = PgPool::connect(&format!("{server}/postgres")).await.unwrap();
-        let sql = format!("drop database {name} with (force)");
-        sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&admin).await.unwrap();
+        kit::drop(&self.url).await;
     }
 
     /// The partition for the UTC day of this moment, as upkeep would have made it then.
@@ -111,14 +111,12 @@ impl Journal {
 
     fn spawn_drop(&self) -> tokio::task::JoinHandle<Result<OldDays, StoreError>> {
         let plain = self.plain.clone();
-        tokio::spawn(async move { plain.drop_old_fact_partitions(30).await })
+        tokio::spawn(async move { kit::drop_old_facts(&plain, 30).await })
     }
 
-    /// Returns once so many drops wait for a lock.
+    /// Returns once so many drops wait for a lock, where nobody else does.
     async fn dropping(&self, drops: i64) {
-        let waits = "select count(*) from pg_stat_activity where query like '%drop_old_fact_days%'
-                     and wait_event_type = 'Lock' and datname = current_database()";
-        until(async || self.count(waits).await == drops, "the drop never waited").await;
+        kit::until_waiting(&self.db, DROPS, drops).await;
     }
 
     async fn archiver(&self) -> Archiver {
@@ -155,6 +153,12 @@ async fn archive(archiver: &mut Archiver) -> Result<Option<(String, i64, i64)>, 
     Ok(Some((day.to_string(), first, last)))
 }
 
+/// What a server from before sends, with the number as a value.
+async fn as_an_older_build(journal: &Journal) {
+    let sql = "select drop_old_fact_partitions($1)";
+    kit::tried(&journal.plain, async || sqlx::query(sql).bind(30_i32).execute(&journal.db).await).await;
+}
+
 fn done(day: &str, first: i64, last: i64) -> Option<(String, i64, i64)> {
     Some((day.to_owned(), first, last))
 }
@@ -185,9 +189,17 @@ fn listen() {
     });
 }
 
-/// What Postgres has warned this test of since the last call.
-fn warned() -> String {
-    String::from_utf8(LOG.take()).unwrap()
+/// What Postgres has warned this test of since the last call, and sqlx of slow statements. Not those in YugabyteDB,
+/// where one that makes a day now and then takes longer than the second that sqlx allows.
+async fn warned(journal: &Journal) -> String {
+    let log = String::from_utf8(LOG.take()).unwrap();
+    if !kit::yugabyte(&journal.db).await {
+        return log;
+    }
+    log.lines()
+        .filter(|line| !line.contains(" WARN sqlx::query: slow statement"))
+        .map(|line| format!("{line}\n"))
+        .collect()
 }
 
 #[tokio::test]
@@ -200,21 +212,21 @@ async fn a_day_is_dropped_only_once_it_is_archived_and_behind_the_snapshots() {
     let mut archiver = journal.archiver().await;
     let both = ["fact_20200101", "fact_20200102"];
 
-    journal.plain.drop_old_fact_partitions(30).await.unwrap();
+    kit::drop_old_facts(&journal.plain, 30).await.unwrap();
     assert_eq!(journal.old().await, both, "neither archived nor behind a snapshot");
     assert_eq!(archive(&mut archiver).await.unwrap(), done("2020-01-01", 1, 2));
-    journal.plain.drop_old_fact_partitions(30).await.unwrap();
+    kit::drop_old_facts(&journal.plain, 30).await.unwrap();
     assert_eq!(journal.old().await, both, "no snapshot covers the archived day");
     // Of the second day only a part.
     journal.plain.put_snapshot(4, b"state").await.unwrap();
-    journal.plain.drop_old_fact_partitions(30).await.unwrap();
+    kit::drop_old_facts(&journal.plain, 30).await.unwrap();
     assert_eq!(journal.old().await, both[1..], "the first day is archived and covered");
     journal.plain.put_snapshot(7, b"state").await.unwrap();
     sqlx::raw_sql("delete from snapshot where seq = 4").execute(&journal.db).await.unwrap();
-    journal.plain.drop_old_fact_partitions(30).await.unwrap();
+    kit::drop_old_facts(&journal.plain, 30).await.unwrap();
     assert_eq!(journal.old().await, both[1..], "the second day is covered and not archived");
     assert_eq!(archive(&mut archiver).await.unwrap(), done("2020-01-02", 3, 5));
-    journal.plain.drop_old_fact_partitions(30).await.unwrap();
+    kit::drop_old_facts(&journal.plain, 30).await.unwrap();
     assert!(journal.old().await.is_empty(), "the second day is both");
 
     assert_eq!(archive(&mut archiver).await.unwrap(), None);
@@ -235,10 +247,9 @@ async fn a_node_that_does_not_archive_drops_nothing_unarchived() {
     drop(journal.archiver().await);
     journal.plain.put_snapshot(3, b"state").await.unwrap();
     let as_before = "select drop_old_fact_partitions(30)";
-    sqlx::raw_sql(as_before).execute(&journal.db).await.unwrap();
+    kit::tried(&journal.plain, async || sqlx::raw_sql(as_before).execute(&journal.db).await).await;
     assert_eq!(journal.old().await, ["fact_20200101"]);
-    // What a server from before sends has the number as a value.
-    sqlx::query("select drop_old_fact_partitions($1)").bind(30_i32).execute(&journal.db).await.unwrap();
+    as_an_older_build(&journal).await;
     assert_eq!(journal.old().await, ["fact_20200101"]);
     journal.drop().await;
 }
@@ -257,10 +268,10 @@ async fn a_day_goes_when_it_is_older_than_the_age_and_not_before() {
     for (kept, oldest, left) in [(40, 41, vec![40, 31, 30]), (39, 40, vec![31, 30]), (30, 31, vec![30])] {
         let gone = days(1, 0, 0, journal.date(oldest).await);
         assert_eq!(journal.plain.old_fact_partitions(kept).await.unwrap(), gone);
-        assert_eq!(journal.plain.drop_old_fact_partitions(kept).await.unwrap(), gone);
+        assert_eq!(kit::drop_old_facts(&journal.plain, kept).await.unwrap(), gone);
         assert_eq!(journal.ages("fact").await, left);
         assert_eq!(journal.plain.old_audit_partitions(kept).await.unwrap(), gone);
-        assert_eq!(journal.plain.drop_old_audit_partitions(kept).await.unwrap(), gone);
+        assert_eq!(kit::drop_old_audits(&journal.plain, kept).await.unwrap(), gone);
         assert_eq!(journal.ages("audit").await, left);
     }
     for table in ["fact", "audit"] {
@@ -288,23 +299,22 @@ async fn at_most_eight_days_go_at_a_time() {
 
     assert_eq!(plain.old_fact_partitions(30).await.unwrap(), days(17, 0, 3, journal.date(34).await));
     assert_eq!(journal.ages("fact").await, ages(50), "to ask drops nothing");
-    assert_eq!(plain.drop_old_fact_partitions(30).await.unwrap(), days(8, 9, 3, journal.date(43).await));
+    assert_eq!(kit::drop_old_facts(plain, 30).await.unwrap(), days(8, 9, 3, journal.date(43).await));
     assert_eq!(journal.ages("fact").await, ages(42));
-    // What a server from before sends.
-    sqlx::query("select drop_old_fact_partitions($1)").bind(30_i32).execute(&journal.db).await.unwrap();
+    as_an_older_build(&journal).await;
     assert_eq!(journal.ages("fact").await, ages(34));
-    assert_eq!(plain.drop_old_fact_partitions(30).await.unwrap(), days(1, 0, 3, journal.date(34).await));
-    assert_eq!(plain.drop_old_fact_partitions(30).await.unwrap(), days(0, 0, 3, None));
+    assert_eq!(kit::drop_old_facts(plain, 30).await.unwrap(), days(1, 0, 3, journal.date(34).await));
+    assert_eq!(kit::drop_old_facts(plain, 30).await.unwrap(), days(0, 0, 3, None));
     assert_eq!(journal.ages("fact").await, ages(33), "no snapshot covers these");
 
     assert_eq!(plain.old_audit_partitions(30).await.unwrap(), days(20, 0, 0, journal.date(31).await));
     for (gone, more, up_to) in [(8, 12, 43), (8, 4, 35), (4, 0, 31)] {
         assert_eq!(journal.ages("audit").await.len(), (gone + more) as usize);
-        let went = plain.drop_old_audit_partitions(30).await.unwrap();
+        let went = kit::drop_old_audits(plain, 30).await.unwrap();
         assert_eq!(went, days(gone, more, 0, journal.date(up_to).await));
     }
-    assert_eq!(plain.drop_old_audit_partitions(30).await.unwrap(), OldDays::default());
-    assert_eq!(warned(), "");
+    assert_eq!(kit::drop_old_audits(plain, 30).await.unwrap(), OldDays::default());
+    assert_eq!(warned(&journal).await, "");
     journal.drop().await;
 }
 
@@ -325,8 +335,10 @@ async fn an_older_builds_session_goes_on_after_the_change() {
         }
         journal.partition(FIRST).await;
         for _ in 0..2 {
-            let call = sqlx::query("select drop_old_fact_partitions($1)").bind(30_i32);
-            call.execute(&mut *session).await.unwrap();
+            kit::tried(&journal.plain, async || {
+                sqlx::query("select drop_old_fact_partitions($1)").bind(30_i32).execute(&mut *session).await
+            })
+            .await;
         }
         assert!(journal.old().await.is_empty());
     }
@@ -345,11 +357,14 @@ async fn a_reader_of_the_audit_keeps_its_old_days_for_as_long_as_it_reads() {
     let asked = Instant::now();
     let error = journal.plain.drop_old_audit_partitions(1).await.unwrap_err();
     assert!(error.locked(), "{error}");
-    assert!(asked.elapsed() < Duration::from_secs(2), "{:?}", asked.elapsed());
+    // In YugabyteDB a wait for a lock ends up to two seconds late.
+    let most = Duration::from_secs(if kit::yugabyte(&journal.db).await { 3 } else { 2 });
+    println!("gave up after {:?}", asked.elapsed());
+    assert!(asked.elapsed() < most, "{:?}", asked.elapsed());
     assert_eq!(journal.plain.old_audit_partitions(1).await.unwrap().gone, 1, "to ask waits for nobody");
-    assert_eq!(journal.plain.drop_old_fact_partitions(30).await.unwrap().gone, 1);
+    assert_eq!(kit::drop_old_facts(&journal.plain, 30).await.unwrap().gone, 1);
     dump.rollback().await.unwrap();
-    assert_eq!(journal.plain.drop_old_audit_partitions(1).await.unwrap().gone, 1);
+    assert_eq!(kit::drop_old_audits(&journal.plain, 1).await.unwrap().gone, 1);
     journal.drop().await;
 }
 
@@ -358,16 +373,16 @@ async fn without_an_archive_the_drop_is_as_before() {
     let Some(journal) = Journal::start("never_on").await else { return };
     journal.partition(FIRST).await;
     journal.append(&[FIRST, FIRST, journal.now]).await;
-    journal.plain.drop_old_fact_partitions(30).await.unwrap();
+    kit::drop_old_facts(&journal.plain, 30).await.unwrap();
     assert_eq!(journal.old().await, ["fact_20200101"], "no snapshot covers it");
     journal.plain.put_snapshot(1, b"state").await.unwrap();
-    journal.plain.drop_old_fact_partitions(30).await.unwrap();
+    kit::drop_old_facts(&journal.plain, 30).await.unwrap();
     assert_eq!(journal.old().await, ["fact_20200101"], "the snapshot covers a part of it");
     sqlx::raw_sql("update snapshot set seq = 2").execute(&journal.db).await.unwrap();
-    journal.plain.drop_old_fact_partitions(30).await.unwrap();
+    kit::drop_old_facts(&journal.plain, 30).await.unwrap();
     assert!(journal.old().await.is_empty());
     assert_eq!(journal.count("select count(*) from fact_archiving").await, 0);
-    assert_eq!(warned(), "");
+    assert_eq!(warned(&journal).await, "");
     journal.drop().await;
 }
 
@@ -384,41 +399,30 @@ async fn a_late_fact_makes_an_archived_day_due_again_and_keeps_it() {
     assert_eq!(archiver.next_day().await.unwrap(), None);
 
     assert_eq!(journal.append(&[FIRST]).await, 3);
-    journal.plain.drop_old_fact_partitions(30).await.unwrap();
+    kit::drop_old_facts(&journal.plain, 30).await.unwrap();
     assert_eq!(journal.old().await, ["fact_20200101"]);
     assert_eq!(archive(&mut archiver).await.unwrap(), done("2020-01-01", 1, 3), "the whole day again");
     assert_eq!(archiver.next_day().await.unwrap(), None);
 
     // The next late batch has written its fact and waits in `COMMIT` until the test lets it go.
-    sqlx::raw_sql(
-        "create function wait_at_commit() returns trigger language plpgsql as
-             $$ begin perform pg_advisory_xact_lock(7); return null; end $$;
-         create constraint trigger wait_at_commit after update on core_lease deferrable initially deferred
-             for each row execute function wait_at_commit();",
-    )
-    .execute(&journal.db)
-    .await
-    .unwrap();
-    let mut gate = journal.db.acquire().await.unwrap();
-    sqlx::query("select pg_advisory_lock(7)").execute(&mut *gate).await.unwrap();
+    kit::commits_can_be_held(&journal.db).await;
+    let gate = kit::hold_commits(&journal.db, 4).await;
     let late = tokio::spawn({
         let leader = journal.leader.clone();
         async move { append(&leader, &[FIRST]).await }
     });
-    let waits = "select count(*) from pg_stat_activity
-                 where query = 'COMMIT' and wait_event_type = 'Lock' and datname = current_database()";
-    until(async || journal.count(waits).await == 1, "the batch never waited in COMMIT").await;
+    kit::until_waiting(&journal.db, "query = 'COMMIT'", 1).await;
     let upkeep = journal.spawn_drop();
-    journal.dropping(1).await;
+    kit::until_waiting(&journal.db, &format!("query = 'COMMIT' or {DROPS}"), 2).await;
     // As long as a commit takes on a busy disk. The drop waits for it, or it would be put off until the next upkeep.
     tokio::time::sleep(Duration::from_millis(500)).await;
-    sqlx::query("select pg_advisory_unlock(7)").execute(&mut *gate).await.unwrap();
+    gate.rollback().await.unwrap();
     assert_eq!(late.await.unwrap(), 4);
     upkeep.await.unwrap().unwrap();
     assert_eq!(journal.old().await, ["fact_20200101"], "a committed fact that is in no archive was dropped");
 
     assert_eq!(archive(&mut archiver).await.unwrap(), done("2020-01-01", 1, 4));
-    journal.plain.drop_old_fact_partitions(30).await.unwrap();
+    kit::drop_old_facts(&journal.plain, 30).await.unwrap();
     assert!(journal.old().await.is_empty());
     journal.drop().await;
 }
@@ -449,7 +453,7 @@ async fn a_day_with_a_hole_is_never_recorded() {
     assert_eq!(hole(archive(&mut archiver).await.map(drop)), said);
     assert_eq!(journal.count("select count(*) from fact_archive").await, 0);
     assert_eq!(archiver.next_day().await.unwrap(), Some(day), "it stays due");
-    journal.plain.drop_old_fact_partitions(30).await.unwrap();
+    kit::drop_old_facts(&journal.plain, 30).await.unwrap();
     assert_eq!(journal.old().await, ["fact_20200101"]);
     journal.drop().await;
 }
@@ -486,10 +490,10 @@ async fn a_fact_before_the_first_that_is_recorded_makes_the_day_due_again_and_ke
     let day = archiver.next_day().await.unwrap().unwrap();
     archiver.record(&day, 2, 2).await.unwrap();
     assert_eq!(archiver.next_day().await.unwrap(), Some(day));
-    journal.plain.drop_old_fact_partitions(30).await.unwrap();
+    kit::drop_old_facts(&journal.plain, 30).await.unwrap();
     assert_eq!(journal.old().await, ["fact_20200101"]);
     assert_eq!(archive(&mut archiver).await.unwrap(), done("2020-01-01", 1, 2));
-    journal.plain.drop_old_fact_partitions(30).await.unwrap();
+    kit::drop_old_facts(&journal.plain, 30).await.unwrap();
     assert!(journal.old().await.is_empty());
     journal.drop().await;
 }
@@ -512,9 +516,8 @@ async fn a_day_that_an_archiver_is_given_is_not_dropped_by_a_drop_that_had_begun
             (archiver.next_day().await.unwrap().map(|day| day.to_string()), Instant::now(), archiver)
         }
     });
-    let waits = "select count(*) from pg_stat_activity where query like 'insert into fact_archiving%'
-                 and wait_event_type = 'Lock' and datname = current_database()";
-    until(async || archiver.is_finished() || journal.count(waits).await == 1, "no archiver came").await;
+    let both = format!("query like 'insert into fact_archiving%' or {DROPS}");
+    until(async || archiver.is_finished() || kit::waiting(&journal.db, &both).await == 2, "no archiver came").await;
     let released = Instant::now();
     late.commit().await.unwrap();
     drop.await.unwrap().unwrap();
@@ -544,30 +547,58 @@ async fn drops_at_the_same_time_take_turns() {
     journal.drop().await;
 }
 
-/// The reverse of what a drop does for a late batch: `fact` itself is not waited for as long, since every batch of the leader
-/// queues behind.
+/// The reverse of what a drop does for a late batch: `fact` itself is not waited for as long, nor is `audit`, since
+/// every batch of the leader queues behind.
 #[tokio::test]
 async fn the_leader_does_not_queue_for_long_behind_a_drop() {
     let Some(journal) = Journal::start("queue").await else { return };
     journal.partition(FIRST).await;
+    journal.partition_of("audit", FIRST).await;
     journal.append(&[FIRST, journal.now]).await;
     journal.plain.put_snapshot(2, b"state").await.unwrap();
-    // As a dump does.
-    let mut dump = journal.db.begin().await.unwrap();
-    sqlx::raw_sql("lock table only fact in access share mode").execute(&mut *dump).await.unwrap();
-    let drop = journal.spawn_drop();
-    journal.dropping(1).await;
-    let sent = Instant::now();
-    journal.append(&[journal.now]).await;
-    let refused = drop.await.unwrap().unwrap_err().to_string();
-    let behind = sent.elapsed();
-    println!("a batch was behind the drop for {behind:?}");
-    assert!(refused.contains("lock timeout"), "{refused}");
-    // 200 ms, and what a busy machine adds.
-    assert!(behind < Duration::from_millis(700), "{behind:?}");
-    dump.rollback().await.unwrap();
-    journal.plain.drop_old_fact_partitions(30).await.unwrap();
+    let yugabyte = kit::yugabyte(&journal.db).await;
+    let fact = [NewFact { at: journal.now, kind: "test", payload: b"{}" }];
+    let by = Actor { name: "a".into(), ..Actor::default() };
+    let row = NewAudit { at: journal.now, by, action: "Trigger", target: "t".into(), details: serde_json::json!({}) };
+    let (mut seq, mut plain) = (2, journal.plain.clone());
+    for table in ["fact", "audit"] {
+        // As a dump does.
+        let mut dump = journal.db.begin().await.unwrap();
+        let held = format!("lock table only {table} in access share mode");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(held)).execute(&mut *dump).await.unwrap();
+        let drop = tokio::spawn(async move {
+            let dropped = match table {
+                "fact" => kit::drop_old_facts(&plain, 30).await,
+                _ => kit::drop_old_audits(&plain, 30).await,
+            };
+            (dropped.unwrap_err().to_string(), plain)
+        });
+        let dropping = format!("query like '%drop_old_{table}_days%'");
+        kit::until_waiting(&journal.db, &dropping, 1).await;
+        // One batch after the other, for as long as the drop is tried: in YugabyteDB a few times, and each is waited
+        // for.
+        let (first, mut behind) = (seq, Duration::ZERO);
+        while seq == first || !drop.is_finished() {
+            let sent = Instant::now();
+            // A batch has a second for its own lock, which is less than the drop takes to give up in YugabyteDB. Then
+            // the leader sends it again, as it does after any error before the commit.
+            while let Err(refused) = journal.leader.append(1, seq, &fact, &[], std::slice::from_ref(&row), LEASE).await
+            {
+                assert!(yugabyte && refused.locked(), "{refused}");
+            }
+            seq += 1;
+            behind = behind.max(sent.elapsed());
+        }
+        let refused;
+        (refused, plain) = drop.await.unwrap();
+        println!("{table}: of {} batches the slowest was behind the drop for {behind:?}", seq - first);
+        assert!(refused.contains("lock timeout"), "{refused}");
+        assert!(behind < kit::behind_a_lock(yugabyte), "{table}: {behind:?}");
+        dump.rollback().await.unwrap();
+    }
+    kit::drop_old_facts(&journal.plain, 30).await.unwrap();
     assert!(journal.old().await.is_empty());
+    assert_eq!(kit::drop_old_audits(&journal.plain, 30).await.unwrap().gone, 1);
     journal.drop().await;
 }
 
@@ -589,7 +620,7 @@ async fn a_drop_that_would_not_see_late_facts_refuses() {
         assert!(refused.contains(&said), "{refused}");
         assert_eq!(journal.old().await, ["fact_20200101"]);
     }
-    journal.plain.drop_old_fact_partitions(30).await.unwrap();
+    kit::drop_old_facts(&journal.plain, 30).await.unwrap();
     assert!(journal.old().await.is_empty(), "the sessions from before have the usual level");
     journal.drop().await;
 }
@@ -602,13 +633,23 @@ async fn an_archiver_that_lost_its_lock_records_nothing() {
     let mut lost = journal.archiver().await;
     let day = lost.next_day().await.unwrap().expect("no day is due");
     assert_eq!(lost.facts(&day, 0, 10).await.unwrap().len(), 2);
-    // The one session with a lock of two numbers whose second is the shard.
-    let sql = "select count(pg_terminate_backend(pid, 5000)) from pg_locks l
-               where locktype = 'advisory' and objsubid = 2 and objid = 0
-                 and l.database = (select oid from pg_database where datname = current_database())";
+    // The one session that has read a day's facts, which is the one with the lock. YugabyteDB does not say whose a lock
+    // is.
+    let sql = "select count(pg_terminate_backend(pid, 5000)) from pg_stat_activity
+               where query like '%::date::timestamp at time zone%' and datname = current_database()
+                 and pid <> pg_backend_pid()";
     assert_eq!(journal.count(sql).await, 1);
 
-    let mut next = journal.archiver().await;
+    // The lock goes with the session, in YugabyteDB a moment after it.
+    let (late, start) = (kit::yugabyte(&journal.db).await, Instant::now());
+    let mut next = loop {
+        if let Some(next) = journal.plain.archiver().await.unwrap() {
+            break next;
+        }
+        assert!(late && start.elapsed() < Duration::from_secs(1), "the lock was not free again");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    println!("the lock was free {:?} after its session", start.elapsed());
     assert_eq!(next.next_day().await.unwrap(), Some(day.clone()), "the same day");
     let refused = lost.record(&day, 1, 2).await;
     assert!(matches!(refused, Err(StoreError::Database(_))), "{refused:?}");
@@ -765,9 +806,9 @@ async fn days_that_wait_for_their_archive_are_told_of() {
     journal.plain.put_snapshot(2, b"state").await.unwrap();
     let mut archiver = journal.archiver().await;
     let said = async || {
-        warned();
-        journal.plain.drop_old_fact_partitions(30).await.unwrap();
-        warned()
+        warned(&journal).await;
+        kit::drop_old_facts(&journal.plain, 30).await.unwrap();
+        warned(&journal).await
     };
     let words = "days of the journal that are older than 30 days and wait for their archive";
     let both = said().await;
@@ -795,16 +836,16 @@ async fn two_shards_do_not_hold_each_others_days_without_the_switch() {
 
     let mut archiver = journal.archiver().await;
     assert_eq!(archive(&mut archiver).await.unwrap(), done("2020-01-01", 1, 1), "its own facts");
-    journal.plain.drop_old_fact_partitions(30).await.unwrap();
+    kit::drop_old_facts(&journal.plain, 30).await.unwrap();
     assert_eq!(journal.old().await, ["fact_20200102"], "shard 1 never archived, and keeps nothing");
 
     // Shard 1 archives what is left, and that changes nothing for shard 0.
     let mut others = other.archiver().await.unwrap().unwrap();
     assert_eq!(archive(&mut others).await.unwrap(), done("2020-01-02", 3, 3));
-    journal.plain.drop_old_fact_partitions(30).await.unwrap();
+    kit::drop_old_facts(&journal.plain, 30).await.unwrap();
     assert_eq!(journal.old().await, ["fact_20200102"], "shard 0 has not archived it");
     assert_eq!(archive(&mut archiver).await.unwrap(), done("2020-01-02", 2, 2));
-    journal.plain.drop_old_fact_partitions(30).await.unwrap();
+    kit::drop_old_facts(&journal.plain, 30).await.unwrap();
     assert!(journal.old().await.is_empty());
     journal.drop().await;
 }

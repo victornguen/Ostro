@@ -473,6 +473,7 @@ async fn upkeep(store: Store, keep: Keep, epoch: i64) {
         if let Err(error) = &made {
             warn!("journal partitions: {error}");
         }
+        store.room().await;
         let again = keep.upkeep(&store, epoch).await || made.is_err();
         sleep(if again { UPKEEP_AGAIN } else { UPKEEP }).await;
     }

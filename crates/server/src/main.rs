@@ -119,8 +119,9 @@ const USAGE: &str = r#"usage:
                                         journal's it shares the disk and the load
                                         How long data is kept, in whole days, the same for every server. Where they
                                         differ, the shortest counts for the journal, as every server lets go of its
-                                        days, and the leader's for the rest. The leader removes what is older each hour,
-                                        and nothing while the clock of the database is over a day from its own:
+                                        days, and the leader's for the rest. In YugabyteDB the leader's counts for all.
+                                        The leader removes what is older each hour, and nothing while the clock of the
+                                        database is over a day from its own:
                                         OSTRO_KEEP_JOURNAL_DAYS (30), 30 to 3650, the days of the journal. One goes
                                         only once snapshots cover it. Run keys are never removed;
                                         OSTRO_KEEP_HISTORY_DAYS (unset: for ever), 1 to 3650, a run that ended, with
@@ -280,11 +281,18 @@ async fn serve() -> anyhow::Result<()> {
     let snapshots: u64 = setting("OSTRO_SNAPSHOT_SECS", "300").parse().context("OSTRO_SNAPSHOT_SECS")?;
     let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
     let holder = format!("{listen}/{}/{started}", std::process::id());
-    // A name the database would refuse would keep the node from ever leading: refuse it now.
-    drop(Store::connect_as(&url, shard, &holder).await.with_context(|| format!("the holder name {holder}"))?);
     // The leader writes on a connection of its own, and the journal's tail listens on one, with a second one on the
     // server that writes history. These are for reads, snapshots, upkeep and the gateway.
     let plain = Store::connect(&url, shard, 10).await?;
+    if let Some(database) = plain.database() {
+        let kind = if database.yugabyte { "YugabyteDB" } else { "Postgres" };
+        tracing::info!(version = database.version, "the journal is in {kind}");
+        if !plain.notifies() {
+            tracing::info!(every = ?standby::POLL, "{kind} tells nobody of commits: followers look for them by themselves");
+        }
+    }
+    // A name the database would refuse would keep the node from ever leading: refuse it now.
+    drop(Store::connect_as(&url, shard, &holder).await.with_context(|| format!("the holder name {holder}"))?);
     plain.create().await?; // an existing schema is brought up to date beside the node's loop
     if let Some(decider) = access.decider() {
         tracing::info!(
@@ -305,11 +313,17 @@ async fn serve() -> anyhow::Result<()> {
     }
     let here = ages.history.is_none() || history.is_some();
     let kept = |days: Option<u32>| days.map_or("for ever".to_owned(), |days| format!("{days} days"));
+    // There a standby lets go of nothing.
+    let counts = if plain.database().is_some_and(|database| database.yugabyte) {
+        "the leader's counts"
+    } else {
+        "the shortest counts for the journal, and the leader's for the rest"
+    };
     tracing::info!(
         journal = kept(Some(ages.journal)),
         history = if here { kept(ages.history) } else { "does not apply here: no OSTRO_HISTORY_URL".to_owned() },
         audit = kept(ages.audit),
-        "how long data is kept: where servers differ, the shortest counts for the journal, and the leader's for the rest"
+        "how long data is kept: where servers differ, {counts}"
     );
     if !here {
         tracing::warn!(

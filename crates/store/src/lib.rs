@@ -1,8 +1,10 @@
-//! The journal, in Postgres or, for a run on one machine, in memory. This crate holds all SQL.
+//! The journal, in Postgres or, for a run on one machine, in memory. This crate holds all SQL. YugabyteDB is a Postgres
+//! here, but for what `database.rs` and the places that ask it say.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
-use sqlx::migrate::Migrator;
+use sqlx::migrate::{MigrateError, Migrator};
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgPoolOptions};
 use sqlx::{AssertSqlSafe, ConnectOptions, Connection};
 use tokio::sync::watch;
@@ -11,6 +13,7 @@ use tokio::time::{sleep, timeout};
 mod access;
 mod archive;
 mod audit;
+mod database;
 mod history;
 mod journal;
 mod memory;
@@ -18,6 +21,7 @@ mod pool;
 pub use access::{Access, AccessChange, Changed};
 pub use archive::{ArchivedDay, Archiver, Day};
 pub use audit::{Actor, AuditFilter, AuditPage, AuditRow, NewAudit};
+pub use database::{Database, Tries};
 pub use history::{
     Blame, EndedRun, FailedTask, Gap, History, MOST_ATTEMPTS, MOST_OUTPUT_BYTES, MOST_REMOVED_RUNS, OldRuns, Outcome,
     PastAttempt, PastOutputs, PastRun, PastTask, Pinned, Projector, Reach, Wanted,
@@ -47,7 +51,10 @@ pub enum StoreError {
     #[error("database: {0}")]
     Database(#[from] sqlx::Error),
     #[error("migration: {0}")]
-    Migration(#[from] sqlx::migrate::MigrateError),
+    Migration(#[from] MigrateError),
+    /// What is missing, and how to have it.
+    #[error("this database cannot be used: {0}")]
+    Unfit(String),
     /// Until [`Store::migrate`] has succeeded, this build must not lead.
     #[error("the schema lacks what this build needs: {0}")]
     Lacks(String),
@@ -96,6 +103,9 @@ pub enum StoreError {
     /// A read was given up.
     #[error("the answer took longer than it may")]
     Slow,
+    /// As a lock that is not waited for any longer, where the database ends the wait as it ends any statement.
+    #[error("somebody else had a row for longer than it is waited for")]
+    RowHeld,
     /// It is the oldest, and not even by itself did it leave the history in time. Nothing was changed.
     #[error("run {run} of the flow {flow:?} alone takes too long to remove")]
     LargeRun { run: ostro_core::model::RunId, flow: String },
@@ -106,7 +116,19 @@ pub enum StoreError {
 impl StoreError {
     /// A lock was not waited for any longer: somebody else has the table or the row. Nothing was changed.
     pub fn locked(&self) -> bool {
-        matches!(self, Self::Database(sqlx::Error::Database(error)) if error.code().as_deref() == Some("55P03"))
+        matches!(self, Self::RowHeld)
+            || matches!(self, Self::Database(sqlx::Error::Database(error)) if error.code().as_deref() == Some("55P03"))
+    }
+
+    /// What the database calls its refusal, of a migration too.
+    fn code(&self) -> Option<Cow<'_, str>> {
+        match self {
+            Self::Database(error)
+            | Self::Migration(MigrateError::Execute(error) | MigrateError::ExecuteMigration(error, _)) => {
+                error.as_database_error()?.code()
+            }
+            _ => None,
+        }
     }
 
     /// Postgres ended the statement, as it took longer than it may. Nothing was changed.
@@ -119,7 +141,10 @@ impl StoreError {
 pub struct Store {
     journal: Journal,
     shard: i16,
-    /// The `last_seq` of the latest commit, for the task that tells the others. Only a leader's store has it.
+    /// `None`: in memory.
+    database: Option<Database>,
+    /// The `last_seq` of the latest commit, for the task that tells the others. Only a leader's store has it, and only
+    /// in a database that can tell them.
     committed: Option<watch::Sender<i64>>,
 }
 
@@ -142,14 +167,46 @@ impl Store {
         ]);
         let pool = PgPoolOptions::new().max_connections(connections).acquire_timeout(Duration::from_secs(10));
         let pool = Pool::new(pool, options, Duration::from_secs(30));
-        drop(pool.acquire().await?); // a server that cannot connect is not to start
-        Ok(Self { journal: Journal::Postgres(pool), shard, committed: None })
+        // A server that cannot connect is not to start, nor one whose database lacks what it needs.
+        let database = Some(pool.run(Database::of).await?);
+        Ok(Self { journal: Journal::Postgres(pool), shard, database, committed: None })
     }
 
     /// A journal of its own in this process's memory, gone with the last clone: they all share it. It answers as one in
     /// Postgres does, but for what is said at each call.
     pub fn memory() -> Self {
-        Self { journal: Journal::Memory(memory::Memory::default()), shard: 0, committed: None }
+        Self { journal: Journal::Memory(memory::Memory::default()), shard: 0, database: None, committed: None }
+    }
+
+    /// `None`: the journal is in memory.
+    pub fn database(&self) -> Option<&Database> {
+        self.database.as_ref()
+    }
+
+    /// Whether followers are told of commits. If not, [`Store::listen`] gives a tail that never says anything, and they
+    /// learn of a commit when they next look.
+    pub fn notifies(&self) -> bool {
+        self.database.as_ref().is_some_and(|database| !database.yugabyte)
+    }
+
+    /// How often to try what may be tried again there: [`Store::drop_old_fact_partitions`] and
+    /// [`Store::drop_old_audit_partitions`]. Not done by them, as whoever drops in the name of an epoch has to look
+    /// before each try whether it still is the one.
+    pub fn tries(&self) -> Tries {
+        Tries::of(self.yugabyte())
+    }
+
+    /// To be waited for after each transaction that drops old days, or makes new ones, before whatever locks the leader's
+    /// tables next: in YugabyteDB long enough for the writes that queued behind it, in Postgres not at all. A wait for a
+    /// lock takes about two seconds there, and with two in a row a write may be behind both, and the lease runs out.
+    pub async fn room(&self) {
+        if self.yugabyte() {
+            sleep(database::AGAIN).await;
+        }
+    }
+
+    fn yugabyte(&self) -> bool {
+        self.database.as_ref().is_some_and(|database| database.yugabyte)
     }
 
     /// Brings the schema up to date, for as long as that takes. Other nodes lead meanwhile, of this build and of older
@@ -179,7 +236,7 @@ impl Store {
         // No limit for the change itself, which may be long. But this side would wait for ever for a host that vanished.
         let migrated = tokio::select! {
             biased;
-            migrated = migrate(&mut connection) => migrated,
+            migrated = migrate(&mut connection, self.yugabyte()) => migrated,
             () = ended(&options, &session) => return Err(StoreError::Lost),
         };
         // Whatever became of it, this session has nothing more to say, and its end gives the turn to the next node.
@@ -227,8 +284,11 @@ fn changes() -> Migrator {
 }
 
 // `run_direct` for the reason that is given in `history.rs`.
-async fn migrate(connection: &mut PgConnection) -> Result<(), StoreError> {
-    sqlx::migrate!().run_direct(None, connection, false).await?;
+async fn migrate(connection: &mut PgConnection, yugabyte: bool) -> Result<(), StoreError> {
+    let mut tries = Tries::of(yugabyte);
+    while let Err(error) = sqlx::migrate!().run_direct(None, &mut *connection, false).await {
+        tries.again(error.into()).await?;
+    }
     // Asked for again and again, not waited for in a statement: that would hold an old snapshot for as long, and an index
     // that the node before builds concurrently waits until there is none.
     // At first after a moment: nodes that make a new database together serve nobody before that is done.
@@ -241,7 +301,12 @@ async fn migrate(connection: &mut PgConnection) -> Result<(), StoreError> {
     // How long a change that sets no limit of its own waits for a lock: as little as the upkeep of partitions, since the
     // leader's writes queue behind it.
     sqlx::raw_sql("set lock_timeout = '200ms'").execute(&mut *connection).await?;
-    Ok(changes().run_direct(None, connection, false).await?)
+    // Each change is a transaction of its own, and those that were made are not made again.
+    let mut tries = Tries::of(yugabyte);
+    while let Err(error) = changes().run_direct(None, &mut *connection, false).await {
+        tries.again(error.into()).await?;
+    }
+    Ok(())
 }
 
 /// Returns once Postgres no longer has this session. Asked on a connection of its own each time: those of a pool may be
@@ -279,6 +344,13 @@ fn millis(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1000.0
 }
 
+// The suites' kit names this crate as they do.
+#[cfg(test)]
+extern crate self as ostro_store;
+#[cfg(test)]
+#[path = "../tests/kit/mod.rs"]
+mod kit;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,12 +368,16 @@ mod tests {
             assert!(std::env::var_os("CI").is_none(), "SKIPPED: TEST_DATABASE_URL is not set (and CI is set)");
             return eprintln!("SKIPPED: TEST_DATABASE_URL is not set");
         };
+        let admin = sqlx::PgPool::connect(&url).await.unwrap();
+        kit::create(&admin, "ostro_test_keepalives").await;
+        let url = format!("{}/ostro_test_keepalives", url.rsplit_once('/').unwrap().0);
         let store = Store::connect(&url, 0, 1).await.unwrap();
         let Journal::Postgres(pool) = &store.journal else { panic!("in memory") };
         let sql = "select array[current_setting('tcp_keepalives_idle'), current_setting('tcp_keepalives_interval'),
                                 current_setting('tcp_keepalives_count')]";
         let set: Vec<String> = pool.run(async |c| sqlx::query_scalar(sql).fetch_one(c).await).await.unwrap();
         assert_eq!(set, ["5", "1", "3"]);
+        kit::drop(&url).await;
     }
 
     /// Of the role `history`, Postgres itself would look there first.

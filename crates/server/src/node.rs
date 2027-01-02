@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use ostro_store::{Store, StoreError};
 use tokio::sync::{Notify, mpsc, watch};
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, timeout_at};
 use tracing::{error, info, warn};
 
 use crate::hub::{Hub, Read};
@@ -127,33 +127,36 @@ async fn keep_schema(store: Store, lacking: Arc<Notify>) {
 }
 
 async fn take_over(node: &Node, asked_at: Instant) -> Option<Term> {
-    // A fresh connection for every term: one whose batch timed out may still have a `COMMIT` waiting.
-    let own = match &node.url {
-        Some(url) => match Store::connect_as(url, node.shard, &node.holder).await {
-            Ok(own) => own,
-            Err(error) => {
-                warn!("cannot connect to take the lease: {error}");
-                return None;
+    let taking = async {
+        // A fresh connection for every term: one whose batch timed out may still have a `COMMIT` waiting.
+        let own = match &node.url {
+            Some(url) => match Store::connect_as(url, node.shard, &node.holder).await {
+                Ok(own) => own,
+                Err(error) => {
+                    warn!("cannot connect to take the lease: {error}");
+                    return None;
+                }
+            },
+            None => node.plain.clone(),
+        };
+        match own.take_over(&node.holder, &node.address, LEASE).await {
+            Ok(Some(held)) => {
+                info!(epoch = held.epoch, last_seq = held.last_seq, "took the lease");
+                Some(Term { own, held, asked_at })
             }
-        },
-        None => node.plain.clone(),
+            Ok(None) => None,
+            Err(error) => {
+                warn!("cannot take the lease: {error}");
+                None
+            }
+        }
     };
-    // The takeover commits on its own, and a commit can wait without end for a synchronous standby.
-    match timeout(LEASE, own.take_over(&node.holder, &node.address, LEASE)).await {
-        Ok(Ok(Some(held))) => {
-            info!(epoch = held.epoch, last_seq = held.last_seq, "took the lease");
-            Some(Term { own, held, asked_at })
-        }
-        Ok(Ok(None)) => None,
-        Ok(Err(error)) => {
-            warn!("cannot take the lease: {error}");
-            None
-        }
-        Err(_) => {
-            warn!("taking the lease took too long");
-            None
-        }
-    }
+    // The term counts from `asked_at`, so a lease taken later than this would leave no time to lead. And the takeover's
+    // commit can wait without end for a synchronous standby.
+    timeout_at(asked_at + LEASE, taking).await.unwrap_or_else(|_| {
+        warn!("taking the lease took too long");
+        None
+    })
 }
 
 /// The node stops following and never leads, but keeps serving as a gateway until it is told to stop.
@@ -182,6 +185,7 @@ pub mod tests {
     use serde_json::json;
     use sqlx::PgPool;
     use tokio::sync::oneshot;
+    use tokio::time::timeout;
     use tonic::Status;
 
     use super::*;
@@ -619,6 +623,22 @@ pub mod tests {
         assert_eq!(error.to_string(), "the schema lacks what this build needs: 0002 fact archive");
         assert!(hub.leader().is_none());
         scratch.drop().await;
+    }
+
+    /// The term would be over before it began.
+    #[tokio::test]
+    async fn a_takeover_is_given_up_when_its_lease_would_have_run_out_wherever_it_is() {
+        // It connects, and nobody ever answers.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Some(format!("postgres://o:o@{}/o", silent.local_addr().unwrap()));
+        let (name, snapshots) = ("node".to_owned(), Duration::from_secs(300));
+        let plain = Store::memory();
+        let node = Node { url, shard: 0, holder: name.clone(), address: name, plain, snapshots, keep: Keep::default() };
+        let asked_at = Instant::now();
+        sleep(LEASE - Duration::from_secs(1)).await;
+        let late = Instant::now();
+        assert!(take_over(&node, asked_at).await.is_none());
+        assert!(late.elapsed() < Duration::from_secs(2), "{:?}", late.elapsed());
     }
 
     /// Guards the node's own loop: a takeover that fails neither parks nor ends the node. It says nothing of the order

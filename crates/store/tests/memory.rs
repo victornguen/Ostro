@@ -2,6 +2,8 @@
 //! `TEST_DATABASE_URL`, which says so when it is missing. What only Postgres has is in `journal.rs`.
 #![allow(clippy::unwrap_used)]
 
+mod kit;
+
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -38,9 +40,7 @@ impl Journal {
         // Postgres cuts a name at 63 bytes.
         let name = format!("ostro_test_either_{}", &case[..case.len().min(40)]);
         let admin = sqlx::PgPool::connect(&url).await.unwrap();
-        for sql in [format!("drop database if exists {name} with (force)"), format!("create database {name}")] {
-            sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&admin).await.unwrap();
-        }
+        kit::create(&admin, &name).await;
         let url = format!("{}/{name}", url.rsplit_once('/').unwrap().0);
         Some(Self { plain: Store::connect(&url, 0, 2).await.unwrap(), url: Some(url) })
     }
@@ -62,12 +62,7 @@ impl Drop for Journal {
         // A runtime cannot wait inside another, so on a thread of its own.
         let dropped = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-            runtime.block_on(async {
-                let (server, name) = url.rsplit_once('/').unwrap();
-                let admin = sqlx::PgPool::connect(&format!("{server}/postgres")).await.unwrap();
-                let sql = format!("drop database {name} with (force)");
-                sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&admin).await.unwrap();
-            });
+            runtime.block_on(kit::drop(&url));
         });
         // A second panic would hide why the case failed.
         assert!(dropped.join().is_ok() || std::thread::panicking(), "the test's database is still there");
@@ -585,7 +580,7 @@ async fn upkeep_leaves_the_journal_as_it_is(journal: &Journal) {
     plain.migrate().await.unwrap();
     plain.check_schema().await.unwrap();
     plain.keep_partitions().await.unwrap();
-    plain.drop_old_fact_partitions(30).await.unwrap();
+    kit::drop_old_facts(plain, 30).await.unwrap();
     assert_eq!(payloads(plain).await, [b"1", b"2"]);
     assert_eq!(plain.find_key("f", "k").await.unwrap(), Some(7));
     assert_eq!(plain.latest_snapshot().await.unwrap(), Some((2, b"two".to_vec())));

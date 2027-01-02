@@ -1,7 +1,10 @@
 //! What the leader tells the followers of its commits, against a real Postgres. Needs `TEST_DATABASE_URL`, and says so
 //! when it is missing. Apart from the journal's suite, and one test at a time: some of them keep the lock that Postgres
-//! has for the notifications of the whole server, and its log, busy on purpose.
+//! has for the notifications of the whole server, and its log, busy on purpose. None of them is of YugabyteDB, where
+//! the store notifies nobody.
 #![allow(clippy::unwrap_used, clippy::panic)]
+
+mod kit;
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -53,9 +56,11 @@ async fn database(name: &str) -> Option<(String, MutexGuard<'static, ()>)> {
     let turn = TURN.lock().await;
     let name = format!("ostro_test_notify_{name}");
     let admin = sqlx::PgPool::connect(&url).await.unwrap();
-    for sql in [format!("drop database if exists {name} with (force)"), format!("create database {name}")] {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&admin).await.unwrap();
+    if kit::yugabyte(&admin).await {
+        eprintln!("NOT RUN: YugabyteDB tells nobody of commits. That followers hear of them there is in `journal.rs`");
+        return None;
     }
+    kit::create(&admin, &name).await;
     let url = format!("{}/{name}", url.rsplit_once('/').unwrap().0);
     let store = Store::connect(&url, 0, 1).await.unwrap();
     store.migrate().await.unwrap();
@@ -64,10 +69,7 @@ async fn database(name: &str) -> Option<(String, MutexGuard<'static, ()>)> {
 }
 
 async fn drop_database(url: &str) {
-    let (server, name) = url.rsplit_once('/').unwrap();
-    let admin = sqlx::PgPool::connect(&format!("{server}/postgres")).await.unwrap();
-    let sql = format!("drop database {name} with (force)");
-    sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&admin).await.unwrap();
+    kit::drop(url).await;
 }
 
 /// Holder names are unique per test: takeovers end sessions by that name.

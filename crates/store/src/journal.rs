@@ -1,11 +1,12 @@
 //! The facts journal: the leader appends batches of facts in fenced transactions, standbys and readers tail them.
 //! The store does not read facts: it keeps the kind and the bytes that the core encoded.
 
+use std::collections::HashSet;
 use std::io;
 use std::time::Duration;
 
 use ostro_core::model::{Ms, RunId};
-use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgListener, PgPoolOptions};
 use sqlx::{AssertSqlSafe, ConnectOptions, Connection};
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
@@ -13,7 +14,7 @@ use tracing::warn;
 
 use crate::audit::{NewAudit, as_json};
 use crate::pool::Pool;
-use crate::{Journal, PLAIN_NAME, Store, StoreError, journal_options, millis};
+use crate::{Database, Journal, PLAIN_NAME, Store, StoreError, journal_options, millis};
 
 /// A batch with more rows than this would take long enough to write to cost the lease.
 pub const MOST_ROWS: usize = 5_000;
@@ -132,19 +133,19 @@ pub struct LeaderInfo {
 
 /// Notifications of commits to one shard's journal.
 pub struct Tail {
-    /// `None`: of a journal in memory.
+    /// `None`: of a journal in memory, or in a database that tells nobody.
     listener: Option<PgListener>,
     shard: i16,
 }
 
 impl Tail {
     /// The newest `last_seq` after a commit. Notifications sent while the connection was down are lost without a word,
-    /// so callers also poll. After an error, begin again with [`Store::listen`]. Of a journal in memory it never
-    /// returns.
+    /// so callers also poll. After an error, begin again with [`Store::listen`]. Where [`Store::notifies`] is false it
+    /// never returns.
     pub async fn recv(&mut self) -> Result<i64, StoreError> {
-        // Only followers wait for this, and they poll too; the one node of a journal in memory soon leads, and then
-        // needs no telling. An error would be reported and tried again for ever, and an answer without a commit would
-        // have the caller spin.
+        // Only followers wait for this, and they poll too, which is all they have in YugabyteDB; the one node of a
+        // journal in memory soon leads, and then needs no telling. An error would be reported and tried again for ever,
+        // and an answer without a commit would have the caller spin.
         // ponytail: wake it from `append` when several nodes in one process must follow each other within a poll.
         let Some(listener) = &mut self.listener else { return std::future::pending().await };
         loop {
@@ -169,8 +170,7 @@ impl Store {
     pub async fn connect_as(url: &str, shard: i16, holder: &str) -> Result<Self, StoreError> {
         check_holder(holder)?;
         let options = journal_options(url)?;
-        let (committed, commits) = watch::channel(0);
-        tokio::spawn(tell(options.clone(), shard, commits));
+        let plain = options.clone();
         // sqlx cannot set keepalives on its side; the server's settings let Postgres drop a leader that vanished.
         let options = options.application_name(holder).options([
             // Overrides a weaker default of the database or role: effects follow a commit only once a synchronous
@@ -184,13 +184,27 @@ impl Store {
         ]);
         let pool = PgPoolOptions::new().max_connections(1).acquire_timeout(Duration::from_secs(5));
         let pool = Pool::new(pool, options, Duration::from_secs(5));
-        drop(pool.acquire().await?); // so that a name that Postgres refuses is refused here
-        Ok(Self { journal: Journal::Postgres(pool), shard, committed: Some(committed) })
+        // So that a name that Postgres refuses is refused here, too. Whether the database is fit is for the plain store
+        // to ask: a standby gets here each time it finds the lease free.
+        let database = pool.run(Database::kind).await?;
+        let mut store = Self { journal: Journal::Postgres(pool), shard, database: Some(database), committed: None };
+        // In YugabyteDB notifications are early access and off by default. With their flag on and databases colocated
+        // by default, a server fails for ever to make the table they need, and logs it until the disk is full. So the
+        // store never uses them there, whatever the flag: nobody is told, and nobody listens.
+        if store.notifies() {
+            let (committed, commits) = watch::channel(0);
+            tokio::spawn(tell(plain, shard, commits));
+            store.committed = Some(committed);
+        }
+        Ok(store)
     }
 
     /// Takes the lease if it has expired, or nobody ever held it, by the database's clock. Only on a store from
     /// [`Store::connect_as`] with the same `holder`. Ends the sessions of the holder it replaces first, so a frozen
     /// old leader cannot hold the lock on the lease row. Every takeover adds 1 to the epoch.
+    ///
+    /// Once the caller stops waiting for this call, the lease is not taken any more, unless the `COMMIT` was sent
+    /// already.
     ///
     /// A journal in memory has no sessions to end or to tell holders apart by: any clone may ask for any holder.
     pub async fn take_over(&self, holder: &str, address: &str, lasts: Duration) -> Result<Option<Held>, StoreError> {
@@ -227,7 +241,16 @@ impl Store {
                    where l.expires_at < clock_timestamp()
                    returning epoch, last_seq, to_ms(clock_timestamp())";
         let query = sqlx::query_as(sql).bind(self.shard).bind(holder).bind(address).bind(millis(lasts));
-        let row: Option<(i64, i64, i64)> = pool.run(async |c| query.fetch_optional(c).await).await?;
+        // Not by itself, though it is one statement: one that commits when it is done would take the lease for a caller
+        // who is gone by then, if it got the row late. And in YugabyteDB nobody would end the wait in time.
+        let row: Option<(i64, i64, i64)> = pool
+            .run(async |c| {
+                let mut taking = c.begin().await?;
+                let row = query.fetch_optional(&mut *taking).await?;
+                taking.commit().await?;
+                Ok::<_, sqlx::Error>(row)
+            })
+            .await?;
         Ok(row.map(|(epoch, last_seq, now)| Held { epoch, last_seq, now }))
     }
 
@@ -298,12 +321,21 @@ impl Store {
         // Until `COMMIT` is sent, a failure leaves nothing behind: the transaction cannot commit without it.
         let mut session = pool.acquire().await?;
         let mut batch = session.begin().await?;
-        let last_seq: Option<i64> = query.fetch_optional(&mut *batch).await.map_err(|error| match error {
-            sqlx::Error::Database(ref db) if db.constraint() == Some("run_key_pkey") => {
-                StoreError::KeyClash(error.to_string())
+        let last_seq: Option<i64> = match query.fetch_optional(&mut *batch).await {
+            Ok(last_seq) => last_seq,
+            Err(error) => {
+                let clash = match twice(&error) {
+                    Twice::No => false,
+                    Twice::Named(constraint) => constraint == "run_key_pkey",
+                    Twice::Somewhere => {
+                        // The error stands if the keys cannot be looked up: it is as true.
+                        batch.rollback().await.is_ok() && self.any_key(&mut session, keys).await.unwrap_or_default()
+                    }
+                };
+                let why = error.to_string();
+                return Err(if clash { StoreError::KeyClash(why) } else { StoreError::Database(error) });
             }
-            error => StoreError::Database(error),
-        })?;
+        };
         let Some(last_seq) = last_seq else {
             return Err(StoreError::Fenced(epoch)); // dropping `batch` rolls it back
         };
@@ -314,6 +346,24 @@ impl Store {
             committed.send_replace(last_seq);
         }
         Ok(last_seq)
+    }
+
+    /// Whether one of these keys is taken, or asked for twice. No key is ever deleted, so one that a batch failed on is
+    /// there.
+    async fn any_key(&self, connection: &mut PgConnection, keys: &[NewKey<'_>]) -> Result<bool, sqlx::Error> {
+        let mut asked = HashSet::new();
+        if !keys.iter().all(|key| asked.insert((key.flow, key.key))) {
+            return Ok(true);
+        }
+        let sql = "select exists (select from run_key r join unnest($2::text[], $3::text[]) as k (flow, key)
+                                  on r.flow_id = k.flow and r.run_key = k.key
+                                  where r.shard = $1)";
+        sqlx::query_scalar(sql)
+            .bind(self.shard)
+            .bind(keys.iter().map(|key| key.flow).collect::<Vec<_>>())
+            .bind(keys.iter().map(|key| key.key).collect::<Vec<_>>())
+            .fetch_one(connection)
+            .await
     }
 
     /// Planned hand-off: the holder lets its lease end now, so a standby can take over at once.
@@ -366,6 +416,9 @@ impl Store {
             Journal::Postgres(pool) => pool,
             Journal::Memory(_) => return Ok(Tail { listener: None, shard: self.shard }),
         };
+        if !self.notifies() {
+            return Ok(Tail { listener: None, shard: self.shard }); // as in `connect_as`
+        }
         // A listener that is dropped gives its connection back by a statement that sqlx waits for without a limit, so
         // one that fell silent would keep a place of the store's for good.
         let own = PgPoolOptions::new().max_connections(1).acquire_timeout(LISTEN);
@@ -462,7 +515,10 @@ impl Store {
         let Journal::Postgres(pool) = &self.journal else { return Ok(()) };
         // Each in a transaction of its own: while one waits for a lock, the other's must not be held.
         for sql in ["select keep_fact_partitions($1)", "select keep_audit_partitions($1)"] {
-            pool.run(async |c| sqlx::query(sql).bind(days_ahead).execute(c).await).await?;
+            let mut tries = self.tries();
+            while let Err(error) = pool.run(async |c| sqlx::query(sql).bind(days_ahead).execute(c).await).await {
+                tries.again(error.into()).await?;
+            }
         }
         Ok(())
     }
@@ -470,7 +526,8 @@ impl Store {
     /// Drops at most 8 days of the journal that ended more than `days` days ago, the oldest first: those whose facts the
     /// oldest kept snapshot of every shard covers, and which every shard that archives has archived. Postgres warns of
     /// those that wait for their archive. Locks the journal for a moment. [`StoreError::locked`] if somebody reads it in
-    /// a transaction that stays open: nothing is dropped then.
+    /// a transaction that stays open: nothing is dropped then. In YugabyteDB it is that now and then with nobody there,
+    /// hence [`Store::tries`].
     pub async fn drop_old_fact_partitions(&self, days: i32) -> Result<OldDays, StoreError> {
         self.old_days("select dropped as gone, free as more, waiting, up_to::text from drop_old_fact_days($1)", days)
             .await
@@ -549,6 +606,21 @@ async fn tell(options: PgConnectOptions, shard: i16, mut commits: watch::Receive
         failing = true;
         // A leader commits up to a hundred times a second, and each time would be a new session.
         sleep(TELL_AGAIN).await;
+    }
+}
+
+/// Whether an error says that a row is there twice, and of which constraint.
+enum Twice<'a> {
+    No,
+    Named(&'a str),
+    /// YugabyteDB says it in the text for people alone.
+    Somewhere,
+}
+
+fn twice(error: &sqlx::Error) -> Twice<'_> {
+    match error.as_database_error() {
+        Some(error) if error.is_unique_violation() => error.constraint().map_or(Twice::Somewhere, Twice::Named),
+        _ => Twice::No,
     }
 }
 
