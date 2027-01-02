@@ -49,7 +49,6 @@ UNCOVERED = {
 }
 
 # Arguments for features that the prototype does not have.
-# The compiler refuses them as well, see compiler/extract.py.
 UNBUILT_DAG_ARGUMENTS = (
     "dagrun_timeout",
     "fail_fast",
@@ -59,7 +58,7 @@ UNBUILT_DAG_ARGUMENTS = (
     "on_success_callback",
     "on_failure_callback",
 )
-# Of these, only None means no limit: the compiler tests them with `is not None`, so 0 is a limit.
+# Of these, only None means no limit: 0 is a limit.
 LIMIT_ARGUMENTS = ("max_active_tis_per_dag", "max_active_tis_per_dagrun")
 UNBUILT_TASK_ARGUMENTS = (
     "depends_on_past",

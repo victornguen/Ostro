@@ -1,7 +1,7 @@
 [project]
 name = "ostro-python"
 version = "0.0.0"
-description = "DAG analyzer and compiler"
+description = "The Python SDK and runner, and the analyzer of Airflow DAGs"
 requires-python = ">=3.12,<3.13"
 # The single place where Airflow is pinned. Provisional: the production version is not known yet,
 # see docs/adr/0002-task-sdk.md. Changing it means recording the SDK fixtures again.
@@ -14,11 +14,9 @@ package = false
 dev = [
     "mypy==2.5.0",
     "ruff==0.17.8",
-    "types-psutil==7.2.2.20261217",
-    "types-python-dateutil==2.9.0.20261217",
 ]
 
 [tool.mypy]
 python_version = "3.12"
 strict = true
-files = ["analyzer", "compiler", "oracle", "ostro", "tests/flows", "../scripts/check_licenses.py", "../scripts/check_npm_licenses.py", "../scripts/sim_mutants.py"]
+files = ["analyzer", "oracle", "ostro", "tests/flows", "../scripts/check_licenses.py", "../scripts/check_npm_licenses.py", "../scripts/sim_mutants.py"]

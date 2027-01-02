@@ -279,8 +279,5 @@ jobs:
         working-directory: python
       - run: uv run --locked mypy
         working-directory: python
-      # Ubuntu forbids it to processes without privileges, and without it the compiler refuses to import anything.
-      - name: let the compiler create a network namespace
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: uv run --locked python -m unittest discover -s tests
         working-directory: python

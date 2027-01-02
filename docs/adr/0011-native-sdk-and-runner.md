@@ -20,6 +20,8 @@ Task SDK runs the tasks while the agent plays its Execution API server. Why:
 Airflow compatibility, if it comes, is a later layer on top of this core, not part of it. `python/analyzer`,
 `python/compiler` and `python/oracle` are still in the tree; nothing in the new path uses the compiler or the oracle.
 
+2027-01-02: `python/compiler` and all of `python/oracle` but `cron.py` were removed; `python/analyzer` stayed.
+
 ## Authoring and compiling
 
 - `ostro` uses only the standard library. `@task` functions and an `@flow` body build a graph: calling a task inside the
