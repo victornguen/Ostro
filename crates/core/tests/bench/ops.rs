@@ -25,6 +25,8 @@ pub struct TaskShape {
     limits: u8,
     heavy: bool,
     max_attempts: u32,
+    /// Declares a secret, which only an agent with the feature `secrets` gives it.
+    secret: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -45,8 +47,8 @@ pub enum Op {
     Trigger(u8, u8, f64),
     Cancel(Index),
     Tick(i64),
-    /// Which agent, its capacity, which of its attempts it reports, and whether it says the feature `code`.
-    Up(u8, u32, u16, bool),
+    /// Which agent, its capacity, which of its attempts it reports, and whether it says the features `code` and `secrets`.
+    Up(u8, u32, u16, [bool; 2]),
     Cut(u8),
     Gone(u8),
     Accept(Index),
@@ -58,14 +60,15 @@ pub enum Op {
 }
 
 fn task_shape() -> impl Strategy<Value = TaskShape> {
-    (any::<u8>(), any::<u8>(), 0..3u8, 0..4u8, any::<bool>(), 1..4u32).prop_map(
-        |(upstream, data, rule, limits, heavy, max_attempts)| TaskShape {
+    (any::<u8>(), any::<u8>(), 0..3u8, 0..4u8, any::<bool>(), 1..4u32, prop::bool::weighted(0.3)).prop_map(
+        |(upstream, data, rule, limits, heavy, max_attempts, secret)| TaskShape {
             upstream,
             data,
             rule,
             limits,
             heavy,
             max_attempts,
+            secret,
         },
     )
 }
@@ -87,7 +90,7 @@ pub fn ops(scarce: bool) -> impl Strategy<Value = Vec<Op>> {
         4 => (0..3u8, 0..4u8, number()).prop_map(|(flow, key, x)| Op::Trigger(flow, key, x)),
         1 => any::<Index>().prop_map(Op::Cancel),
         4 => tick.prop_map(Op::Tick),
-        2 => (0..3u8, 1..4u32, any::<u16>(), any::<bool>()).prop_map(|(agent, n, mask, code)| Op::Up(agent, n, mask, code)),
+        2 => (0..3u8, 1..4u32, any::<u16>(), any::<[bool; 2]>()).prop_map(|(agent, n, mask, has)| Op::Up(agent, n, mask, has)),
         1 => (0..3u8).prop_map(Op::Cut),
         1 => (0..3u8).prop_map(Op::Gone),
         5 => any::<Index>().prop_map(Op::Accept),
@@ -117,6 +120,7 @@ fn build(shape: &Shape, id: usize, variant: u8) -> ostro_core::ir::Flow {
         task(
             &name(i),
             json!({"inputs": inputs, "after": after, "rule": rule, "limits": limits, "lease_ms": MINUTE,
+            "secrets": if t.secret { vec!["crm"] } else { vec![] },
             "retry": {"max_attempts": t.max_attempts, "delay_ms": 5000, "backoff": 2.0, "max_delay_ms": 60_000}}),
         )
     });
@@ -131,15 +135,21 @@ fn build(shape: &Shape, id: usize, variant: u8) -> ostro_core::ir::Flow {
     )
 }
 
-/// What an agent says of itself: with the feature that packed code needs, or nothing, as an old one.
-pub fn build_of(code: bool) -> Build {
-    if code { Build { protocol: 2, features: ["code".to_owned()].into() } } else { Build::default() }
+/// What an agent says of itself: with the features that packed code and secrets need, or nothing, as an old one.
+pub fn build_of(has: [bool; 2]) -> Build {
+    let features = ["code", "secrets"].into_iter().zip(has).filter(|(_, has)| *has);
+    let features = features.map(|(feature, _)| feature.to_owned()).collect();
+    if has == [false; 2] { Build::default() } else { Build { protocol: 2, features } }
 }
 
-/// Flows put, limits set and agents up, so that the random part starts with work going on.
+/// Flows put, limits set and agents up, so that the random part starts with work going on. What the flows need of the
+/// journal is switched on first, in half of the cases that need it: in the others they are refused until it is.
 pub fn prelude(bench: &mut Bench, shapes: &[Shape]) {
-    let ops = (0..shapes.len()).map(|id| Op::Put(id as u8, 0));
-    let ops = ops.chain([Op::Limit(0, 2), Op::Limit(1, 2)]).chain((0..3).map(|agent| Op::Up(agent, 2, 0, agent != 1)));
+    let secret = shapes[0].packed && shapes.iter().flat_map(|shape| &shape.tasks).any(|task| task.secret);
+    let ops = secret.then_some(Op::Enable(Feature::Secrets)).into_iter();
+    let ops = ops.chain((0..shapes.len()).map(|id| Op::Put(id as u8, 0)));
+    let ops = ops.chain([Op::Limit(0, 2), Op::Limit(1, 2)]);
+    let ops = ops.chain((0..3).map(|agent| Op::Up(agent, 2, 0, [agent != 1, agent != 2])));
     for op in ops.collect::<Vec<_>>() {
         apply(bench, shapes, &op);
     }
@@ -180,7 +190,7 @@ pub fn apply(bench: &mut Bench, shapes: &[Shape], op: &Op) {
             bench.now += ms;
             Input::Tick
         }
-        Op::Up(i, capacity, mask, code) => {
+        Op::Up(i, capacity, mask, has) => {
             let (name, pool) = agent(*i);
             let attempts = bench.phases(name).into_iter().enumerate().filter(|(n, _)| mask >> (n % 16) & 1 == 1);
             let attempts = attempts.map(|(_, attempt)| attempt).collect();
@@ -188,7 +198,7 @@ pub fn apply(bench: &mut Bench, shapes: &[Shape], op: &Op) {
                 agent: name.into(),
                 pool: pool.into(),
                 capacity: *capacity,
-                build: build_of(*code),
+                build: build_of(*has),
                 attempts,
             }
         }
@@ -255,7 +265,7 @@ pub fn drain(bench: &mut Bench) {
             agent: format!("drain-{pool}"),
             pool: pool.into(),
             capacity: 100,
-            build: build_of(true),
+            build: build_of([true; 2]),
             attempts: vec![],
         });
     }

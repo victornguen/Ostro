@@ -474,6 +474,52 @@ class Asking(Stage):
         argv = json.loads((self.bin / "worker.argv").read_text())
         self.assertEqual(argv, [sys.executable, "-m", "ostro.runner", FLOWS])
 
+    def test_the_settings_for_secrets_go_to_the_worker_alone(self):
+        inherited = {
+            "OSTRO_SECRETS": "env", "OSTRO_SECRETS_DIR": "/a", "OSTRO_SECRETS_EXEC": "/b",
+            "OSTRO_SECRET_TESTS__CRM": "made-up",
+        }  # fmt: skip
+
+        def seen(name):
+            environment = json.loads((self.bin / name).read_text())
+            return {name: text for name, text in environment.items() if "SECRET" in name}
+
+        with mock.patch.dict(os.environ, inherited):
+            self.execute()
+            self.assertEqual((seen("core.env"), seen("worker.env")), ({}, inherited))
+            # A test's own secrets and no others, in files that are gone after it.
+            self.execute(secrets={"crm": "made-up"})
+        directory = f"{(self.bin / 'directory').read_text()}/secrets"
+        self.assertEqual(
+            seen("worker.env"), {"OSTRO_SECRETS": "file", "OSTRO_SECRETS_DIR": directory}
+        )
+        self.assertFalse(Path(directory).exists())
+        for name in ("../crm", "Crm", ""):
+            with self.assertRaisesRegex(local.LocalError, "is not the name of a secret"):
+                self.execute(secrets={name: "x"})
+
+    def test_a_flow_with_secrets_is_not_started_if_nothing_says_where_they_are(self):
+        # Its worker would not take the task, which would wait for ever.
+        args = ("tests.flows.with_secrets", "reads_secrets", {}, None, self.said.append)
+        with mock.patch.dict(os.environ, {"OSTRO_SECRET_SALES__CRM": "made-up"}):
+            for setting in ({}, {"OSTRO_SECRETS": ""}):
+                with (
+                    mock.patch.dict(os.environ, setting),
+                    self.assertRaises(local.LocalError) as caught,
+                ):
+                    local.execute(*args)
+                self.assertEqual(
+                    str(caught.exception),
+                    "`reads_secrets` declares secrets, in the task `extract`, and OSTRO_SECRETS is "
+                    "not set: it says where the worker reads them (`env`, `file` or `exec`; "
+                    "ostro-agent --help has what each needs)",
+                )
+        self.assertEqual((self.events(), self.said), ([], []))
+        with mock.patch.dict(os.environ, {"OSTRO_SECRETS": "env"}):
+            local.execute(*args)
+        local.execute(*args, secrets={})
+        self.assertEqual(sum("core: started" in event for event in self.events()), 2)
+
     def test_a_flow_that_passes_values_by_reference_is_started(self):
         self.assertEqual(self.execute("references").end, "succeeded")
         self.assertEqual(self.events()[0], "core: started local references")

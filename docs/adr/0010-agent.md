@@ -1,7 +1,8 @@
 # 0010. The agent
 
 Status: accepted, 2026-12-19; amended twice on 2027-01-02, for how the agent sends signals and for what a task can read
-of its agent (both at the end). Two points marked provisional below are not yet confirmed by the owner.
+of its agent (both at the end). What the agent does with the secrets of a task is in 0037. Two points marked provisional
+below are not yet confirmed by the owner.
 
 **The agent's process handling is still being revised.** What may change: how an attempt whose start record is not on
 disk yet is listed in `Up`; how the process table is read when one entry cannot be read or a process shows as ended

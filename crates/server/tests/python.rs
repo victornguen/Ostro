@@ -17,16 +17,17 @@ use ostro_core::fact::{Cause, Fact, Ref, RunEnd, Value};
 use ostro_core::ir::Flow;
 use ostro_proto::console::get_task_log_request::Where;
 use ostro_proto::console::{
-    FeatureMissing, GetOverviewRequest, GetSourceRequest, GetTaskLogRequest, Rank, Remark, TaskLog, remark::Why,
+    FeatureMissing, GetFlowRequest, GetOverviewRequest, GetPastRunRequest, GetRecentRunsRequest, GetRunRequest,
+    GetSourceRequest, GetTaskDataRequest, GetTaskLogRequest, ListEndedRunsRequest, Rank, Remark, TaskLog, remark::Why,
 };
-use ostro_proto::v2::CancelRequest;
+use ostro_proto::v2::{self as control, CancelRequest};
 use serde_json::{Value as Json, json};
 use tokio::time::{Instant, sleep};
 
 use crate::cluster::{
-    Browser, Cluster, RealAgent, Stamp, app, ask, browser, bucket, clock_offset, compile, enable_feature, ends,
-    percentiles, put_flow, put_flow_command, python_project, runs_the_runner, set_limit, skip, test_python, trigger,
-    trigger_with,
+    Browser, Cluster, HistoryDatabase, RealAgent, Stamp, app, ask, browser, bucket, clock_offset, compile,
+    enable_feature, ends, percentiles, put_flow, put_flow_command, python_project, random, runs_the_runner, set_limit,
+    skip, test_python, trigger, trigger_with,
 };
 
 const MODULE: &str = "tests.flows.end_to_end";
@@ -826,6 +827,269 @@ async fn a_command_task_fails_with_its_commands_status_and_ends_with_its_run() {
     assert!(left.is_empty(), "left running: {left:?}, see {directory}");
     std::fs::remove_file(&pids).unwrap();
     std::fs::remove_dir_all(&cluster.directory).unwrap();
+}
+
+// Secrets.
+
+/// Every file under `directory`, with what is in it.
+fn files(directory: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(directory).unwrap().flatten() {
+        let (path, kind) = (entry.path(), entry.file_type().unwrap());
+        if kind.is_dir() {
+            found.extend(files(&path));
+        } else if kind.is_file() {
+            found.push((path.display().to_string(), std::fs::read(&path).unwrap_or_default()));
+        }
+    }
+    found
+}
+
+/// Every row of every table of a database, as text: bytes in it are in hexadecimal.
+async fn rows(db: &sqlx::PgPool) -> Vec<(String, Vec<u8>)> {
+    let sql = "select format('%I.%I', table_schema, table_name) from information_schema.tables \
+               where table_type = 'BASE TABLE' and table_schema not in ('pg_catalog', 'information_schema')";
+    let tables: Vec<String> = sqlx::query_scalar(sql).fetch_all(db).await.unwrap();
+    let mut found = Vec::new();
+    for table in tables {
+        let sql = sqlx::AssertSqlSafe(format!("select coalesce(string_agg(t::text, E'\\n'), '') from {table} t"));
+        let text: String = sqlx::query_scalar(sql).fetch_one(db).await.unwrap();
+        found.push((table, text.into_bytes()));
+    }
+    found
+}
+
+/// A flow prints its secrets, gives them as the reason of a failure and returns them, in Python and in a command, on a
+/// real agent. Nothing that the system keeps or answers has any of it: the journal, the snapshots and the history, the
+/// store, the agent's directory, every log at its most talkative, and every answer of a server.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_secret_of_a_task_is_in_anything_that_is_kept_or_answered() {
+    let Some(store) = store() else { return };
+    let Some(python) = test_python() else { return };
+    let Some(history) = HistoryDatabase::make("py_secret").await else { return };
+    let (bucket, storage) = bucket(&store, "e2e-secrets");
+    let app = app("py_secret");
+    let mut env = vec![("OSTRO_CONSOLE_DIR", app.to_str().unwrap()), ("OSTRO_HISTORY_URL", history.url.as_str())];
+    env.extend([("OSTRO_SNAPSHOT_SECS", "1"), ("RUST_LOG", "debug")]);
+    env.extend(storage.iter().map(|(name, value)| (*name, value.as_str())));
+    let Some(cluster) = Cluster::start("py_secret", &env).await else { return };
+    let addresses = cluster.addresses();
+    let directory = cluster.directory.display().to_string();
+
+    // Letters and digits alone, which every way to write a text down leaves as they are.
+    let [first, second, password] = [random(), random(), random()];
+    let parts = [&first, &second, &password].map(|part| [&part[..12], &part[part.len() - 12..]]);
+    let parts: Vec<String> = parts.as_flattened().iter().map(|part| (*part).to_owned()).collect();
+    let hex = |text: &str| text.bytes().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let parts: Vec<String> = parts.iter().cloned().chain(parts.iter().map(|part| hex(part))).collect();
+    let holds = |bytes: &[u8]| parts.iter().any(|part| bytes.windows(part.len()).any(|found| found == part.as_bytes()));
+    let secrets = app.join("secrets/test");
+    std::fs::create_dir_all(&secrets).unwrap();
+    std::fs::write(secrets.join("key"), format!("{first}\n{second}\n")).unwrap();
+    std::fs::write(secrets.join("crm"), format!("https://ann:{password}%2Fx@example.com\n")).unwrap();
+
+    let (flows, _) = compile(&python, "tests.flows.told_secrets", POOL, &cluster.directory.join("ir"));
+    let ir = flows["told"].clone();
+    let refused = control::PutFlowRequest { ir_json: ir.clone() };
+    let refused = ask(&addresses, async |mut client| match client.put_flow(refused.clone()).await {
+        Ok(_) => Ok(tonic::Response::new("it was taken".to_owned())),
+        Err(status) if status.code() == tonic::Code::FailedPrecondition => {
+            Ok(tonic::Response::new(status.message().into()))
+        }
+        Err(status) => Err(status),
+    });
+    let refused: String = refused.await;
+    assert_eq!(refused, "the feature secrets is not enabled on this cluster");
+    for feature in ["failure-cause", "secrets"] {
+        enable_feature(&addresses, feature).await;
+    }
+    put_flow(&addresses, ir).await;
+
+    let go = app.join("go");
+    let mut settings = storage.clone();
+    settings.extend([
+        ("OSTRO_SECRETS", "file".into()),
+        ("OSTRO_SECRETS_DIR", app.join("secrets").display().to_string()),
+        ("OSTRO_E2E_GO", go.display().to_string()),
+        ("RUST_LOG", "debug".into()),
+        shell_listed(),
+    ]);
+    let mut agent = RealAgent::start(&cluster, &python, "tests.flows.told_secrets", POOL, 4, GRACE, &settings);
+    let run = trigger_with(&addresses, "told", "one", "").await.run;
+
+    // While the task runs: its log on the worker's disk is the one place that has them.
+    let mut console = browser(&cluster.consoles()[0], false);
+    let request = |task: &str| GetTaskLogRequest { run, task: task.into(), attempt: 1, r#where: None };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let live = loop {
+        if let Ok(log) = console.get_task_log(request("prints")).await {
+            let log = log.into_inner();
+            if log.text.ends_with(b"half ") {
+                break log;
+            }
+        }
+        agent.check_alive();
+        assert!(Instant::now() < deadline, "no log of `prints`, see {directory}:\n{}", agent.log());
+        sleep(Duration::from_millis(50)).await;
+    };
+    assert!(!live.ended && !holds(&live.text), "see {directory}");
+    // The files of the command are among what its directory holds while it runs.
+    while cluster.journal().await.iter().filter(|(_, fact)| matches!(fact, Fact::TaskFailed { .. })).count() < 3 {
+        assert!(Instant::now() < deadline, "the three others did not fail, see {directory}:\n{}", agent.log());
+        sleep(Duration::from_millis(50)).await;
+    }
+    let (raw, kept): (Vec<_>, Vec<_>) = files(&cluster.directory.join("a")).into_iter().partition(|(path, _)| {
+        Path::new(path).parent().is_some_and(|parent| parent.ends_with("a/logs")) && !path.ends_with(".json")
+    });
+    assert!(raw.iter().any(|(_, text)| holds(text)), "the search finds them where they are: {raw:?}");
+    for (path, text) in kept {
+        assert!(!holds(&text), "{path} holds a secret while its task runs");
+    }
+    std::fs::write(&go, "").unwrap();
+
+    let (end, journal) = finished(&cluster, &mut agent, run, Duration::from_secs(60)).await;
+    assert_eq!(end, RunEnd::Failed, "see {directory}");
+    let flow = registered(&journal, "told");
+    let failed = |id: &str| {
+        let failed = failures(&journal, &flow, run, id);
+        let [(cause, None, Some(reason))] = &failed[..] else { panic!("{id}: {failed:?}, see {directory}") };
+        (*cause, reason.clone())
+    };
+    assert_eq!(failed("raises"), (Cause::User, "RuntimeError: refused: *** and ***".into()));
+    let (cause, reason) = failed("returns");
+    assert_eq!(cause, Cause::User);
+    assert!(reason.starts_with("output `return` holds the secret `crm` or its password"), "{reason}");
+    let (_, reason) = failed("shows");
+    assert!(reason.contains("status 3"), "{reason}");
+    let login = succeeded(&journal, &flow, run, "prints").unwrap();
+    assert!(matches!(&login[..], [Value::Inline(value)] if value == "ann"), "{login:?}");
+
+    // All of it is kept by now: the whole logs, a snapshot and the history past the run's end.
+    let mut logs = HashMap::new();
+    for task in ["prints", "raises", "returns", "shows"] {
+        stored_log(&store, &bucket, "told", run, task).await;
+        let log = console.get_task_log(request(task)).await.unwrap().into_inner();
+        logs.insert(task, String::from_utf8(log.text).unwrap());
+    }
+    let last = journal.iter().map(|(seq, _)| *seq).max().unwrap();
+    history.reaches(last).await;
+    while cluster.count("select coalesce(max(seq), 0) from snapshot").await < last {
+        assert!(Instant::now() < deadline, "no snapshot past {last}, see {directory}");
+        sleep(Duration::from_millis(50)).await;
+    }
+    let printed = "key *** password *** all ***\nhalf *** whole\nConnection(type='https', host='example.com', \
+                   port=None, login='ann', schema='')\n";
+    assert_eq!(logs["prints"], printed);
+    assert!(logs["raises"].ends_with("RuntimeError: refused: *** and ***\n"), "{}", logs["raises"]);
+    assert_eq!(logs["shows"].lines().next(), Some("from a command"));
+    assert!(logs["shows"].contains("******"), "{}", logs["shows"]);
+
+    let mut all: Vec<(String, Vec<u8>)> = Vec::new();
+    all.extend(rows(&cluster.db).await);
+    all.extend(rows(&history.db).await);
+    let keys = testing::versions(&store, &bucket, "");
+    assert!(keys.len() >= 8, "four logs and their ends: {keys:?}");
+    all.extend(keys.into_iter().map(|key| {
+        let object = testing::object(&store, &bucket, &key);
+        (key, object)
+    }));
+    // The console's answers, each from the calls that a browser makes.
+    let mut answers: Vec<(&str, String)> = Vec::new();
+    for (task, log) in logs {
+        answers.push(("GetTaskLog", log));
+        let data = GetTaskDataRequest { run, task: task.into() };
+        answers.push(("GetTaskData", format!("{:?}", console.get_task_data(data).await.unwrap())));
+    }
+    answers.push(("GetOverview", format!("{:?}", console.get_overview(GetOverviewRequest {}).await.unwrap())));
+    let request = GetFlowRequest { flow: "told".into() };
+    answers.push(("GetFlow", format!("{:?}", console.get_flow(request).await.unwrap())));
+    let request = GetRunRequest { run, specs_of: String::new() };
+    answers.push(("GetRun", format!("{:?}", console.get_run(request).await)));
+    answers.push(("GetPastRun", format!("{:?}", console.get_past_run(GetPastRunRequest { run }).await.unwrap())));
+    let request = ListEndedRunsRequest::default();
+    answers.push(("ListEndedRuns", format!("{:?}", console.list_ended_runs(request).await.unwrap())));
+    let request = GetRecentRunsRequest { flow: "told".into(), most: 50 };
+    answers.push(("GetRecentRuns", format!("{:?}", console.get_recent_runs(request).await.unwrap())));
+    let past = answers.iter().find(|(call, _)| *call == "GetPastRun").unwrap();
+    assert!(past.1.contains("refused: *** and ***"), "the answer has the reason: {past:?}");
+    // The commands' calls.
+    let run_of = ask(&addresses, async |mut client| client.get_run(control::GetRunRequest { run }).await).await;
+    answers.push(("control GetRun", format!("{run_of:?}")));
+    let state = ask(&addresses, async |mut client| client.get_state(control::GetStateRequest {}).await).await;
+    answers.push(("GetState", format!("{state:?}")));
+    let agents = ask(&addresses, async |mut client| client.get_agents(control::GetAgentsRequest {}).await).await;
+    answers.push(("GetAgents", format!("{agents:?}")));
+    let audit = ask(&addresses, async |mut client| client.get_audit(control::GetAuditRequest::default()).await).await;
+    answers.push(("GetAudit", format!("{audit:?}")));
+    all.extend(answers.into_iter().map(|(call, answer)| (call.to_owned(), answer.into_bytes())));
+    for (_, fact) in &journal {
+        all.push(("a fact".into(), format!("{fact:?}").into_bytes()));
+    }
+
+    // The logs of the servers and of the agent, and its whole directory: what a task wrote is gone once it is sent.
+    let left = agent.stop();
+    assert!(left.is_empty(), "left running: {left:?}, see {directory}");
+    let kept = files(&cluster.directory);
+    for name in ["server0.log", "server1.log", "server2.log", "agent.log"] {
+        let (_, text) = kept.iter().find(|(path, _)| path.ends_with(name)).unwrap();
+        assert!(String::from_utf8_lossy(text).contains("DEBUG"), "{name} is not at its most talkative");
+    }
+    all.extend(kept);
+    for (place, text) in &all {
+        assert!(!holds(text), "{place} holds a secret, see {directory}:\n{}", String::from_utf8_lossy(text));
+    }
+    std::fs::remove_dir_all(&cluster.directory).unwrap();
+    std::fs::remove_dir_all(&app).unwrap();
+}
+
+/// As while the setting is rolled out: the agent without it is less loaded, and does not take a task that it could only
+/// fail. The task waits while that one is alone, and ends well on the agent that can read its secrets.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_with_secrets_waits_for_the_agent_of_its_pool_that_can_read_them() {
+    const WITH: &str = "tests.flows.with_secrets";
+    let Some(python) = test_python() else { return };
+    let app = app("py_rollout");
+    let env = [("OSTRO_CONSOLE_DIR", app.to_str().unwrap())];
+    let Some(cluster) = Cluster::start("py_rollout", &env).await else { return };
+    let addresses = cluster.addresses();
+    let directory = cluster.directory.display().to_string();
+    let secrets = app.join("secrets/sales");
+    std::fs::create_dir_all(&secrets).unwrap();
+    std::fs::write(secrets.join("crm"), "https://ann:made-up@example.com\n").unwrap();
+    std::fs::write(secrets.join("warehouse"), "made-up\n").unwrap();
+    for feature in ["failure-cause", "secrets"] {
+        enable_feature(&addresses, feature).await;
+    }
+    let (flows, _) = compile(&python, WITH, POOL, &cluster.directory.join("ir"));
+    put_flow(&addresses, flows["reads_secrets"].clone()).await;
+
+    let mut without = RealAgent::start_as(&cluster, "without", &python, WITH, POOL, 8, GRACE, &[]);
+    let run = trigger_with(&addresses, "reads_secrets", "one", "").await.run;
+    let mut console = browser(&cluster.consoles()[0], false);
+    let missing = FeatureMissing { pool: POOL.into(), feature: "secrets".into(), connected: 1 };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let request = GetRunRequest { run, specs_of: String::new() };
+        let page = console.get_run(request).await.map(tonic::Response::into_inner);
+        if page.as_ref().is_ok_and(|page| format!("{page:?}").contains(&format!("{missing:?}"))) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the page does not say what is missing: {page:?}, see {directory}");
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    let settings = [("OSTRO_SECRETS", "file".into()), ("OSTRO_SECRETS_DIR", app.join("secrets").display().to_string())];
+    let mut with = RealAgent::start_as(&cluster, "with", &python, WITH, POOL, 2, GRACE, &settings);
+    let (end, journal) = finished(&cluster, &mut with, run, Duration::from_secs(60)).await;
+    assert_eq!(end, RunEnd::Succeeded, "see {directory}:\n{}\n{}", without.log(), with.log());
+    assert!(!journal.iter().any(|(_, fact)| matches!(fact, Fact::TaskFailed { .. })), "a try was lost: {journal:?}");
+    without.check_alive();
+    for agent in [without, with] {
+        let left = agent.stop();
+        assert!(left.is_empty(), "left running: {left:?}, see {directory}");
+    }
+    std::fs::remove_dir_all(&cluster.directory).unwrap();
+    std::fs::remove_dir_all(&app).unwrap();
 }
 
 // Published code.

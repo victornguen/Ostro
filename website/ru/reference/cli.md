@@ -80,6 +80,8 @@ python -m ostro run MODULE[:FLOW] [--param NAME=VALUE]... [--params FILE] [--par
 
 Воркер один, и он выполняет до 16 задач одновременно. Задачи-команды запускают только те программы, которые перечислены в [`OSTRO_COMMANDS`](/ru/reference/settings#ostro-commands).
 
+[Секреты](/ru/guides/secrets-and-connections), которые объявляют задачи, читаются оттуда, куда указывает ваша `OSTRO_SECRETS`, как на воркере. Без нее поток, объявляющий секреты, сразу отклоняется. То, что печатает задача, показывается как есть, в том числе секрет.
+
 | Код завершения | |
 | --- | --- |
 | `0` | Запуск прошел успешно. |
@@ -258,6 +260,7 @@ ostro-server enable-feature NAME
 | `failure-cause` | Сбой, который агент относит на счет платформы, не расходует попытки задачи, а у сбоя есть причина. |
 | `attempt-times` | Состояние хранит время попыток, и консоль его рисует. |
 | `schedule-pause` | `pause` и `resume`. |
+| `secrets` | `put-flow` принимает поток, задачи которого объявляют [секреты](/ru/guides/secrets-and-connections). |
 
 Незнакомое имя отклоняется: `the leader does not know this feature`.
 

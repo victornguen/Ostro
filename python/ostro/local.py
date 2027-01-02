@@ -35,7 +35,7 @@ from pathlib import Path
 from types import FrameType
 from typing import IO, Any
 
-from .compiler import too_big
+from .compiler import ID, SECRET, too_big
 from .types import render
 
 type Fact = dict[str, Any]
@@ -43,7 +43,11 @@ type Say = Callable[[str], None]
 
 SERVER, AGENT = "ostro-server", "ostro-agent"
 BIN = "OSTRO_BIN"  # the directory of the two programs; without it they are looked for on PATH
-COMMANDS = "OSTRO_COMMANDS"  # the programs a task may run: the one setting that is handed on
+COMMANDS = "OSTRO_COMMANDS"  # the programs a task may run: the one setting that is handed on to all
+# Where the worker reads secrets, and with `env` the secrets themselves: for it alone.
+SECRETS, SECRETS_DIR = "OSTRO_SECRETS", "OSTRO_SECRETS_DIR"
+SECRET_SETTINGS = (SECRETS, SECRETS_DIR, "OSTRO_SECRETS_EXEC")
+SECRET_VARIABLE = "OSTRO_SECRET_"
 POOL = "local"  # the pool, and the name of the image and of the worker
 # What the directory of a run may have: `/ostro-PID.sock` goes in it, and the path of a socket has
 # at most 103 bytes on macOS and 107 on Linux.
@@ -64,8 +68,11 @@ needs neither Postgres nor object storage. What the tasks do is real: they write
 Nothing of the run is kept."""
 MORE = f"""It needs the programs {SERVER} and {AGENT}, in the directory that {BIN} names or on PATH.
 Command tasks run only programs that {COMMANDS} lists, as on a worker. Of your OSTRO_* variables the
-tasks get no other; those they see are the settings of this run's own worker. There is one worker,
-which runs up to 16 tasks at once.
+tasks get no other; those they see are the settings of this run's own worker. The secrets that tasks
+declare are read where {SECRETS} says, as on a worker, and without it a flow that declares any is
+not run; its other settings, {SECRETS}_* and {SECRET_VARIABLE}*, count too. Unlike a cluster's log,
+this command shows what a task prints as it is, a secret too. There is one worker, which runs up to
+16 tasks at once.
 Exit status: 0 the run succeeded, 1 it failed, 2 there was no run or it could not be followed to its
 end, 130 it was cancelled, by Ctrl-C, Ctrl-\\, SIGTERM or SIGHUP."""
 
@@ -99,6 +106,7 @@ def execute(  # noqa: PLR0913 - what a run is, and who hears of it
     raw: Say | None = None,
     limit: float | None = None,
     path: Sequence[str] = (),
+    secrets: Mapping[str, str] | None = None,
     again: bool = False,
     stored: Callable[[Path, list[Fact]], None] | None = None,
 ) -> Ended:
@@ -122,6 +130,8 @@ def execute(  # noqa: PLR0913 - what a run is, and who hears of it
     once the run has ended changes nothing.
     `path` are the directories where the compiler and the worker look for modules first, after the
     current one: their PYTHONPATH, in place of the developer's.
+    `secrets` are all that the flow's namespace has, by name, and the settings for secrets in the
+    environment then count for nothing. Without it the worker reads them as those say.
     With `again` the first signal is raised again once nothing of the run is left, so that it does
     what it does without this function, and this function returns only if that lets it.
     `stored` is called once, when the run has ended and before anything is stopped or removed, with
@@ -134,9 +144,12 @@ def execute(  # noqa: PLR0913 - what a run is, and who hears of it
         run = _Run(directory, say, raw, signals)
         run.hidden = params.keys() - (texts or {}).keys()
         run.modules = {"PYTHONPATH": os.pathsep.join(path)} if path else {}
+        run.secrets = secrets
         try:
             ir = run.compile(module, flow)
             values = {**params, **_read(ir, texts or {})}
+            if secrets is None and not os.environ.get(SECRETS):
+                _without_secrets(ir)
             for note in _notes(ir, values, partition):
                 run.say(f"note: {note}")
             run.start(programs, module, ir, values, partition)
@@ -275,6 +288,17 @@ def _notes(ir: Fact, params: Mapping[str, object], partition: str | None) -> Ite
         yield (
             f"`{ir['id']}` has a schedule. A run started by hand, as this one, has no partition; "
             "--partition gives it one"
+        )
+
+
+def _without_secrets(ir: Fact) -> None:
+    """Refuses a flow with secrets: the run's worker would not take its tasks, which would wait for
+    ever."""
+    if names := [f"`{task['id']}`" for task in ir["tasks"] if task.get("secrets")]:
+        raise LocalError(
+            f"`{ir['id']}` declares secrets, in the task{'s' * (len(names) > 1)} "
+            f"{', '.join(names)}, and {SECRETS} is not set: it says where the worker reads them "
+            f"(`env`, `file` or `exec`; {AGENT} --help has what each needs)"
         )
 
 
@@ -505,6 +529,7 @@ class _Run:
         self._signals = signals
         self.hidden: Set[str] = frozenset()  # the parameters whose values are not said
         self.modules: Mapping[str, str] = {}  # the setting by which the children find modules
+        self.secrets: Mapping[str, str] | None = None  # None: as the environment says
         self.broken: BaseException | None = None  # what `say` or `raw` raised
         self._core: subprocess.Popen[bytes] | None = None
         self._worker: subprocess.Popen[bytes] | None = None
@@ -607,6 +632,7 @@ class _Run:
             "OSTRO_KEEP_LOGS": "yes",
             "OSTRO_STOP_WITH_STDIN": "yes",
             "OSTRO_LOCAL_STORAGE": "yes",
+            **self._secrets(str(ir["namespace"])),
             **self.modules,
         }
         argv = [agent, sys.executable, "-m", "ostro.runner", module]
@@ -614,6 +640,30 @@ class _Run:
             self._worker = _start(
                 argv, settings, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=log
             )
+
+    def _secrets(self, namespace: str) -> dict[str, str]:
+        """The worker's settings for secrets. Those that were given become files for it, which go
+        with the run."""
+        if self.secrets is None:
+            return {
+                name: value
+                for name, value in os.environ.items()
+                if name in SECRET_SETTINGS or name.startswith(SECRET_VARIABLE)
+            }
+        directory = self._directory / "secrets"
+        # One that is no name of a directory holds no secrets, and the core refuses a task that
+        # declares any there.
+        space = directory / (namespace if ID.fullmatch(namespace) else "none")
+        space.mkdir(parents=True)
+        for name, text in self.secrets.items():
+            if not SECRET.fullmatch(name):
+                raise LocalError(
+                    f"`{name}` is not the name of a secret: it is 1 to 64 of a-z, 0-9, `_` and "
+                    "`-`, and starts with a letter"
+                )
+            # The worker leaves out one line end.
+            (space / name).write_bytes(text.encode() + b"\n")
+        return {SECRETS: "file", SECRETS_DIR: str(directory)}
 
     def _not_interrupted(self) -> None:
         self.check()

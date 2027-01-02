@@ -87,6 +87,10 @@ object storage. It needs `ostro-server` and `ostro-agent`, in the directory that
 There is one worker, which runs up to 16 tasks at once. Command tasks run only programs that
 [`OSTRO_COMMANDS`](/reference/settings#ostro-commands) lists.
 
+The [secrets](/guides/secrets-and-connections) that tasks declare are read where your `OSTRO_SECRETS` says, as on a
+worker. Without it, a flow that declares secrets is refused at once. What a task prints is shown as it is, a secret
+too.
+
 | Exit status | |
 | --- | --- |
 | `0` | The run succeeded. |
@@ -299,6 +303,7 @@ Turns on a feature of the core, once every server runs a version that knows it. 
 | `failure-cause` | A failure that an agent reports as the platform's does not use up the task's attempts, and a failure carries its reason. |
 | `attempt-times` | The state keeps the times of attempts, which the console draws. |
 | `schedule-pause` | `pause` and `resume`. |
+| `secrets` | `put-flow` takes a flow whose tasks declare [secrets](/guides/secrets-and-connections). |
 
 An unknown name is refused with `the leader does not know this feature`.
 

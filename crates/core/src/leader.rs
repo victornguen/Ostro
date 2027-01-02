@@ -61,7 +61,8 @@ pub enum Input {
         name: String,
         capacity: u32,
     },
-    /// Registers the version if it is new and makes it the one new runs use.
+    /// Registers the version if it is new and makes it the one new runs use. Refused for a flow with secrets while
+    /// [`Feature::Secrets`] is off.
     PutFlow(Flow),
     Deactivate {
         flow: String,
@@ -223,6 +224,8 @@ pub struct Work {
     pub timeout_ms: Option<Ms>,
     /// What a success must answer: exactly these outputs, each inline or by reference as declared.
     pub outputs: Vec<OutputIr>,
+    /// The names of the secrets the task declares, which the agent looks up in `namespace`. The core never has a value.
+    pub secrets: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -280,8 +283,8 @@ struct Agent {
 }
 
 impl Agent {
-    fn can(&self, needs: Option<&str>) -> bool {
-        needs.is_none_or(|feature| self.build.features.contains(feature))
+    fn can(&self, needs: &[&str]) -> bool {
+        needs.iter().all(|&feature| self.build.features.contains(feature))
     }
 }
 

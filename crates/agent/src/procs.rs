@@ -159,6 +159,21 @@ pub async fn identify(pid: u32, parent: Option<u32>) -> io::Result<Option<Proc>>
     identify_reading(pid, parent, table).await
 }
 
+/// A child of the agent that was started in a group of its own, to be given to `end`. One that has ended by now, and was
+/// not waited for before this was called, still names its group, in which what it started may live. Tried again until
+/// the table can be read: it cannot be ended before that either.
+pub async fn led(pid: u32) -> Proc {
+    loop {
+        let found = identify(pid, Some(std::process::id())).await;
+        match found.and_then(|found| Ok((found, boot()?))) {
+            Ok((Some(found), _)) => return found,
+            Ok((None, boot)) => return Proc { pid, started: format!("{boot}/"), leads_group: true },
+            Err(error) => tracing::error!("cannot look up process {pid}, which the agent started: {error}"),
+        }
+        sleep(UNCONFIRMED_POLL).await;
+    }
+}
+
 /// `identify`, with the table read by `read`. A read that missed some process is tried once more: it is shared by
 /// every lookup that waited for it, and one process that could not be read for a moment would fail them all.
 async fn identify_reading<T: Borrow<Table>, F: Future<Output = io::Result<T>>>(

@@ -329,6 +329,13 @@ fn field(log: &str, what: &str, name: &str) -> Option<i64> {
     line.split_whitespace().find_map(|word| word.strip_prefix(name)?.strip_prefix('=')?.parse().ok())
 }
 
+/// A flow whose task names a secret. No run of it is started: the agents of this test have no secrets.
+fn confidential() -> String {
+    let mut ir: serde_json::Value = serde_json::from_str(&flow("confidential", &[("a", &[])], None)).unwrap();
+    ir["tasks"][0]["secrets"] = serde_json::json!(["crm"]);
+    ir.to_string()
+}
+
 /// Where the journal ended when the node took the lease in `epoch`.
 fn took_lease(log: &str, epoch: i64) -> Option<i64> {
     let line = log.lines().find(|line| line.contains("took the lease") && line.contains(&format!("epoch={epoch} ")))?;
@@ -414,6 +421,12 @@ async fn a_rolling_upgrade_under_load_a_roll_back_and_an_old_node_after_activati
     let refused = client(&addresses[leader]).set_paused(pause).await.unwrap_err();
     let off = (tonic::Code::FailedPrecondition, "the feature schedule-pause is not enabled on this cluster");
     assert_eq!((refused.code(), refused.message()), off);
+    // So would a task's `secrets` be a field it does not know.
+    let confidential = confidential();
+    let request = proto::PutFlowRequest { ir_json: confidential.clone() };
+    let refused = client(&addresses[leader]).put_flow(request).await.unwrap_err();
+    let off = (tonic::Code::FailedPrecondition, "the feature secrets is not enabled on this cluster");
+    assert_eq!((refused.code(), refused.message()), off);
     lengthen(1).await;
     enable_feature(&new, "failure-cause").await;
     let enabled = upgrade.cluster.count("select seq from fact where kind = 'feature_enabled'").await;
@@ -441,6 +454,16 @@ async fn a_rolling_upgrade_under_load_a_roll_back_and_an_old_node_after_activati
     assert!(why.contains("unknown field `features`") || why.contains("unknown field `reason`"), "{why}");
     upgrade.gateway(old).await;
     println!("5: old node {old} restarted: {why}");
+
+    // With the next feature on, a flow that names secrets goes through every takeover below, and through a snapshot.
+    enable_feature(&new, "secrets").await;
+    put_flow(&new, confidential).await;
+    let holds = "select count(*) from snapshot where convert_from(body, 'UTF8') like '%\"secrets\":[\"crm\"]%'";
+    let deadline = Instant::now() + Duration::from_secs(SNAPSHOT_SECS * 3);
+    while upgrade.cluster.count(holds).await == 0 {
+        assert!(Instant::now() < deadline, "no snapshot with the flow that names a secret, {}", upgrade.see());
+        sleep(Duration::from_millis(100)).await;
+    }
 
     // The leader is killed again and again: the other new node takes the lease each time, never the old one.
     let mut takeovers = Vec::new();

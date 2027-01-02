@@ -1,6 +1,6 @@
 # 0023. Testing a flow
 
-Status: accepted, 2026-12-30.
+Status: accepted, 2026-12-30; amended by 0037: `run` takes `secrets`.
 
 Whoever writes a flow wants tests of it: that the values fit from task to task, that a retry helps, that what comes
 after a failure is skipped. The functions of the tasks can be called by themselves, but that shows nothing of the graph,
@@ -72,7 +72,6 @@ would have done without the kit. This holds in the main thread; a run in another
 | Not built | What would bring it back |
 | --- | --- |
 | A plugin for a test runner, fixtures, assertion helpers | the same lines around `run` in the tests of several flows |
-| Stand-ins for secrets | secrets in the SDK, which has none yet. Until then the environment does |
 | A clock that runs faster | flows whose waits cannot be made short for a test. Today a short `delay` does |
 | A choice of the outputs to read | tests with tables beyond 64 MiB |
 | One core for many tests | suites in which the start of each run is what takes the time. It would be state that the tests share |

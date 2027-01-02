@@ -106,6 +106,7 @@ message Up {
   // most 100, each as long as any name.
   //
   // `code`: it runs a flow from the packed code that `Work.image` names.
+  // `secrets`: it reads the secrets that `Work.secrets` names and gives them to the attempt.
   repeated string features = 6;
 }
 
@@ -227,6 +228,9 @@ message Work {
   // code in storage, anything else the image the workers run. Packed code goes only to agents with the feature `code`.
   // A leader of a version before this field sends none, and one from before the features gives such work to any agent.
   string image = 15;
+  // The names of the secrets that the task declares, looked up by the agent in `namespace`: never a value, and no value
+  // comes back. Such work goes only to agents with the feature `secrets`.
+  repeated string secrets = 16;
 }
 
 message Declared {

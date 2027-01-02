@@ -79,6 +79,7 @@ docker compose run --rm setup && docker compose restart agent-1 agent-2
 ostro-server enable-feature failure-cause
 ostro-server enable-feature attempt-times
 ostro-server enable-feature schedule-pause
+ostro-server enable-feature secrets
 ```
 
 | Возможность | Что она дает |
@@ -86,6 +87,7 @@ ostro-server enable-feature schedule-pause
 | `failure-cause` | о сбое известно, виновата в нем задача или платформа, и эти два вида считаются отдельно |
 | `attempt-times` | время попыток сохраняется, и консоль его рисует |
 | `schedule-pause` | расписание потока можно [приостановить](/ru/guides/pause-a-schedule) |
+| `secrets` | задачи могут объявлять [секреты](/ru/guides/secrets-and-connections) |
 
 ## Запустить поток
 

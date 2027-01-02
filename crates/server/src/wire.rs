@@ -233,6 +233,7 @@ fn to_work(work: Work) -> proto::Work {
             .into_iter()
             .map(|output| proto::Declared { name: output.name, inline: output.inline })
             .collect(),
+        secrets: work.secrets,
     }
 }
 
@@ -459,9 +460,10 @@ mod tests {
         assert!(build(2, vec!["f".repeat(LONGEST_NAME + 1)]).is_err() && build(2, vec![String::new()]).is_err());
     }
 
-    /// An agent learns where the attempt's outputs go, what it must answer and which code it is of.
+    /// An agent learns where the attempt's outputs go, what it must answer, which code it is of and which secrets it asks
+    /// for.
     #[test]
-    fn an_assignment_carries_the_namespace_the_image_and_the_declared_outputs() {
+    fn an_assignment_carries_the_namespace_the_image_the_declared_outputs_and_the_names_of_secrets() {
         let declared =
             |name: &str, inline| ostro_core::ir::OutputIr { name: name.into(), ty: serde_json::json!({}), inline };
         let work = Work {
@@ -480,6 +482,7 @@ mod tests {
             lease_ms: 1000,
             timeout_ms: None,
             outputs: vec![declared("return", true), declared("table", false)],
+            secrets: vec!["crm".into(), "warehouse".into()],
         };
         let token = Token { run: 1, task: 0, attempt: 1, nonce: 1 };
         let (_, message) = to_agent(1, Effect::Assign { agent: "a".into(), token, work: Box::new(work) });
@@ -491,6 +494,7 @@ mod tests {
             proto::Declared { name: "table".into(), inline: false },
         ];
         assert_eq!((&*work.namespace, &*work.image, work.outputs), ("n", "code:sha256:0", outputs));
+        assert_eq!(work.secrets, ["crm", "warehouse"]);
     }
 
     fn ir_with_cycle() -> String {

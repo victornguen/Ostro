@@ -164,6 +164,7 @@ The tasks run in other processes, which import the flow's module anew.
 
 - Files, parameters and environment variables reach a task. Of the `OSTRO_*` variables only `OSTRO_COMMANDS` does, which a flow with [command tasks](/guides/command-tasks) needs.
 - `mock.patch` in the test does not reach a task.
+- A task's secrets are those that you give `testing.run` in `secrets`, never the real ones. See [Secrets and connections](/guides/secrets-and-connections#test-a-flow-with-made-up-secrets).
 - The flow has to be at the top level of a module. A flow made inside a function, or in the script that Python was started with, is refused.
 - Call `run` inside a test. At the top level of the flow's own module it would start itself again.
 

@@ -7,7 +7,7 @@ description: Все имена, которые экспортирует SDK дл
 
 Это справочник SDK для Python. Потоки можно писать и [на Rust или Go](/ru/guides/rust-and-go); эти два SDK описаны там и в файлах README в `sdk/rust` и `sdk/go`.
 
-Пакет `ostro` экспортирует 17 имен, перечисленных ниже. Ему нужен Python 3.12.
+Пакет `ostro` экспортирует 20 имен, перечисленных ниже. Ему нужен Python 3.12.
 
 Тело потока выполняется один раз, при компиляции потока. Вызов задачи в нем добавляет узел в граф и возвращает не значение, а дескриптор. Компилятор сообщает о проблемах потока все вместе, одним [CompileError](#compileerror). Но некоторые прерывают работу сразу: дескриптор, использованный как значение, останавливает тело потока на этом месте, а `daily()` и `container()` отклоняют неверный аргумент уже при импорте модуля. Это объяснено на странице [«Потоки и задачи»](/ru/learn/flows-and-tasks), а по шагам разобрано на странице [«Написать поток»](/ru/guides/write-a-flow).
 
@@ -16,7 +16,7 @@ description: Все имена, которые экспортирует SDK дл
 | Потоки и задачи | [flow](#flow), [task](#task), [container](#container), [after](#after), [Retry](#retry), [Limit](#limit) |
 | Типы | [Ref](#ref), [Schema](#schema), [Table](#table) |
 | Расписания | [cron](#cron), [daily](#daily), [every](#every) |
-| Внутри выполняющейся задачи | [context](#context), [Context](#context-class) |
+| Внутри выполняющейся задачи | [context](#context), [Context](#context-class), [secret](#secret), [connection](#connection), [Connection](#connection-class) |
 | Компиляция | [compile_flow](#compile_flow), [Compiled](#compiled), [CompileError](#compileerror) |
 
 ## flow
@@ -107,6 +107,7 @@ def task[**P, R](**options: Unpack[TaskOptions]) -> Callable[[Callable[P, R]], T
 | `rule` | `"all_success"`, `"all_done"` или `"any_failed"` | `"all_success"` | эти три | Когда задача готова, см. ниже. |
 | `mode` | `"warm"` или `"pod"` | `"warm"` | эти два | Проверяется и записывается в скомпилированный поток. Ни на что не влияет. |
 | `resources` | отображение со значениями JSON | `{}` | JSON | Проверяется и записывается в скомпилированный поток. Ни на что не влияет. |
+| `secrets` | список или кортеж из `str` | нет | не больше 32 имен без повторов: от 1 до 64 символов из `a-z`, `0-9`, `_` и `-`, первый — буква | [Секреты](/ru/guides/secrets-and-connections), которые получает задача; читаются через [`secret`](#secret) или [`connection`](#connection). Нужны возможность `secrets` и агент с `OSTRO_SECRETS`. |
 
 Аренда важна, когда пропадает связь или машина: см. [«Запуски и попытки»](/ru/learn/runs-and-attempts).
 
@@ -201,6 +202,7 @@ def container(
 | `OSTRO_ATTEMPT` | Номер попытки, начиная с 1. |
 | `OSTRO_IDEMPOTENCY_KEY` | Один и тот же для всех попыток этой задачи в этом запуске. |
 | `OSTRO_PARTITION` | Партиция запуска. Не задана, если у запуска ее нет. |
+| `OSTRO_SECRETS_IN` | Каталог с файлом на каждый [секрет](/ru/guides/secrets-and-connections#отдать-секреты-команде) задачи. Не задана, если секретов задача не объявляет. |
 
 | Файлы | Что в них |
 | --- | --- |
@@ -625,6 +627,72 @@ def report_attempt() -> None:
 ```
 
 Подробнее: [«Запуски и попытки»](/ru/learn/runs-and-attempts).
+
+## secret
+
+```python
+def secret(name: str) -> str
+```
+
+Текст секрета, который выполняющаяся задача объявила в `secrets`. Воркер читает его для этой попытки. Вне выполняющейся задачи и для имени, которое задача не объявила, вызывает `LookupError`.
+
+```python
+from ostro import flow, secret, task
+
+
+@task(secrets=["api_token"])
+def check_token() -> None:
+    token = secret("api_token")
+    print(f"the token has {len(token)} characters")
+
+
+@flow(namespace="examples")
+def check() -> None:
+    check_token()
+```
+
+Подробнее: [«Секреты и подключения»](/ru/guides/secrets-and-connections).
+
+## connection
+
+```python
+def connection(name: str) -> Connection
+```
+
+Секрет с этим именем, прочитанный как [Connection](#connection-class): URI или объект JSON, как их читает Airflow из переменной `AIRFLOW_CONN_...`. Ошибки те же, что у [`secret`](#secret), и `ValueError` для секрета, который не является ни тем, ни другим. Значение в тексте ошибки не цитируется.
+
+```python
+from ostro import connection, flow, task
+
+
+@task(secrets=["warehouse"])
+def where() -> None:
+    warehouse = connection("warehouse")
+    print(warehouse.type, warehouse.host, warehouse.port)
+
+
+@flow(namespace="examples")
+def show_where() -> None:
+    where()
+```
+
+Подробнее: [«Перенести подключения из Airflow»](/ru/guides/secrets-and-connections#перенести-подключения-из-airflow).
+
+## Connection {#connection-class}
+
+```python
+@dataclass(frozen=True)
+class Connection:
+    type: str | None
+    host: str | None
+    port: int | None
+    login: str | None
+    password: str | None
+    schema: str | None
+    extra: dict[str, Any]
+```
+
+Как достучаться до внешней системы. То, о чем секрет не говорит, равно `None` или пусто. В тексте объекта, каким его покажет `print` или лог, нет ни `password`, ни `extra`.
 
 ## compile_flow {#compile_flow}
 

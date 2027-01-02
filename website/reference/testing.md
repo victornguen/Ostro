@@ -37,6 +37,7 @@ def run(
     *,
     params: Mapping[str, object] | None = None,
     partition: str | None = None,
+    secrets: Mapping[str, str] | None = None,
     timeout: float = 60.0,
 ) -> Run
 ```
@@ -48,6 +49,7 @@ Runs `flow` once and returns when the run is over. A run that failed is no error
 | `flow` | required | The decorated flow, or `"MODULE:FLOW"`. Without `:FLOW`, the flow named like the module's last part. |
 | `params` | `None` | The run's parameters as Python values, such as a `date` or a dataclass. `Run.text` shows their names only. |
 | `partition` | `None` | A time the flow's schedule is due, such as `"2026-12-17T06:00:00Z"`, or a date on which it is due once. |
+| `secrets` | `None` | The [secrets](/guides/secrets-and-connections) of the flow's namespace, by name: `{"crm": "..."}`. A task that declares one which is not here fails. The real settings are never read. Give made-up values: `Run.text` shows what a task prints as it is. |
 | `timeout` | `60.0` | Seconds, compiling included, after which the run is cancelled. |
 
 When the time is up, the run is cancelled, and once its tasks have ended `run` raises `TimeoutError` with the last 200

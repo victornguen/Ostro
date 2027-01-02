@@ -107,6 +107,18 @@ const rows: [string, Why, string, string?][] = [
     "Needs the feature code, which no agent of pool p has, of 2 connected.",
     "Nothing takes this task until an agent that has it connects.",
   ],
+  [
+    "feature_missing, that of secrets",
+    { case: "featureMissing", value: { pool: "p", feature: "secrets", connected: 2 } },
+    "Needs the feature secrets, which no agent of pool p has, of 2 connected. An agent has it once OSTRO_SECRETS is set there.",
+    "Nothing takes this task until an agent that has it connects.",
+  ],
+  [
+    "feature_missing, that of secrets beside another",
+    { case: "featureMissing", value: { pool: "p", feature: "code and secrets", connected: 1 } },
+    "Needs the feature code and secrets, which no agent of pool p has, of 1 connected. An agent has it once OSTRO_SECRETS is set there.",
+    "Nothing takes this task until an agent that has it connects.",
+  ],
   ["sent", { case: "sent", value: { agent: "agent-1" } }, "Sent to agent-1, which has not accepted it yet."],
   [
     "retry_wait",

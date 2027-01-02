@@ -27,8 +27,16 @@ use tonic::{Request, Response, Status, Streaming};
 const EPOCH: i64 = 5;
 const WAIT: Duration = Duration::from_secs(10);
 /// What an agent runs, and what it keeps and stops on, is each test's to say, not that of whoever runs it.
-const OWN: [&str; 5] =
-    ["OSTRO_COMMANDS", "OSTRO_CODE", "OSTRO_KEEP_LOGS", "OSTRO_STOP_WITH_STDIN", "OSTRO_LOCAL_STORAGE"];
+const OWN: [&str; 8] = [
+    "OSTRO_COMMANDS",
+    "OSTRO_CODE",
+    "OSTRO_KEEP_LOGS",
+    "OSTRO_STOP_WITH_STDIN",
+    "OSTRO_LOCAL_STORAGE",
+    "OSTRO_SECRETS",
+    "OSTRO_SECRETS_DIR",
+    "OSTRO_SECRETS_EXEC",
+];
 /// What ending a task's processes may take, soft signal included, with six copies of this suite on one machine.
 const KILL_ALLOWANCE: Duration = Duration::from_secs(5);
 /// Between the soft signal and the kill: a process that ignores the soft signal lives at least this long after it.
@@ -429,7 +437,7 @@ impl Line {
 
 async fn host(agent: &Agent) -> Line {
     let mut host = Line::connect(&agent.socket()).await;
-    host.say(&json!({"host": {"protocol": 1}})).await;
+    host.say(&json!({"host": {"protocol": 1, "features": ["secrets"]}})).await;
     host
 }
 
@@ -542,6 +550,7 @@ fn work(lease_ms: i64) -> proto::Work {
         namespace: "n".into(),
         image: String::new(),
         outputs: vec![proto::Declared { name: "return".into(), inline: true }],
+        secrets: vec![],
     }
 }
 
@@ -1506,8 +1515,8 @@ async fn a_guessed_id_is_refused_and_no_id_is_logged() {
     assert!(!log.contains(&id), "the id was logged");
 }
 
-/// Before it has a runner host, and with no feature: its operator allowed none (see
-/// `an_agent_says_the_feature_only_where_its_operator_allowed_it`).
+/// With no feature: its operator allowed none (see `an_agent_says_the_feature_only_where_its_operator_allowed_it`),
+/// whatever its runner host can do.
 #[tokio::test]
 async fn an_agent_says_the_number_of_its_protocol_and_its_features_when_it_connects() {
     let mut rig = rig("hello", &[]).await;
@@ -2090,10 +2099,13 @@ async fn the_runner_host_gets_no_variable_of_the_reserved_prefix_and_keeps_the_o
     let leader = Leader::start().await;
     let dumped = directory.join("env");
     let command = format!("env > {}.part && mv {0}.part {0}; sleep 345", dumped.display());
+    let held_back = directory.join("held-back");
+    std::fs::create_dir(&held_back).unwrap();
     let env = [
         ("OSTRO_SECRET", "held-back"),
-        ("OSTRO_SECRETS", "held-back"),
-        ("OSTRO_SECRETS_DIR", "held-back"),
+        // The agent reads these two, and does not start with values that it does not know.
+        ("OSTRO_SECRETS", "file"),
+        ("OSTRO_SECRETS_DIR", held_back.to_str().unwrap()),
         ("OSTRO_SECRET_N__CRM", "held-back"),
         ("OSTRO_SECRE", "given"),
         ("OPERATORS_OWN", "given"),
@@ -2103,7 +2115,8 @@ async fn the_runner_host_gets_no_variable_of_the_reserved_prefix_and_keeps_the_o
     let seen = dumped_environment(&dumped).await;
     drop(agent);
     drop(std::fs::remove_dir_all(directory));
-    let leaked: Vec<&str> = seen.lines().filter(|line| line.contains("held-back")).collect();
+    let leaked: Vec<&str> =
+        seen.lines().filter(|line| line.contains("held-back") || line.starts_with("OSTRO_SECRET")).collect();
     assert_eq!(leaked, [] as [&str; 0], "the host got what is the agent's");
     for (name, value) in env.iter().filter(|(_, value)| *value == "given") {
         assert!(seen.lines().any(|line| line == format!("{name}={value}")), "the host did not get {name}");
@@ -2307,6 +2320,353 @@ async fn known_gap_a_task_can_read_the_environment_of_the_init_that_started_its_
     assert!(found, "the init's environment was not readable: the gap may be closed, so turn this test around");
 }
 
+// Secrets.
+
+/// Files of secrets for the agent of the test `name`, one for each of `secrets` in the namespace `n` of `work`.
+fn secret_files(name: &str, secrets: &[(&str, &str)]) -> Kept {
+    let kept = Kept(directory(&format!("{name}-secrets")));
+    std::fs::create_dir_all(kept.0.join("n")).unwrap();
+    for (secret, value) in secrets {
+        std::fs::write(kept.0.join("n").join(secret), format!("{value}\n")).unwrap();
+    }
+    kept
+}
+
+/// A directory that goes with the test.
+struct Kept(PathBuf);
+
+impl Kept {
+    fn env(&self) -> [(&str, &str); 2] {
+        [("OSTRO_SECRETS", "file"), ("OSTRO_SECRETS_DIR", self.0.to_str().unwrap())]
+    }
+
+    /// A program that is a shell script, and the settings for it.
+    fn program(&self, script: &str) -> Vec<(&'static str, String)> {
+        let path = self.0.join("program");
+        // Written by another process: a child that another test forks meanwhile would hold a file of this one open for
+        // writing, and Linux runs no such file.
+        let write = ["-c", r#"printf '#!/bin/sh\n%s\n' "$1" > "$2" && chmod 700 "$2""#, "sh", script];
+        assert!(Command::new("sh").args(write).arg(&path).status().unwrap().success());
+        vec![("OSTRO_SECRETS", "exec".into()), ("OSTRO_SECRETS_EXEC", path.to_str().unwrap().into())]
+    }
+
+    /// Waits for a file with a whole line, and returns it as a number.
+    async fn pid(&self, name: &str) -> u32 {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let read = std::fs::read_to_string(self.0.join(name)).unwrap_or_default();
+            if read.ends_with('\n') {
+                return read.trim().parse().unwrap();
+            }
+            assert!(Instant::now() < deadline, "no {name}");
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        drop(std::fs::remove_dir_all(&self.0));
+    }
+}
+
+fn confided(names: &[&str]) -> proto::Work {
+    proto::Work { secrets: names.iter().map(|&name| name.to_owned()).collect(), ..work(60_000) }
+}
+
+/// The files below `directory` that hold `text`.
+fn holding(directory: &Path, text: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(directory).unwrap() {
+        let path = entry.unwrap().path();
+        let kind = path.symlink_metadata().unwrap().file_type();
+        if kind.is_dir() {
+            found.extend(holding(&path, text));
+        } else if kind.is_file() && String::from_utf8_lossy(&std::fs::read(&path).unwrap()).contains(text) {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// A process gets the values of what it declared with `start` and not before; nothing of them is on the agent's disk or
+/// in its log while it runs, and the next attempt reads them again.
+#[tokio::test]
+async fn secrets_come_with_start_from_memory_and_are_read_anew_for_each_attempt() {
+    let files = secret_files("secstart", &[("crm", "made-up-one"), ("other", "made-up-two")]);
+    let mut rig = rig("secstart", &files.env()).await;
+    rig.link.say(EPOCH, assign(1, confided(&["crm"]))).await;
+    let fork = rig.host.hear().await;
+    assert!(!fork.to_string().contains("secret") && !fork.to_string().contains("made-up"), "{fork}");
+    let id = fork["fork"]["id"].as_str().unwrap().to_owned();
+    let (root, _) = spawn("sleep 370", 1, &mut rig.pids).await;
+    rig.host.say(&json!({"forked": {"id": id, "pid": root}})).await;
+    let mut task = Line::connect(&rig.agent.socket()).await;
+    task.say(&json!({"hello": {"id": id}})).await;
+    task.say(&json!({"ready": {}})).await;
+    rig.link.accepted().await;
+    assert_eq!(task.hear_within(Duration::from_millis(300)).await, None, "told something before Start");
+    let start = rig.start(1, &mut task).await;
+    assert_eq!(start["start"]["secrets"], json!({"crm": "made-up-one"}));
+    assert_eq!(holding(&rig.directory, "made-up"), Vec::<PathBuf>::new());
+
+    std::fs::write(files.0.join("n/crm"), "made-up-new").unwrap();
+    let (mut second, _, _) = rig.prepare(2, confided(&["crm"]), "sleep 371", 1).await;
+    assert_eq!(rig.start(2, &mut second).await["start"]["secrets"], json!({"crm": "made-up-new"}));
+    let (mut none, _, _) = rig.prepare(3, work(60_000), "sleep 372", 1).await;
+    assert_eq!(rig.start(3, &mut none).await["start"].get("secrets"), None, "an undeclared one is given or named");
+}
+
+/// The result of an attempt that declares `names`, whose process is forked and says that it is ready.
+async fn unconfided(rig: &mut Rig, run: i64, names: &[&str], seconds: &str) -> proto::Result {
+    let (_task, pids, _) = rig.prepare(run, confided(names), seconds, 1).await;
+    rig.link.say(EPOCH, to_agent::Message::Start(token(run))).await;
+    let mut result = rig.link.result().await;
+    while result.token != Some(token(run)) {
+        result = rig.link.result().await;
+    }
+    assert_eq!(living(&pids), Vec::<u32>::new(), "reported before its process was gone");
+    rig.link.say(EPOCH, to_agent::Message::Settled(token(run))).await;
+    result
+}
+
+/// A name that the store does not have is the task's failure, and nothing is tried again; a store that is away is the
+/// platform's.
+#[tokio::test]
+async fn a_secret_that_is_not_there_fails_the_task_and_a_store_that_is_not_there_is_the_platforms_failure() {
+    let files = secret_files("secgone", &[("crm", "made-up-one")]);
+    let env = [&files.env()[..], &[("OSTRO_ACCEPT_MS", "3000")]].concat();
+    let mut rig = rig("secgone", &env).await;
+    let missing = unconfided(&mut rig, 1, &["crm", "mail"], "sleep 373").await;
+    assert_eq!((failure(&missing), reason(&missing)), (Some((false, false)), "namespace `n` has no secret `mail`"));
+
+    std::fs::remove_dir_all(&files.0).unwrap();
+    let began = Instant::now();
+    let away = unconfided(&mut rig, 2, &["crm"], "sleep 374").await;
+    assert_eq!(failure(&away), Some((true, true)));
+    let expected = "cannot read the secrets of namespace `n` (`crm`): OSTRO_SECRETS_DIR is not there: entity not found; \
+                    it was asked again for 3000 ms";
+    assert_eq!(reason(&away), expected);
+    assert!(began.elapsed() >= Duration::from_millis(2900), "given up after {:?}", began.elapsed());
+}
+
+/// A store that is away for a moment, as one that is restarted, costs the task nothing.
+#[tokio::test]
+async fn a_store_that_comes_back_while_an_attempt_is_prepared_gives_its_secrets() {
+    let files = secret_files("secback", &[("crm", "made-up-one")]);
+    let mut rig = rig("secback", &files.env()).await;
+    let aside = files.0.with_extension("aside");
+    std::fs::rename(&files.0, &aside).unwrap();
+    let back = async {
+        sleep(Duration::from_secs(1)).await;
+        std::fs::rename(&aside, &files.0).unwrap();
+    };
+    let ((mut task, _, _), ()) = tokio::join!(rig.prepare(1, confided(&["crm"]), "sleep 386", 1), back);
+    assert_eq!(rig.start(1, &mut task).await["start"]["secrets"], json!({"crm": "made-up-one"}));
+}
+
+/// Without `OSTRO_SECRETS`, or with a runner host from before secrets, an agent does not say that it gives any. Should it
+/// be sent such a task all the same, as by a leader from before the features, it does not run it as if nothing was
+/// missing.
+#[tokio::test]
+async fn a_task_with_secrets_is_refused_unforked_without_the_setting_or_by_an_older_host() {
+    let mut unset = rig("secunset", &[]).await;
+    unset.link.cut();
+    unset.link = unset.leader.link().await;
+    assert_eq!(unset.link.up.features, [] as [String; 0]);
+    unset.link.say(EPOCH, assign(1, confided(&["crm"]))).await;
+    unset.link.accepted().await;
+    unset.link.say(EPOCH, to_agent::Message::Start(token(1))).await;
+    let result = unset.link.result().await;
+    assert_eq!(failure(&result), Some((true, true)));
+    let expected = "this worker gives no secrets to tasks: its operator says where they are with OSTRO_SECRETS";
+    assert_eq!(reason(&result), expected);
+    assert_eq!(unset.host.hear_within(Duration::from_millis(300)).await, None, "it was forked");
+
+    let files = secret_files("secolder", &[("crm", "made-up-one")]);
+    let directory = directory("secolder");
+    let mut leader = Leader::start().await;
+    let agent = Agent::start(&directory, &[&leader.address], &files.env(), &[]);
+    let mut link = leader.link().await;
+    let mut host = Line::connect(&agent.socket()).await;
+    host.say(&json!({"host": {"protocol": 1}})).await;
+    let up = link.expect("Up", |m| if let from_agent::Message::Up(up) = m { Some(up) } else { None }).await;
+    assert!(up.capacity > 0 && up.features.is_empty(), "{up:?}");
+    link.say(EPOCH, assign(1, confided(&["crm"]))).await;
+    link.accepted().await;
+    link.say(EPOCH, to_agent::Message::Start(token(1))).await;
+    let result = link.result().await;
+    assert_eq!(failure(&result), Some((true, true)));
+    assert!(reason(&result).contains("is from before secrets for tasks"), "{}", reason(&result));
+    assert_eq!(host.hear_within(Duration::from_millis(300)).await, None, "it was forked");
+    drop(agent);
+    drop(std::fs::remove_dir_all(directory));
+}
+
+/// The store takes its time: other attempts do not wait for it, and when the attempt is given up, killed, late, or the
+/// agent stops, the program and what it started are gone.
+#[tokio::test]
+async fn a_slow_program_holds_up_no_other_attempt_and_ends_with_its_own() {
+    let kept = secret_files("secslow", &[]);
+    let script = format!("trap '' TERM\nread line\nsleep 375 &\necho $! > {}/$$\nwait", kept.0.display());
+    let mut env = kept.program(&script);
+    env.push(("OSTRO_ACCEPT_MS", "3000".into()));
+    let mut rig = rig("secslow", &borrowed(&env)).await;
+    // The child of the program that this attempt's secrets come from: the newest file, as only one runs at a time.
+    let newest = async |before: &mut Vec<String>| {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let names = std::fs::read_dir(&kept.0).unwrap().map(|entry| entry.unwrap().file_name());
+            let names = names.map(|name| name.into_string().unwrap()).filter(|name| name.parse::<u32>().is_ok());
+            if let Some(name) = names.into_iter().find(|name| !before.contains(name)) {
+                let found = [name.parse().unwrap(), kept.pid(&name).await];
+                before.push(name);
+                return found;
+            }
+            assert!(Instant::now() < deadline, "the program was not run");
+            sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let mut before = Vec::new();
+
+    let ready = async |rig: &mut Rig, run: i64, seconds: &str| {
+        let id = rig.fork(run, confided(&["crm"])).await;
+        let (root, _) = spawn(seconds, 1, &mut rig.pids).await;
+        rig.host.say(&json!({"forked": {"id": id, "pid": root}})).await;
+        let mut task = Line::connect(&rig.agent.socket()).await;
+        task.say(&json!({"hello": {"id": id}})).await;
+        task.say(&json!({"ready": {}})).await;
+        task
+    };
+    let _first = ready(&mut rig, 1, "sleep 376").await;
+    let program = newest(&mut before).await;
+    let (mut other, _, _) = rig.prepare(2, work(60_000), "sleep 377", 1).await;
+    rig.start(2, &mut other).await;
+    assert_eq!(living(&program), program, "the other attempt waited for the program");
+    rig.link.say(EPOCH, to_agent::Message::Kill(token(1))).await;
+    assert!(all_dead(&program, KILL_ALLOWANCE).await, "killed, and its program lives");
+
+    let _third = ready(&mut rig, 3, "sleep 378").await;
+    let program = newest(&mut before).await;
+    rig.link.say(EPOCH, to_agent::Message::Abandon(token(3))).await;
+    assert!(all_dead(&program, KILL_ALLOWANCE).await, "given up, and its program lives");
+
+    let _late = ready(&mut rig, 4, "sleep 379").await;
+    let program = newest(&mut before).await;
+    while rig.link.accepted().await != token(4) {}
+    rig.link.say(EPOCH, to_agent::Message::Start(token(4))).await;
+    let mut result = rig.link.result().await;
+    while result.token != Some(token(4)) {
+        result = rig.link.result().await;
+    }
+    assert_eq!(failure(&result), Some((true, true)));
+    assert_eq!(reason(&result), "the secrets of namespace `n` (`crm`) were not there in 3000 ms");
+    assert!(all_dead(&program, KILL_ALLOWANCE).await, "late, and its program lives");
+
+    let _last = ready(&mut rig, 5, "sleep 380").await;
+    let program = newest(&mut before).await;
+    assert!(rig.agent.terminate().success());
+    assert_eq!(living(&program), Vec::<u32>::new(), "the agent stopped, and the program lives");
+}
+
+/// What a task says of a secret goes no further than this machine: not in its reason, not in its outputs, and not in
+/// the agent's own log, which is at its most talkative here.
+#[tokio::test]
+async fn a_reason_and_an_answer_with_a_secret_do_not_leave_the_agent() {
+    let uri = "postgres://ann:made%2Dup%2Fword@db.example.com/x";
+    let files = secret_files("sectold", &[("crm", "made-up \"one\""), ("db", uri), ("pin", "12345")]);
+    let mut rig = rig("sectold", &files.env()).await;
+    let names = ["crm", "db", "pin"];
+    let said = [
+        (
+            json!({"failure": {"retry": true, "reason": "no: made-up \"one\" and made-up/word, pin 12345"}}),
+            Some((true, false)),
+            "no: *** and ***, pin 12345",
+        ),
+        (
+            json!({"result": {"outputs": [{"name": "return", "value": {"a": ["<made-up \"one\">"]}}]}}),
+            Some((false, false)),
+            "output `return` holds the secret `crm` or its password: what a task returns is kept in the history, so return \
+          what it needs the secret for and not the secret",
+        ),
+        (json!({"result": {"outputs": [{"name": "made-up/word", "value": 1}]}}), Some((false, false)), ""),
+        (json!({"result": {"outputs": [{"name": "return", "value": "12345"}]}}), None, ""),
+    ];
+    for (run, (said, expected, why)) in (1..).zip(said) {
+        let (mut task, _, _) = rig.prepare(run, confided(&names), "sleep 381", 1).await;
+        rig.start(run, &mut task).await;
+        task.say(&said).await;
+        let mut result = rig.link.result().await;
+        while result.token != Some(token(run)) {
+            result = rig.link.result().await;
+        }
+        rig.link.say(EPOCH, to_agent::Message::Settled(token(run))).await;
+        assert_eq!(failure(&result), expected, "{said}: {result:?}");
+        assert!(!format!("{result:?}").contains("made-up"), "{result:?}");
+        assert!(why.is_empty() || reason(&result) == why, "{}", reason(&result));
+    }
+    logged(&rig.directory, "secret `pin` of namespace `n` or its password is shorter than 6 characters").await;
+    assert_eq!(holding(&rig.directory, "made-up"), Vec::<PathBuf>::new());
+    let log = std::fs::read_to_string(rig.directory.join("agent.log")).unwrap();
+    assert_eq!(log.matches("is shorter than 6 characters").count(), 1, "said again");
+}
+
+/// Of a log, what is stored has no secret, whole or in part: not one that was printed in two halves with a look between
+/// them, nor one over the bound of a chunk. What may be the beginning of one waits for what follows.
+#[tokio::test]
+async fn what_is_stored_of_a_log_has_no_secret_in_it() {
+    let Some(store) = store() else { return };
+    let value = "made-up line\nand another";
+    let files = secret_files("seclog", &[("key", value)]);
+    let (bucket, mut env) = storage_env(&store, "seclog");
+    env.extend([("OSTRO_SECRETS", "file".to_owned()), ("OSTRO_SECRETS_DIR", files.0.to_str().unwrap().to_owned())]);
+    env.push((FLUSH.0, FLUSH.1.to_owned()));
+    let mut rig = rig("seclog", &borrowed(&env)).await;
+    let (mut task, _, _) = rig.prepare(1, confided(&["key"]), "sleep 382", 1).await;
+    rig.start(1, &mut task).await;
+    let (log, shipped) = (log_file(&rig.directory, 1), Shipped { store, bucket, run: 1 });
+    append(&log, b"first\nmade-up line\n");
+    assert_eq!(shipped.wait("000000").await, b"first\n");
+    sleep(Duration::from_millis(600)).await;
+    assert_eq!(shipped.names(), ["000000"], "half a secret was sent");
+    append(&log, b"and another\n");
+    assert_eq!(shipped.wait("000001").await, b"***\n");
+
+    // From here on the secret lies over the bound of a chunk, in a line of its own that is longer than a chunk.
+    let long = [&vec![b'x'; CHUNK - 10], value.as_bytes(), &[b'y'; 50], b"\nmade-up line\nand ano"].concat();
+    append(&log, &long);
+    task.raw(format!("{DONE}\n").as_bytes()).await;
+    let (chunks, cut) = shipped.whole().await;
+    let whole = String::from_utf8(chunks.concat()).unwrap();
+    let expected = format!("first\n***\n{}***{}\n***", "x".repeat(CHUNK - 10), "y".repeat(50));
+    assert!(whole == expected && !cut, "{}", whole.replace("xxxxxxxxxx", "").replace("yyyyyyyyyy", ""));
+    log_gone(&rig.directory).await;
+}
+
+/// The next agent does not know the secrets of an attempt that it finds: it sends nothing more of the log and says so.
+#[tokio::test]
+async fn a_log_that_an_ended_agent_left_of_an_attempt_with_secrets_is_not_sent_by_the_next() {
+    let Some(store) = store() else { return };
+    let files = secret_files("secleft", &[("key", "made-up-one")]);
+    let (bucket, mut env) = storage_env(&store, "secleft");
+    env.extend([("OSTRO_SECRETS", "file".to_owned()), ("OSTRO_SECRETS_DIR", files.0.to_str().unwrap().to_owned())]);
+    env.push((FLUSH.0, FLUSH.1.to_owned()));
+    let mut rig = rig("secleft", &borrowed(&env)).await;
+    let (mut task, _, _) = rig.prepare(1, confided(&["key"]), "sleep 383", 1).await;
+    rig.start(1, &mut task).await;
+    let (log, shipped) = (log_file(&rig.directory, 1), Shipped { store, bucket, run: 1 });
+    append(&log, b"first\n");
+    shipped.wait("000000").await;
+    rig.agent.crash();
+    append(&log, b"made-up-one\n");
+    rig.next_agent(&borrowed(&env)).await;
+    let (chunks, cut) = shipped.whole().await;
+    let said =
+        "first\n[the agent ended before the rest of this log was sent: it was not kept, as it may hold a secret]\n";
+    assert_eq!((String::from_utf8(chunks.concat()).unwrap().as_str(), cut), (said, false));
+    log_gone(&rig.directory).await;
+}
+
 // Logs.
 
 /// The log of the attempt `token(run)` in the directory of the agent.
@@ -2502,6 +2862,26 @@ async fn a_log_over_16_mib_is_cut_and_says_so() {
     assert!(chunks.concat() == text[..most], "not the first 16 MiB");
     let (_, whole_lines) = chunks.split_last().unwrap();
     assert!(whole_lines.iter().all(|chunk| chunk.len() <= CHUNK && chunk.ends_with(b"\n")), "a line was split");
+    log_gone(&rig.directory).await;
+}
+
+/// Also while an attempt with secrets runs, whose log may else wait for what follows.
+#[tokio::test]
+async fn a_log_with_secrets_says_while_its_attempt_runs_that_it_is_cut() {
+    let Some(store) = store() else { return };
+    let files = secret_files("seccut", &[("key", "made-up-one")]);
+    let (bucket, mut env) = storage_env(&store, "seccut");
+    env.extend([("OSTRO_SECRETS", "file".to_owned()), ("OSTRO_SECRETS_DIR", files.0.to_str().unwrap().to_owned())]);
+    env.push((FLUSH.0, FLUSH.1.to_owned()));
+    let mut rig = rig("seccut", &borrowed(&env)).await;
+    let (mut task, _, _) = rig.prepare(1, confided(&["key"]), "sleep 385", 1).await;
+    rig.start(1, &mut task).await;
+    append(&log_file(&rig.directory, 1), &vec![b'y'; 64 * CHUNK + 1]);
+    let shipped = Shipped { store, bucket, run: 1 };
+    let said = shipped.wait_long("000064", 3 * WAIT).await;
+    assert_eq!(said, b"\n[the log is longer than 16 MiB: the rest was not kept]\n");
+    task.raw(format!("{DONE}\n").as_bytes()).await;
+    assert!(shipped.whole().await.1);
     log_gone(&rig.directory).await;
 }
 
@@ -2854,6 +3234,52 @@ async fn a_log_that_its_task_empties_goes_on_after_what_is_stored() {
     assert_eq!(shipped.names().len(), chunks.len() + 1, "written twice: {:?}", shipped.names());
 }
 
+/// Emptied and filled again between two looks, so that the log is no shorter than what was sent: what lies across that
+/// place is hidden whole, and nothing of it is sent while only its beginning is there.
+#[tokio::test]
+async fn a_secret_in_a_log_that_is_emptied_and_filled_between_two_looks_is_hidden() {
+    emptied_by_a_shell("secempty", None).await;
+}
+
+/// As a shell does it on Linux, where `/dev/stderr` is opened anew and so emptied.
+#[tokio::test]
+#[cfg_attr(not(target_os = "linux"), ignore = "only on Linux does `> /dev/stderr` empty the file")]
+async fn a_secret_that_a_shell_writes_to_dev_stderr_is_hidden() {
+    emptied_by_a_shell("secstderr", Some("/dev/stderr")).await;
+}
+
+/// A shell that prints a line and, once that is sent, a secret, each time to `to` or else to the log by its name.
+async fn emptied_by_a_shell(name: &str, to: Option<&str>) {
+    let Some(store) = store() else { return };
+    let value = "made-up-0123456789-abcdefghijklmnopqrstuvwxyz-end";
+    let files = secret_files(name, &[("key", value)]);
+    let (bucket, mut env) = storage_env(&store, name);
+    env.extend([("OSTRO_SECRETS", "file".to_owned()), ("OSTRO_SECRETS_DIR", files.0.to_str().unwrap().to_owned())]);
+    env.push((FLUSH.0, FLUSH.1.to_owned()));
+    let mut rig = rig(name, &borrowed(&env)).await;
+    let (mut task, _, _) = rig.prepare(1, confided(&["key"]), "sleep 384", 1).await;
+    rig.start(1, &mut task).await;
+    let (log, shipped) = (log_file(&rig.directory, 1), Shipped { store, bucket, run: 1 });
+    let print = |text: &str| {
+        let errors = std::fs::OpenOptions::new().create(true).append(true).open(&log).unwrap();
+        let to = to.map_or(log.as_path(), Path::new);
+        let mut shell = Command::new("sh");
+        shell.args(["-c", r#"printf '%s' "$1" > "$2""#, "sh", text]).arg(to).stderr(errors);
+        assert!(shell.status().unwrap().success());
+    };
+    print("start\n");
+    assert_eq!(shipped.wait("000000").await, b"start\n");
+    print(&value[..20]);
+    sleep(Duration::from_millis(700)).await;
+    assert_eq!(shipped.names(), ["000000"], "a part of a secret was sent");
+    print(&format!("{value}\n"));
+    assert_eq!(String::from_utf8(shipped.wait("000001").await).unwrap(), "***\n");
+    task.raw(format!("{DONE}\n").as_bytes()).await;
+    let (chunks, cut) = shipped.whole().await;
+    assert_eq!((String::from_utf8(chunks.concat()).unwrap().as_str(), cut), ("start\n***\n", false));
+    log_gone(&rig.directory).await;
+}
+
 /// A log that nothing says the place of cannot be shipped. It is kept aside if anything is in it.
 #[tokio::test]
 async fn a_log_without_a_cursor_that_can_be_read_is_put_aside() {
@@ -2991,7 +3417,11 @@ async fn a_log_that_cannot_be_shipped_is_said_once_while_others_can() {
     // Long enough for two tries that are not answered, each of 5 s.
     for n in 0..24 {
         append(&log_file(&rig.directory, 2), b"goes through\n");
-        shipped.wait(&format!("{n:06}")).await;
+        let name = format!("{n:06}");
+        if timeout(WAIT, shipped.wait_long(&name, 2 * WAIT)).await.is_err() {
+            let said = std::fs::read_to_string(rig.directory.join("agent.log")).unwrap();
+            panic!("no {name} among {:?}, and the agent says: {said}", shipped.names());
+        }
         sleep(Duration::from_millis(300)).await;
     }
     let said = std::fs::read_to_string(rig.directory.join("agent.log")).unwrap();
@@ -3939,14 +4369,17 @@ async fn an_assignment_without_an_image_runs_as_before_where_code_is_shipped() {
     assert_eq!(between.code_asked(), [] as [String; 0]);
 }
 
-/// The word is the core's own: the leader gives packed code only to agents that said exactly it.
+/// The words are the core's own: the leader gives packed code and secrets only to agents that said exactly them. That of
+/// secrets comes once there is a runner host that knows them too.
 #[tokio::test]
 async fn an_agent_says_the_feature_only_where_its_operator_allowed_it() {
     let Some(store) = store() else { return };
-    let (mut rig, _between, _) = coding("codesaid", &store, &[CODE]).await;
+    let files = secret_files("codesaid", &[]);
+    let [secrets, directory] = files.env();
+    let (mut rig, _between, _) = coding("codesaid", &store, &[CODE, secrets, directory]).await;
     assert_eq!(rig.link.up.features, [ostro_core::ir::CODE]);
     rig.reconnect().await;
-    assert_eq!(rig.link.up.features, [ostro_core::ir::CODE], "not said to the next leader");
+    assert_eq!(rig.link.up.features, [ostro_core::ir::CODE, ostro_core::ir::SECRETS], "not said to the next leader");
     drop(rig);
     let (rig, _between, _) = coding("codeunsaid", &store, &[]).await;
     assert_eq!(rig.link.up.features, [] as [String; 0]);

@@ -7,7 +7,7 @@ description: Every name the Python SDK exports, with its signature, its paramete
 
 This is the reference of the Python SDK. Flows can also be [written in Rust or Go](/guides/rust-and-go); those two SDKs are described there and in the README files in `sdk/rust` and `sdk/go`.
 
-The `ostro` package exports the 17 names below. It needs Python 3.12.
+The `ostro` package exports the 20 names below. It needs Python 3.12.
 
 A flow's body runs once, when the flow is compiled. A task call in it adds a node to a graph and returns a handle, not
 a value. The compiler reports the problems of a flow together, as one [CompileError](#compileerror). Some end the work
@@ -20,7 +20,7 @@ the module is imported.
 | Flows and tasks | [flow](#flow), [task](#task), [container](#container), [after](#after), [Retry](#retry), [Limit](#limit) |
 | Types | [Ref](#ref), [Schema](#schema), [Table](#table) |
 | Schedules | [cron](#cron), [daily](#daily), [every](#every) |
-| Inside a running task | [context](#context), [Context](#context-class) |
+| Inside a running task | [context](#context), [Context](#context-class), [secret](#secret), [connection](#connection), [Connection](#connection-class) |
 | Compiling | [compile_flow](#compile_flow), [Compiled](#compiled), [CompileError](#compileerror) |
 
 ## flow
@@ -119,6 +119,7 @@ refused. Every parameter and the return value need an annotation (`-> None` if i
 | `rule` | `"all_success"`, `"all_done"` or `"any_failed"` | `"all_success"` | those three | When the task is ready, see below. |
 | `mode` | `"warm"` or `"pod"` | `"warm"` | those two | Checked and written into the compiled flow. Nothing acts on it. |
 | `resources` | mapping of JSON values | `{}` | JSON | Checked and written into the compiled flow. Nothing acts on it. |
+| `secrets` | list or tuple of `str` | none | at most 32 names, each once: 1 to 64 of `a-z`, `0-9`, `_` and `-`, a letter first | The [secrets](/guides/secrets-and-connections) that the task is given, read with [`secret`](#secret) or [`connection`](#connection). They need the feature `secrets` and an agent with `OSTRO_SECRETS`. |
 
 A lease matters when the connection or a machine is lost: see [Runs and attempts](/learn/runs-and-attempts).
 
@@ -226,6 +227,7 @@ removed, and is also given these variables.
 | `OSTRO_ATTEMPT` | The attempt's number, from 1. |
 | `OSTRO_IDEMPOTENCY_KEY` | The same for every attempt of this task in this run. |
 | `OSTRO_PARTITION` | The run's partition. Not set when the run has none. |
+| `OSTRO_SECRETS_IN` | A directory with a file for each of the task's [secrets](/guides/secrets-and-connections#give-a-command-its-secrets). Not set when it declares none. |
 
 | Files | What they hold |
 | --- | --- |
@@ -683,6 +685,76 @@ def report_attempt() -> None:
 ```
 
 More: [Runs and attempts](/learn/runs-and-attempts).
+
+## secret
+
+```python
+def secret(name: str) -> str
+```
+
+The text of a secret that the running task declares in `secrets`. The worker reads it for this attempt. It raises
+`LookupError` outside a running task, and for a name that the task does not declare.
+
+```python
+from ostro import flow, secret, task
+
+
+@task(secrets=["api_token"])
+def check_token() -> None:
+    token = secret("api_token")
+    print(f"the token has {len(token)} characters")
+
+
+@flow(namespace="examples")
+def check() -> None:
+    check_token()
+```
+
+More: [Secrets and connections](/guides/secrets-and-connections).
+
+## connection
+
+```python
+def connection(name: str) -> Connection
+```
+
+The secret of that name read as a [Connection](#connection-class): a URI or a JSON object, as Airflow reads them from a
+variable `AIRFLOW_CONN_...`. It raises as [`secret`](#secret) does, and `ValueError` for a secret that is neither. The
+error quotes nothing of the value.
+
+```python
+from ostro import connection, flow, task
+
+
+@task(secrets=["warehouse"])
+def where() -> None:
+    warehouse = connection("warehouse")
+    print(warehouse.type, warehouse.host, warehouse.port)
+
+
+@flow(namespace="examples")
+def show_where() -> None:
+    where()
+```
+
+More: [Take over your Airflow connections](/guides/secrets-and-connections#take-over-your-airflow-connections).
+
+## Connection {#connection-class}
+
+```python
+@dataclass(frozen=True)
+class Connection:
+    type: str | None
+    host: str | None
+    port: int | None
+    login: str | None
+    password: str | None
+    schema: str | None
+    extra: dict[str, Any]
+```
+
+How to reach a system outside. What the secret does not say is `None`, or empty. The text of the object, as `print` or a
+log would show it, has neither `password` nor `extra`.
 
 ## compile_flow {#compile_flow}
 

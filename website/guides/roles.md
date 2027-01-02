@@ -43,7 +43,7 @@ A role is a name for some permissions. A caller may do what any of its roles giv
 | `publisher` | `read`, `read-data`, `run`, `publish` |
 | `admin` | all six |
 
-Whoever may publish chooses what runs on the workers, and published code can read what a worker can. Give `publish` as carefully as `admin`.
+Whoever may publish chooses what runs on the workers, and published code can read what a worker can. Give `publish` as carefully as `admin`. Whoever may publish a flow in a namespace can also read that namespace's [secrets](/guides/secrets-and-connections).
 
 ## Make a role of your own
 

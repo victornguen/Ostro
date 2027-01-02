@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Limit, State};
-use crate::ir::{Flow, LimitUse};
+use crate::ir::LimitUse;
 use crate::model::RunId;
 
 /// What keeps a ready task from being handed out while an agent of its pool has room.
@@ -15,7 +15,8 @@ pub enum Block {
         active: u32,
         most: u32,
     },
-    /// No connected agent of the task's pool has this feature, which the task needs.
+    /// No connected agent of the task's pool has this feature, which the task needs. Two names joined by ` and ` where
+    /// each is had by an agent and both by none.
     FeatureMissing {
         feature: String,
     },
@@ -113,23 +114,28 @@ impl State {
     }
 
     /// What a dispatch pass over this state would hold back. `room` tells of the agents that a pool has for the tasks
-    /// that need this feature, or need none.
+    /// that need these features, or need none.
     ///
     /// Tasks with room are judged as dispatch judges them, as if the agents had room for all of them, with one set of
     /// reservations for the pass. What the pass hands out on its way takes its slots from the tasks behind it. Dispatch
     /// passes over the others: they reserve nothing, and only what the state alone says holds them back, never
     /// [`Block::LimitKept`]. A feature that no agent has comes before that: no limit that gets free helps such a task.
-    pub fn blocks(&self, room: impl Fn(&str, Option<&'static str>) -> Room) -> BTreeMap<(RunId, u16), Block> {
+    pub fn blocks(&self, room: impl Fn(&str, &'static [&'static str]) -> Room) -> BTreeMap<(RunId, u16), Block> {
         let mut given = Given::default();
         let mut reserved = BTreeSet::new();
         let mut blocks = BTreeMap::new();
         for (pool, queue) in &self.ready {
             for &(_, run, task) in queue {
-                let needs = self.flow_of(run).and_then(Flow::needs);
+                let needs = self.flow_of(run).map_or(&[][..], |flow| flow.needs(task));
+                let lacking = |needs| room(pool, needs) == Room::Lacking;
                 let room = room(pool, needs);
-                let block = match (room, needs) {
-                    (Room::Lacking, Some(feature)) => Some(Block::FeatureMissing { feature: feature.to_owned() }),
-                    (Room::Free, _) => self.judge(run, task, &mut reserved, &given),
+                let block = match room {
+                    Room::Lacking if !needs.is_empty() => {
+                        let one = needs.iter().find(|feature| lacking(std::slice::from_ref(*feature)));
+                        let feature = one.map_or_else(|| needs.join(" and "), |&feature| feature.to_owned());
+                        Some(Block::FeatureMissing { feature })
+                    }
+                    Room::Free => self.judge(run, task, &mut reserved, &given),
                     _ => self.block(run, task, &mut BTreeSet::new()),
                 };
                 match block {

@@ -5,7 +5,7 @@ description: The decision records behind the current design, each with what was 
 
 # Decisions
 
-Each decision of the design has a record in `docs/adr` in the repository. A record says what was decided, why, and what was left out. This page lists records 0007 to 0026 and 0028 to 0036, which describe the current design. Records 0002 to 0006 describe an earlier one, which ran Airflow's Task SDK in the workers.
+Each decision of the design has a record in `docs/adr` in the repository. A record says what was decided, why, and what was left out. This page lists records 0007 to 0026 and 0028 to 0037, which describe the current design. Records 0002 to 0006 describe an earlier one, which ran Airflow's Task SDK in the workers.
 
 Some records mark single points as provisional: they are built, and not yet confirmed. Where a record and the code differ, the code is what runs.
 
@@ -38,6 +38,7 @@ Some records mark single points as provisional: they are built, and not yet conf
 | 0020 | Tasks that are commands | A task can be a program in any language that the worker's image holds. The worker's operator lists the programs that may run |
 | 0025 | What an agent says of itself when it connects | An agent names its protocol and features, so that work which needs a feature goes only to agents that have it |
 | 0026 | A worker runs the code that a flow was published with | A worker may fetch published code, so that a changed task needs no new image. It is off by default, because whoever may publish then runs any Python there |
+| 0037 | Secrets and connections for tasks | A task declares the secrets it reads, and the agent reads them for each attempt from where its operator says, so that no server ever has a value |
 
 ## Console, history and schedules
 

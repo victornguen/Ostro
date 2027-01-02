@@ -1,6 +1,6 @@
 # 0020. Tasks that are commands
 
-Status: accepted, 2026-12-27.
+Status: accepted, 2026-12-27; amended by 0037, for secrets.
 
 ## Decision
 
@@ -33,7 +33,8 @@ passed through them.
   and `out/` inside, is its working directory. It is run without a shell, with stdin from `/dev/null`, its output in
   the attempt's log, in the task process's process group (so the agent's signals reach it), with the task process's
   environment and `OSTRO_IN`, `OSTRO_OUT`, `OSTRO_ATTEMPT`, `OSTRO_IDEMPOTENCY_KEY` and, when the run has one,
-  `OSTRO_PARTITION`. It is not given the run's parameters: what it needs of them is bound as an input.
+  `OSTRO_PARTITION`. A task that declares secrets has them as files in `secrets/` beside the two, which
+  `OSTRO_SECRETS_IN` names (0037). It is not given the run's parameters: what it needs of them is bound as an input.
   `OSTRO_CONTRACT` is `1`: the number of this arrangement of directories, files and variables, which programs in
   any language are written against. Adding a variable or a file keeps the number; a change that a program written
   for it could not live with takes the next one, and such a program can refuse a number it does not know.

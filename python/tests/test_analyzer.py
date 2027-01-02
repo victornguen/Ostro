@@ -1128,9 +1128,13 @@ class CountedOrSaidNot(unittest.TestCase):
                 """,
             }
         )
-        needs = ("blocked", ["connections", "waiting for the previous run"])
-        names = ("imported", "merged", "returned", "in_a_factory")
-        self.assertEqual(verdicts(data), dict.fromkeys(names, needs))
+        needs = ("blocked", ["waiting for the previous run"])
+        ids = {"imported": "dwh", "merged": "dwh", "returned": "shop", "in_a_factory": "local"}
+        self.assertEqual(verdicts(data), dict.fromkeys(ids, needs))
+        self.assertEqual(
+            {d["dag_id"]: (d["connections"], d["partly"]) for d in data["dags"]},
+            {name: ({conn_id: 1}, ["connections"]) for name, conn_id in ids.items()},
+        )
 
     def test_default_args_that_cannot_be_read_in_full(self):
         data, summary = outputs(
@@ -1142,10 +1146,10 @@ class CountedOrSaidNot(unittest.TestCase):
                 EXTENDED["pool"] = "p"
 
                 with DAG("built", default_args=company.defaults()): pass
-                with DAG("in_part", default_args={**company.more(), "x_conn_id": "y"}): pass
+                with DAG("in_part", default_args={**company.more(), "sla": 1}): pass
                 with DAG("extended", default_args=EXTENDED): pass
                 if company.PRODUCTION:
-                    CHOSEN = {"mysql_conn_id": "shop"}
+                    CHOSEN = {"depends_on_past": True}
                 else:
                     CHOSEN = {}
                 with DAG("chosen", default_args=CHOSEN): pass
@@ -1208,7 +1212,7 @@ class CountedOrSaidNot(unittest.TestCase):
                 "pod": ([image], []),
                 "box": ([image], []),
                 "shell": ([], ["shell commands"]),
-                "hosted": ([image, "connections"], []),
+                "hosted": ([image], ["connections"]),
             },
         )
 
@@ -1280,15 +1284,16 @@ class CountedOrSaidNot(unittest.TestCase):
         )
 
     def test_a_notifier_takes_its_default_connection(self):
-        data, summary = outputs(
+        data, _ = outputs(
             main="""
                 from airflow.sdk import DAG
                 from airflow.providers.slack.notifications.slack import send_slack_notification
                 with DAG("a", on_failure_callback=send_slack_notification(text="x")): pass
             """
         )
-        self.assertEqual(verdicts(data), {"a": ("blocked", ["connections"])})
-        self.assertIn("\n0 of 1 DAGs were read in full", summary)
+        self.assertEqual(data["dags"][0]["connections"], {"not named": 1})
+        gaps = {gap["needs"]: gap["dags"] for gap in data["totals"]["gaps"]}
+        self.assertEqual(gaps, {"callbacks on success or failure": 1, "connections": 1})
 
     def test_the_function_inside_partial_is_scanned(self):
         dag = one("""
@@ -1456,7 +1461,9 @@ class CountedOrSaidNot(unittest.TestCase):
         """)
         self.assertNotIn("airflow.operators", str(dag["providers"]) + str(dag["provider_classes"]))
         self.assertIn("(old import paths) PostgresHook", dag["provider_classes"])
-        self.assertEqual(dag["partly"], ["operators and hooks under old import paths"])
+        self.assertEqual(
+            dag["partly"], ["connections", "operators and hooks under old import paths"]
+        )
 
     def test_a_calendar_interval_is_not_a_fixed_one(self):
         data, _ = outputs(
@@ -3373,7 +3380,6 @@ class ProductionStyles(unittest.TestCase):
         data, summary = outputs(**PRODUCTION)
         provider = "operators and hooks of airflow.providers."
         missing = {
-            "connections": 9,
             "a container image of a task's own": 2,
             "sensors": 2,
             "trigger rule none_failed_min_one_success": 2,
@@ -3383,6 +3389,7 @@ class ProductionStyles(unittest.TestCase):
             "waiting for another DAG": 1,
         }
         partly = {
+            "connections": 9,
             "Variables read by tasks": 4,
             "the run's time": 4,
             "shell commands": 3,
@@ -3411,12 +3418,23 @@ class ProductionStyles(unittest.TestCase):
         # The factory's computed id, and an import of a module that Airflow 3 does not have.
         self.assertIn("2 DAGs have parts that could not be read", summary)
         self.assertEqual(
-            sorted(d["dag_id"] for d in data["dags"] if not d["blocked_by"]),
-            ["by_variables", "by_xcom", "daily_ru"],
+            {d["dag_id"]: d["classification"] for d in data["dags"] if not d["blocked_by"]},
+            {
+                "by_variables": "needs_inputs",
+                "by_xcom": "convertible",
+                "clean": "convertible",
+                "daily_ru": "convertible",
+                "exports": "convertible",
+                "from_files": "convertible",
+                "grouped": "convertible",
+                "(computed)": "unknown",  # the factory
+                "nightly": "manual",  # `schedule_interval`
+            },
         )
         self.assertIn(
-            "\n3 of 15 DAGs were read in full and need nothing that is missing; "
-            "0 more could not be settled.\nOf the 3: 2 convertible, 1 need inputs.",
+            "\n7 of 15 DAGs were read in full and need nothing that is missing; "
+            "2 more could not be settled.\nOf the 7: 6 convertible, 1 need inputs. "
+            "Of the 2: 1 unknown, 1 manual.",
             summary,
         )
         # What is found by following the code is also found by the names alone.

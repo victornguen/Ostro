@@ -492,7 +492,7 @@ NO_ASSETS = "no assets"
 NO_OTHER_FLOW = "no dependency between flows"
 NO_DEADLINES = "no deadlines"
 # What there is for the connections of Airflow: to change the row, change this line.
-CONNECTIONS = (MISSING, "no store of connections; the SDK has no secrets")
+CONNECTIONS = (PARTLY, "`connection()` reads Airflow's own text of one; no hooks")
 OWN_SCHEDULES = "cron, daily and every only"
 NO_OPERATORS = "no operator library: a task calls the library itself"
 RUN_TIME = "the run's time"

@@ -2,13 +2,15 @@
 
 from .authoring import Limit, Retry, after, container, flow, task
 from .compiler import Compiled, CompileError, compile_flow
-from .runtime import Context, context
+from .connections import Connection
+from .runtime import Context, connection, context, secret
 from .schedule import cron, daily, every
 from .types import Ref, Schema, Table
 
 __all__ = [
     "CompileError",
     "Compiled",
+    "Connection",
     "Context",
     "Limit",
     "Ref",
@@ -17,11 +19,13 @@ __all__ = [
     "Table",
     "after",
     "compile_flow",
+    "connection",
     "container",
     "context",
     "cron",
     "daily",
     "every",
     "flow",
+    "secret",
     "task",
 ]

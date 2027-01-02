@@ -210,18 +210,18 @@ MUTANTS = [
     Mutant(
         "dispatch asks once for a pool's room, so tasks behind its last place reserve limits",
         ATTEMPTS,
-        "needs.filter(|_| self.pick_agent(&pool, None).is_some()) else { break };\n",
-        "needs.filter(|_| self.pick_agent(&pool, None).is_some()) else {\n"
+        "if needs.is_empty() || self.pick_agent(&pool, &[]).is_none() {\n"
+        "                        break;\n",
+        "if needs.is_empty() || self.pick_agent(&pool, &[]).is_none() {\n"
         "                        if !room { break }\n"
         "                        self.state.block(run, task, &mut reserved);\n"
-        "                        continue;\n"
-        "                    };\n",
+        "                        continue;\n",
         (
             (
                 ATTEMPTS,
                 "            let mut lacking = BTreeSet::new();\n",
                 "            let mut lacking = BTreeSet::new();\n"
-                "            let room = self.pick_agent(&pool, None).is_some();\n",
+                "            let room = self.pick_agent(&pool, &[]).is_some();\n",
             ),
         ),
     ),
@@ -229,12 +229,12 @@ MUTANTS = [
         "work goes to an agent without the feature it needs",
         ATTEMPTS,
         "let Some(agent) = self.pick_agent(&pool, needs) else {",
-        "let Some(agent) = self.pick_agent(&pool, None) else {",
+        "let Some(agent) = self.pick_agent(&pool, &[]) else {",
     ),
     Mutant(
         "an assignment is sent again to an agent that came back without the feature",
         ATTEMPTS,
-        "if !self.can_run(&agent, token.run) {",
+        "if !self.can_run(&agent, token) {",
         "if false {",
     ),
     Mutant(
@@ -246,14 +246,14 @@ MUTANTS = [
     Mutant(
         "a task that waits for a feature holds up its pool",
         ATTEMPTS,
-        "                    lacking.insert(feature);\n                    continue;\n",
-        "                    lacking.insert(feature);\n                    break;\n",
+        "                    lacking.insert(needs);\n                    continue;\n",
+        "                    lacking.insert(needs);\n                    break;\n",
     ),
     Mutant(
         "a task that waits for a feature reserves limits",
         ATTEMPTS,
-        "                    lacking.insert(feature);\n",
-        "                    lacking.insert(feature);\n"
+        "                    lacking.insert(needs);\n",
+        "                    lacking.insert(needs);\n"
         "                    self.state.block(run, task, &mut reserved);\n",
     ),
     Mutant(

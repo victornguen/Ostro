@@ -87,6 +87,7 @@ pub fn random(rng: &mut Rng, number: usize, pool: &str, packed: bool, lease: Opt
             limits,
             resources: json!({}),
             mode: Mode::Warm,
+            secrets: Vec::new(),
         });
     }
     let schedule = rng.chance(60).then(|| Schedule::Every {

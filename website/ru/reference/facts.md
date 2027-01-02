@@ -50,7 +50,7 @@ description: Все виды фактов, которые лидер может 
 | --- | --- |
 | `flow` | object: скомпилированный поток |
 
-Скомпилированный поток — это то, что `compile` записывает в `<flow id>.json`: `format` (2), `id`, `namespace`, `version`, `image`, `pool`, `params`, `schedule`, `catch_up`, `max_active_runs`, `max_active_tasks` и `tasks`. У задачи есть `id`, `kind`, `entrypoint`, `code_hash`, `inputs`, `after`, `rule`, `outputs`, `retry`, `timeout_ms`, `lease_ms`, `limits`, `resources` и `mode`.
+Скомпилированный поток — это то, что `compile` записывает в `<flow id>.json`: `format` (2), `id`, `namespace`, `version`, `image`, `pool`, `params`, `schedule`, `catch_up`, `max_active_runs`, `max_active_tasks` и `tasks`. У задачи есть `id`, `kind`, `entrypoint`, `code_hash`, `inputs`, `after`, `rule`, `outputs`, `retry`, `timeout_ms`, `lease_ms`, `limits`, `resources` и `mode`, а также `secrets`, список имен, если объявляет секреты.
 
 Свертка: новый поток создается неактивным; версия сохраняется.
 
@@ -368,13 +368,14 @@ def hello(name: str = "world") -> None:
 
 | Поле | Тип |
 | --- | --- |
-| `feature` | `"failure-cause"`, `"attempt-times"` или `"schedule-pause"` |
+| `feature` | `"failure-cause"`, `"attempt-times"`, `"schedule-pause"` или `"secrets"` |
 
 | Возможность | Что разрешает |
 | --- | --- |
 | `failure-cause` | Сбой, о котором сообщил агент, может быть отнесен на счет платформы, а в `task_failed` есть `reason`. |
 | `attempt-times` | Состояние хранит, когда была назначена, начата и закончена последняя попытка каждой задачи и когда началась отмена запуска. |
 | `schedule-pause` | Факт `schedule_paused`. |
+| `secrets` | У задачи зарегистрированного потока может быть поле `secrets`. |
 
 Свертка: возможность включена. Она никогда не выключается.
 

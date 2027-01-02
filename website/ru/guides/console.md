@@ -138,7 +138,7 @@ Overview показывает незавершенные запуски: сна�
 | Needs W of limit `x`, which holds only C. | она никогда не поместится: увеличьте лимит или уменьшите вес |
 | No agent of pool `p` is connected. | запустите агента этого пула |
 | No agent of pool `p` has room. | добавьте агентов или емкость |
-| Needs the feature `f`, which no agent of pool `p` has, of N connected. | для `code` см. [«Опубликовать код вместе с потоком»](/ru/guides/published-code) |
+| Needs the feature `f`, which no agent of pool `p` has, of N connected. | для `code` см. [«Опубликовать код вместе с потоком»](/ru/guides/published-code), для `secrets` — [«Секреты и подключения»](/ru/guides/secrets-and-connections) |
 | Sent to `a`, which has not accepted it yet. | агент готовит задачу или не может ее подготовить |
 | Waiting for `a` to stop `t`. | задача, которой велено остановиться, еще не завершилась |
 | Attempt N failed: the reason. Retries at T. | пауза перед повтором |

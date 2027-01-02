@@ -365,6 +365,7 @@ impl Model {
                 assert!(self.enabled_at.is_none(), "invariant 4: a feature was enabled twice");
                 self.enabled_at = Some(seq);
             }
+            Fact::FeatureEnabled { feature: Feature::Secrets, .. } => unreachable!("no flow here declares secrets"),
         }
     }
 

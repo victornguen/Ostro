@@ -8,7 +8,7 @@ description: One timing comparison with Airflow 3.4.1 on one laptop, with empty 
 One comparison has been made, of the time and the resources that each system spends on a task that does nothing. It says nothing of tasks that do work, of other Airflow executors, or of %product% running an Airflow DAG, which was not done. The report is `docs/evidence/airflow-speed.md`, with its raw output beside it.
 
 ::: warning
-%product% is an early prototype, not usable yet. It lacks much of what Airflow does.
+%product% is an early prototype, not usable yet. It lacks much of what Airflow does. The values of Airflow connections [can be taken over](/guides/secrets-and-connections#take-over-your-airflow-connections); hooks cannot.
 :::
 
 ## What ran

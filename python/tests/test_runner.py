@@ -491,7 +491,7 @@ def no_url_in_output(test: unittest.TestCase, agent: Agent, store: Store) -> Non
 class Host(unittest.TestCase):
     def test_the_host_says_who_it_is_first(self):
         agent = Agent(self, MODULE)
-        self.assertEqual(agent.first, {"host": {"protocol": 1}})
+        self.assertEqual(agent.first, {"host": {"protocol": 1, "features": ["secrets"]}})
 
     def test_the_host_exits_when_its_connection_closes(self):
         agent = Agent(self, MODULE)
@@ -542,7 +542,7 @@ class Host(unittest.TestCase):
 
     def test_a_module_that_cannot_be_imported_breaks_only_its_tasks(self):
         agent = Agent(self, "tests.flows.missing", MODULE)
-        self.assertEqual(agent.first, {"host": {"protocol": 1}})
+        self.assertEqual(agent.first, {"host": {"protocol": 1, "features": ["secrets"]}})
         self.assertEqual(agent.run("positional", [value("a", 4)]), returned(42))
         # They say why, though the module was named: nothing more is to be named.
         self.assertEqual(
@@ -1220,6 +1220,59 @@ def appears(path: Path) -> str:
     return text.strip()
 
 
+class Secrets(unittest.TestCase):
+    """What a task declares and is given with `start`. Every value is made up."""
+
+    GIVEN: typing.ClassVar = {"db": "postgres://ann:made%2Fup@db.example.com/sales", "key": "a\nb "}
+
+    def test_a_python_task_reads_what_it_was_given_and_nothing_else(self):
+        agent = Agent(self, MODULE)
+        self.assertEqual(agent.first, {"host": {"protocol": 1, "features": ["secrets"]}})
+        answer = agent.run("reads_secrets", secrets=self.GIVEN)
+        self.assertEqual(answer, returned(["a\nb ", "made/up", "ann"]))
+        retry, reason = failure(agent.run("reads_secrets", secrets={"key": "x"}))
+        self.assertEqual(
+            (retry, reason),
+            (
+                True,
+                "LookupError: the task does not declare the secret `db`: add it to the task's "
+                '`secrets`, as in @task(secrets=["db"])',
+            ),
+        )
+        _, reason = failure(agent.run("reads_secrets"))
+        self.assertIn("does not declare the secret `key`", reason)
+
+    def test_a_secret_that_is_no_connection_fails_the_task_and_is_not_quoted(self):
+        _, reason = failure(
+            Agent(self, MODULE).run("reads_secrets", secrets={"key": "x", "db": "x://made:up@h:z"})
+        )
+        self.assertIn("ValueError: the secret `db` is not a connection: it is not a", reason)
+        self.assertNotIn("made", reason)
+
+    def test_a_command_gets_files_that_are_its_users_alone_and_go_with_the_attempt(self):
+        agent = Agent(self, MODULE, env={"OSTRO_SECRETS_IN": "stale"})
+        script = (
+            'cd "$OSTRO_SECRETS_IN"; pwd > ../out/where; ls -ld . * | cut -c1-10 > ../out/modes; '
+            "cp key ../out/key; env > ../out/env; ls ../out > /dev/null; "
+            f"cp -R ../out {agent.directory}/seen; " + formats('"%s"', "$(pwd -P)")
+        )
+        directory = answered(agent, script, secrets=self.GIVEN)["result"]["outputs"][0]["value"]
+        seen = agent.directory / "seen"
+        self.assertEqual((seen / "key").read_bytes(), b"a\nb ")
+        self.assertEqual((seen / "modes").read_text().split(), ["drwx------"] + ["-rw-------"] * 2)
+        self.assertNotIn("made", (seen / "env").read_text())
+        self.assertEqual(Path(directory).name, "secrets")
+        self.assertFalse(Path(directory).parent.exists())
+        # Without any: not what the agent's own environment says.
+        script = formats('"%s"', "${OSTRO_SECRETS_IN-none}")
+        self.assertEqual(answered(agent, script), returned("none"))
+
+    def test_outside_a_task_there_is_none(self):
+        for call in (ostro.secret, ostro.connection):
+            with self.assertRaisesRegex(LookupError, "only inside a running task"):
+                call("crm")
+
+
 class Commands(unittest.TestCase):
     """A command task: the task process starts a program and speaks for it."""
 
@@ -1374,6 +1427,13 @@ class Commands(unittest.TestCase):
         failure(agent.start(process, outputs=INLINE))
         lines = agent.log(process.id).read_text().splitlines()
         self.assertEqual(lines, ["to stdout", "to stderr", "the command exited with status 2"])
+        # Whole in the log, where a secret is looked for: one that the reason's bound cut in two
+        # would not be found there.
+        name = "x" * (runner.LONGEST_REASON + 100)
+        process = sh(agent, outputs_of(**{name: {"value": 1}}))
+        _, reason = failure(agent.start(process, outputs=INLINE))
+        self.assertEqual(len(reason), runner.LONGEST_REASON)
+        self.assertTrue(f"`{name}`" in agent.log(process.id).read_text(), "the log has a cut one")
 
     def test_the_attempts_directory_is_gone_before_the_answer(self):
         agent = Agent(self, MODULE)

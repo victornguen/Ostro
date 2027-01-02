@@ -53,7 +53,7 @@ pub fn emptied(agent: &Path) -> io::Result<PathBuf> {
 pub async fn have(directory: &Path, digest: &str, storage: &Storage, at: SystemTime) -> Had {
     let file = directory.join(format!("{digest}.zip"));
     let (kept, expected) = (file.clone(), digest.to_owned());
-    let checked = apart(move || {
+    let checked = apart("code", move || {
         let right = is_right(&kept, &expected);
         if !right {
             discard(&kept);
@@ -82,7 +82,7 @@ pub async fn have(directory: &Path, digest: &str, storage: &Storage, at: SystemT
     };
     let (kept, expected) = (file.clone(), digest.to_owned());
     // Hashed there too: this much would hold up a thread of the runtime.
-    match apart(move || (sha256(&bytes) == expected).then(|| keep(&kept, &bytes))).await {
+    match apart("code", move || (sha256(&bytes) == expected).then(|| keep(&kept, &bytes))).await {
         Ok(Some(Ok(()))) => Had::Ready(file),
         Ok(None) => Had::Refused(format!("the code under {digest} in the bucket is not what its digest says")),
         Ok(Some(Err(error))) | Err(error) => unkept(digest, &error),
@@ -95,9 +95,9 @@ fn unkept(digest: &str, error: &io::Error) -> Had {
 }
 
 /// `work` on a thread of its own, not on the runtime's: the end of the agent would wait for those while a disk hangs.
-async fn apart<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> io::Result<T> {
+pub async fn apart<T: Send + 'static>(name: &str, work: impl FnOnce() -> T + Send + 'static) -> io::Result<T> {
     let (done, result) = oneshot::channel();
-    std::thread::Builder::new().name("code".into()).spawn(move || drop(done.send(work())))?;
+    std::thread::Builder::new().name(name.into()).spawn(move || drop(done.send(work())))?;
     result.await.map_err(io::Error::other)
 }
 

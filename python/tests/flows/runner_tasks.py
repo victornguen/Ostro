@@ -60,6 +60,12 @@ def _exact[T](value: T, kind: type) -> T:
     return value
 
 
+@task(secrets=["db", "key"])
+def reads_secrets() -> list[str]:
+    key, found = ostro.secret("key"), ostro.connection("db")
+    return [key, found.password or "", found.login or ""]
+
+
 @task
 def echo_int(value: int) -> int:
     return _exact(value, int)

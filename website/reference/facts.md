@@ -60,7 +60,7 @@ Kind `flow_registered`. Written when a version of a flow is published that the c
 The compiled flow is what `compile` writes to `<flow id>.json`: `format` (2), `id`, `namespace`, `version`, `image`,
 `pool`, `params`, `schedule`, `catch_up`, `max_active_runs`, `max_active_tasks` and `tasks`. A task has `id`, `kind`,
 `entrypoint`, `code_hash`, `inputs`, `after`, `rule`, `outputs`, `retry`, `timeout_ms`, `lease_ms`, `limits`,
-`resources` and `mode`.
+`resources` and `mode`, and `secrets`, a list of names, if it declares any.
 
 Fold: the flow is created if it is new, inactive, and the version is kept.
 
@@ -398,13 +398,14 @@ Kind `feature_enabled`. Written when you [enable a feature](/reference/cli#enabl
 
 | Field | Type |
 | --- | --- |
-| `feature` | `"failure-cause"`, `"attempt-times"` or `"schedule-pause"` |
+| `feature` | `"failure-cause"`, `"attempt-times"`, `"schedule-pause"` or `"secrets"` |
 
 | Feature | What it allows |
 | --- | --- |
 | `failure-cause` | An agent's failure can be the platform's, and `task_failed` carries a `reason`. |
 | `attempt-times` | The state keeps when each latest attempt was assigned, started and ended, and when a run's cancellation began. |
 | `schedule-pause` | The fact `schedule_paused`. |
+| `secrets` | A task of a registered flow may have `secrets`. |
 
 Fold: the feature is on. It is never turned off.
 

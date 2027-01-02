@@ -72,8 +72,12 @@ export function remarkText(remark: Remark | undefined): RemarkText {
     }
     case "featureMissing": {
       const { pool, feature, connected } = why.value;
+      // Two that no agent has together come as one name.
+      const setting = feature.split(" and ").includes("secrets")
+        ? " An agent has it once OSTRO_SECRETS is set there."
+        : "";
       return {
-        text: `Needs the feature ${feature}, which no agent of pool ${pool} has, of ${connected} connected.`,
+        text: `Needs the feature ${feature}, which no agent of pool ${pool} has, of ${connected} connected.${setting}`,
         when: "Nothing takes this task until an agent that has it connects.",
       };
     }

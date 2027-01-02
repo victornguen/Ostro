@@ -6,8 +6,9 @@ mod bench;
 use std::collections::BTreeSet;
 
 use bench::*;
-use ostro_core::ir::Flow;
-use ostro_core::leader::{ACCEPT_MS, Build, Effect, Input, LEASE_MARGIN_MS, Phase, Reply};
+use ostro_core::fact::Feature;
+use ostro_core::ir::{Flow, Ir, IrError};
+use ostro_core::leader::{ACCEPT_MS, Build, Effect, Input, LEASE_MARGIN_MS, Phase, Refusal, Reply};
 use ostro_core::model::RunId;
 use ostro_core::state::{Block, Room, TaskState};
 use serde_json::json;
@@ -125,9 +126,9 @@ fn a_feature_that_no_agent_has_is_told_before_any_limit_and_keeps_none() {
     let state = bench.leader.state();
     let lacks = |run| ((run, 0), Block::FeatureMissing { feature: "code".into() });
     let room = |lacking| {
-        move |pool: &str, needs: Option<&str>| {
+        move |pool: &str, needs: &[&str]| {
             assert_eq!(pool, "p");
-            if needs == Some("code") { lacking } else { Room::Free }
+            if needs == ["code"] { lacking } else { Room::Free }
         }
     };
     assert_eq!(state.blocks(room(Room::Lacking)), [lacks(small), lacks(packed)].into());
@@ -185,6 +186,102 @@ fn inv9_an_attempt_recorded_as_running_is_not_started_without_the_feature_and_ke
     assert_eq!(bench.leader.state().limits()["x"].held, 2);
     bench.wait_until(T0 + 5 * MINUTE + LEASE_MARGIN_MS);
     assert_eq!(state(&bench, run), (TaskState::Assigned, Some("new")));
+}
+
+/// A flow of one task that reads secret `crm`.
+fn reading(id: &str, packed: bool) -> Flow {
+    let image = if packed { format!("code:sha256:{}", "0".repeat(64)) } else { "local".to_owned() };
+    flow(vec![task("t", json!({"secrets": ["crm"]}))], json!({"id": id, "image": image}))
+}
+
+#[test]
+fn a_flow_with_secrets_is_refused_until_the_journal_may_hold_them() {
+    let mut bench = Bench::new();
+    let refused = Reply::Refused(Refusal::FeatureOff(Feature::Secrets));
+    assert_eq!(bench.send(Input::PutFlow(reading("r", false))).reply, refused);
+    assert!(bench.journal.is_empty() && bench.leader.state().flows().is_empty(), "nothing of it is recorded");
+    bench.send(Input::PutFlow(taking("plain", false, 1)));
+    assert_eq!(bench.out.reply, Reply::Done, "a flow without secrets needs nothing");
+
+    bench.send(Input::EnableFeature { name: "secrets".into() });
+    assert_eq!(bench.send(Input::PutFlow(reading("r", false))).reply, Reply::Done);
+    assert_eq!(bench.leader.state().flows()["r"].current().unwrap().tasks()[0].secrets, ["crm"]);
+}
+
+/// The names and no more: the core has nothing else of a secret to give.
+#[test]
+fn a_task_with_secrets_goes_to_an_agent_that_gives_them_with_their_names() {
+    let mut bench = Bench::new();
+    bench.send(Input::EnableFeature { name: "secrets".into() });
+    bench.send(Input::PutFlow(reading("r", false)));
+    bench.send(Input::PutFlow(reading("both", true)));
+    bench.agent_with("coded", 10, with(&["code"]));
+    let (run, both) = (trigger(&mut bench, "r", "k"), trigger(&mut bench, "both", "k"));
+    assert_eq!((state(&bench, run).0, state(&bench, both).0), (TaskState::Ready, TaskState::Ready));
+    bench.agent_with("secret", 10, with(&["secrets"]));
+    assert_eq!(state(&bench, run), (TaskState::Assigned, Some("secret")));
+    let assigned = bench.out.effects.iter().find_map(|effect| match effect {
+        Effect::Assign { work, .. } => Some(work.secrets.clone()),
+        _ => None,
+    });
+    assert_eq!(assigned.unwrap(), ["crm"]);
+    // One agent has the one feature and another the other: neither can run what needs both.
+    assert_eq!(state(&bench, both).0, TaskState::Ready);
+    bench.agent_with("able", 10, with(&["code", "secrets"]));
+    assert_eq!(state(&bench, both), (TaskState::Assigned, Some("able")));
+}
+
+#[test]
+fn what_a_task_waits_for_names_the_feature_that_is_missing() {
+    let mut bench = Bench::new();
+    bench.send(Input::EnableFeature { name: "secrets".into() });
+    bench.send(Input::PutFlow(reading("both", true)));
+    let run = trigger(&mut bench, "both", "k");
+    let told = |has: &'static [&'static [&'static str]]| {
+        let room = move |_: &str, needs: &[&str]| {
+            if has.iter().any(|agent| needs.iter().all(|need| agent.contains(need))) {
+                Room::Free
+            } else {
+                Room::Lacking
+            }
+        };
+        match bench.leader.state().blocks(room).remove(&(run, 0)) {
+            Some(Block::FeatureMissing { feature }) => Some(feature),
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(told(&[&["code"]]).as_deref(), Some("secrets"));
+    assert_eq!(told(&[&["secrets"]]).as_deref(), Some("code"));
+    assert_eq!(told(&[&["code"], &["secrets"]]).as_deref(), Some("code and secrets"), "each has one of the two");
+}
+
+#[test]
+fn the_names_of_secrets_are_checked() {
+    let check = |namespace: &str, secrets: serde_json::Value| {
+        let base = serde_json::to_value(reading("r", false).ir()).unwrap();
+        let task = task("t", json!({"secrets": secrets}));
+        let ir: Ir = serde_json::from_value(merge(base, &json!({"namespace": namespace, "tasks": [task]}))).unwrap();
+        Flow::new(ir).map(|_| ())
+    };
+    let many = |count: usize| json!((0..count).map(|n| format!("s{n}")).collect::<Vec<_>>());
+    let long = |length: usize| json!(["s".repeat(length)]);
+    for fine in [json!(["crm"]), json!(["a", "a-b_2"]), many(32), long(64)] {
+        assert_eq!(check("n", fine), Ok(()));
+    }
+    for name in ["", "A", "1a", "-a", "_a", "a.b", "a/b", "a b", "\u{e9}", &"s".repeat(65)] {
+        let wrong = Err(IrError::SecretName { task: "t".into(), name: name.into() });
+        assert_eq!(check("n", json!([name])), wrong, "{name:?}");
+    }
+    assert_eq!(
+        check("n", json!(["a", "b", "a"])),
+        Err(IrError::DuplicateSecret { task: "t".into(), name: "a".into() })
+    );
+    assert_eq!(check("n", many(33)), Err(IrError::TooManySecrets("t".into())));
+    // The namespace is half of where a secret is looked up, a directory's name for one.
+    for namespace in ["", ".", "..", "a/b", "../n", "n\n", "\u{e9}", &"n".repeat(251)] {
+        assert_eq!(check(namespace, json!(["a"])), Err(IrError::SecretNamespace(namespace.into())), "{namespace:?}");
+        assert_eq!(check(namespace, json!([])), Ok(()), "a flow without secrets is as it was");
+    }
 }
 
 /// Run in release: `cargo test --release -p ostro-core --locked --test features -- --ignored --nocapture`.

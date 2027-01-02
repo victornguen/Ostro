@@ -8,6 +8,7 @@ Other processes import the flow's module and run its tasks, which decides what a
   but not those of the script that Python was started with, nor one made inside a function.
 - `mock.patch` does not reach a task. Files, parameters and environment variables do, but of those
   that begin with `OSTRO_` only `OSTRO_COMMANDS`, the programs that command tasks may run.
+- A task's secrets are those that the test gives `run`, never those of whoever runs the test.
 - What tasks pass by reference is gone with the run, so `run` reads it into memory before.
 - Call `run` inside a test: at the top level of the flow's own module it would start itself again.
 """
@@ -105,6 +106,7 @@ def run(
     *,
     params: Mapping[str, object] | None = None,
     partition: str | None = None,
+    secrets: Mapping[str, str] | None = None,
     timeout: float = 60.0,
 ) -> Run:
     """Runs `flow` once, for real: what its tasks write, they write.
@@ -112,6 +114,10 @@ def run(
     `flow` is the decorated flow, or `"MODULE:FLOW"` as the command takes it. `params` are Python
     values, such as a date or a dataclass; `Run.text` has their names only. `partition` is as the
     command's `--partition`.
+
+    `secrets` are the secrets of the flow's namespace, `{"crm": "https://ann:word@example.com"}`. A
+    task that declares one that is not among them fails, as on a cluster. Give made-up ones: what a
+    task prints is in `Run.text` and `Outcome.printed` as it is, where a cluster's log has `***`.
 
     After `timeout` seconds, compiling included, the run is cancelled, and once its tasks have ended
     a `TimeoutError` has the last 200 lines of the text so far. They get 10 s to end before they are
@@ -142,6 +148,7 @@ def run(
             said.add,
             limit=timeout,
             path=_path(),
+            secrets=secrets or {},
             again=True,
             stored=functools.partial(_keep, kept),
         )

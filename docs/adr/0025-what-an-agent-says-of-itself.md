@@ -1,6 +1,6 @@
 # 0025. What an agent says of itself when it connects
 
-Status: accepted, 2026-12-30.
+Status: accepted, 2026-12-30; amended by 0037, for the feature `secrets` and for what the runner host can do.
 
 Agents and the control plane are not replaced at the same moment, so for a while agents of two builds serve one pool.
 Until now the leader could not tell them apart. It gave every task to the least loaded agent with room, whether or not
@@ -15,14 +15,14 @@ can. The leader takes at most 100 of them, each as long as any name. One that it
 nothing.
 
 **Features are strings, not an enum or a set of bits.** Agents are often newer than the leader, and a leader must be
-able to keep, log and show a name that it does not know. A number would need a table that both sides share, and in a
-log it would say nothing. There is no register of features either: the one name there is, `code`, stands beside the
-code that asks for it (`Flow::needs` in `crates/core/src/ir.rs`).
+able to keep, log and show a name that it does not know. A number would need a table that both sides share, and in a log
+it would say nothing. There is no register of features either: the names there are, `code` and since 0037 `secrets`,
+stand beside the code that asks for them (`Flow::needs` in `crates/core/src/ir.rs`).
 
-**Work that needs a feature goes only to an agent that said it.** One kind does today: a flow whose image begins with
-`code:`, which is packed code, needs `code`. An agent says it where its operator allows it (0026). One from before that
-would not fail such a task: it would run whatever its own runner host has under the same entrypoint. So the rule fails
-closed.
+**Work that needs a feature goes only to an agent that said it.** A flow whose image begins with `code:`, which is
+packed code, needs `code`; a task that declares secrets needs `secrets` (0037). An agent says `code` where its operator
+allows it (0026), and `secrets` where its operator says where they are. One from before `code` would not fail such a
+task: it would run whatever its own runner host has under the same entrypoint. So the rule fails closed.
 
 - A task that no connected agent of its pool can take stays ready. It takes no slot, reserves no limit, and the tasks
   behind it in the pool go out past it. It goes out when an agent with the feature connects.

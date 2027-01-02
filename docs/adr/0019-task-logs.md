@@ -1,6 +1,6 @@
 # 0019. Each attempt's output is a log of its own in object storage
 
-Status: accepted, 2026-12-27.
+Status: accepted, 2026-12-27; amended by 0037, for tasks that declare secrets.
 
 What tasks printed went to one file per agent, which the runner host and all its tasks shared (0010). Lines of
 different tasks were mixed in it, it grew without a bound, and it could be read only on the worker. A person who looks
@@ -160,8 +160,9 @@ own for one run on a developer's machine, reads these files and stops the agent 
   would not find them.
 - `OSTRO_LOCAL_STORAGE=yes` keeps values by reference as files of the agent's directory too (0013). It is no storage for
   logs: with it an attempt has a file of its own only if `OSTRO_KEEP_LOGS` is set, as without it.
-- Nothing is redacted: a secret that a task prints is in its file as printed. The file is its user's alone (mode 0600),
-  and it stays until someone removes it; the agent with the setting never does.
+- Nothing is redacted in it, the secrets that a task declares neither (0037): what a task prints is in its file as
+  printed. The file is its user's alone (mode 0600), and it stays until someone removes it; the agent with the setting
+  never does.
 - On Linux a file can shrink while its attempt runs ("Limits known" below).
 
 `OSTRO_STOP_WITH_STDIN=yes` makes the end of standard input, or a failure to read it, stop the agent as SIGTERM does.
@@ -178,11 +179,11 @@ It is for a pipe that the other program holds open.
 
 ## Limits known
 
-- **Nothing is redacted, and whoever reaches the console reads it.** Logs and tracebacks are stored and shown as they
-  were written: a traceback quotes lines of source and the exception's message, which may hold data. The SDK has no
-  notion of a secret value, so there is nothing to look for. The console has no sign-in (0015), so its address is all
-  that keeps readers out, as it is for values (0017) and source (0018); besides, whoever can read the bucket can read
-  the logs. The runner itself prints no storage URL.
+- **Only declared secrets are redacted, and whoever reaches the console reads the rest.** Since 2027-01-02 the values of
+  the secrets that a task declares are stored and shown as `***` (0037). Everything else is as it was written: a
+  traceback quotes lines of source and the exception's message, which may hold data. The console has no sign-in (0015),
+  so its address is all that keeps readers out, as it is for values (0017) and source (0018); besides, whoever can read
+  the bucket can read the logs. The runner itself prints no storage URL.
 - **The local file has no bound while its task writes.** `MOST_LOG_BYTES` bounds what is stored. The rest stays on the
   worker's disk until the attempt is over.
 - **A log can stay without an end**: when the agent never comes back on its directory, or comes back without storage
@@ -206,16 +207,16 @@ It is for a pipe that the other program holds open.
 - **Nothing expires.** Logs stay in the bucket until a rule of the bucket removes them.
 - **A subprocess that sends both its streams elsewhere holds no lock**, as before with the shared file.
 - **On Linux, a program that opens `/dev/stdout` or `/dev/stderr` anew with truncation empties the log**, as a shell's
-  `> /dev/stderr` does. When the agent sees the file shorter than what it has sent, or a chunk no longer as it was
-  tried first, it goes on from the file's beginning under the next number
+  `> /dev/stderr` does. When the agent sees the file shorter than what it has sent, or a chunk no longer as it was when
+  its end was chosen, it goes on from the file's beginning under the next number
   (`a_log_that_its_task_empties_goes_on_after_what_is_stored`, on macOS, where the test empties the file). What was
-  printed between its last look and the emptying is lost, and a file that has grown past that point by the next look
-  is not noticed. The agent writes the new place to the cursor only with the next chunk, before which it may have to
-  ask the store. If it dies before that, the next one goes on from the old place, or from the file's end if that is
-  shorter, and what the file holds before it is lost too. With a store that answers this is a matter of seconds; with
-  one that is away it can last as long as the outage. A kept file ("Kept on the worker") is emptied the same way: what
-  was printed before is gone, and whoever follows the file finds it shorter than what it has read. No flag on the
-  task's own descriptor prevents this: the program opens the file anew.
+  printed between its last look and the emptying is lost, and a file that has grown past that point by the next look is
+  not noticed; 0037 says what keeps a secret from being sent in part then. The agent writes the new place to the cursor
+  only with the next chunk, before which it may have to ask the store. If it dies before that, the next one goes on from
+  the old place, or from the file's end if that is shorter, and what the file holds before it is lost too. With a store
+  that answers this is a matter of seconds; with one that is away it can last as long as the outage. A kept file ("Kept
+  on the worker") is emptied the same way: what was printed before is gone, and whoever follows the file finds it
+  shorter than what it has read. No flag on the task's own descriptor prevents this: the program opens the file anew.
 - **A late request can change one chunk.** A request that stores chunk `n` gets no answer in 5 s. The task then empties
   its file. The agent asks for `n`, finds nothing and stores what the file holds now under that number. If the store
   completes the first request after that, `n` has the bytes from before the emptying. A reader then sees those, which

@@ -15,6 +15,7 @@ NAMES = {
     "ostro": [
         "CompileError",
         "Compiled",
+        "Connection",
         "Context",
         "Limit",
         "Ref",
@@ -23,12 +24,14 @@ NAMES = {
         "Table",
         "after",
         "compile_flow",
+        "connection",
         "container",
         "context",
         "cron",
         "daily",
         "every",
         "flow",
+        "secret",
         "task",
     ],
     "ostro.testing": ["LocalError", "Outcome", "Run", "run"],
@@ -39,11 +42,13 @@ NAMES = {
 CALLS = {
     "ostro.CompileError": ["problems"],
     "ostro.Compiled": ["ir", "limits", "sources"],
+    "ostro.Connection": ["type", "host", "port", "login", "password", "schema", "extra"],
     "ostro.Context": ["attempt", "idempotency_key", "partition", "params"],
     "ostro.Limit": ["name", "capacity"],
     "ostro.Retry": ["max_attempts=", "delay=", "backoff=", "max_delay="],
     "ostro.after": ["downstream", "*args:upstream"],
     "ostro.compile_flow": ["target", "*image", "*pool"],
+    "ostro.connection": ["name"],
     "ostro.container": ["*command", "*inputs", "*output=", "*image=", "*name=", "**options"],
     "ostro.context": [],
     "ostro.cron": ["expression", "*tz="],
@@ -56,14 +61,15 @@ CALLS = {
         "*max_active_tasks=",
         "*catch_up=",
     ],
+    "ostro.secret": ["name"],
     "ostro.task": ["/fn=", "**options"],
     "ostro.testing.Outcome": ["state", "attempts", "reason", "cause", "printed", "_read"],
     "ostro.testing.Run": ["end", "tasks", "path", "text", "facts"],
-    "ostro.testing.run": ["flow", "*params=", "*partition=", "*timeout="],
+    "ostro.testing.run": ["flow", "*params=", "*partition=", "*secrets=", "*timeout="],
 }
 
 # What `@task(...)` and `container(...)` take by name.
-TASK_OPTIONS = ["lease", "limits", "mode", "resources", "retry", "rule", "timeout"]
+TASK_OPTIONS = ["lease", "limits", "mode", "resources", "retry", "rule", "secrets", "timeout"]
 
 MARK = {
     inspect.Parameter.POSITIONAL_ONLY: "/",

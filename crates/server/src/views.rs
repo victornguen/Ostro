@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
 use ostro_core::fact::{Data, FEATURES, RunEnd};
-use ostro_core::ir::{self, Flow, TaskIr};
+use ostro_core::ir::{self, Flow, NEEDS, TaskIr};
 use ostro_core::leader::{self, Given, Leader};
 use ostro_core::model::{Ms, RunId};
 use ostro_core::schedule::Schedule;
@@ -72,12 +72,12 @@ pub struct Blocks {
     by_feature: bool,
 }
 
-/// Connected agents, and those of them with room, by pool and then by feature. Every agent of a pool is under the
-/// empty name, which no feature has.
-type Rooms = HashMap<String, HashMap<String, (u32, u32)>>;
+/// Connected agents, and those of them with room, by pool and then by the features they all have. Every agent of a pool
+/// is under no feature.
+type Rooms = HashMap<String, HashMap<&'static [&'static str], (u32, u32)>>;
 
-fn room(rooms: &Rooms, pool: &str, needs: Option<&str>) -> (u32, u32) {
-    rooms.get(pool).and_then(|rooms| rooms.get(needs.unwrap_or_default())).copied().unwrap_or_default()
+fn room(rooms: &Rooms, pool: &str, needs: &[&str]) -> (u32, u32) {
+    rooms.get(pool).and_then(|rooms| rooms.get(needs)).copied().unwrap_or_default()
 }
 
 impl Blocks {
@@ -87,8 +87,9 @@ impl Blocks {
             for agent in known.agents.iter().filter(|agent| agent.connected) {
                 let free = held(source.state, &agent.name) < agent.capacity;
                 let pool = rooms.entry(agent.pool.clone()).or_default();
-                for feature in agent.features.iter().map(String::as_str).chain([""]) {
-                    let (connected, with_room) = pool.entry(feature.to_owned()).or_default();
+                let has = |feature: &&str| agent.features.iter().any(|had| had == feature);
+                for needs in NEEDS.into_iter().filter(|needs| needs.iter().all(has)) {
+                    let (connected, with_room) = pool.entry(needs).or_default();
                     *connected += 1;
                     *with_room += u32::from(free);
                 }
@@ -96,10 +97,10 @@ impl Blocks {
             rooms
         });
         let by_feature = source.agents.is_none_or(|known| known.by_feature);
-        let room = |pool: &str, needs: Option<&str>| {
+        let room = |pool: &str, needs: &'static [&'static str]| {
             let Some(rooms) = rooms.as_ref() else { return Room::Unknown };
-            let needs = needs.filter(|_| by_feature);
-            match (room(rooms, pool, needs), room(rooms, pool, None)) {
+            let needs = if by_feature { needs } else { &[] };
+            match (room(rooms, pool, needs), room(rooms, pool, &[])) {
                 ((_, 1..), _) => Room::Free,
                 ((0, _), (1.., _)) => Room::Lacking,
                 _ => Room::Full,
@@ -715,13 +716,13 @@ impl<'a> View<'a> {
             TaskState::Ready => {
                 let (pool, blocks) = (flow.ir().pool.clone(), self.source.blocks());
                 let rooms = &blocks.rooms;
-                let room = |needs| rooms.as_ref().map(|rooms| room(rooms, &pool, needs)).unwrap_or_default();
+                let room = |needs: &[&str]| rooms.as_ref().map(|rooms| room(rooms, &pool, needs)).unwrap_or_default();
                 match self.held_back(run, position, task)? {
-                    Some(block) => blocked(block.clone(), room(None).0, pool),
+                    Some(block) => blocked(block.clone(), room(&[]).0, pool),
                     None => {
-                        let needs = flow.needs().filter(|_| blocks.by_feature);
+                        let needs = if blocks.by_feature { flow.needs(position) } else { &[] };
                         let ((connected, with_room), known) = (room(needs), rooms.is_some());
-                        let feature = needs.unwrap_or_default().to_owned();
+                        let feature = needs.join(" and ");
                         Why::PoolWait(console::PoolWait { pool, known, connected, with_room, feature })
                     }
                 }
@@ -1364,6 +1365,39 @@ pub mod tests {
         assert_eq!(node.why(2, 0), wait(true, 0, 0), "no agent at all");
         node.agents = None;
         assert_eq!(node.why(2, 0), wait(false, 0, 0));
+    }
+
+    /// A task may need two features at once: the packed code's and the secrets'. Only an agent with both can take it.
+    #[test]
+    fn a_task_that_declares_secrets_says_that_no_agent_of_its_pool_can_read_them() {
+        let secret = json!({"secrets": ["crm"]});
+        let image = format!("code:sha256:{}", "0".repeat(64));
+        for (image, packed) in [("image", false), (image.as_str(), true)] {
+            let mut node = Node::new(flow("f", &[task("a", secret.clone())], json!({"image": image})));
+            node.start(1);
+            node.ready(1, 0);
+            let with = |name: &str, features: &[&str]| proto::AgentInfo {
+                features: features.iter().map(|&feature| feature.into()).collect(),
+                ..agent(name, 5, None)
+            };
+            node.knows(vec![agent("plain", 5, None), with("packed", &["code"])], &[]);
+            let missing = |feature: &str, connected| {
+                let (pool, feature) = ("p".into(), feature.into());
+                Some(Why::FeatureMissing(console::FeatureMissing { pool, feature, connected }))
+            };
+            assert_eq!(node.why(1, 0), missing("secrets", 2));
+
+            node.knows(vec![with("packed", &["code"]), with("secretive", &["secrets"])], &[]);
+            let wait = |feature: &str, connected| {
+                let (pool, feature) = ("p".into(), feature.into());
+                Some(Why::PoolWait(console::PoolWait { pool, known: true, connected, with_room: connected, feature }))
+            };
+            let expected = if packed { missing("code and secrets", 2) } else { wait("secrets", 1) };
+            assert_eq!(node.why(1, 0), expected);
+
+            node.knows(vec![with("both", &["code", "secrets"])], &[]);
+            assert_eq!(node.why(1, 0), wait(if packed { "code and secrets" } else { "secrets" }, 1));
+        }
     }
 
     /// As during an upgrade, when this node is new and the leader is not yet.

@@ -46,6 +46,30 @@ def chain(day: date) -> None:
     next_day(read_sales(day))
 
 
+@task(secrets=["crm"])
+def signs_in() -> str:
+    found = ostro.connection("crm")
+    print(f"{found} with {found.password}")
+    return found.login or ""
+
+
+@task(secrets=["crm"])
+def tells() -> None:
+    raise RuntimeError(f"no entry with {ostro.secret('crm')}")
+
+
+@task(secrets=["crm"])
+def gives_away() -> str:
+    return ostro.secret("crm")
+
+
+@flow(namespace="test")
+def with_secrets() -> None:
+    signs_in()
+    tells()
+    gives_away()
+
+
 class Order(Schema):
     order_id: int
     day: date
@@ -168,6 +192,21 @@ class KitRuns(unittest.TestCase):
         self.assertEqual((never.reason, never.printed), ("upstream_failed", []))
         with self.assertRaisesRegex(LookupError, "`breaks` has no output: failed, ValueError"):
             _ = run.tasks["breaks"].output
+
+    def test_tasks_get_the_secrets_that_the_test_gives_and_no_others(self) -> None:
+        run = testing.run(with_secrets, secrets={"crm": "https://ann:made%2Dup@example.com"})
+        reads = run.tasks["signs_in"]
+        self.assertEqual((reads.state, reads.output), ("succeeded", "ann"), run.text)
+        self.assertEqual(len(reads.printed), 1, reads.printed)
+        self.assertIn("login='ann'", reads.printed[0])
+        self.assertTrue(reads.printed[0].endswith(" with made-up"), reads.printed)
+        self.assertEqual(run.tasks["tells"].reason, "RuntimeError: no entry with ***")
+        gives = run.tasks["gives_away"]
+        self.assertEqual((gives.state, gives.attempts, gives.cause), ("failed", 1, "user"))
+        self.assertIn("output `return` holds the secret `crm`", gives.reason or "")
+
+        none = testing.run(with_secrets).tasks["signs_in"]
+        self.assertEqual((none.reason, none.attempts), ("namespace `test` has no secret `crm`", 1))
 
     def test_a_run_out_of_time_ends_and_leaves_nothing(self) -> None:
         before, began = directories(), time.monotonic()

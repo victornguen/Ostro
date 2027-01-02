@@ -20,7 +20,8 @@ Task SDK runs the tasks while the agent plays its Execution API server. Why:
 Airflow compatibility, if it comes, is a later layer on top of this core, not part of it. `python/analyzer`,
 `python/compiler` and `python/oracle` are still in the tree; nothing in the new path uses the compiler or the oracle.
 
-2027-01-02: `python/compiler` and all of `python/oracle` but `cron.py` were removed; `python/analyzer` stayed.
+2027-01-02: `python/compiler` and all of `python/oracle` but `cron.py` were removed; `python/analyzer` stayed. The same
+day `python/oracle/connections.py` came, for how a connection is read (0037).
 
 ## Authoring and compiling
 
@@ -95,13 +96,13 @@ connection.
 
 | From | To | Message | When |
 | --- | --- | --- | --- |
-| host | agent | `host {protocol}` | first line, once; only from the process the agent started; another number than the agent's is refused (0025), and none where published code runs (0026) |
+| host | agent | `host {protocol, features}` | first line, once; `features` since 0037; only from the process the agent started; another number than the agent's is refused (0025), and none where published code runs (0026) |
 | agent | host | `fork {id, entrypoint}`, with storage also `log` | an assignment arrived; `entrypoint` is `module:function` or `{"command": [...]}` (0020); `log` is the file for its output (0019), and `code` that of the packed code it runs from, if it does (0026) |
 | host | agent | `forked {id, pid}` | the child leads its own process group; the host keeps no `id` |
 | host | agent | `exited {pid, status}` | a task process was reaped, before any later `forked` |
 | task | agent | `hello {id}` | first line of the task process's own connection; `id` is a secret per attempt |
 | task | agent | `ready`, or `broken {reason}` | its entrypoint is resolved, or could not be |
-| agent | task | `start {inputs, params, partition, attempt, idempotency_key, outputs}` | after `Start` and the record on disk |
+| agent | task | `start {inputs, params, partition, attempt, idempotency_key, outputs}`, and `secrets` if the task declares any (0037) | after `Start` and the record on disk |
 | task | agent | `result {outputs}`, or `failure {retry, reason}` | the function returned or raised |
 
 While its code runs, a task process may also ask for storage URLs for its values by reference, and it answers an

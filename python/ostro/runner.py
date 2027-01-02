@@ -85,6 +85,9 @@ SOCKET = "OSTRO_RUNNER_SOCKET"
 # The number of the protocol with the agent, which refuses a host that says another. It is raised by
 # a change that an agent written for the number before could not live with.
 PROTOCOL = 1
+# What this host can do beyond what every host of that number can. The agent forks no attempt that
+# declares secrets for one that does not say so: it would run it as if none were missing.
+FEATURES = ["secrets"]
 # The agent's own directory: command tasks have theirs under `work` in it.
 AGENT_DIR = "OSTRO_AGENT_DIR"
 MANIFEST = "manifest.json"  # what a command writes under its out directory
@@ -146,7 +149,7 @@ def host(modules: list[str]) -> None:
     signal.signal(signal.SIGCHLD, lambda _signal, _frame: None)
     agent = socket.socket(socket.AF_UNIX)
     agent.connect(os.environ[SOCKET])
-    _say(agent, {"host": {"protocol": PROTOCOL}})
+    _say(agent, {"host": {"protocol": PROTOCOL, "features": FEATURES}})
     # Directories of reaped task processes, each with its process group and until when to wait for
     # it to empty; and the processes that remove, of which the agent hears nothing.
     left: dict[Path, tuple[int, float]] = {}
@@ -451,7 +454,8 @@ def _run(
             idempotency_key=start["idempotency_key"],
             partition=start["partition"],
             params=start["params"],
-        )
+        ),
+        start.get("secrets", {}),
     )
     try:
         value = fn(*bound.args, **bound.kwargs)
@@ -880,7 +884,7 @@ def _run_command(
     agent: "_Agent", command: list[str], program: str, start: Message, logged: bool
 ) -> Message:
     """Runs a command task's command in a directory of the attempt's own, and answers for it."""
-    directory = None
+    directory, why = None, ""
     try:
         directory = _attempt_directory()
         inside, out = directory / "in", directory / "out"
@@ -897,9 +901,14 @@ def _run_command(
             "OSTRO_ATTEMPT": str(start["attempt"]),
             "OSTRO_IDEMPOTENCY_KEY": start["idempotency_key"],
         }
-        environment.pop("OSTRO_PARTITION", None)
+        for name in ("OSTRO_PARTITION", "OSTRO_SECRETS_IN"):
+            environment.pop(name, None)
         if start["partition"] is not None:
             environment["OSTRO_PARTITION"] = start["partition"]
+        if secrets := start.get("secrets"):
+            # Files and no variables: a program shows those to whatever it starts, and to every
+            # other process of this user.
+            environment["OSTRO_SECRETS_IN"] = str(_secret_files(directory / "secrets", secrets))
         _flush()
         # Its output is this process's, which is the attempt's log, and its process group too, so
         # that the agent's signals reach it.
@@ -916,17 +925,30 @@ def _run_command(
             raise _RetryError(f"the command {how}")
         answer: Message = {"result": {"outputs": _manifest(agent, out, start["outputs"])}}
     except (_UnfitError, _RetryError) as error:
-        answer = _failure(retry=isinstance(error, _RetryError), reason=str(error))
+        why = str(error)
+        answer = _failure(retry=isinstance(error, _RetryError), reason=why)
     except Exception as error:  # noqa: BLE001 - the system's: a full disk, a program it cannot start
-        answer = _failure(retry=True, reason=_reason(error))
+        why = _words(error)
+        answer = _failure(retry=True, reason=why)
     finally:
-        if directory is not None and (why := _remove(directory)) is not None:
-            _warn(why)
-    if logged and "failure" in answer:
-        # After the command's own lines, which say more than a reason can.
+        if directory is not None and (stayed := _remove(directory)) is not None:
+            _warn(stayed)
+    if logged and why:
+        # After the command's own lines, which say more than a reason can. Not cut as the reason is:
+        # the agent looks in the log for whole secrets.
         with contextlib.suppress(Exception):
-            print(answer["failure"]["reason"], file=sys.stderr)
+            print(why, file=sys.stderr)
     return answer
+
+
+def _secret_files(directory: Path, secrets: dict[str, str]) -> Path:
+    """A file for each, which goes with the attempt's directory."""
+    directory.mkdir(mode=0o700)
+    for name, text in secrets.items():
+        file = os.open(directory / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(file, "w", encoding="utf-8", newline="") as opened:
+            opened.write(text)
+    return directory
 
 
 def _work() -> Path | None:
@@ -1390,11 +1412,15 @@ def _failure(*, retry: bool, reason: str) -> Message:
 
 
 def _reason(error: BaseException) -> str:
+    return _bounded(_words(error))
+
+
+def _words(error: BaseException) -> str:
     try:
         message = str(error)
     except Exception:  # noqa: BLE001 - a task's own exception type may fail to print
         message = "<unprintable>"
-    return _bounded(f"{type(error).__name__}: {message}")
+    return f"{type(error).__name__}: {message}"
 
 
 def _bounded(text: str) -> str:

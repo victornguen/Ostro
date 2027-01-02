@@ -28,6 +28,8 @@ U32 = 2**32 - 1  # counts are u32 in the core
 I64 = range(-(2**63), 2**63)
 LEASE = timedelta(minutes=5)
 ID = re.compile(r"[A-Za-z0-9_.-]{1,250}")
+SECRET = re.compile(r"[a-z][a-z0-9_-]{0,63}")
+MOST_SECRETS = 32  # of one task; the core is the authority
 MODES = ("warm", "pod")
 RULES = ("all_success", "all_done", "any_failed")
 OUTPUT = "return"
@@ -230,7 +232,8 @@ def _task(node: Node, c: Compilation) -> dict[str, object]:
     output = signature.output if signature else None
     entrypoint, code_hash = _code(node, c)
     timeout = _option(node, "timeout", timedelta | types.NoneType, c)
-    return {
+    secrets = _secrets(_option(node, "secrets", list | tuple, c), node, c)
+    compiled: dict[str, object] = {
         "id": node.id,
         "kind": "python" if task.container is None else "container",
         "entrypoint": entrypoint,
@@ -254,6 +257,9 @@ def _task(node: Node, c: Compilation) -> dict[str, object]:
         "resources": _constant(_option(node, "resources", Mapping, c), None, c, node, None),
         "mode": _choice(_option(node, "mode", str, c), MODES, "mode", node, c),
     }
+    # Left out when there is none: a core from before secrets refuses a field it does not know, and
+    # every other flow keeps its bytes and its version.
+    return {**compiled, "secrets": secrets} if secrets else compiled
 
 
 # Each task option: its default, and how a message names what it must be.
@@ -265,6 +271,7 @@ OPTIONS: dict[str, tuple[object, str]] = {
     "timeout": (None, "a timedelta or None"),
     "rule": ("all_success", "one of " + ", ".join(RULES)),
     "lease": (LEASE, "a timedelta"),
+    "secrets": ((), "a list of names"),
 }
 
 
@@ -429,6 +436,25 @@ def _limits(uses: object, node: Node, c: Compilation) -> list[object]:
             )
         result.append({"name": name, "weight": weight})
     return result
+
+
+def _secrets(names: object, node: Node, c: Compilation) -> list[str]:
+    """Sorted: the order says nothing, so it must not change the version."""
+    result: set[str] = set()
+    for name in typing.cast(list[object], names):
+        if not isinstance(name, str) or not SECRET.fullmatch(name):
+            c.problem(
+                "the name of a secret must be 1 to 64 of a-z, 0-9, `_` and `-`, and start with a "
+                f"letter, not {_short(name)}",
+                node,
+            )
+        elif name in result:
+            c.problem(f"secret `{name}` is named twice", node)
+        else:
+            result.add(name)
+    if len(result) > MOST_SECRETS:
+        c.problem(f"declares {len(result)} secrets; a task may have {MOST_SECRETS}", node)
+    return sorted(result)
 
 
 def _catch_up(policy: object, c: Compilation) -> object:

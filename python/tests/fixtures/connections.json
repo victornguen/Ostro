@@ -1,0 +1,877 @@
+{
+ "versions": {
+  "apache-airflow-task-sdk": "1.4.1"
+ },
+ "rows": [
+  {
+   "text": "postgres://ann:word@db.example.com:5432/sales",
+   "connection": {
+    "type": "postgres",
+    "host": "db.example.com",
+    "port": 5432,
+    "login": "ann",
+    "password": "word",
+    "schema": "sales",
+    "extra": {}
+   }
+  },
+  {
+   "text": "postgresql://ann@db.example.com/sales",
+   "connection": {
+    "type": "postgres",
+    "host": "db.example.com",
+    "port": null,
+    "login": "ann",
+    "password": null,
+    "schema": "sales",
+    "extra": {}
+   }
+  },
+  {
+   "text": "  postgres://db.example.com\n",
+   "connection": {
+    "type": "postgres",
+    "host": "db.example.com",
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": "",
+    "extra": {}
+   }
+  },
+  {
+   "text": "my-own-type://db.example.com",
+   "connection": {
+    "type": "my_own_type",
+    "host": "db.example.com",
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": "",
+    "extra": {}
+   }
+  },
+  {
+   "text": "my_own_type://db.example.com",
+   "connection": {
+    "type": "",
+    "host": "",
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": "y_own_type//db.example.com",
+    "extra": {}
+   }
+  },
+  {
+   "text": "POSTGRES://ann:word@DB.Example.com/Sales",
+   "connection": {
+    "type": "postgres",
+    "host": "db.example.com",
+    "port": null,
+    "login": "ann",
+    "password": "word",
+    "schema": "Sales",
+    "extra": {}
+   }
+  },
+  {
+   "text": "http://",
+   "connection": {
+    "type": "http",
+    "host": "",
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": "",
+    "extra": {}
+   }
+  },
+  {
+   "text": "http://:8080",
+   "connection": {
+    "type": "http",
+    "host": "",
+    "port": 8080,
+    "login": null,
+    "password": null,
+    "schema": "",
+    "extra": {}
+   }
+  },
+  {
+   "text": "http://@:8080",
+   "connection": {
+    "type": "http",
+    "host": "",
+    "port": 8080,
+    "login": "",
+    "password": null,
+    "schema": "",
+    "extra": {}
+   }
+  },
+  {
+   "text": "//ann:word@db.example.com/x",
+   "connection": {
+    "type": "",
+    "host": "db.example.com",
+    "port": null,
+    "login": "ann",
+    "password": "word",
+    "schema": "x",
+    "extra": {}
+   }
+  },
+  {
+   "text": "db.example.com",
+   "connection": {
+    "type": "",
+    "host": "",
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": "b.example.com",
+    "extra": {}
+   }
+  },
+  {
+   "text": "fs:///",
+   "connection": {
+    "type": "fs",
+    "host": "",
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": "",
+    "extra": {}
+   }
+  },
+  {
+   "text": "fs://?path=%2Ftmp",
+   "connection": {
+    "type": "fs",
+    "host": "",
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": "",
+    "extra": {
+     "path": "/tmp"
+    }
+   }
+  },
+  {
+   "text": "aws://AKEY:a%2Fb%2Bc%3D@/?region_name=eu-west-1",
+   "connection": {
+    "type": "aws",
+    "host": "",
+    "port": null,
+    "login": "AKEY",
+    "password": "a/b+c=",
+    "schema": "",
+    "extra": {
+     "region_name": "eu-west-1"
+    }
+   }
+  },
+  {
+   "text": "x://ann%40example.com:p%40ss%3Aw%2Ford%25@db.example.com/a%2Fb",
+   "connection": {
+    "type": "x",
+    "host": "db.example.com",
+    "port": null,
+    "login": "ann@example.com",
+    "password": "p@ss:w/ord%",
+    "schema": "a/b",
+    "extra": {}
+   }
+  },
+  {
+   "text": "x://ann:one:two@db.example.com",
+   "connection": {
+    "type": "x",
+    "host": "db.example.com",
+    "port": null,
+    "login": "ann",
+    "password": "one:two",
+    "schema": "",
+    "extra": {}
+   }
+  },
+  {
+   "text": "x://ann:one@two@db.example.com",
+   "connection": {
+    "type": "x",
+    "host": "db.example.com",
+    "port": null,
+    "login": "ann",
+    "password": "one@two",
+    "schema": "",
+    "extra": {}
+   }
+  },
+  {
+   "text": "x://ann:@db.example.com",
+   "connection": {
+    "type": "x",
+    "host": "db.example.com",
+    "port": null,
+    "login": "ann",
+    "password": "",
+    "schema": "",
+    "extra": {}
+   }
+  },
+  {
+   "text": "x://:word@db.example.com",
+   "connection": {
+    "type": "x",
+    "host": "db.example.com",
+    "port": null,
+    "login": "",
+    "password": "word",
+    "schema": "",
+    "extra": {}
+   }
+  },
+  {
+   "text": "x://@db.example.com",
+   "connection": {
+    "type": "x",
+    "host": "db.example.com",
+    "port": null,
+    "login": "",
+    "password": null,
+    "schema": "",
+    "extra": {}
+   }
+  },
+  {
+   "text": "x://ann:wo+rd@db.example.com/sch+ema",
+   "connection": {
+    "type": "x",
+    "host": "db.example.com",
+    "port": null,
+    "login": "ann",
+    "password": "wo+rd",
+    "schema": "sch+ema",
+    "extra": {}
+   }
+  },
+  {
+   "text": "x://db.example.com/one/two/",
+   "connection": {
+    "type": "x",
+    "host": "db.example.com",
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": "one/two/",
+    "extra": {}
+   }
+  },
+  {
+   "text": "x://db.example.com/?a=1&b=two+words&c=%7B%22d%22%3A1%7D&empty=&a=2",
+   "connection": {
+    "type": "x",
+    "host": "db.example.com",
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": "",
+    "extra": {
+     "a": "2",
+     "b": "two words",
+     "c": "{\"d\":1}",
+     "empty": ""
+    }
+   }
+  },
+  {
+   "text": "x://db.example.com?a=1",
+   "connection": {
+    "type": "x",
+    "host": "db.example.com",
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": "",
+    "extra": {
+     "a": "1"
+    }
+   }
+  },
+  {
+   "text": "x://db.example.com/s?__extra__=%7B%22a%22%3A+%7B%22b%22%3A+%5B1%2C+null%5D%7D%7D",
+   "connection": {
+    "type": "x",
+    "host": "db.example.com",
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": "s",
+    "extra": {
+     "a": {
+      "b": [
+       1,
+       null
+      ]
+     }
+    }
+   }
+  },
+  {
+   "text": "x://db.example.com/s?__extra__=not+json&a=1",
+   "connection": {
+    "type": "x",
+    "host": "db.example.com",
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": "s",
+    "extra": {}
+   }
+  },
+  {
+   "text": "x://db.example.com/s?__extra__=%5B1%2C+2%5D",
+   "connection": {
+    "type": "x",
+    "host": "db.example.com",
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": "s",
+    "extra": [
+     1,
+     2
+    ]
+   }
+  },
+  {
+   "text": "x://db.example.com/s?__extra__=",
+   "connection": {
+    "type": "x",
+    "host": "db.example.com",
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": "s",
+    "extra": {}
+   }
+  },
+  {
+   "text": "x://db.example.com/s?&",
+   "connection": {
+    "type": "x",
+    "host": "db.example.com",
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": "s",
+    "extra": {}
+   }
+  },
+  {
+   "text": "x://db.example.com/s#part",
+   "connection": {
+    "type": "x",
+    "host": "db.example.com",
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": "s",
+    "extra": {}
+   }
+  },
+  {
+   "text": "x://%2Ftmp%2FSock/db",
+   "connection": {
+    "type": "x",
+    "host": "/tmp/Sock",
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": "db",
+    "extra": {}
+   }
+  },
+  {
+   "text": "x://ann:word@%2Ftmp%2FSock:5432/db",
+   "connection": {
+    "type": "x",
+    "host": "/tmp/Sock",
+    "port": 5432,
+    "login": "ann",
+    "password": "word",
+    "schema": "db",
+    "extra": {}
+   }
+  },
+  {
+   "text": "x://ann:word@%2Ftmp%3Aa/db",
+   "connection": {
+    "type": "x",
+    "host": "/tmp:a",
+    "port": null,
+    "login": "ann",
+    "password": "word",
+    "schema": "db",
+    "extra": {}
+   }
+  },
+  {
+   "text": "x://[::1]:5432/db",
+   "connection": {
+    "type": "x",
+    "host": "::1",
+    "port": 5432,
+    "login": null,
+    "password": null,
+    "schema": "db",
+    "extra": {}
+   }
+  },
+  {
+   "text": "x://[2001:DB8::1]",
+   "connection": {
+    "type": "x",
+    "host": "2001:db8::1",
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": "",
+    "extra": {}
+   }
+  },
+  {
+   "text": "http://https://api.example.com/v1",
+   "connection": {
+    "type": "http",
+    "host": "https://api.example.com",
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": "v1",
+    "extra": {}
+   }
+  },
+  {
+   "text": "http://https://ann:word@api.example.com:8443/v1?a=1",
+   "connection": {
+    "type": "http",
+    "host": "https://api.example.com",
+    "port": 8443,
+    "login": "ann",
+    "password": "word",
+    "schema": "v1",
+    "extra": {
+     "a": "1"
+    }
+   }
+  },
+  {
+   "text": "http://https://API.example.com",
+   "connection": {
+    "type": "http",
+    "host": "https://api.example.com",
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": "",
+    "extra": {}
+   }
+  },
+  {
+   "text": "http://http://api.example.com",
+   "connection": {
+    "type": "http",
+    "host": "",
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": "pi.example.com",
+    "extra": {}
+   }
+  },
+  {
+   "text": "x-y://https://api.example.com",
+   "connection": {
+    "type": "x_y",
+    "host": "https://api.example.com",
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": "",
+    "extra": {}
+   }
+  },
+  {
+   "text": "http://https://",
+   "connection": {
+    "type": "http",
+    "host": "",
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": "",
+    "extra": {}
+   }
+  },
+  {
+   "text": "x://пример.example.com/%D1%8F",
+   "connection": {
+    "type": "x",
+    "host": "пример.example.com",
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": "я",
+    "extra": {}
+   }
+  },
+  {
+   "text": "x://ann:%zz%4@db.example.com",
+   "connection": {
+    "type": "x",
+    "host": "db.example.com",
+    "port": null,
+    "login": "ann",
+    "password": "%zz%4",
+    "schema": "",
+    "extra": {}
+   }
+  },
+  {
+   "text": "x://ann:%ff@db.example.com",
+   "connection": {
+    "type": "x",
+    "host": "db.example.com",
+    "port": null,
+    "login": "ann",
+    "password": "�",
+    "schema": "",
+    "extra": {}
+   }
+  },
+  {
+   "text": "x://db.example.com:0/",
+   "connection": {
+    "type": "x",
+    "host": "db.example.com",
+    "port": 0,
+    "login": null,
+    "password": null,
+    "schema": "",
+    "extra": {}
+   }
+  },
+  {
+   "text": "x://a://b://c",
+   "connection": null
+  },
+  {
+   "text": "x://ann:word@db.example.com/?callback=https://api.example.com",
+   "connection": null
+  },
+  {
+   "text": "x://db.example.com:port/",
+   "connection": null
+  },
+  {
+   "text": "x://db.example.com:70000/",
+   "connection": null
+  },
+  {
+   "text": "x://[::1/db",
+   "connection": null
+  },
+  {
+   "text": "{}",
+   "connection": {
+    "type": null,
+    "host": null,
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": null,
+    "extra": {}
+   }
+  },
+  {
+   "text": "{\"conn_type\": \"postgresql\", \"host\": \"DB.example.com\", \"login\": \"ann\", \"password\": \"p@ss/w\", \"schema\": \"sales\", \"port\": 5432}",
+   "connection": {
+    "type": "postgres",
+    "host": "DB.example.com",
+    "port": 5432,
+    "login": "ann",
+    "password": "p@ss/w",
+    "schema": "sales",
+    "extra": {}
+   }
+  },
+  {
+   "text": " {\"conn_type\": \"my-own-type\", \"port\": \"5432\", \"description\": \"ours\"}\n",
+   "connection": {
+    "type": "my_own_type",
+    "host": null,
+    "port": 5432,
+    "login": null,
+    "password": null,
+    "schema": null,
+    "extra": {}
+   }
+  },
+  {
+   "text": "{\"conn_type\": \"\", \"host\": \"\", \"port\": 0, \"extra\": \"\"}",
+   "connection": {
+    "type": null,
+    "host": "",
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": null,
+    "extra": {}
+   }
+  },
+  {
+   "text": "{\"conn_type\": null, \"host\": null, \"port\": null, \"extra\": null}",
+   "connection": {
+    "type": null,
+    "host": null,
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": null,
+    "extra": {}
+   }
+  },
+  {
+   "text": "{\"host\": \"db.example.com\"}",
+   "connection": {
+    "type": null,
+    "host": "db.example.com",
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": null,
+    "extra": {}
+   }
+  },
+  {
+   "text": "{\"host\": \"https://api.example.com\", \"extra\": {\"a\": {\"b\": [1, null]}, \"c\": \"d\"}}",
+   "connection": {
+    "type": null,
+    "host": "https://api.example.com",
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": null,
+    "extra": {
+     "a": {
+      "b": [
+       1,
+       null
+      ]
+     },
+     "c": "d"
+    }
+   }
+  },
+  {
+   "text": "{\"extra\": \"{\\\"a\\\": 1}\"}",
+   "connection": {
+    "type": null,
+    "host": null,
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": null,
+    "extra": {
+     "a": 1
+    }
+   }
+  },
+  {
+   "text": "{\"extra\": \"not json\"}",
+   "connection": {
+    "type": null,
+    "host": null,
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": null,
+    "extra": {}
+   }
+  },
+  {
+   "text": "{\"extra\": [1, 2]}",
+   "connection": {
+    "type": null,
+    "host": null,
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": null,
+    "extra": [
+     1,
+     2
+    ]
+   }
+  },
+  {
+   "text": "{\"extra\": {}}",
+   "connection": {
+    "type": null,
+    "host": null,
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": null,
+    "extra": {}
+   }
+  },
+  {
+   "text": "{\"uri\": \"postgres://ann:word@db.example.com/sales?a=1\"}",
+   "connection": {
+    "type": "postgres",
+    "host": "db.example.com",
+    "port": null,
+    "login": "ann",
+    "password": "word",
+    "schema": "sales",
+    "extra": {
+     "a": "1"
+    }
+   }
+  },
+  {
+   "text": "{\"uri\": \"postgres://ann:word@db.example.com/sales\", \"extra\": null, \"port\": 0}",
+   "connection": {
+    "type": "postgres",
+    "host": "db.example.com",
+    "port": null,
+    "login": "ann",
+    "password": "word",
+    "schema": "sales",
+    "extra": {}
+   }
+  },
+  {
+   "text": "{\"uri\": null, \"host\": \"db.example.com\"}",
+   "connection": {
+    "type": null,
+    "host": "db.example.com",
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": null,
+    "extra": {}
+   }
+  },
+  {
+   "text": "{\"uri\": null}",
+   "connection": {
+    "type": null,
+    "host": null,
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": null,
+    "extra": {}
+   }
+  },
+  {
+   "text": "{\"port\": 5432.9}",
+   "connection": {
+    "type": null,
+    "host": null,
+    "port": 5432,
+    "login": null,
+    "password": null,
+    "schema": null,
+    "extra": {}
+   }
+  },
+  {
+   "text": "{\"port\": \" 5432 \"}",
+   "connection": {
+    "type": null,
+    "host": null,
+    "port": 5432,
+    "login": null,
+    "password": null,
+    "schema": null,
+    "extra": {}
+   }
+  },
+  {
+   "text": "{\"password\": 12345678, \"login\": 7}",
+   "connection": {
+    "type": null,
+    "host": null,
+    "port": null,
+    "login": 7,
+    "password": 12345678,
+    "schema": null,
+    "extra": {}
+   }
+  },
+  {
+   "text": "{\"host\": \"a\", \"host\": \"b\"}",
+   "connection": {
+    "type": null,
+    "host": "b",
+    "port": null,
+    "login": null,
+    "password": null,
+    "schema": null,
+    "extra": {}
+   }
+  },
+  {
+   "text": "{\"uri\": \"postgres://db.example.com\", \"login\": \"ann\"}",
+   "connection": null
+  },
+  {
+   "text": "{\"uri\": \"x://a://b://c\"}",
+   "connection": null
+  },
+  {
+   "text": "{\"conn_id\": \"crm\"}",
+   "connection": null
+  },
+  {
+   "text": "{\"type\": \"postgres\"}",
+   "connection": null
+  },
+  {
+   "text": "{\"port\": \"http\"}",
+   "connection": null
+  },
+  {
+   "text": "{\"port\": [1]}",
+   "connection": null
+  },
+  {
+   "text": "{\"conn_type\": 5}",
+   "connection": null
+  },
+  {
+   "text": "{\"host\": \"a\",}",
+   "connection": null
+  },
+  {
+   "text": "{",
+   "connection": null
+  },
+  {
+   "text": "",
+   "connection": null
+  },
+  {
+   "text": " \n",
+   "connection": null
+  }
+ ]
+}

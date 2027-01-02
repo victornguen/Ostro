@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bench::ops::{Op, apply, build_of, ops, prelude, shapes};
 use bench::*;
 use ostro_core::fact::Fact;
-use ostro_core::ir::Flow;
+use ostro_core::ir::NEEDS;
 use ostro_core::leader::{ACCEPT_MS, AgentInfo, Input, LEASE_MARGIN_MS};
 use ostro_core::model::RunId;
 use ostro_core::state::{Block, Room, State, TaskState};
@@ -59,9 +59,10 @@ fn blocked(state: &State) -> BTreeSet<(RunId, u16)> {
 }
 
 /// The room for a task of the pool with these needs, if `state` says what the agents hold.
-fn room(state: &State, bench: &Bench, pool: &str, needs: Option<&str>) -> Room {
+fn room(state: &State, bench: &Bench, pool: &str, needs: &[&str]) -> Room {
     let open = || bench.leader.agents().filter(|agent| agent.connected && agent.pool == pool);
-    let mut able = open().filter(|agent| needs.is_none_or(|feature| agent.build.features.contains(feature))).peekable();
+    let mut able =
+        open().filter(|agent| needs.iter().all(|&feature| agent.build.features.contains(feature))).peekable();
     if able.peek().is_none() && open().next().is_some() {
         return Room::Lacking;
     }
@@ -82,11 +83,14 @@ fn judged(state: &State, bench: &Bench) -> BTreeMap<(RunId, u16), Block> {
     let (mut now, mut reserved, mut blocks) = (state.clone(), BTreeSet::new(), BTreeMap::new());
     let ready = state.ready().iter().flat_map(|(pool, queue)| queue.iter().map(move |place| (pool, place)));
     for (pool, &(_, run, task)) in ready {
-        let needs = state.flow_of(run).and_then(Flow::needs);
+        let needs = state.flow_of(run).unwrap().needs(task);
         let room = room(&now, bench, pool, needs);
         let block = match room {
             Room::Free => now.block(run, task, &mut reserved),
-            Room::Lacking => Some(Block::FeatureMissing { feature: needs.unwrap().to_owned() }),
+            Room::Lacking => {
+                let one = needs.iter().find(|&&one| self::room(&now, bench, pool, &[one]) == Room::Lacking);
+                Some(Block::FeatureMissing { feature: one.map_or("code and secrets", |one| one).to_owned() })
+            }
             // Dispatch never came to it, so it is judged by the state alone, and keeps no limit from those behind it.
             _ => state.block(run, task, &mut BTreeSet::new()),
         };
@@ -299,37 +303,40 @@ fn what_a_walked_pool_hands_out_is_not_counted_for_one_that_is_not_walked() {
 
 #[test]
 fn what_a_pass_would_hold_back_is_what_dispatch_leaves_ready_and_why() {
-    /// Work without needs always has room. Packed code has it where `code` says so, and elsewhere only what the agents
-    /// of the random part give it: some room, none, or no agent with the feature at all.
-    fn roomy(bench: &mut Bench, code: [bool; 2]) {
-        for (pool, code) in ["p", "q"].into_iter().zip(code) {
+    /// Work without needs always has room. Work that needs a feature has it where `has` says so, and elsewhere only what
+    /// the agents of the random part give it: some room, none, or no agent with the feature at all.
+    fn roomy(bench: &mut Bench, has: [[bool; 2]; 2]) {
+        for (pool, has) in ["p", "q"].into_iter().zip(has) {
             let agent = format!("roomy-{pool}");
             bench.send(Input::AgentUp {
                 agent,
                 pool: pool.into(),
                 capacity: u32::MAX,
-                build: build_of(code),
+                build: build_of(has),
                 attempts: vec![],
             });
         }
     }
-    let (held_back, handed_out, lacking, packed_out) = (Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0));
-    let packed = |state: &State| {
-        left_ready(state).into_iter().filter(|(run, _)| state.flow_of(*run).and_then(Flow::needs).is_some()).count()
+    let (held_back, handed_out, lacking) = (Cell::new(0), Cell::new(0), Cell::new(0));
+    // By what they need, as `NEEDS` has it.
+    let needy_out = NEEDS.map(|_| Cell::new(0));
+    let needy = |state: &State, needs: &[&str]| {
+        let needs = |&(run, task): &(RunId, u16)| state.flow_of(run).unwrap().needs(task) == needs;
+        left_ready(state).into_iter().filter(needs).count()
     };
     let missing = |blocks: &BTreeMap<_, Block>| -> BTreeSet<(RunId, u16)> {
         let missing = blocks.iter().filter(|(_, block)| matches!(block, Block::FeatureMissing { .. }));
         missing.map(|(&task, _)| task).collect()
     };
     let config = ProptestConfig::with_cases(400);
-    proptest!(config, |(shapes in shapes(), ops in ops(true), code in any::<[bool; 2]>())| {
+    proptest!(config, |(shapes in shapes(), ops in ops(true), has in any::<[[bool; 2]; 2]>())| {
         let mut bench = Bench::new();
         prelude(&mut bench, &shapes);
-        roomy(&mut bench, code);
+        roomy(&mut bench, has);
         for op in &ops {
             if matches!(op, Op::TakeOver(_)) {
                 apply(&mut bench, &shapes, op);
-                roomy(&mut bench, code);
+                roomy(&mut bench, has);
                 continue;
             }
             let state = before_pass(&mut bench, |bench| apply(bench, &shapes, op));
@@ -338,10 +345,13 @@ fn what_a_pass_would_hold_back_is_what_dispatch_leaves_ready_and_why() {
                 let after = bench.leader.state();
                 let left = left_ready(after);
                 let judged = judged(&state, &bench);
-                // If the last room for packed code went during the pass, what was so at its start is not the whole reason.
+                // If the last room for some needs went during the pass, what was so at its start is not the whole reason.
                 let filled = ["p", "q"].iter().any(|pool| {
-                    let room = |state| room(state, &bench, pool, Some("code"));
-                    room(&state) == Room::Free && room(after) != Room::Free
+                    let filled = |needs: &&[&str]| {
+                        let room = |state| room(state, &bench, pool, needs);
+                        room(&state) == Room::Free && room(after) != Room::Free
+                    };
+                    NEEDS.iter().any(filled)
                 });
                 if !filled {
                     assert_eq!(state.blocks(|pool, needs| room(&state, &bench, pool, needs)), judged, "after {op:?}");
@@ -354,20 +364,23 @@ fn what_a_pass_would_hold_back_is_what_dispatch_leaves_ready_and_why() {
                 assert_eq!(missing(&told), missing(&judged), "after {op:?}");
                 for task in left.iter().filter(|task| !told.contains_key(task)) {
                     let flow = after.flow_of(task.0).unwrap();
-                    let full = room(after, &bench, &flow.ir().pool, flow.needs()) == Room::Full;
+                    let full = room(after, &bench, &flow.ir().pool, flow.needs(task.1)) == Room::Full;
                     let kept = matches!(judged.get(task), Some(Block::LimitKept { .. }));
                     let gave = left.len() < left_ready(&state).len();
                     assert!(full || kept && gave, "{task:?} has no reason after {op:?}");
                 }
                 lacking.set(lacking.get() + missing(&told).len());
-                packed_out.set(packed_out.get() + packed(&state) - packed(after));
+                for (needs, out) in NEEDS.into_iter().zip(&needy_out) {
+                    out.set(out.get() + needy(&state, needs) - needy(after, needs));
+                }
                 held_back.set(held_back.get() + left.len());
                 handed_out.set(handed_out.get() + left_ready(&state).len() - left.len());
             }
         }
     });
-    let compared = [held_back, handed_out, lacking, packed_out].map(Cell::into_inner);
-    assert!(!compared.contains(&0), "not compared: held back, handed out, lacking an agent, packed out: {compared:?}");
+    let compared = ([held_back, handed_out, lacking].map(Cell::into_inner), needy_out.map(Cell::into_inner));
+    assert!(!compared.0.contains(&0), "not compared: held back, handed out, lacking an agent: {compared:?}");
+    assert!(!compared.1.contains(&0), "not handed out, by what it needs: {compared:?}");
 }
 
 #[test]

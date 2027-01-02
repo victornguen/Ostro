@@ -5,6 +5,7 @@ mod code;
 mod logs;
 mod procs;
 mod runner;
+mod secrets;
 mod spool;
 mod storage;
 
@@ -24,6 +25,7 @@ use tokio::time::{Instant, sleep};
 use tracing::{info, warn};
 
 use crate::agent::{Agent, Settings};
+use crate::secrets::Store;
 use crate::spool::{PROCESSES, Spool};
 use crate::storage::{AgentStorage as _, Directory, Objects, Storage, VARIABLES};
 
@@ -63,6 +65,30 @@ Settings, from the environment:
                                                 kept in code/ of OSTRO_AGENT_DIR, emptied at each start. Without the
                                                 setting such a task is not run here, and Python tasks run only from
                                                 modules that the runner host was started with
+  OSTRO_SECRETS         not set                 where the secrets are that tasks declare. They are read anew for every
+                                                attempt, by the flow's namespace, and never stored. Without it no
+                                                task that declares a secret is given to this agent: it waits for one
+                                                that can read them. A store that cannot be reached is asked again
+                                                until OSTRO_ACCEPT_MS is over
+                                                `env`: in variables of the agent, OSTRO_SECRET_<NAMESPACE>__<NAME>,
+                                                upper case, `-` as `_`. A name that two secrets share is given to
+                                                neither once both were asked for; where flows of several teams run,
+                                                use another source. Under an init of the same user that was given
+                                                them too (`docker run --init`), every task can read all of them in
+                                                /proc/1/environ
+                                                `file`: in OSTRO_SECRETS_DIR/<namespace>/<name>, as Kubernetes mounts
+                                                secrets as a volume; one line end at the end is left out. Every task
+                                                of the agent can read the directory, as it is the same user. The
+                                                declaration protects against mistakes, not against a hostile task
+                                                `exec`: from the program OSTRO_SECRETS_EXEC, which gets
+                                                {\"namespace\": ..., \"names\": [...]} on standard input and answers
+                                                {\"secrets\": {name: text}}, without the names it does not have. It
+                                                has 10 s, and no longer than OSTRO_ACCEPT_MS leaves, and 1 MiB; of the
+                                                agent's variables it gets those that tasks get. What it writes to
+                                                standard error is dropped. It has answered once it has ended, and
+                                                what it leaves running in its process group is killed then
+  OSTRO_SECRETS_DIR, OSTRO_SECRETS_EXEC
+                        not set                 absolute paths, for `file` and `exec`
   OSTRO_AGAIN_MS        3000                    an unanswered AskStart or renewal is repeated this often
   OSTRO_ACCEPT_MS       8000                    the preparing deadline: a task whose process is not ready this long
                                                 after its assignment arrived fails on Start as its own, and one with
@@ -176,6 +202,7 @@ async fn main() -> anyhow::Result<()> {
         keep_logs: yes("OSTRO_KEEP_LOGS", std::env::var_os("OSTRO_KEEP_LOGS").as_deref())?,
         // Its directory is made once this agent is alone in its own.
         code: None,
+        secrets: Store::from(|name| std::env::var_os(name)).map_err(anyhow::Error::msg)?.map(Arc::new),
     };
     let runs_code = yes("OSTRO_CODE", std::env::var_os("OSTRO_CODE").as_deref())?;
     if runs_code && settings.bucket().is_none() {
@@ -212,6 +239,17 @@ async fn main() -> anyhow::Result<()> {
         info!(
             "published code runs here (OSTRO_CODE): whoever may publish and write in the bucket runs any \
              Python as this agent's user"
+        );
+    }
+    match settings.secrets.as_deref() {
+        None => info!("no task that declares a secret is run here: OSTRO_SECRETS is not set"),
+        Some(secrets) => info!("tasks are given the secrets they declare, {}", secrets.about()),
+    }
+    if settings.secrets.as_deref().is_some_and(Store::shown_by_parent) {
+        warn!(
+            "every task can read all secrets of this agent: the process that started it has them in its environment and \
+             is of the same user, as the init of `docker run --init` is. Use another source than OSTRO_SECRETS=env, or \
+             start the agent without it"
         );
     }
     // Its kills could never be sent or confirmed: it would take work it cannot finish.
@@ -363,6 +401,8 @@ const FILES_FIXED: u64 = 64;
 /// their own connections, used or kept, one file read, written or looked at, since that takes turns on their thread,
 /// and a runtime of their own (4). Doubled.
 const FILES_STORAGE: u64 = 2 * (ostro_blob::MOST_IDLE as u64 + logs::PLACES as u64 + 1 + 4);
+/// The secrets that are read at once have no part of their own: they fit what the doubling of the fixed part leaves.
+const _: () = assert!((secrets::READS * secrets::FILES_PER_READ) as u64 <= FILES_FIXED / 2, "too many for secrets");
 /// The code that is checked or fetched at once (`OSTRO_CODE`), a descriptor each, has no part of its own: it fits what
 /// the doubling above leaves. Nor does it need that: each is started for an attempt that is not forked yet and so holds
 /// none of its own.

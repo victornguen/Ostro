@@ -11,9 +11,9 @@ The programs of %product% are set up through environment variables. They read no
 | --- | --- |
 | [`ostro-server serve`](#server) | `OSTRO_DATABASE_URL`, `OSTRO_LISTEN`, `OSTRO_NO_AUTH`, `OSTRO_TOKENS`, `OSTRO_AUTH`, `OSTRO_OIDC_*`, `OSTRO_AUTH_WEBHOOK*`, `OSTRO_CA_FILE`, `OSTRO_ADMINS`, `OSTRO_AUTHZ`, `OSTRO_AUTHZ_WEBHOOK*`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `OSTRO_ADDRESS`, `OSTRO_SHARD`, `OSTRO_SNAPSHOT_SECS`, `OSTRO_HISTORY_URL`, `OSTRO_KEEP_*`, `OSTRO_CONSOLE_*`, `OSTRO_SESSION_*`, `OSTRO_S3_*`, `RUST_LOG` |
 | [the client commands of `ostro-server`](#several-programs) | `OSTRO_SERVERS`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `RUST_LOG`, and `OSTRO_S3_*` for `put-flow` |
-| [`ostro-agent`](#agent) | `OSTRO_AGENT`, `OSTRO_AGENT_DIR`, `OSTRO_SERVERS`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `OSTRO_POOL`, `OSTRO_CAPACITY`, `OSTRO_COMMANDS`, `OSTRO_CODE`, its timings, `OSTRO_S3_*`, `RUST_LOG` and three for a supervising program |
+| [`ostro-agent`](#agent) | `OSTRO_AGENT`, `OSTRO_AGENT_DIR`, `OSTRO_SERVERS`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `OSTRO_POOL`, `OSTRO_CAPACITY`, `OSTRO_COMMANDS`, `OSTRO_CODE`, `OSTRO_SECRETS*`, `OSTRO_SECRET_*`, its timings, `OSTRO_S3_*`, `RUST_LOG` and three for a supervising program |
 | [the runner host](#runner-host) | `OSTRO_RUNNER_SOCKET`, `OSTRO_AGENT_DIR`, `OSTRO_KILL_AFTER_MS` |
-| [`python -m ostro run` and the test kit](#sdk) | `OSTRO_BIN`, `OSTRO_COMMANDS`, `TMPDIR` |
+| [`python -m ostro run` and the test kit](#sdk) | `OSTRO_BIN`, `OSTRO_COMMANDS`, `TMPDIR`; `run` also `OSTRO_SECRETS*` and `OSTRO_SECRET_*` |
 
 `python -m ostro compile` reads none.
 
@@ -575,6 +575,39 @@ Lets this worker run the code that flows are published with (`compile --code`), 
 With `yes`, whoever may publish a flow and write in the bucket runs any Python on this machine as the agent's user.
 :::
 
+### OSTRO_SECRETS
+
+Where the [secrets](/guides/secrets-and-connections) are that tasks declare.
+
+- Default: not set. The agent then takes no task that declares a secret.
+- Allowed: `env`, `file` or `exec`. Give all agents of a pool the same, with the same values.
+- Wrong: the agent does not start.
+
+### OSTRO_SECRETS_DIR
+
+The directory for `file`: a secret is the file `<namespace>/<name>` in it.
+
+- Default: none.
+- Allowed: the absolute path of a directory, with `OSTRO_SECRETS=file`, which needs it.
+- Wrong: the agent does not start. With another source, setting it stops the start too.
+
+### OSTRO_SECRETS_EXEC
+
+The program for `exec`, run without a shell and without arguments.
+
+- Default: none.
+- Allowed: the absolute path of a file, with `OSTRO_SECRETS=exec`, which needs it.
+- Wrong: the agent does not start. With another source, setting it stops the start too. A program that fails later
+  fails the attempt.
+
+### `OSTRO_SECRET_<NAMESPACE>__<NAME>` {#ostro-secret}
+
+One secret, with `OSTRO_SECRETS=env`: the namespace and the name in upper case, `-` written as `_`.
+
+- Default: none.
+- Allowed: text in UTF-8, at most 64 KiB.
+- Wrong: a task that declares a secret which is not set, is too long or is not UTF-8 fails and is not retried.
+
 ### OSTRO_AGAIN_MS
 
 How often the agent repeats a question to the leader that was not answered: whether it may start, or the renewal of a
@@ -588,6 +621,8 @@ How long after an assignment arrives the task's process must be ready. A task wh
 as its own; one with no known process, or of published code, is dropped at no cost.
 
 - Default: `8000`. Keep it below the 10 seconds after which the leader gives an assignment up.
+- The [secrets](/guides/secrets-and-connections#when-the-store-cannot-be-reached) of a task must be read by then too. A store that cannot be reached is
+  asked again until then, and then the attempt fails as the platform's failure.
 
 ### OSTRO_START_MS
 
@@ -674,6 +709,9 @@ What a command task is given, such as `OSTRO_IN` and `OSTRO_ATTEMPT`, is listed 
 [`python -m ostro run`](/reference/cli#run) and [the test kit](/reference/testing) start a server and an agent of their
 own. These, and the tasks, get your environment without any `OSTRO_` variable except `OSTRO_COMMANDS`, and then the
 settings of this run's own worker.
+
+The worker of `python -m ostro run` also gets your [`OSTRO_SECRETS`](#ostro-secrets), its two settings and every
+[`OSTRO_SECRET_` variable](#ostro-secret), and the tasks get none of them. The test kit does not read them.
 
 ### OSTRO_BIN
 

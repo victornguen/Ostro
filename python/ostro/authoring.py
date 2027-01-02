@@ -58,6 +58,7 @@ class TaskOptions(TypedDict, total=False):
     timeout: timedelta | None
     rule: Literal["all_success", "all_done", "any_failed"]
     lease: timedelta
+    secrets: Sequence[str]  # names in the flow's namespace; see ostro.secret and ostro.connection
 
 
 @dataclass(frozen=True)
@@ -108,7 +109,7 @@ def task[**P, R](
     fn: Callable[P, R] | None = None, /, **options: Unpack[TaskOptions]
 ) -> Task[P, R] | Callable[[Callable[P, R]], Task[P, R]]:
     """`@task` or `@task(retry=..., limits=..., ...)`. Defaults: one attempt, a five-minute lease,
-    warm mode, `all_success`, no timeout."""
+    warm mode, `all_success`, no timeout, no secrets."""
 
     def wrap(fn: Callable[P, R]) -> Task[P, R]:
         if inspect.isfunction(fn):
@@ -142,6 +143,9 @@ def container(
     attempt of this task in this run, by which it can tell a retry of work it has done already; and
     OSTRO_PARTITION, when the run has one. OSTRO_CONTRACT is the number of this whole arrangement,
     1 today: a program may refuse to run under a number it was not written for.
+
+    OSTRO_SECRETS_IN, when the task declares `secrets`, names a directory with a file per secret,
+    `crm` for the secret `crm`, which holds its text and goes when the attempt ends.
 
     The command must not exit before everything it started has finished writing: bash does not
     wait for `> >(gzip > "$OSTRO_OUT/part")`, say. It shares its process group with the process

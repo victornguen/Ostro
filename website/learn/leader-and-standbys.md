@@ -127,6 +127,7 @@ ostro-server enable-feature NAME
 | `failure-cause` | [Whose failure](/learn/runs-and-attempts#whose-failure) it was, and the reason. |
 | `attempt-times` | When each attempt was assigned, started and ended, in the servers' state. |
 | `schedule-pause` | [Pausing a schedule](/guides/pause-a-schedule). |
+| `secrets` | Tasks that declare [secrets](/guides/secrets-and-connections). |
 
 You can roll back to the older build until you enable a feature, and not after. A feature cannot be disabled. Enabled while an old server still runs, it stops that server.
 

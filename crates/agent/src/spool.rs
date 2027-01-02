@@ -64,6 +64,13 @@ pub struct Cursor {
     pub cut: bool,
     /// The `end` object is stored, and the file only waits for a process that still holds it.
     pub ended: bool,
+    /// The attempt declares secrets. What is in the file may hold one, and only the agent that gave them to it knows
+    /// what to hide: a later one sends nothing more of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secret: bool,
+    /// What is before this place in the file is to be hidden. Of use to this agent alone.
+    #[serde(skip)]
+    pub hidden: u64,
 }
 
 impl Cursor {
@@ -87,7 +94,10 @@ impl Cursor {
     pub fn save(&self, logs: &Path) -> io::Result<()> {
         let path = logs.join(self.own_name());
         let part = path.with_extension("part");
-        fs::write(&part, serde_json::to_vec(self)?)?;
+        // An agent from before secrets does not know the field, and would send the rest as it is. Of a log that is cut it
+        // sends nothing more.
+        let saved = Self { cut: self.cut || self.secret, ..self.clone() };
+        fs::write(&part, serde_json::to_vec(&saved)?)?;
         fs::rename(part, path)
     }
 }

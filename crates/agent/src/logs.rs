@@ -2,6 +2,10 @@
 //! file of its own; what is new in the file goes out as objects numbered from 0, each written once, and an `end` object
 //! follows once the attempt is over and all of them are stored. Then the file goes.
 //!
+//! What is stored of an attempt that declares secrets has none of them (0037): a chunk ends where no secret is cut in two,
+//! and each is hidden in before it is sent. The file itself is as the task wrote it. An agent that finds the log of an
+//! earlier one does not know the secrets, and sends no more of it.
+//!
 //! No attempt waits for any of it. It runs on a thread of its own, which also reads the files: a slow or hung disk or
 //! store holds up logs and nothing else. An agent that stops leaves the rest to the next one.
 
@@ -19,6 +23,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::{Instant, sleep};
 use tracing::{error, info, warn};
 
+use crate::secrets::{Masks, Slot};
 use crate::spool::{Cursor, Key};
 use crate::storage::{Place, Storage};
 
@@ -39,8 +44,12 @@ const PAUSE_MAX: Duration = Duration::from_secs(30);
 /// How often the agent repeats that logs cannot be shipped, while one cannot.
 const FAILING_LOG: Duration = Duration::from_secs(60);
 
+/// The end of a log whose agent ended before it was sent, if its attempt declares secrets.
+const NOT_KEPT: &str =
+    "[the agent ended before the rest of this log was sent: it was not kept, as it may hold a secret]\n";
+
 enum Told {
-    Began(Cursor),
+    Began(Cursor, Slot),
     /// No process of the attempt is left.
     Over(Key),
 }
@@ -75,16 +84,17 @@ impl Logs {
         Ok(Self { directory, tell })
     }
 
-    /// The file that a new attempt's process is to write to; `None` if it must do without.
-    pub fn begin(&self, task: u32, place: Place) -> Option<String> {
-        let cursor = Cursor { task, place, ..Cursor::default() };
+    /// The file that a new attempt's process is to write to; `None` if it must do without. `masks`, of one that declares
+    /// secrets, are set before its process gets them: until then nothing is sent, and then only what they leave.
+    pub fn begin(&self, task: u32, place: Place, masks: Option<Slot>) -> Option<String> {
+        let cursor = Cursor { task, place, secret: masks.is_some(), ..Cursor::default() };
         // With the longest last segment: every chunk's key must fit the store, not only their prefix.
         if let Err(error) = cursor.place.log(&log_chunk(0)) {
             warn!(key = ?cursor.key(), "its output is not shipped: {error}");
             return None;
         }
         let path = self.directory.join(cursor.name()).to_str()?.to_owned();
-        self.tell.send(Told::Began(cursor)).ok()?;
+        self.tell.send(Told::Began(cursor, masks.unwrap_or_default())).ok()?;
         Some(path)
     }
 
@@ -103,15 +113,15 @@ async fn run(shipper: Arc<Shipper>, mut told: mpsc::UnboundedReceiver<Told>, lef
     for cursor in left {
         let (ended, over) = oneshot::channel();
         let _ = ended.send(());
-        tokio::spawn(shipper.clone().ship(cursor, true, over));
+        tokio::spawn(shipper.clone().ship(cursor, true, Slot::default(), over));
     }
     let mut running = HashMap::new();
     while let Some(told) = told.recv().await {
         match told {
-            Told::Began(cursor) => {
+            Told::Began(cursor, masks) => {
                 let (ended, over) = oneshot::channel();
                 running.insert(cursor.key(), ended);
-                tokio::spawn(shipper.clone().ship(cursor, false, over));
+                tokio::spawn(shipper.clone().ship(cursor, false, masks, over));
             }
             Told::Over(key) => {
                 if let Some(ended) = running.remove(&key) {
@@ -213,7 +223,7 @@ struct Shipper {
 
 impl Shipper {
     /// `left`: by an earlier agent.
-    async fn ship(self: Arc<Self>, mut log: Cursor, left: bool, over: oneshot::Receiver<()>) {
+    async fn ship(self: Arc<Self>, mut log: Cursor, left: bool, masks: Slot, over: oneshot::Receiver<()>) {
         let prefix = match log.place.log("") {
             Ok(prefix) => prefix,
             Err(error) => return error!(key = ?log.key(), "its log cannot be shipped: {error}"),
@@ -225,7 +235,11 @@ impl Shipper {
             self.resume(&mut log, &path, &prefix).await;
         }
         if !log.ended {
-            self.tail(&mut log, &path, &prefix, over).await;
+            if left && log.secret {
+                self.give_up(&mut log, &path, &prefix).await;
+            } else {
+                self.tail(&mut log, &path, &prefix, &masks, over).await;
+            }
             let end = json!({"chunks": log.chunks, "bytes": log.bytes, "cut": log.cut}).to_string();
             self.put(false, &format!("{prefix}{LOG_END}"), || Ok(Some(end.clone().into_bytes()))).await;
             // Before the file goes, or changes under a process that outlived the attempt: the next agent must not count
@@ -244,10 +258,25 @@ impl Shipper {
             log.ended = true;
             return;
         }
+        if log.secret {
+            return;
+        }
         log.at += self.stored(false, log, prefix).await;
         let length = self.length(log, path).await;
         log.at = log.at.min(length);
         log.next = log.next.filter(|next| (log.at + 1..=length).contains(next));
+    }
+
+    /// Says in a last chunk that the rest is not kept.
+    async fn give_up(&self, log: &mut Cursor, path: &Path, prefix: &str) {
+        // It was saved as one that is cut, for agents from before secrets.
+        log.cut = log.bytes > MOST_LOG_BYTES;
+        self.stored(false, log, prefix).await;
+        if !log.cut && self.length(log, path).await > log.at {
+            let key = format!("{prefix}{}", log_chunk(log.chunks));
+            log.bytes += self.put(false, &key, || Ok(Some(NOT_KEPT.into()))).await.unwrap_or_default();
+            log.chunks += 1;
+        }
     }
 
     /// Counts the chunks that the store has after those the cursor knows of, and returns how much of the file they are.
@@ -268,7 +297,7 @@ impl Shipper {
 
     /// Sends the file's bytes as they come, until the attempt is `over` and all that was there then is stored. What a
     /// process that outlived the attempt writes later is not the attempt's.
-    async fn tail(&self, log: &mut Cursor, path: &Path, prefix: &str, mut over: oneshot::Receiver<()>) {
+    async fn tail(&self, log: &mut Cursor, path: &Path, prefix: &str, masks: &Slot, mut over: oneshot::Receiver<()>) {
         let mut pace = Pace::new(self.flush, Instant::now());
         // The length once the attempt was over.
         let (mut ended, mut whole) = (false, None);
@@ -279,13 +308,24 @@ impl Shipper {
             let now = Instant::now();
             // On Linux a shell's `> /dev/stderr` opens the file anew and empties it: what is there now is new.
             if emptied || length < log.at {
-                (log.at, log.next, whole, emptied) = (0, None, None, false);
+                (log.at, log.hidden, log.next, whole, emptied) = (0, 0, None, None, false);
                 pace.nothing(now);
             }
             if ended && whole.is_none() {
                 whole = Some(length);
             }
             let end = whole.unwrap_or(length);
+            // What may turn out to be a secret is not there yet, and will be by the end.
+            let held = log.secret
+                && whole.is_none()
+                && log.at < end
+                // At the bound only the line that says so is to come, and no more of the log.
+                && log.bytes < MOST_LOG_BYTES
+                && match masks.get() {
+                    Some(masks) => cut(log, path, end, masks, true).is_ok_and(|cut| cut.next == log.at),
+                    None => true,
+                };
+            let end = if held { log.at } else { end };
             let due = if log.at >= end || log.cut {
                 if whole.is_some() {
                     return;
@@ -297,7 +337,7 @@ impl Shipper {
             };
             if log.at < end && !log.cut && (due <= now || whole.is_some() || log.next.is_some()) {
                 let live = whole.is_none();
-                if self.chunk(live, log, path, prefix, end).await {
+                if self.chunk(live, log, path, prefix, masks, end).await {
                     pace.sent(log.at, now);
                 } else {
                     // In memory only: the cursor on disk has the old place until the next chunk is fixed, which takes
@@ -320,7 +360,7 @@ impl Shipper {
     }
 
     /// Stores the next chunk of what is in the file up to `end`. False if the file has it no more: it was emptied.
-    async fn chunk(&self, live: bool, log: &mut Cursor, path: &Path, prefix: &str, end: u64) -> bool {
+    async fn chunk(&self, live: bool, log: &mut Cursor, path: &Path, prefix: &str, masks: &Slot, end: u64) -> bool {
         let key = format!("{prefix}{}", log_chunk(log.chunks));
         if log.bytes >= MOST_LOG_BYTES {
             // On a line of its own.
@@ -333,21 +373,14 @@ impl Shipper {
             log.cut = true;
             return true;
         }
-        let next = match log.next {
-            Some(next) => next,
-            None => self.fix(log, path, end).await,
+        // The bytes that the chunk is cut from, or for one that an earlier agent cut those of the first try, which may be
+        // stored although it failed: nothing else is sent under this number.
+        let (next, first) = match log.next {
+            Some(next) => (next, OnceLock::new()),
+            None => self.fix(live, log, path, masks, end).await,
         };
-        let at = log.at;
-        // The bytes of the first try, which may be stored although it failed: nothing else is sent under this number.
-        let first = OnceLock::new();
-        let same = |bytes: &Vec<u8>| {
-            let mut hash = DefaultHasher::new();
-            bytes.hash(&mut hash);
-            !bytes.is_empty()
-                && bytes.len() as u64 == next - at
-                && *first.get_or_init(|| hash.finish()) == hash.finish()
-        };
-        let Some(bytes) = self.put(live, &key, || Ok(Some(read(path, at, next)?).filter(same))).await else {
+        let body = || body(log, path, next, masks.get(), &first, !live && next == end);
+        let Some(bytes) = self.put(live, &key, body).await else {
             return false;
         };
         log.bytes += bytes;
@@ -356,23 +389,21 @@ impl Shipper {
         true
     }
 
-    /// Decides where the next chunk ends and returns once that is in the cursor's file.
-    async fn fix(&self, log: &mut Cursor, path: &Path, end: u64) -> u64 {
+    /// Decides where the next chunk ends and returns once that is in the cursor's file. With what tells its bytes.
+    async fn fix(&self, live: bool, log: &mut Cursor, path: &Path, masks: &Slot, end: u64) -> (u64, OnceLock<u64>) {
         let mut pauses = Pauses(PAUSE);
-        let most = end.min(log.at + LOG_CHUNK).min(log.at + (MOST_LOG_BYTES - log.bytes));
-        let next = loop {
-            match read(path, log.at, most) {
-                Ok(bytes) => {
-                    let line = bytes.iter().rposition(|byte| *byte == b'\n');
-                    break log.at + line.map_or(bytes.len(), |line| line + 1) as u64;
-                }
+        let none = Masks::default();
+        let masks = masks.get().unwrap_or(&none);
+        let cut = loop {
+            match cut(log, path, end, masks, live) {
+                Ok(cut) => break cut,
                 Err(error) => error!(key = ?log.key(), "cannot read its log: {error}"),
             }
             pauses.next().await;
         };
-        log.next = Some(next);
+        (log.next, log.hidden) = (Some(cut.next), cut.hidden);
         self.note(log).await;
-        next
+        (cut.next, OnceLock::from(cut.bytes))
     }
 
     /// `None` if nothing is stored at `key`.
@@ -486,6 +517,64 @@ impl Shipper {
     }
 }
 
+/// Where a chunk ends.
+struct Cut {
+    next: u64,
+    /// Up to where everything is to be hidden.
+    hidden: u64,
+    /// What tells the bytes up to `next`, with those before the chunk that were looked at.
+    bytes: u64,
+}
+
+/// How many bytes before what is next to go are looked at with it. A log that was emptied and filled again between two
+/// looks may have something to hide across that place, and is not known from one that only grew.
+fn before(log: &Cursor, masks: &Masks) -> u64 {
+    log.at.min(masks.most_before())
+}
+
+/// Where the next chunk ends of what is in the file up to `end`, with `more` to come after that or not.
+fn cut(log: &Cursor, path: &Path, end: u64, masks: &Masks, more: bool) -> io::Result<Cut> {
+    let most = LOG_CHUNK.min(MOST_LOG_BYTES.saturating_sub(log.bytes));
+    let seen = end.min(log.at + most + masks.reach());
+    let before = before(log, masks);
+    let bytes = read(path, log.at - before, seen)?;
+    let size = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
+    let (before, hidden) = (size(before), size(log.hidden.saturating_sub(log.at)));
+    let more = more || seen < end;
+    let (cut, hidden) = match masks.across(&bytes, before, more) {
+        Some(across) => masks.cut(bytes.get(before..).unwrap_or_default(), hidden.max(across), size(most), more),
+        None => (0, hidden),
+    };
+    let upto = bytes.len().min(before + cut);
+    Ok(Cut { next: log.at + cut as u64, hidden: log.at + hidden as u64, bytes: hash(&bytes[..upto]) })
+}
+
+/// What is stored of the log up to `next`: `None` if the file does not have the `first` bytes there any more, as it was
+/// emptied.
+fn body(
+    log: &Cursor,
+    path: &Path,
+    next: u64,
+    masks: Option<&Masks>,
+    first: &OnceLock<u64>,
+    ended: bool,
+) -> io::Result<Option<Vec<u8>>> {
+    let before = masks.map_or(0, |masks| before(log, masks));
+    let bytes = read(path, log.at - before, next)?;
+    let same = next > log.at
+        && bytes.len() as u64 == next - log.at + before
+        && *first.get_or_init(|| hash(&bytes)) == hash(&bytes);
+    let of_chunk = bytes.get(usize::try_from(before).unwrap_or(usize::MAX)..).unwrap_or_default();
+    let hidden = usize::try_from(log.hidden.saturating_sub(log.at)).unwrap_or(usize::MAX);
+    Ok(same.then(|| masks.map_or_else(|| of_chunk.to_vec(), |masks| masks.hide(of_chunk, hidden, ended))))
+}
+
+fn hash(bytes: &[u8]) -> u64 {
+    let mut hash = DefaultHasher::new();
+    bytes.hash(&mut hash);
+    hash.finish()
+}
+
 /// The bytes from `from` to `to`, or as many of them as there are. Never locks the file: the lock is its writers'.
 fn read(path: &Path, from: u64, to: u64) -> io::Result<Vec<u8>> {
     let mut file = match File::open(path) {
@@ -570,6 +659,97 @@ mod tests {
         assert_eq!(trouble.failed(true, at(240)), Some(2));
         assert!(!trouble.answered(true, false), "said while the store is away");
         assert!(trouble.answered(false, true), "not said once it answers");
+    }
+
+    /// A task that prints whole values, some in two halves, and empties its log in between as it likes: between two looks,
+    /// and between the choice of a chunk's end and its sending. What is stored has no part of a value, and is all of the
+    /// log if it was never emptied.
+    #[test]
+    fn nothing_of_a_secret_is_stored_of_a_log_that_is_emptied_and_filled_again_at_random() {
+        const VALUES: [&str; 3] = ["alpha1\nbravo2\ncharlie3", "delta4echo5foxtrot6", "xtrot6golf7hotel8"];
+        let texts = VALUES.iter().enumerate().map(|(at, value)| (format!("s{at}"), (*value).to_owned())).collect();
+        let masks = Masks::new(&texts).0;
+        let path = std::env::temp_dir().join(format!("ostro-logs-random-{}", std::process::id()));
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) % below
+        };
+        let (mut refilled, mut hidden) = (0, 0);
+        for _ in 0..4_000 {
+            fs::write(&path, "").unwrap();
+            // What is still to be printed of a value that is half printed: the log is not emptied in the middle of one.
+            let (mut rest, mut all, mut emptied) = (String::new(), String::new(), false);
+            let mut print = |random: &mut dyn FnMut(u64) -> u64, ends: bool| {
+                let empties = rest.is_empty() && !ends && random(3) == 0;
+                let mut text = std::mem::take(&mut rest);
+                for _ in 0..if ends { 0 } else { random(4) } {
+                    if random(2) == 0 {
+                        text.push_str(
+                            &"-=\n"[..1 + usize::try_from(random(3)).unwrap()].repeat(1 + random(5) as usize),
+                        );
+                        continue;
+                    }
+                    let value = VALUES[usize::try_from(random(3)).unwrap()];
+                    let half = if random(3) == 0 { random(value.len() as u64) as usize } else { value.len() };
+                    text.push_str(&value[..half]);
+                    rest.push_str(&value[half..]);
+                    if !rest.is_empty() {
+                        break;
+                    }
+                }
+                if empties {
+                    fs::write(&path, &text).unwrap();
+                    (emptied, refilled) = (true, refilled + 1);
+                } else {
+                    let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+                    io::Write::write_all(&mut file, text.as_bytes()).unwrap();
+                }
+                all.push_str(&text);
+            };
+            let mut log = Cursor { secret: true, ..Cursor::default() };
+            let (mut stored, looks) = (Vec::new(), 2 + random(6));
+            for look in 0..=looks {
+                let ended = look == looks;
+                print(&mut random, ended);
+                let mut gone = false;
+                loop {
+                    let end = fs::metadata(&path).unwrap().len();
+                    if gone || end < log.at {
+                        (log.at, log.hidden, gone) = (0, 0, false);
+                    }
+                    let Cut { next, hidden, bytes } = cut(&log, &path, end, &masks, !ended).unwrap();
+                    if log.at >= end || next == log.at {
+                        break;
+                    }
+                    log.hidden = hidden;
+                    if !ended && random(4) == 0 {
+                        print(&mut random, false);
+                    }
+                    let first = OnceLock::from(bytes);
+                    match body(&log, &path, next, Some(&masks), &first, ended && next == end).unwrap() {
+                        Some(chunk) => {
+                            stored.extend(chunk);
+                            log.at = next;
+                        }
+                        None => gone = true,
+                    }
+                }
+            }
+            let stored = String::from_utf8(stored).unwrap();
+            hidden += usize::from(stored.contains("***"));
+            for value in VALUES {
+                let part = value.as_bytes().windows(6).find(|part| stored.contains(str::from_utf8(part).unwrap()));
+                assert_eq!(part.map(String::from_utf8_lossy), None, "stored {stored:?} of {all:?}");
+            }
+            if !emptied {
+                assert_eq!(stored.replace("***", ""), masks.hide_text(&all).replace("***", ""), "of {all:?}");
+            }
+        }
+        fs::remove_file(&path).unwrap();
+        assert!(refilled > 2_000 && hidden > 2_000, "{refilled} {hidden}: too little was tried");
     }
 
     /// Of a line that is not whole when a chunk goes, what the first look saw is due still; what came later has a

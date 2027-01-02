@@ -11,9 +11,9 @@ description: Все переменные окружения, которые чи
 | --- | --- |
 | [`ostro-server serve`](#server) | `OSTRO_DATABASE_URL`, `OSTRO_LISTEN`, `OSTRO_NO_AUTH`, `OSTRO_TOKENS`, `OSTRO_AUTH`, `OSTRO_OIDC_*`, `OSTRO_AUTH_WEBHOOK*`, `OSTRO_CA_FILE`, `OSTRO_ADMINS`, `OSTRO_AUTHZ`, `OSTRO_AUTHZ_WEBHOOK*`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `OSTRO_ADDRESS`, `OSTRO_SHARD`, `OSTRO_SNAPSHOT_SECS`, `OSTRO_HISTORY_URL`, `OSTRO_KEEP_*`, `OSTRO_CONSOLE_*`, `OSTRO_SESSION_*`, `OSTRO_S3_*`, `RUST_LOG` |
 | [клиентские команды `ostro-server`](#several-programs) | `OSTRO_SERVERS`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `RUST_LOG`, а для `put-flow` еще `OSTRO_S3_*` |
-| [`ostro-agent`](#agent) | `OSTRO_AGENT`, `OSTRO_AGENT_DIR`, `OSTRO_SERVERS`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `OSTRO_POOL`, `OSTRO_CAPACITY`, `OSTRO_COMMANDS`, `OSTRO_CODE`, его интервалы и сроки, `OSTRO_S3_*`, `RUST_LOG` и три переменные для управляющей программы |
+| [`ostro-agent`](#agent) | `OSTRO_AGENT`, `OSTRO_AGENT_DIR`, `OSTRO_SERVERS`, `OSTRO_TOKEN_FILE`, `OSTRO_TOKEN`, `OSTRO_POOL`, `OSTRO_CAPACITY`, `OSTRO_COMMANDS`, `OSTRO_CODE`, `OSTRO_SECRETS*`, `OSTRO_SECRET_*`, его интервалы и сроки, `OSTRO_S3_*`, `RUST_LOG` и три переменные для управляющей программы |
 | [раннер](#runner-host) | `OSTRO_RUNNER_SOCKET`, `OSTRO_AGENT_DIR`, `OSTRO_KILL_AFTER_MS` |
-| [`python -m ostro run` и набор для тестов](#sdk) | `OSTRO_BIN`, `OSTRO_COMMANDS`, `TMPDIR` |
+| [`python -m ostro run` и набор для тестов](#sdk) | `OSTRO_BIN`, `OSTRO_COMMANDS`, `TMPDIR`; у `run` еще `OSTRO_SECRETS*` и `OSTRO_SECRET_*` |
 
 `python -m ostro compile` не читает ни одной.
 
@@ -515,6 +515,38 @@ discovery для входа не спрашивается, а секрет кл�
 При `yes` любой, кто может опубликовать поток и писать в бакет, выполняет на этой машине произвольный код на Python от имени пользователя агента.
 :::
 
+### OSTRO_SECRETS
+
+Где лежат [секреты](/ru/guides/secrets-and-connections), которые объявляют задачи.
+
+- По умолчанию: не задана. Тогда агент не берет задачи, объявляющие секреты.
+- Допустимо: `env`, `file` или `exec`. Задайте всем агентам пула одно и то же, с одними и теми же значениями.
+- При ошибке: агент не запускается.
+
+### OSTRO_SECRETS_DIR
+
+Каталог для `file`: секрет — это файл `<namespace>/<name>` в нем.
+
+- По умолчанию: нет.
+- Допустимо: абсолютный путь каталога при `OSTRO_SECRETS=file`, которой он нужен.
+- При ошибке: агент не запускается. При другом источнике заданная настройка тоже не дает запуститься.
+
+### OSTRO_SECRETS_EXEC
+
+Программа для `exec`; запускается без оболочки и без аргументов.
+
+- По умолчанию: нет.
+- Допустимо: абсолютный путь файла при `OSTRO_SECRETS=exec`, которой он нужен.
+- При ошибке: агент не запускается. При другом источнике заданная настройка тоже не дает запуститься. Если программа откажет позже, ошибкой завершится попытка.
+
+### `OSTRO_SECRET_<NAMESPACE>__<NAME>` {#ostro-secret}
+
+Один секрет при `OSTRO_SECRETS=env`: пространство имен и имя заглавными буквами, `-` записывается как `_`.
+
+- По умолчанию: нет.
+- Допустимо: текст в UTF-8, не больше 64 КиБ.
+- При ошибке: задача, объявившая секрет, который не задан, слишком длинен или не в UTF-8, завершается ошибкой и не повторяется.
+
 ### OSTRO_AGAIN_MS
 
 Как часто агент повторяет вопрос к лидеру, на который не получил ответа: можно ли начинать или продлить ли аренду.
@@ -526,6 +558,7 @@ discovery для входа не спрашивается, а секрет кл�
 За какое время после получения назначения должен быть готов процесс задачи. Если процесс задачи к этому сроку не готов, она завершается ошибкой, и это ее собственный сбой; задача, процесс которой неизвестен, и задача с опубликованным кодом отбрасываются, и это им ничего не стоит.
 
 - По умолчанию: `8000`. Держите значение меньше 10 секунд, после которых лидер забирает назначение.
+- К этому же сроку должны быть прочитаны [секреты](/ru/guides/secrets-and-connections#когда-хранилище-недоступно) задачи. Недоступное хранилище агент спрашивает снова до этого срока, а потом попытка завершается ошибкой по вине платформы.
 
 ### OSTRO_START_MS
 
@@ -598,6 +631,8 @@ discovery для входа не спрашивается, а секрет кл�
 ## SDK
 
 [`python -m ostro run`](/ru/reference/cli#run) и [набор для тестов](/ru/reference/testing) запускают собственные сервер и агент. Эти программы, а также задачи получают ваше окружение без переменных `OSTRO_`, кроме `OSTRO_COMMANDS`, а затем настройки собственного воркера этого запуска.
+
+Воркер `python -m ostro run` получает еще вашу [`OSTRO_SECRETS`](#ostro-secrets), две ее настройки и все [переменные `OSTRO_SECRET_`](#ostro-secret), а задачи не получают ничего из этого. Набор для тестов их не читает.
 
 ### OSTRO_BIN
 

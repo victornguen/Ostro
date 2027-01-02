@@ -99,4 +99,6 @@ The [console](/guides/console) shows, for each task, what it was given and what 
 
 ::: warning Do not pass secrets as values
 The console redacts nothing. By default whoever reaches it reads the parameters and the values. Where the server asks who calls, [roles](/guides/roles) or [a service of yours](/guides/policy-service) decide, and the permission `read` already shows the parameters of runs and the texts of failures. Task values need `read-data`.
+
+Declare a password as a [secret](/guides/secrets-and-connections) and read it in the task. The agent then replaces it in the task's log and failure reasons, and fails a task whose output holds it. [Not every form of it is found](/guides/secrets-and-connections#know-what-is-hidden).
 :::

@@ -43,6 +43,11 @@ impl Leader {
         let entry = self.state.flows().get(&id);
         let known = entry.is_some_and(|entry| entry.versions.contains_key(&version));
         let current = entry.is_some_and(|entry| entry.active && entry.current.as_ref() == Some(&version));
+        let secret = flow.tasks().iter().any(|task| !task.secrets.is_empty());
+        if secret && !self.state.enabled(Feature::Secrets) {
+            self.out.reply = Reply::Refused(Refusal::FeatureOff(Feature::Secrets));
+            return;
+        }
         if !known {
             self.emit(Fact::FlowRegistered { at: self.now, flow });
         }

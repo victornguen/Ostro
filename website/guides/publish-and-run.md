@@ -79,6 +79,7 @@ Enable each feature once for the cluster, when every node runs a build that know
 ostro-server enable-feature failure-cause
 ostro-server enable-feature attempt-times
 ostro-server enable-feature schedule-pause
+ostro-server enable-feature secrets
 ```
 
 | Feature | What it gives |
@@ -86,6 +87,7 @@ ostro-server enable-feature schedule-pause
 | `failure-cause` | a failure says whether the task or the platform caused it, and the two are counted apart |
 | `attempt-times` | the times of attempts are kept, which the console draws |
 | `schedule-pause` | a flow's schedule can be [paused](/guides/pause-a-schedule) |
+| `secrets` | tasks can declare [secrets](/guides/secrets-and-connections) |
 
 ## Trigger a run
 

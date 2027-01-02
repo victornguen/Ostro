@@ -1,6 +1,6 @@
 # 0022. Running one flow on a developer's machine
 
-Status: accepted, 2026-12-30.
+Status: accepted, 2026-12-30; amended by 0037, for secrets.
 
 Whoever writes a flow wants to see it run before it is published: whether the values fit, what a task prints, what
 happens when one fails. Until now that took a cluster, or the local stack with its Postgres and object store.
@@ -59,10 +59,12 @@ printed, unredacted. There is no option to keep it. All a developer needs of it 
 to be had with `--json` and the compiled flow with `python -m ostro compile`, a task can print what it wants to see of a
 table, and what stays would hold whatever secret a task printed.
 
-**The programs inherit no setting of Ostro's but `OSTRO_COMMANDS`.** With a developer's `OSTRO_S3_*`, a worker would
-write its logs to a real bucket, under keys made of run ids, which begin anew with every journal. `OSTRO_COMMANDS` is
-handed on so that an unlisted program is refused here in the worker's own words. A task that reads another `OSTRO_*`
-variable of the developer's does not find it; those it sees are the settings of this run's own worker.
+**The programs inherit no setting of Ostro's but `OSTRO_COMMANDS`,** and since 2027-01-02 the worker, and it alone,
+those for secrets (0037). With a developer's `OSTRO_S3_*`, a worker would write its logs to a real bucket, under keys
+made of run ids, which begin anew with every journal. `OSTRO_COMMANDS` is handed on so that an unlisted program is
+refused here in the worker's own words. A task that reads another `OSTRO_*` variable of the developer's does not find
+it; those it sees are the settings of this run's own worker. Without `OSTRO_SECRETS` a flow that declares secrets is
+refused before anything is started: no worker would take its tasks, and the run would not end.
 
 **Every feature of the core is on** (0012). A cluster has those that its operators enabled. Without `failure-cause`,
 say, a cluster counts the failures that an agent reports of itself against the task's own attempts and records no

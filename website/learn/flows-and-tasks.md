@@ -110,6 +110,7 @@ A trigger does not check the type of a value. A Python task checks it when it ta
 | `rule` | `"all_success"` | When the task runs, [given the tasks before it](/learn/runs-and-attempts#after-a-task-fails). |
 | `lease` | 5 minutes | How long an attempt may go on [without word from the leader](/learn/leader-and-standbys#what-running-tasks-notice). |
 | `limits` | none | Shared capacities the task takes. See [limits](/learn/limits). |
+| `secrets` | none | The [secrets](/guides/secrets-and-connections) the task is given. |
 
 `resources` and `mode` are accepted and written into the compiled flow. Nothing acts on them yet.
 

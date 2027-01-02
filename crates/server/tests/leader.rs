@@ -15,7 +15,7 @@ use tonic::Code;
 
 use crate::cluster::{
     Cluster, FakeAgent, Forwarder, TestAgent, address, ask, client, command_within, enable_feature, flow, put_flow,
-    trigger, trigger_with,
+    set_limit, trigger, trigger_with,
 };
 
 const ONE: [(&str, &[&str]); 1] = [("only", &[])];
@@ -86,6 +86,34 @@ fn packed() -> String {
     let mut packed: serde_json::Value = serde_json::from_str(&flow("f", &ONE, None)).unwrap();
     packed["image"] = serde_json::json!(format!("code:sha256:{}", "0".repeat(64)));
     packed.to_string()
+}
+
+/// With the feature off no such flow gets in; with it on, its work waits for an agent that says it can read secrets,
+/// and carries their names.
+#[tokio::test(flavor = "multi_thread")]
+async fn work_that_declares_secrets_goes_only_to_an_agent_that_can_read_them() {
+    let Some(cluster) = Cluster::start("secretive", &[]).await else { return };
+    let addresses = cluster.addresses();
+    let mut ir: serde_json::Value = serde_json::from_str(&flow("f", &ONE, None)).unwrap();
+    ir["tasks"][0]["secrets"] = serde_json::json!(["crm", "warehouse"]);
+    set_limit(&addresses, "waits for a leader", 1).await;
+    let (leader, _) = cluster.lease().await.unwrap();
+    let request = proto::PutFlowRequest { ir_json: ir.to_string() };
+    let refused = client(&addresses[leader]).put_flow(request).await.unwrap_err();
+    let off = (Code::FailedPrecondition, "the feature secrets is not enabled on this cluster");
+    assert_eq!((refused.code(), refused.message()), off);
+    assert_eq!(cluster.count("select count(*) from fact").await, 1, "the limit alone");
+
+    enable_feature(&addresses, "secrets").await;
+    put_flow(&addresses, ir.to_string()).await;
+    let mut without = FakeAgent::attach_as(&addresses, replaced(&["code"])).await;
+    trigger(&addresses, "f", "r").await;
+    assert_eq!(without.next(Duration::from_secs(1)).await, None, "it cannot read secrets");
+    let up = proto::Up { agent: "new".into(), ..replaced(&["secrets"]) };
+    let mut with = FakeAgent::attach_as(&addresses, up).await;
+    let assign = with.next(Duration::from_secs(5)).await.and_then(|message| message.message);
+    let Some(to_agent::Message::Assign(proto::Assign { work: Some(work), .. })) = assign else { panic!("{assign:?}") };
+    assert_eq!(work.secrets, ["crm", "warehouse"]);
 }
 
 /// Until so many statements on the cluster's database wait for a lock. Not the leader's notifications, which wait for

@@ -12,7 +12,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use ostro_proto::v2::control_client::ControlClient;
@@ -20,7 +20,7 @@ use ostro_proto::v2::{self as proto, FromAgent, ToAgent, from_agent, result::Out
 use ostro_proto::{MOST_ATTEMPTS, OwnToken};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep, sleep_until, timeout};
 use tokio_stream::wrappers::ReceiverStream;
@@ -32,6 +32,7 @@ use crate::code::{self, Had};
 use crate::logs::Logs;
 use crate::procs::{self, Proc};
 use crate::runner::{self, Conn, Event, FromRunner, Output, PENDING_LINES, ToRunner, Writer, line};
+use crate::secrets::{self, Last, Masks, Slot, Store, Texts};
 use crate::spool::{self, Cursor, Key, Record, Spool, Write, Written, key};
 use crate::storage::{Objects, Place, Storage, Unstored};
 
@@ -43,6 +44,13 @@ const CODE: &str = "code";
 /// not say the feature; one from before the features does.
 const CODE_NOT_ALLOWED: &str =
     "this worker does not run code that is published: its operator allows it with OSTRO_CODE";
+/// The feature that a task with secrets needs, in the core's word (`ostro_core::ir::SECRETS`), and in the runner host's.
+const SECRETS: &str = "secrets";
+/// Why a task with secrets is refused where `OSTRO_SECRETS` is not set.
+const NO_SECRETS: &str = "this worker gives no secrets to tasks: its operator says where they are with OSTRO_SECRETS";
+/// Why one is refused on a runner host that would run it without them and say nothing.
+const OLDER_HOST: &str = "the ostro package of this worker's runner is from before secrets for tasks, and would run this \
+                          one without them";
 /// The number of the protocol with the control plane that this agent speaks. Those before it said none.
 const PROTOCOL: u32 = 2;
 /// One bound on what storage takes to say what all of an answer's outputs hold, checked one after another: the
@@ -117,6 +125,8 @@ pub struct Settings {
     /// Where the packed code of flows is kept, if this agent runs any: whoever may publish then has it run any Python
     /// as this agent's user. Only with a bucket.
     pub code: Option<PathBuf>,
+    /// Where the secrets that tasks declare are read.
+    pub secrets: Option<Arc<Store>>,
 }
 
 impl Settings {
@@ -192,6 +202,19 @@ struct Refusal {
     infra: bool,
 }
 
+impl Refusal {
+    /// For what the attempt's own process did.
+    fn of_task(reason: String) -> Self {
+        Self { reason, retry: true, infra: false }
+    }
+}
+
+/// Dropped, as with its stage, it ends the reading.
+struct Reading {
+    _held: oneshot::Sender<()>,
+    last: Arc<Last>,
+}
+
 enum Stage {
     Preparing {
         since: Instant,
@@ -202,7 +225,9 @@ enum Stage {
         process: Option<Proc>,
         writer: Option<Writer>,
         /// `Err`: refused, it fails on `Start`. Held here until its process is known, or known to be unknowable.
-        ready: Option<Result<(), String>>,
+        ready: Option<Result<(), Refusal>>,
+        /// The secrets it declares are being read.
+        reading: Option<Reading>,
     },
     /// `asked` is when `Accepted` or the latest `AskStart` was sent. `refusal`: it fails on `Start`.
     Prepared {
@@ -242,7 +267,12 @@ struct Attempt {
     code: Option<String>,
     lease: Duration,
     timeout: Option<Duration>,
-    start: Option<String>,
+    /// What its process is told once it starts, its secrets among it: in memory only, and gone with the attempt.
+    start: Option<ToRunner>,
+    /// The names of the secrets it declares.
+    secrets: Vec<String>,
+    /// Set once it has them.
+    masks: Slot,
     values: Values,
     stage: Stage,
 }
@@ -281,8 +311,23 @@ impl Attempt {
             lease: Duration::ZERO,
             timeout: None,
             start: None,
+            secrets: Vec::new(),
+            masks: Slot::default(),
             values: Values::default(),
             stage,
+        }
+    }
+
+    /// It declares secrets and does not have them yet.
+    fn lacks_secrets(&self) -> bool {
+        !self.secrets.is_empty() && self.masks.get().is_none()
+    }
+
+    /// What may be told of it: a text of the task, or one that quotes it.
+    fn hide(&self, text: String) -> String {
+        match self.masks.get() {
+            Some(masks) => masks.hide_text(&text),
+            None => text,
         }
     }
 
@@ -343,13 +388,17 @@ pub struct Agent {
     /// The code of these digests is being checked or fetched, each by one task: attempts of one version share it.
     fetching: HashSet<String>,
     fetches: JoinSet<(String, Had)>,
+    /// The secrets of one attempt each; `None` if they are not wanted any more.
+    readings: JoinSet<(Key, Option<Result<Texts, String>>)>,
+    /// The runner host that connected last knows of secrets. Kept while there is none: what it prepared may start.
+    host_knows_secrets: bool,
     /// The spool's writer ended: nothing can be recorded any more.
     writer_gone: bool,
     /// The spool refused its latest write: until one succeeds the agent takes no assignment, and at this instant it
     /// tries a write of its own.
     probe: Option<Instant>,
-    /// The capacity the latest `Up` on this stream told.
-    told: u32,
+    /// The capacity and the features that the latest `Up` on this stream told.
+    told: (u32, Vec<String>),
 }
 
 fn finished(stage: &Stage) -> bool {
@@ -400,7 +449,7 @@ impl Agent {
         if let Some(kept) = &kept {
             info!("what each attempt prints is kept in a file of its own in {}", kept.display());
         }
-        let told = settings.capacity;
+        let told = (settings.capacity, vec![]);
         Ok(Self {
             settings,
             disk: disk.writes,
@@ -427,6 +476,8 @@ impl Agent {
             storing: JoinSet::new(),
             fetching: HashSet::new(),
             fetches: JoinSet::new(),
+            readings: JoinSet::new(),
+            host_knows_secrets: false,
             writer_gone: false,
             probe: None,
             told,
@@ -503,15 +554,15 @@ impl Agent {
         if self.writer_gone || self.probe.is_some() || self.host.is_none() { 0 } else { self.settings.capacity }
     }
 
-    /// Sends an `Up` when its room differs from what the latest one on this stream told: the core takes the capacity
-    /// of a later `Up` in place of the earlier one. Nothing while the room stays as told.
+    /// Sends an `Up` when its room or what it can do differs from what the latest one on this stream told: the core takes
+    /// both of a later `Up` in place of the earlier ones. Nothing while they stay as told.
     fn tell_room(&mut self) {
-        let room = self.room();
-        let Some(outbound) = self.outbound.as_ref().filter(|_| room != self.told) else { return };
+        let now = (self.room(), self.features());
+        let Some(outbound) = self.outbound.as_ref().filter(|_| now != self.told) else { return };
         // A full queue drops it: the next turn tries again.
         if outbound.try_send(FromAgent { message: Some(from_agent::Message::Up(self.up())) }).is_ok() {
-            info!(capacity = room, "told the leader its room");
-            self.told = room;
+            info!(capacity = now.0, features = now.1.join(" "), "told the leader its room");
+            self.told = now;
         }
     }
 
@@ -582,6 +633,11 @@ impl Agent {
                         self.fetched(&digest, &had);
                     }
                 }
+                Some(read) = self.readings.join_next() => {
+                    if let Ok((key, Some(read))) = read {
+                        self.read(key, read);
+                    }
+                }
                 done = self.written.recv(), if !self.writer_gone => match done {
                     Some(done) => self.wrote(done),
                     None => self.writer_ended(),
@@ -600,7 +656,7 @@ impl Agent {
 
     fn connect(&mut self, address: String) -> JoinHandle<Result<Attached, Option<String>>> {
         let up = self.up();
-        self.told = up.capacity;
+        self.told = (up.capacity, up.features.clone());
         let token = self.settings.token.clone();
         tokio::spawn(async move {
             let (outbound, messages) = mpsc::channel(QUEUED);
@@ -668,8 +724,15 @@ impl Agent {
             capacity: self.room(),
             attempts,
             protocol: PROTOCOL,
-            features: settings.code.iter().map(|_| CODE.to_owned()).collect(),
+            features: self.features(),
         }
+    }
+
+    /// What it can do beyond what every agent can, as its operator allowed it. The runner host has to know secrets too.
+    fn features(&self) -> Vec<String> {
+        let code = self.settings.code.is_some().then_some(CODE);
+        let secrets = (self.settings.secrets.is_some() && self.host_knows_secrets).then_some(SECRETS);
+        code.into_iter().chain(secrets).map(str::to_owned).collect()
     }
 
     /// The results that are announced and sent: the oldest that fit in an `Up` next to every attempt that is not
@@ -779,6 +842,14 @@ impl Agent {
             },
             _ => (None, None),
         };
+        // Another worker may have a store, and the names are the flow's.
+        let denied = denied.or_else(|| match (&self.settings.secrets, work.secrets.is_empty()) {
+            (_, true) => None,
+            (None, false) => Some(refusal(NO_SECRETS.into(), true, true)),
+            (Some(_), false) => {
+                secrets::unfit(&work.namespace, &work.secrets).map(|reason| refusal(reason, false, false))
+            }
+        });
         let (id, start, refusal) = match (work.kind(), secret()) {
             (proto::Kind::Python | proto::Kind::Container, _) if denied.is_some() => (String::new(), None, denied),
             (proto::Kind::Python | proto::Kind::Container, Ok(id)) if unstorable => {
@@ -800,27 +871,98 @@ impl Agent {
             self.say(from_agent::Message::Accepted(token));
             Stage::Prepared { accepted: now, asked: now, process: None, writer: None, refusal }
         } else {
-            Stage::Preparing { since: now, forked: false, child: None, process: None, writer: None, ready: None }
+            Stage::Preparing {
+                since: now,
+                forked: false,
+                child: None,
+                process: None,
+                writer: None,
+                ready: None,
+                reading: None,
+            }
         };
         let (lease, timeout) = (ms(work.lease_ms), work.timeout_ms.map(ms));
-        let entrypoint = work.entrypoint;
+        let (entrypoint, secrets, masks) = (work.entrypoint, work.secrets, Slot::default());
         // One that is refused has no process, so nothing to print.
         let logs = self.logs.as_ref().filter(|_| matches!(stage, Stage::Preparing { .. }));
-        let log = logs.and_then(|logs| logs.begin(token.task, values.place.clone()));
+        let log = logs.and_then(|logs| {
+            let masks = (!secrets.is_empty()).then(|| masks.clone());
+            logs.begin(token.task, values.place.clone(), masks)
+        });
         // Named as one that is shipped, with no cursor beside it: nothing is ever to be sent of it.
         let log = log.or_else(|| {
             let kept = self.kept.as_ref()?;
             let cursor = Cursor { task: token.task, place: values.place.clone(), ..Cursor::default() };
             kept.join(cursor.name()).to_str().map(str::to_owned)
         });
-        self.attempts.insert(key, Attempt { token, id, entrypoint, log, code, lease, timeout, start, values, stage });
+        let attempt =
+            Attempt { token, id, entrypoint, log, code, lease, timeout, start, secrets, masks, values, stage };
+        self.attempts.insert(key, attempt);
+        self.read_secrets(key);
         self.fork_waiting();
+    }
+
+    /// Reads the secrets that an attempt declares, beside the rest of its preparation: for it alone, each time anew.
+    fn read_secrets(&mut self, key: Key) {
+        let (Some(store), Some(attempt)) = (self.settings.secrets.clone(), self.attempts.get_mut(&key)) else { return };
+        let Stage::Preparing { reading, .. } = &mut attempt.stage else { return };
+        if attempt.secrets.is_empty() {
+            return;
+        }
+        let (held, cancelled) = oneshot::channel();
+        let last = Arc::<Last>::default();
+        *reading = Some(Reading { _held: held, last: last.clone() });
+        let (namespace, names) = (attempt.values.place.namespace.clone(), attempt.secrets.clone());
+        self.readings.spawn(async move { (key, store.read(&namespace, &names, cancelled, &last).await) });
+    }
+
+    /// The store has answered for an attempt: it has its secrets, or is refused and fails on `Start`.
+    fn read(&mut self, key: Key, read: Result<Texts, String>) {
+        let Some(attempt) = self.attempts.get_mut(&key) else { return };
+        // A refusal of its own, which waits for its process, stays.
+        if !matches!(attempt.stage, Stage::Preparing { ready: None | Some(Ok(())), .. }) {
+            return;
+        }
+        let texts = match read {
+            Ok(texts) => texts,
+            Err(reason) => {
+                warn!(?key, "the attempt fails: {reason}");
+                return self.deny(key, Refusal { reason, retry: false, infra: false });
+            }
+        };
+        let (masks, short) = Masks::new(&texts);
+        if let Some(store) = &self.settings.secrets {
+            store.warn_of_short(&attempt.values.place.namespace, &short);
+        }
+        // Before the values are given to anybody: from here on all that is told of the attempt goes through them.
+        drop(attempt.masks.set(masks));
+        if let Some(ToRunner::Start { secrets, .. }) = &mut attempt.start {
+            *secrets = texts;
+        }
+        self.prepared(key);
+    }
+
+    /// Has a preparing attempt fail on `Start` for what is not its process's doing. That process, once one was asked
+    /// for, is waited for first as in `refuse`, so that it is ended before anything is told.
+    fn deny(&mut self, key: Key, refusal: Refusal) {
+        let Some(Attempt { stage: Stage::Preparing { ready, forked, .. }, .. }) = self.attempts.get_mut(&key) else {
+            return;
+        };
+        *ready = Some(Err(refusal));
+        if *forked { self.prepared(key) } else { self.accept(key) }
     }
 
     /// Asks the runner host for the processes of attempts that wait for one. Those of packed code wait for its file
     /// first, which is looked at here, for all that wait now, and forked with as soon as it is there (see `fetched`).
     fn fork_waiting(&mut self) {
         let at = (self.wall)();
+        if self.host.is_some() && !self.host_knows_secrets {
+            let waits = |attempt: &Attempt| matches!(attempt.stage, Stage::Preparing { forked: false, .. });
+            let all = self.attempts.iter().filter(|(_, attempt)| !attempt.secrets.is_empty() && waits(attempt));
+            for key in all.map(|(key, _)| *key).collect::<Vec<_>>() {
+                self.deny(key, Refusal { reason: OLDER_HOST.into(), retry: true, infra: true });
+            }
+        }
         let Some((_, host)) = &self.host else { return };
         for attempt in self.attempts.values_mut() {
             if attempt.code.is_none() {
@@ -898,6 +1040,8 @@ impl Agent {
                 // The reason may quote the task's own error, which may quote its data.
                 warn!(?key, infra = refusal.infra, "the attempt fails");
                 debug!(?key, "the attempt fails: {}", refusal.reason);
+                // It holds the secrets, and its result may wait for a leader for long.
+                attempt.start = None;
                 attempt.stage = Stage::Dying { report: Some(failure(refusal.retry, refusal.infra, refusal.reason)) };
                 return self.end(key, true, process, writer);
             }
@@ -936,7 +1080,7 @@ impl Agent {
                         // A closed connection shows up as the process's end. A full one is the task's doing: it left
                         // its answers unread before it started.
                         if let Some(start) = attempt.start.take()
-                            && let Err(mpsc::error::TrySendError::Full(_)) = writer.try_send(start)
+                            && let Err(mpsc::error::TrySendError::Full(_)) = writer.try_send(line(&start))
                         {
                             self.die(key, Some(failure(false, false, unread())));
                         }
@@ -1040,7 +1184,7 @@ impl Agent {
         let Some((role, pid)) = self.conns.get(&conn) else { return };
         let pid = *pid;
         match (role, message) {
-            (Role::New(_), FromRunner::Host(runner::Host { protocol })) => {
+            (Role::New(_), FromRunner::Host(runner::Host { protocol, features })) => {
                 if !self.may_host(pid) {
                     warn!(?pid, "refused a runner host that is not the one this agent runs");
                     self.conns.remove(&conn);
@@ -1073,6 +1217,7 @@ impl Agent {
                 let Some((Role::New(writer), _)) = self.conns.insert(conn, (Role::Host, pid)) else { return };
                 info!(?pid, "the runner host connected");
                 self.had_host = pid.or(Some(0));
+                self.host_knows_secrets = features.iter().any(|feature| feature == SECRETS);
                 self.host = Some((conn, writer));
                 self.fork_waiting();
             }
@@ -1125,7 +1270,7 @@ impl Agent {
                 }
             }
             (&Role::Task(key), FromRunner::Ready {}) => self.ready(key, Ok(())),
-            (&Role::Task(key), FromRunner::Broken { reason }) => self.ready(key, Err(reason)),
+            (&Role::Task(key), FromRunner::Broken { reason }) => self.ready(key, Err(Refusal::of_task(reason))),
             (&Role::Task(key), request @ (FromRunner::WriteUrl(_) | FromRunner::ReadUrl(_))) => {
                 self.url(key, request);
             }
@@ -1136,6 +1281,7 @@ impl Agent {
             }
             (&Role::Task(key), FromRunner::Failure { retry, reason }) => {
                 if self.runs_unanswered(key) {
+                    let reason = self.attempts.get(&key).map_or_else(String::new, |attempt| attempt.hide(reason));
                     info!(?key, retry, "the task failed");
                     debug!(?key, "the task failed: {reason}");
                     self.die(key, Some(failure(retry, false, reason)));
@@ -1177,7 +1323,7 @@ impl Agent {
             Some(storage) => url(storage, &attempt.values, request, at),
         };
         let answer = answer.unwrap_or_else(|reason| {
-            debug!(?key, "refused a URL: {reason}");
+            debug!(?key, "refused a URL: {}", attempt.hide(reason.clone()));
             ToRunner::Refused { reason }
         });
         let started = matches!(attempt.stage, Stage::Running { .. });
@@ -1199,9 +1345,14 @@ impl Agent {
     /// passed on for the core to refuse, so that this agent works with a leader that does not send the declaration.
     fn answered(&mut self, key: Key, outputs: Vec<Output>) {
         let Some(attempt) = self.attempts.get_mut(&key) else { return };
-        let answers = match check(&attempt.values, outputs) {
+        let answers = check(&attempt.values, outputs).and_then(|answers| match attempt.masks.get() {
+            Some(masks) => holds_no_secret(masks, &answers).map(|()| answers),
+            None => Ok(answers),
+        });
+        let answers = match answers {
             Ok(answers) => answers,
             Err(reason) => {
+                let reason = attempt.hide(reason);
                 info!(?key, "the task answered other than declared");
                 debug!(?key, "the task answered other than declared: {reason}");
                 return self.die(key, Some(failure(false, false, reason)));
@@ -1251,7 +1402,7 @@ impl Agent {
         }
     }
 
-    fn ready(&mut self, key: Key, ready: Result<(), String>) {
+    fn ready(&mut self, key: Key, ready: Result<(), Refusal>) {
         if let Some(Attempt { stage: Stage::Preparing { ready: slot @ None, .. }, .. }) = self.attempts.get_mut(&key) {
             *slot = Some(ready);
             self.prepared(key);
@@ -1302,14 +1453,16 @@ impl Agent {
         }
     }
 
-    /// Once the process is known, and either refused or connected and ready, the attempt is accepted.
+    /// Once the process is known, and either refused or connected and ready with the secrets it declares there, the
+    /// attempt is accepted.
     fn prepared(&mut self, key: Key) {
         let Some(attempt) = self.attempts.get(&key) else { return };
-        if matches!(
-            &attempt.stage,
-            Stage::Preparing { process: Some(_), ready: Some(Err(_)), .. }
-                | Stage::Preparing { process: Some(_), writer: Some(_), ready: Some(_), .. }
-        ) {
+        let ready = match &attempt.stage {
+            Stage::Preparing { process: Some(_), ready: Some(Err(_)), .. } => true,
+            Stage::Preparing { process: Some(_), writer: Some(_), ready: Some(Ok(())), .. } => !attempt.lacks_secrets(),
+            _ => false,
+        };
+        if ready {
             self.accept(key);
         }
     }
@@ -1328,7 +1481,7 @@ impl Agent {
         else {
             return;
         };
-        let refusal = ready.and_then(Result::err).map(|reason| Refusal { reason, retry: true, infra: false });
+        let refusal = ready.and_then(Result::err);
         attempt.stage = Stage::Prepared { accepted: now, asked: now, process, writer, refusal };
         let token = attempt.token;
         self.say(from_agent::Message::Accepted(token));
@@ -1346,8 +1499,8 @@ impl Agent {
         match &mut attempt.stage {
             // A refusal it already has, such as a broken entrypoint, is the better reason.
             Stage::Preparing { ready: Some(Err(_)), .. } | Stage::Prepared { refusal: Some(_), .. } => return,
-            Stage::Preparing { ready, .. } => *ready = Some(Err(reason)),
-            Stage::Prepared { refusal, .. } => *refusal = Some(Refusal { reason, retry: true, infra: false }),
+            Stage::Preparing { ready, .. } => *ready = Some(Err(Refusal::of_task(reason))),
+            Stage::Prepared { refusal, .. } => *refusal = Some(Refusal::of_task(reason)),
             _ => return,
         }
         info!(?key, "it fails on Start: its process ended, flooded its queue or was not ready while it was prepared");
@@ -1376,6 +1529,15 @@ impl Agent {
     /// Ends the attempt's processes, then reports `report`, if any.
     fn die(&mut self, key: Key, report: Option<Outcome>) {
         let Some(attempt) = self.attempts.get_mut(&key) else { return };
+        // It may hold secrets, and the attempt is kept until a leader has settled its result.
+        attempt.start = None;
+        // Every report of an attempt that may have its secrets passes here.
+        let report = report.map(|outcome| match outcome {
+            Outcome::Failure(failure) => {
+                Outcome::Failure(proto::Failure { reason: attempt.hide(failure.reason), ..failure })
+            }
+            success => success,
+        });
         let (process, writer) = match std::mem::replace(&mut attempt.stage, Stage::Dying { report }) {
             Stage::Preparing { process, writer, .. } | Stage::Prepared { process, writer, .. } => (process, writer),
             Stage::Running { process, writer, .. } => (Some(process), Some(writer)),
@@ -1518,7 +1680,22 @@ impl Agent {
         let delivered = self.delivered();
         for key in due {
             let Some(attempt) = self.attempts.get_mut(&key) else { continue };
+            let lacks_secrets = attempt.lacks_secrets();
             match &mut attempt.stage {
+                // Whatever else is not ready, the store had all of its time.
+                Stage::Preparing { process: Some(_), ready: None | Some(Ok(())), reading, .. } if lacks_secrets => {
+                    let last = reading
+                        .as_ref()
+                        .and_then(|reading| reading.last.lock().unwrap_or_else(PoisonError::into_inner).take());
+                    let (names, space) = (attempt.secrets.join("`, `"), &attempt.values.place.namespace);
+                    let ms = accept.as_millis();
+                    let reason = match last {
+                        Some(last) => format!("{last}; it was asked again for {ms} ms"),
+                        None => format!("the secrets of namespace `{space}` (`{names}`) were not there in {ms} ms"),
+                    };
+                    warn!(?key, "the attempt fails: {reason}");
+                    self.deny(key, Refusal { reason, retry: true, infra: true });
+                }
                 // Of packed code nothing runs before `Start`, and the store may have had most of the time: that is not
                 // the task's doing, so such a one is dropped below.
                 Stage::Preparing { process: Some(_), .. } if attempt.code.is_none() => {
@@ -1596,6 +1773,8 @@ impl Agent {
                 self.identified(key, process);
             }
         }
+        // Nobody waits for these any more: each ends the program it runs, and what that started.
+        while self.readings.join_next().await.is_some() {}
         // An attempt that already had its answer is spooled once its processes are dead.
         while let Some(ended) = self.ending.join_next().await {
             if let Ok(Some(key)) = ended {
@@ -1713,6 +1892,25 @@ fn check(values: &Values, outputs: Vec<Output>) -> Result<Vec<Answer>, String> {
     Ok(answers)
 }
 
+/// What an answer says goes into the history: no secret of the attempt may be in it, in a value, in a name or in the
+/// schema of a value in storage. What the task wrote to storage itself is not looked at.
+fn holds_no_secret(masks: &Masks, answers: &[Answer]) -> Result<(), String> {
+    for answer in answers {
+        let (name, said) = match answer {
+            Answer::Inline(proto::Data { name, value: Some(proto::data::Value::InlineJson(json)) }) => (name, json),
+            Answer::Inline(proto::Data { name, .. }) => (name, name),
+            Answer::Stored { name, schema, .. } => (name, schema),
+        };
+        if let Some(secret) = masks.held_by(name).or_else(|| masks.held_by_json(said)) {
+            return Err(format!(
+                "output `{name}` holds the secret `{secret}` or its password: what a task returns is kept in the \
+                 history, so return what it needs the secret for and not the secret"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `build`, past `bound` the platform's failure.
 async fn build_within(bound: Duration, storage: &Objects, answers: Vec<Answer>, at: SystemTime) -> Outcome {
     let late = || failure(true, true, format!("storage did not say what the outputs hold within {bound:?}"));
@@ -1767,7 +1965,7 @@ fn same(secret: &str, guess: &str) -> bool {
 
 /// What the task process gets on `start`. An input or the params that are not JSON make the attempt fail on
 /// `Start` instead.
-fn start_line(work: &proto::Work) -> Result<String, String> {
+fn start_line(work: &proto::Work) -> Result<ToRunner, String> {
     let inputs = work.inputs.iter().map(|data| {
         Ok(match &data.value {
             Some(proto::data::Value::InlineJson(text)) => {
@@ -1788,14 +1986,15 @@ fn start_line(work: &proto::Work) -> Result<String, String> {
         serde_json::from_str(&work.params_json).map_err(|error| format!("params: {error}"))?
     };
     let outputs = work.outputs.iter().map(|declared| json!({"name": declared.name, "inline": declared.inline}));
-    Ok(line(&ToRunner::Start {
+    Ok(ToRunner::Start {
         inputs: inputs.collect::<Result<_, String>>()?,
         params,
         partition: work.partition.clone(),
         attempt: work.attempt,
         idempotency_key: work.idempotency_key.clone(),
         outputs: outputs.collect(),
-    }))
+        secrets: Texts::new(),
+    })
 }
 
 async fn receive(inbound: &mut Option<Streaming<ToAgent>>) -> Option<ToAgent> {
@@ -1861,6 +2060,7 @@ mod tests {
             log_flush: Duration::from_secs(2),
             commands: vec![],
             code: None,
+            secrets: None,
         }
     }
 
@@ -1898,7 +2098,7 @@ mod tests {
         let (writer, lines) = mpsc::channel(PENDING_LINES);
         let (key, mut attempt) = attempt(1, begun(agent, process, writer, recorded));
         attempt.lease = Duration::from_secs(60);
-        attempt.start = Some("start".into());
+        attempt.start = Some(ToRunner::Refused { reason: "stands for its start".into() });
         agent.attempts.insert(key, attempt);
         (key, child, lines)
     }
@@ -2077,11 +2277,11 @@ mod tests {
         let (outbound, mut said) = mpsc::channel(64);
         agent.outbound = Some(outbound);
         let up = agent.up();
-        agent.told = up.capacity;
+        agent.told = (up.capacity, up.features.clone());
         agent.tell_room();
         let before = told(&mut said);
         agent.runner(Event::Opened(1, mpsc::channel(8).0, None));
-        agent.line(1, FromRunner::Host(runner::Host { protocol: Some(runner::PROTOCOL) }));
+        agent.line(1, FromRunner::Host(runner::Host { protocol: Some(runner::PROTOCOL), features: vec![] }));
         agent.tell_room();
         agent.tell_room();
         let connected = told(&mut said);
@@ -2113,6 +2313,7 @@ mod tests {
                     process: None,
                     writer: None,
                     ready: None,
+                    reading: None,
                 };
                 let (key, preparing) = attempt(run, stage);
                 agent.attempts.insert(key, preparing);
@@ -2368,6 +2569,7 @@ mod tests {
             process: Some(Proc { pid: 0, started: String::new(), leads_group: false }),
             writer: Some(writer),
             ready: None,
+            reading: None,
         };
         let (key, attempt) = attempt(1, stage);
         agent.attempts.insert(key, attempt);
@@ -2436,8 +2638,15 @@ mod tests {
         agent.settings.storage = signing_only();
         let (outbound, said) = mpsc::channel(8);
         agent.outbound = Some(outbound);
-        let stage =
-            Stage::Preparing { since: now, forked: true, child: Some(child), process: None, writer, ready: None };
+        let stage = Stage::Preparing {
+            since: now,
+            forked: true,
+            child: Some(child),
+            process: None,
+            writer,
+            ready: None,
+            reading: None,
+        };
         let (key, preparing) = attempt(1, stage);
         agent.attempts.insert(key, preparing);
         (key, said)
@@ -2469,7 +2678,7 @@ mod tests {
                 "its process ended while it was prepared: its connection closed".into()
             }
             Refused::Broken => {
-                agent.ready(key, Err("its entrypoint cannot be loaded".into()));
+                agent.ready(key, Err(Refusal::of_task("its entrypoint cannot be loaded".into())));
                 "its entrypoint cannot be loaded".into()
             }
             Refused::Exited => {
@@ -2479,7 +2688,7 @@ mod tests {
             Refused::FloodThenReady => {
                 let reason = flood(&mut agent, key);
                 agent.ready(key, Ok(()));
-                agent.ready(key, Err("its entrypoint cannot be loaded".into()));
+                agent.ready(key, Err(Refusal::of_task("its entrypoint cannot be loaded".into())));
                 reason
             }
             Refused::ReadyThenFlood => {
@@ -2584,6 +2793,7 @@ mod tests {
             process: Some(process),
             writer: None,
             ready: None,
+            reading: None,
         };
         let (key, attempt) = attempt(1, stage);
         agent.attempts.insert(key, attempt);
@@ -2591,6 +2801,36 @@ mod tests {
         let refused = matches!(&agent.attempts[&key].stage, Stage::Prepared { process: Some(_), refusal: Some(_), .. });
         std::fs::remove_dir_all(directory).unwrap();
         assert!(refused, "not refused with its process");
+    }
+
+    /// It is kept until a leader has settled its result, which may take as long as no leader is there.
+    #[tokio::test]
+    async fn an_attempt_that_is_killed_before_it_starts_keeps_no_secret() {
+        let (mut agent, directory) = agent("killedsecret");
+        let now = agent.now();
+        let stage = Stage::Prepared { accepted: now, asked: now, process: None, writer: None, refusal: None };
+        let (key, mut attempt) = attempt(1, stage);
+        attempt.start = Some(ToRunner::Refused { reason: "stands for its start".into() });
+        agent.attempts.insert(key, attempt);
+        agent.die(key, None);
+        let kept = agent.attempts[&key].start.is_some();
+        std::fs::remove_dir_all(directory).unwrap();
+        assert!(!kept, "what it was to be started with is kept");
+    }
+
+    #[tokio::test]
+    async fn an_attempt_that_fails_when_it_is_to_start_keeps_no_secret() {
+        let (mut agent, directory) = agent("failedsecret");
+        let now = agent.now();
+        let refusal = Some(Refusal { reason: "its process ended".into(), retry: true, infra: true });
+        let stage = Stage::Prepared { accepted: now, asked: now, process: None, writer: None, refusal };
+        let (key, mut attempt) = attempt(1, stage);
+        attempt.start = Some(ToRunner::Refused { reason: "stands for its start".into() });
+        agent.attempts.insert(key, attempt);
+        agent.start(key);
+        let kept = agent.attempts[&key].start.is_some();
+        std::fs::remove_dir_all(directory).unwrap();
+        assert!(!kept, "what it was to be started with is kept");
     }
 
     #[tokio::test]
@@ -2671,6 +2911,7 @@ mod tests {
                 process: None,
                 writer: None,
                 ready: None,
+                reading: None,
             };
             let (key, attempt) = attempt(1, stage);
             agent.attempts.insert(key, attempt);
@@ -2705,6 +2946,7 @@ mod tests {
             process: None,
             writer: None,
             ready: None,
+            reading: None,
         };
         let (key, attempt) = attempt(1, stage);
         agent.attempts.insert(key, attempt);

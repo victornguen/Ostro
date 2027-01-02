@@ -192,7 +192,7 @@ The standbys fold the same facts, the console shows what they fold to, and after
 - **Isolation between tasks.** They run as the agent's user, with no CPU or memory limit from the system.
 - **Container images for single tasks.** A task runs in its worker's own image.
 - **SDKs for Java, Kotlin and other languages.** There are SDKs for Python, Rust and Go. Other languages take part as programs.
-- **Secrets in the SDK.** Until there are any, tasks read them from the environment.
+- **Rights over secrets, and a client for Vault.** Tasks read [the secrets they declare](/guides/secrets-and-connections), but whoever may publish in a namespace can read its secrets, and Vault is reached through a program of yours.
 - **Alerts.** Nothing calls you when a run fails.
 - **Proof that a worker is dead.** Nothing watches for it, so a task whose worker falls silent starts again only when its lease and another minute have passed.
 - **Removal from object storage.** Old days and runs leave the databases by [the ages you set](/guides/retention), but logs and values stay in the bucket.

@@ -1,9 +1,10 @@
 //! The runner protocol: JSON lines over a Unix socket the agent listens on. One connection comes from the runner
 //! host, which forks a process per attempt; one comes from each such task process.
 //!
-//! Runner host: it says `{"host": {"protocol": 1}}` first, with the number of this protocol. One from before the number
-//! says none, which is 1. The agent closes the connection of a host that says another and logs which side is older, and
-//! with `OSTRO_CODE` that of a host that says none.
+//! Runner host: it says `{"host": {"protocol": 1, "features": ["secrets"]}}` first, with the number of this protocol and
+//! what it can do beyond what every host of that number can. One from before the number says none, which is 1. The agent
+//! closes the connection of a host that says another and logs which side is older, and with `OSTRO_CODE` that of a host
+//! that says none.
 //! Agent → `{"fork": {"id", "entrypoint", "log", "code"}}`; host → `{"forked": {"id", "pid"}}` once the process exists,
 //! `{"exited": {"pid", "status"}}` when one of its processes ended.
 //!
@@ -19,7 +20,7 @@
 //!
 //! Task process: it says `{"hello": {"id"}}` first, then `{"ready": {}}` once its entrypoint is resolved, or
 //! `{"broken": {"reason"}}`. Its user code runs only on `{"start": {"inputs", "params", "partition", "attempt",
-//! "idempotency_key", "outputs"}}`, and it answers `{"result": {"outputs": [...]}}` or `{"failure": {"retry",
+//! "idempotency_key", "outputs", "secrets"}}`, and it answers `{"result": {"outputs": [...]}}` or `{"failure": {"retry",
 //! "reason"}}`. It then waits: the agent ends it and everything it started, and closes the socket. It exits when its
 //! socket closes. An input is `{"name", "value"}` with the value inline, or `{"name", "ref": {...}}`. An output is
 //! `{"name", "value"}` inline, or `{"name", "schema"}` for one it wrote to storage: the agent asks storage for the rest.
@@ -31,6 +32,10 @@
 //! with an entrypoint that starts so. Nothing else gives the runner a command: the host forks only on a line of the
 //! connection that it opened to the agent's socket, and a task process is told no other entrypoint than its fork's.
 //! `outputs` of `start` are the declared ones, `{"name", "inline"}` each, which only a command task needs.
+//!
+//! `secrets` of `start` are the values of those that the attempt declared, `{name: text}`, left out if it declared none.
+//! Nothing before `start` has a value or says that there are any: a host that does not say the feature `secrets` is
+//! not asked to fork for such an attempt, as it would run it without them.
 //!
 //! While its code runs, a task process may ask on its connection for `{"write_url": {"output"}}`, for one of its
 //! outputs declared by reference, or `{"read_url": {"input"}}`, for one of its inputs passed by reference. The agent
@@ -58,6 +63,7 @@ use tokio::time::sleep;
 use tracing::{error, info, warn};
 
 use crate::procs::{self, Proc};
+use crate::secrets::Texts;
 
 pub const LONGEST_LINE: u64 = 1024 * 1024;
 /// The runner host finds the socket here.
@@ -68,7 +74,8 @@ const SECRET_PREFIX: &[u8] = b"OSTRO_SECRET";
 const RESTART: Duration = Duration::from_millis(200);
 const RESTART_MAX: Duration = Duration::from_secs(10);
 
-#[derive(Debug, Serialize)]
+/// No `Debug`: a start has secrets in it.
+#[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToRunner {
     Fork {
@@ -87,6 +94,9 @@ pub enum ToRunner {
         idempotency_key: String,
         /// What the attempt declared, `{"name", "inline"}` each: a command task has no signature to read it from.
         outputs: Vec<Value>,
+        /// The secrets that the attempt declared, by name.
+        #[serde(skip_serializing_if = "Texts::is_empty")]
+        secrets: Texts,
     },
     WriteUrl {
         output: String,
@@ -140,6 +150,9 @@ pub enum FromRunner {
 pub struct Host {
     /// `None` from a host from before the number.
     pub protocol: Option<u32>,
+    /// What it can do beyond what every host of that number can. Left out by one from before there were any.
+    #[serde(default)]
+    pub features: Vec<String>,
 }
 
 /// One of the two, which the agent checks against what the attempt declared.
@@ -346,15 +359,7 @@ pub async fn supervise(
         let spawned = (|| {
             let mut command = Command::new(program);
             command.args(arguments).env(SOCKET_VARIABLE, &socket).stdin(Stdio::null());
-            // Its tasks get URLs, never the agent's storage settings, and nothing by which they could pass for it.
-            for variable in crate::storage::VARIABLES.iter().chain(&ostro_proto::TOKEN_VARIABLES) {
-                command.env_remove(variable);
-            }
-            for (variable, _) in std::env::vars_os() {
-                if variable.as_encoded_bytes().starts_with(SECRET_PREFIX) {
-                    command.env_remove(variable);
-                }
-            }
+            for_others(&mut command);
             command.stdout(output.try_clone()?).stderr(output.try_clone()?);
             // Its own group, so that Ctrl+C reaches only the agent, which then ends it.
             command.process_group(0).spawn()
@@ -406,6 +411,19 @@ pub async fn supervise(
             return;
         }
         pause = (pause * 2).min(RESTART_MAX);
+    }
+}
+
+/// Takes out of a command's environment what is the agent's alone. Tasks get URLs, never the agent's storage settings,
+/// and nothing by which they could pass for it.
+pub fn for_others(command: &mut Command) {
+    for variable in crate::storage::VARIABLES.iter().chain(&ostro_proto::TOKEN_VARIABLES) {
+        command.env_remove(variable);
+    }
+    for (variable, _) in std::env::vars_os() {
+        if variable.as_encoded_bytes().starts_with(SECRET_PREFIX) {
+            command.env_remove(variable);
+        }
     }
 }
 

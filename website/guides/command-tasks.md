@@ -104,6 +104,7 @@ The program starts in a new directory of the attempt's own, with these variables
 | `OSTRO_IDEMPOTENCY_KEY` | The same for every attempt of this task in this run. Use it to make an outside write safe to repeat. |
 | `OSTRO_PARTITION` | The run's partition, if it has one. |
 | `OSTRO_CONTRACT` | `1`, the number of this arrangement. A program may refuse a number it does not know. |
+| `OSTRO_SECRETS_IN` | The directory with a file for each [secret](/guides/secrets-and-connections#give-a-command-its-secrets) of the task, if it declares any. |
 
 The program does not get the run's parameters. Pass what it needs as inputs.
 

@@ -49,13 +49,18 @@ from ostro.compiler import MAX_TASKS, canonical
 from ostro.schedule import cron_problem
 from ostro.types import UnsupportedTypeError, accepts, describe, fits, mismatch, unref
 
-from tests.flows import hourly, nightly, sales, typed
+from tests.flows import hourly, nightly, sales, typed, with_secrets
 
 PYTHON = Path(__file__).resolve().parent.parent
 FIXTURES = PYTHON / "tests" / "fixtures" / "ir"
 IMAGE = "sha256:0000"
 POOL = "sales-warm"
-EXAMPLES = [("sales", "sales_daily"), ("nightly", "nightly"), ("hourly", "hourly")]
+EXAMPLES = [
+    ("sales", "sales_daily"),
+    ("nightly", "nightly"),
+    ("hourly", "hourly"),
+    ("with_secrets", "reads_secrets"),
+]
 
 # The fields of the serde types in the core's IR module, which refuses unknown ones.
 FLOW_FIELDS = {
@@ -131,12 +136,23 @@ class Example(unittest.TestCase):
         self.assertEqual(first, canonical(compile_ir(sales.sales_daily)))
 
     def test_the_ir_has_exactly_the_fields_the_core_reads(self):
-        for target in (sales.sales_daily, nightly.nightly, hourly.hourly):
+        for target in (
+            sales.sales_daily,
+            nightly.nightly,
+            hourly.hourly,
+            with_secrets.reads_secrets,
+        ):
             ir = compile_ir(target)
             self.assertEqual(set(ir), FLOW_FIELDS)
             self.assertEqual(ir["format"], 2)
             for compiled in ir["tasks"]:
-                self.assertEqual(set(compiled), TASK_FIELDS)
+                # The field is there only for a task that has some: an older core refuses it.
+                secret = (
+                    {"secrets"}
+                    if compiled["id"] == "extract" and "crm" in str(compiled.get("secrets"))
+                    else set()
+                )
+                self.assertEqual(set(compiled), TASK_FIELDS | secret)
                 self.assertEqual(set(compiled["retry"]), RETRY_FIELDS)
                 for item in compiled["inputs"]:
                     self.assertEqual(set(item), {"name", "from"})
@@ -1039,6 +1055,60 @@ class Errors(unittest.TestCase):
                 "flow `options`, task `odd_options`: option `resources` must be a dict, not [1]",
                 "flow `options`, task `odd_options`: mode must be one of warm, pod, not 'hot'",
             ],
+        )
+
+    def test_the_names_of_secrets_are_checked_and_their_order_says_nothing(self):
+        def using(*names):
+            @task(secrets=list(names))
+            def reads() -> None:
+                pass
+
+            reads.fn.__module__, reads.fn.__qualname__ = "m", "reads"
+
+            @flow(namespace="n")
+            def f() -> None:
+                reads()
+
+            return f
+
+        longest = "s" * 64
+        for fine in [("crm",), ("a", "a-b_2"), tuple(f"s{n}" for n in range(32)), (longest,)]:
+            [compiled] = compile_ir(using(*fine))["tasks"]
+            self.assertEqual(compiled["secrets"], sorted(fine))
+        self.assertEqual(
+            compile_ir(using("b", "a"))["version"], compile_ir(using("a", "b"))["version"]
+        )
+        [bare] = compile_ir(using())["tasks"]
+        self.assertEqual(set(bare), TASK_FIELDS)
+
+        rule = (
+            "flow `f`, task `reads`: the name of a secret must be 1 to 64 of a-z, 0-9, `_` and "
+            "`-`, and start with a letter, not "
+        )
+        for wrong in ["", "A", "1a", "-a", "_a", "a.b", "a/b", "a b", "a\n", "é", 7, None]:
+            self.assertEqual(problems(using(wrong)), [f"{rule}{wrong!r}"])
+        self.assertEqual(len(problems(using(longest + "s"))), 1)
+        self.assertEqual(
+            problems(using("a", "a")), ["flow `f`, task `reads`: secret `a` is named twice"]
+        )
+        self.assertEqual(
+            problems(using(*(f"s{n}" for n in range(33)))),
+            ["flow `f`, task `reads`: declares 33 secrets; a task may have 32"],
+        )
+
+        @task(secrets="crm")
+        def letters() -> None:
+            pass
+
+        letters.fn.__qualname__ = "letters"
+
+        @flow(namespace="n")
+        def g() -> None:
+            letters()
+
+        self.assertEqual(
+            problems(g),
+            ["flow `g`, task `letters`: option `secrets` must be a list of names, not 'crm'"],
         )
 
     def test_a_scheduled_flow_with_a_required_parameter(self):

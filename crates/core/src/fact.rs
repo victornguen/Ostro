@@ -66,10 +66,13 @@ pub enum Feature {
     AttemptTimes,
     /// A flow's schedule can be paused and resumed: the fact `SchedulePaused`, and the flag in the state.
     SchedulePause,
+    /// A task of a flow may name the secrets it is given: the field `secrets` of a registered flow's task.
+    Secrets,
 }
 
 /// Every feature this binary knows.
-pub const FEATURES: [Feature; 3] = [Feature::FailureCause, Feature::AttemptTimes, Feature::SchedulePause];
+pub const FEATURES: [Feature; 4] =
+    [Feature::FailureCause, Feature::AttemptTimes, Feature::SchedulePause, Feature::Secrets];
 
 impl Feature {
     pub fn name(self) -> &'static str {
@@ -77,6 +80,7 @@ impl Feature {
             Self::FailureCause => "failure-cause",
             Self::AttemptTimes => "attempt-times",
             Self::SchedulePause => "schedule-pause",
+            Self::Secrets => "secrets",
         }
     }
 

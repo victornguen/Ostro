@@ -138,7 +138,7 @@ Beside a task that waits, the console says why in one sentence:
 | Needs W of limit `x`, which holds only C. | it never fits: raise the limit or lower the weight |
 | No agent of pool `p` is connected. | start an agent of that pool |
 | No agent of pool `p` has room. | add agents or capacity |
-| Needs the feature `f`, which no agent of pool `p` has, of N connected. | for `code`, see [Publish code with a flow](/guides/published-code) |
+| Needs the feature `f`, which no agent of pool `p` has, of N connected. | for `code`, see [Publish code with a flow](/guides/published-code); for `secrets`, see [Secrets and connections](/guides/secrets-and-connections#when-something-goes-wrong) |
 | Sent to `a`, which has not accepted it yet. | the agent is preparing the task, or cannot |
 | Waiting for `a` to stop `t`. | a task that was told to stop has not ended |
 | Attempt N failed: the reason. Retries at T. | the retry delay |

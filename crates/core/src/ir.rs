@@ -16,6 +16,12 @@ pub const MAX_TASKS: usize = 4_000;
 pub const LONGEST_MS: i64 = 10 * 366 * 24 * 3_600_000;
 /// The feature of an agent that runs a flow from its packed code, which it fetches by the flow's image.
 pub const CODE: &str = "code";
+/// The feature of an agent that reads the secrets a task declares and gives them to its attempts.
+pub const SECRETS: &str = "secrets";
+/// Every list of features that [`Flow::needs`] answers.
+pub const NEEDS: [&[&str]; 4] = [&[], &[CODE], &[SECRETS], &[CODE, SECRETS]];
+/// Secrets one task may declare.
+pub const MOST_SECRETS: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,6 +76,11 @@ pub struct TaskIr {
     pub limits: Vec<LimitUse>,
     pub resources: Json,
     pub mode: Mode,
+    /// Names of secrets in the flow's namespace, which the agent gives to the task. Left out while there is none, so a
+    /// flow without them has the bytes it had before they were there. Registered only once
+    /// [`Feature::Secrets`](crate::fact::Feature::Secrets) is enabled: an older binary refuses a journal with the field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -181,6 +192,16 @@ pub enum IrError {
     Unstorable { task: String, what: &'static str, name: String },
     #[error("{0}")]
     Schedule(String),
+    #[error(
+        "task `{task}` declares the secret {name:?}: a name is 1 to 64 of a-z, 0-9, `_` and `-`, and starts with a letter"
+    )]
+    SecretName { task: String, name: String },
+    #[error("task `{task}` declares secret `{name}` twice")]
+    DuplicateSecret { task: String, name: String },
+    #[error("task `{0}` declares more than {MOST_SECRETS} secrets")]
+    TooManySecrets(String),
+    #[error("a task declares secrets, so the namespace must be 1 to 250 letters, digits, `_`, `.` or `-`, not {0:?}")]
+    SecretNamespace(String),
 }
 
 /// A validated flow version. Cheap to clone: versions are shared by every run pinned to them.
@@ -244,6 +265,7 @@ impl Flow {
             if !task.retry.backoff.is_finite() {
                 return Err(IrError::Backoff);
             }
+            check_secrets(&ir.namespace, task)?;
         }
         let mut upstream = Vec::with_capacity(ir.tasks.len());
         for task in &ir.tasks {
@@ -334,11 +356,18 @@ impl Flow {
         self.0.index.get(task_id).copied()
     }
 
-    /// The feature an agent must have to be given this version's tasks, if they need one. Another agent would run
-    /// whatever its own host has under the entrypoint's name, and say nothing. An image that says `code:` counts even
-    /// if no digest follows: nothing else can run it.
-    pub fn needs(&self) -> Option<&'static str> {
-        self.ir().image.starts_with("code:").then_some(CODE)
+    /// The features an agent must have, all of them, to be given this task: one of [`NEEDS`]. An agent without `code`
+    /// would run whatever its own host has under the entrypoint's name, and one without `secrets` would run the task as
+    /// if it had declared none, and neither would say so. An image that says `code:` counts even if no digest follows:
+    /// nothing else can run it.
+    pub fn needs(&self, position: u16) -> &'static [&'static str] {
+        let secrets = self.task(position).is_some_and(|task| !task.secrets.is_empty());
+        match (self.ir().image.starts_with("code:"), secrets) {
+            (false, false) => &[],
+            (true, false) => &[CODE],
+            (false, true) => &[SECRETS],
+            (true, true) => &[CODE, SECRETS],
+        }
     }
 
     /// Tasks this one waits for, through data or order.
@@ -372,6 +401,32 @@ impl From<Flow> for Ir {
 
 fn within(name: &'static str, value: i64, least: i64) -> Result<(), IrError> {
     if (least..=LONGEST_MS).contains(&value) { Ok(()) } else { Err(IrError::OutOfRange(name, least)) }
+}
+
+/// Both halves of where an agent looks a secret up become a file's name or a part of a variable's.
+fn check_secrets(namespace: &str, task: &TaskIr) -> Result<(), IrError> {
+    if task.secrets.is_empty() {
+        return Ok(());
+    }
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-');
+    if matches!(namespace, "" | "." | "..") || namespace.len() > 250 || !namespace.chars().all(plain) {
+        return Err(IrError::SecretNamespace(namespace.to_owned()));
+    }
+    if task.secrets.len() > MOST_SECRETS {
+        return Err(IrError::TooManySecrets(task.id.clone()));
+    }
+    let mut names = BTreeSet::new();
+    for name in &task.secrets {
+        let (task, name) = (task.id.clone(), name.clone());
+        let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-');
+        if !name.starts_with(|c: char| c.is_ascii_lowercase()) || name.len() > 64 || !name.chars().all(plain) {
+            return Err(IrError::SecretName { task, name });
+        }
+        if !names.insert(name.clone()) {
+            return Err(IrError::DuplicateSecret { task, name });
+        }
+    }
+    Ok(())
 }
 
 fn check_cycles(ir: &Ir, downstream: &[Vec<u16>], upstream: &[Vec<u16>]) -> Result<(), IrError> {

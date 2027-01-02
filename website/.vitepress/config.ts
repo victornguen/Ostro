@@ -64,6 +64,7 @@ const SECTIONS: { en: string; ru: string; pages: Entry[] }[] = [
       ["guides/write-a-flow", "Write a flow", "Написать поток"],
       ["guides/test-a-flow", "Test a flow", "Протестировать поток"],
       ["guides/command-tasks", "Command tasks", "Задачи-команды"],
+      ["guides/secrets-and-connections", "Secrets and connections", "Секреты и подключения"],
       ["guides/rust-and-go", "Write a flow in Rust or Go", "Написать поток на Rust или Go"],
       ["guides/local-stack", "Run the local stack", "Запустить локальный стек"],
       ["guides/publish-and-run", "Publish and run a flow", "Опубликовать и запустить поток"],

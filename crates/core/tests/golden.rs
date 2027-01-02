@@ -12,7 +12,8 @@
 //! A second pair, `feature-*`, is written by a script that enables a feature: it pins the new content and the kind
 //! that enables it. It is written the same way with `OSTRO_WRITE_GOLDEN=feature`, which never touches the first pair.
 //! A third pair, `times-*`, does the same for the times in the state, with `OSTRO_WRITE_GOLDEN=times`, and a fourth,
-//! `pause-*`, for the pause of a flow's schedule, with `OSTRO_WRITE_GOLDEN=pause`.
+//! `pause-*`, for the pause of a flow's schedule, with `OSTRO_WRITE_GOLDEN=pause`. A fifth, `secrets-*`, for a task
+//! that declares secrets, with `OSTRO_WRITE_GOLDEN=secrets`.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod bench;
@@ -182,10 +183,11 @@ fn script() -> Bench {
 
 /// The pairs of the scripts that enable a feature, and the kinds that only such a script records: each pair holds its
 /// own.
-const GATED: [(&str, &[&str]); 3] = [
+const GATED: [(&str, &[&str]); 4] = [
     ("feature-", &["feature_enabled"]),
     ("times-", &["feature_enabled"]),
     ("pause-", &["feature_enabled", "schedule_paused"]),
+    ("secrets-", &["feature_enabled"]),
 ];
 
 /// Flow `h`: one task with three attempts and a second between them.
@@ -275,6 +277,16 @@ fn pause_script() -> Bench {
     set(&mut bench, "r", true);
     bench.wait_until(T0 + 3 * HOUR + MINUTE);
     set(&mut bench, "r", false);
+    bench
+}
+
+/// `secrets` alone: a flow with a task that declares two and one that declares none.
+fn secrets_script() -> Bench {
+    let mut bench = Bench::new();
+    bench.send(Input::EnableFeature { name: Feature::Secrets.name().into() });
+    let tasks = vec![task("a", json!({"secrets": ["crm", "mail-2"]})), task("b", json!({"after": ["a"]}))];
+    bench.send(Input::PutFlow(flow(tasks, json!({"id": "h", "version": "h1"}))));
+    trigger_in(&mut bench, "h", "waits", json!({}));
     bench
 }
 
@@ -372,6 +384,11 @@ fn the_times_script_records_the_times_journal_and_snapshot() {
 #[test]
 fn the_pause_script_records_the_pause_journal_and_snapshot() {
     check_pair(&pause_script(), "pause-", "pause");
+}
+
+#[test]
+fn the_secrets_script_records_the_secrets_journal_and_snapshot() {
+    check_pair(&secrets_script(), "secrets-", "secrets");
 }
 
 #[test]
