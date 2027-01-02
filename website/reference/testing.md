@@ -17,10 +17,10 @@ from ostro import testing
 It exports four names: [run](#run), [Run](#run-class), [Outcome](#outcome) and [LocalError](#localerror).
 
 ::: warning
-Side effects are real. What a task writes, it writes, with your files, environment and credentials.
+Side effects are real. Tasks run with your files, environment and credentials, and what they write stays written.
 :::
 
-The tasks run in other processes, which import the flow's module anew. That decides what a test can do:
+The tasks run in other processes, which import the flow's module anew. This limits what a test can do:
 
 - The flow must be at the top level of a module that has a name. A test file's own flows work. A flow in the script
   that Python was started with, or one made inside a function, does not.

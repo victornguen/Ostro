@@ -119,7 +119,7 @@ In the flow body a task's output has no value yet. So `if total(numbers(n)) > 1:
 flow `squares` (squares.py:23): a comparison on a task's output or a flow parameter: it has no value while the flow is compiled. Branch and map blocks are not available yet. Compute it inside a task, which gets the value.
 ```
 
-Nothing is written while there is a problem, and all problems are reported together.
+While there is a problem the compiler writes nothing, and it reports all problems together.
 
 ## Check a task by itself
 

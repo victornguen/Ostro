@@ -5,7 +5,7 @@ description: Write a whole flow and its tasks in Rust or Go, publish it, and set
 
 # Write a flow in Rust or Go
 
-A flow and its tasks can be written in Rust or in Go, with the SDK of that language. The two SDKs follow one design. Java and Kotlin SDKs are not built. %product% is an early prototype, not usable yet.
+You can write a flow and its tasks in Rust or in Go, with the SDK of that language. The two SDKs follow one design. Java and Kotlin SDKs are not built. %product% is an early prototype, not usable yet.
 
 ## How it works
 
@@ -35,7 +35,7 @@ replace ostro.invalid/sdk => ../ostro/sdk/go
 
 ## The example
 
-The same flow in both languages. `extract` makes a day's orders, `count` and `revenue` read them side by side, and `report` puts the two together. `revenue` fails its first attempt on purpose and is retried.
+Both programs declare the same flow. `extract` makes a day's orders, `count` and `revenue` read them side by side, and `report` puts the two together. `revenue` fails its first attempt on purpose and is retried.
 
 ::: code-group
 
@@ -408,11 +408,11 @@ def orders_mixed(day: date = date(2026, 1, 1)) -> None:
     revenue(make_orders(day))
 ```
 
-The program can run every task that it has made, whether a flow of its own calls it or not. In Go, `ostro.Main` knows every task made with `NewTask`. In Rust, `ostro::main` knows the tasks that its flows call; give it others with `ostro::Program::new().flow(flow).task(&score).main()`.
+A program can also run tasks that none of its flows call. In Go, `ostro.Main` knows every task made with `NewTask`. In Rust, `ostro::main` knows only the tasks that its flows call; give it others with `ostro::Program::new().flow(flow).task(&score).main()`.
 
 ## Speed
 
-A task that does nothing is not faster: a command is still started by the Python runner host. What is faster is the task's own work. In these measurements it took 4.7 times less in Rust and 6.6 times less in Go on a sum, and 3.8 times less in Go on reading a table.
+A task that does nothing is not faster: a command is still started by the Python runner host. A task's own work is faster. In these measurements it took 4.7 times less in Rust and 6.6 times less in Go on a sum, and 3.8 times less in Go on reading a table.
 
 | Session | What was timed | Python task | Compiled task |
 | --- | --- | --- | --- |
@@ -422,7 +422,7 @@ A task that does nothing is not faster: a command is still started by the Python
 | Go | the task's time, the same kind of sum | 728.5 ms | 111 ms |
 | Go | the task's time, adding up one column of a table of 51 MB | 6,131 ms | 1,632 ms |
 
-Read these figures with their limits:
+The figures have these limits:
 
 - They are medians of 20 runs, and of 5 for the table. The Rust session was run twice, so it has two figures.
 - They were taken on one Apple M4 Pro with 14 cores, on macOS, with a real server and agent. The machine was busy with other builds both times, so an idle machine gives other figures.
@@ -435,8 +435,8 @@ Read these figures with their limits:
 - A rebuilt program is not a new version of the flow. The description holds the command, not the program's code, so publishing after a rebuild changes nothing, and runs under way take whatever program the worker has when each task starts. To keep old code for a run, give the new build another name or path.
 - The text of an error is in the attempt's log only. The run's record says `the command exited with status 1`.
 - A task cannot say "do not retry".
-- No one command runs a Rust or Go flow on your machine. `python -m ostro run` runs a Python flow that calls your tasks.
-- No test runs a whole flow inside a test process, as the [Python test kit](/reference/testing) does.
+- No single command runs a Rust or Go flow on your machine. `python -m ostro run` runs a Python flow that calls your tasks.
+- No function runs a whole Rust or Go flow inside a test, as the [Python test kit](/reference/testing) does.
 - The SDKs are not published to registries, and the Go module path is a placeholder.
 
-The record behind this is `docs/adr/0030-sdks-for-compiled-languages.md`.
+`docs/adr/0030-sdks-for-compiled-languages.md` records this decision.

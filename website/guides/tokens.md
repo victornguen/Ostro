@@ -5,7 +5,7 @@ description: Make a server refuse requests that carry no known token, give each 
 
 # Ask callers for a token
 
-By default a server asks nobody who they are. With `OSTRO_TOKENS` set, a request on the control port or the console port needs a token that the server knows. A request without one is refused before its body is read.
+By default a server asks nobody who they are. With `OSTRO_TOKENS` set, a request on the control port or the console port needs a token that the server knows. On the console port the session of a person who [signed in from a browser](/guides/browser-sign-in) counts too. The server refuses a request that has neither before it reads the body.
 
 The file suits agents, servers and automation. For people there is another way beside it: [connect your sign-in](/guides/sign-in).
 
@@ -138,4 +138,4 @@ In a browser this works for a person who has [signed in](/guides/browser-sign-in
 | `entry …: its sha256 was made of an empty text, …`, at start or in the log | the variable with the token was not set when the digest was made | make a token and its digest again, or remove the entry |
 | the log says `OSTRO_TOKENS is not taken, …` | a later change of the file is wrong | correct the file |
 
-The settings are listed in [Settings](/reference/settings#ostro-tokens). The record behind this is `docs/adr/0028-who-is-calling.md`.
+The settings are listed in [Settings](/reference/settings#ostro-tokens). `docs/adr/0028-who-is-calling.md` records this decision.

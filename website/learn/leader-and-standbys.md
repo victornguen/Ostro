@@ -5,13 +5,13 @@ description: The lease, the fence, a takeover step by step, what an outage costs
 
 # Leader and standbys
 
-One server must decide, or two of them could give the same task to two workers. One server is also one thing that can fail. %product% runs several servers, lets exactly one of them lead, and keeps the others ready to take its place. The hard case is a leader that is not dead, only slow, and still believes that it leads.
+One server must decide, or two of them could give the same task to two workers. But a single server can fail. %product% runs several servers, lets exactly one of them lead, and keeps the others ready to take its place. The hard case is a slow leader that still believes that it leads.
 
 ## The lease
 
 Who leads is one row in Postgres, the lease. It holds the holder's name, its address, the epoch, the time the lease expires and the [last sequence number](/learn/journal#sequence-numbers) of the journal. The epoch is a number that grows by one with every takeover.
 
-The lease lasts 5 seconds. Every batch the leader writes renews it, and an idle leader writes an empty batch each second. The database's clock judges whether it has expired. The clocks of the servers are never compared.
+The lease lasts 5 seconds. Every batch the leader writes renews it, and an idle leader writes an empty batch each second. The database decides by its own clock whether it has expired. The clocks of the servers are never compared.
 
 `ostro-server leader` asks who leads.
 
@@ -21,7 +21,7 @@ Every [batch](/learn/journal#one-batch-one-transaction) checks the epoch and the
 
 ## What a standby does
 
-A standby folds the journal. It hears of each commit through a Postgres notification, and reads every second in case one was lost. From its state it answers reads. It writes [snapshots](/learn/journal#snapshots). It decides nothing. A call that only the leader may answer is refused, and the refusal names the leader.
+A standby folds the journal. It hears of each commit through a Postgres notification, and reads every second in case one was lost. From its state it answers reads. It writes [snapshots](/learn/journal#snapshots). It decides nothing. A call that only the leader may answer is refused, and the refusal names the leader. The console of a standby passes triggers, cancels, pauses and resumes on to the leader instead.
 
 It also asks every 100 milliseconds whether the lease is free.
 
@@ -130,7 +130,7 @@ You can roll back to the older build until you enable a feature, and not after. 
 
 ## Schema changes
 
-A change of the database schema only adds: tables, columns, indexes and functions. So an older build leads and follows with the change in place, and a roll-back undoes nothing.
+A change of the database schema only adds tables, columns, indexes and functions, or replaces a function so that older builds still get what they expect from it. So an older build leads and follows with the change in place, and a roll-back undoes nothing.
 
 A server applies missing changes by itself, beside its normal work and not while it holds the lease. Until they are applied it does not ask to lead. For a long change, replace one server first and wait for `the schema is up to date` in its log before you replace the next. Otherwise nobody may be able to lead until the change is done.
 

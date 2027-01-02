@@ -5,7 +5,7 @@ description: The six permissions, the roles that hold them, and how to give a ro
 
 # Who may do what
 
-A server that asks who calls, by [a file of tokens](/guides/tokens) or [a sign-in](/guides/sign-in), allows nothing that is not given. A known caller without a role may ask who leads and what its own rights are, and nothing else. This page is about roles. A server can also ask [a service of yours](/guides/policy-service) instead.
+A server that asks who calls, by [a file of tokens](/guides/tokens) or [a sign-in](/guides/sign-in), allows nothing that is not given. A known caller without a role may ask who leads and what its own rights are, and nothing else. This page describes roles. A server can ask [a service of yours](/guides/policy-service) instead of using them.
 
 A server that asks nobody checks nothing: everyone who reaches it may do everything. A [local run](/reference/cli#local) checks nothing either.
 
@@ -76,7 +76,7 @@ A name needs its proof. A person at a provider may have the same name as an auto
 
 A group needs no proof. Whatever says who is in a group, the file, a provider or a webhook, is trusted with that. Give a role to a group only if you trust each of those that you use to fill it.
 
-Subjects are compared as they are written, capitals included. A provider's names come in lower case and a webhook's come as it sends them. Copy the name and the proof from `whoami`. A group that begins with `system:` shows there too, but no role can be given to it.
+The server compares subjects as they are written, capitals included. A provider's names come in lower case and a webhook's come as it sends them. Copy the name and the proof from `whoami`. A group that begins with `system:` shows there too, but no role can be given to it.
 
 ## Grant and revoke
 
@@ -86,11 +86,11 @@ ostro-server grant user:token:ci-publisher publisher
 ostro-server revoke user:token:ci-publisher publisher
 ```
 
-A server that does not lead sends the command line on to the leader. Each change is a line in the leader's log, `changed who may do what`, with who made it and what it was. It also has a row in [the record of who did what](/guides/audit), written with the change.
+A server that does not lead refuses, and the command line goes on to the next server in `OSTRO_SERVERS`. Each change is a line in the leader's log, `changed who may do what`, with who made it and what it was. It also has a row in [the record of who did what](/guides/audit), written with the change.
 
 ## See what there is
 
-`access` shows all roles and grants. It needs `admin`. With the role `nightly` made and three grants given, it prints what follows:
+`access` shows all roles and grants. It needs `admin`. With the role `nightly` made and three grants given, it prints:
 
 ```sh
 ostro-server access
@@ -185,7 +185,7 @@ A server that asks nobody takes these commands from anyone, so roles can be made
 
 An agent that is already connected stays connected when you take the group away, until its connection breaks.
 
-A change that a standby's console passes on is checked twice, at the standby and at the leader, each time by the caller's own rights. The server's token gives the caller nothing more.
+The standby and the leader both check a change that a standby's console passes on, each by the caller's own rights. The server's token gives the caller nothing more.
 
 ## When something is refused
 
@@ -213,7 +213,7 @@ The server logs a warning that starts with `refused a call:`. A caller that is n
 
 ## How fast a change counts
 
-At the leader a change counts as soon as the leader has read it: at once as a rule, and up to 10 seconds later when the database hangs. At the other servers it counts within about two seconds. A command that reaches a standby just after a grant can be refused once more. A server that could not confirm its copy of the roles for 60 s, plus up to about 7 s, drops it and refuses whatever needs a permission until it reads again, `OSTRO_ADMINS` apart. A database that is away for longer than a minute brings every server there. Until then a server goes on with what it read before, and a revoke does not reach it.
+At the leader a change counts as soon as the leader has read it: usually at once, and up to 10 seconds later when the database hangs. At the other servers it counts within about two seconds. A command that reaches a standby just after a grant can be refused once more. A server that could not confirm its copy of the roles for 60 s, plus up to about 7 s, drops it and refuses whatever needs a permission until it reads again, `OSTRO_ADMINS` apart. When the database is away for longer than a minute, every server reaches that state. Until then a server goes on with what it read before, and a revoke does not reach it.
 
 A server that knows of a change and cannot read it refuses whatever needs a permission, as `UNAVAILABLE`, to everyone but the subjects of `OSTRO_ADMINS`, until it has read it. So does a server that has not read the roles since it started. The command line then goes on to the next server.
 
@@ -221,9 +221,9 @@ A server that knows of a change and cannot read it refuses whatever needs a perm
 
 - There are no limits by flow. A role counts for all flows: whoever has `run` may run every one, and whoever has `read` sees all of them.
 - A service of your own can decide in place of the roles: see [A service that decides](/guides/policy-service). It has no limits by flow either.
-- The console has no page for roles and grants: make and give them with the command line. It does [say what a person may not do](/guides/console#signing-in-and-rights).
+- The console has no page for roles and grants: make and give them with the command line. It [says what a person may not do](/guides/console#signing-in-and-rights).
 - An agent's token is not tied to a name or a pool.
 
-Three more things to know. A server's token can speak for anybody, so it is worth an administrator's. Names are compared byte by byte: a letter that Unicode writes in two ways makes two names, so grant to the name that `whoami` shows. A subject with a comma cannot stand in `OSTRO_ADMINS`, which is separated by commas: grant it the role `admin` instead.
+A server's token can speak for anybody, so it is worth an administrator's. Names are compared byte by byte: a letter that Unicode writes in two ways makes two names, so grant to the name that `whoami` shows. A subject with a comma cannot stand in `OSTRO_ADMINS`, which is separated by commas: grant it the role `admin` instead.
 
-The record behind this is `docs/adr/0031-who-may-do-what.md`.
+`docs/adr/0031-who-may-do-what.md` records this decision.

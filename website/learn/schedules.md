@@ -5,7 +5,7 @@ description: What cron, daily and every mean, how a scheduled run is created onc
 
 # Schedules
 
-A flow that has to run every night needs someone to start it, once for each night. That has to hold when the leader dies at three in the morning, and when nobody led for an hour.
+A flow that has to run every night needs someone to start it, once for each night. That has to hold when the leader dies, and when nobody led for an hour.
 
 ## Three ways to say when
 

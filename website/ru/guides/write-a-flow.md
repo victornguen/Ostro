@@ -119,7 +119,7 @@ flow `squares`, task `total` (squares.py:23), parameter `values`: expects list[s
 flow `squares` (squares.py:23): a comparison on a task's output or a flow parameter: it has no value while the flow is compiled. Branch and map blocks are not available yet. Compute it inside a task, which gets the value.
 ```
 
-Пока есть хоть одна ошибка, ничего не записывается, а все ошибки компилятор сообщает вместе.
+Пока есть хоть одна ошибка, компилятор ничего не записывает и сообщает все ошибки вместе.
 
 ## Проверить задачу саму по себе
 

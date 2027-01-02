@@ -5,7 +5,7 @@ description: Run one flow on your own machine with one command, without Postgres
 
 # Quick start
 
-You run one flow once on your machine and read what happens. One command does it. It needs no Postgres and no object storage.
+You run one flow once on your machine with one command and read what happens. It needs no Postgres and no object storage.
 
 ::: warning Early prototype
 %product% is an early prototype, not usable yet. Use it to look at the design and to try flows.
@@ -155,13 +155,13 @@ The command compiles the module. Then it starts the same server program and the 
 ## What this does not show
 
 ::: warning Side effects are real
-Tasks run as you, with your files, environment and credentials. What a task writes, it writes. Of your `OSTRO_*` variables only `OSTRO_COMMANDS` is handed on to the server and the agent that the command starts.
+Tasks run as you, with your files, environment and credentials. Every write a task makes is real. Of your `OSTRO_*` variables only `OSTRO_COMMANDS` is handed on to the server and the agent that the command starts.
 :::
 
-A local run is not a cluster. It differs from one in these points:
+A local run differs from a cluster in these points:
 
 - **Another machine.** A worker has its own Python, packages and list of programs. It runs only modules that its runner host loaded, unless its operator lets it [run published code](/learn/what-a-worker-runs).
-- **Company.** No other run competes for a limit or for a place on a worker. Limits have the capacities the module declares, not those an operator set.
+- **Other runs.** No other run competes for a limit or for a place on a worker. Limits have the capacities the module declares, not those an operator set.
 - **Failures of the system.** No worker is lost and the leader never changes.
 - **Object storage.** Values by reference are files here. A cluster keeps them in a bucket, where a task is given a URL for one object for 15 minutes. That is no barrier against a task that goes after other objects: it runs as the agent's user, and on Linux it can read the storage secret from the agent's environment. Running tasks as another user, which would close this, is not built.
 - **The same features.** Every [feature](/learn/leader-and-standbys#features-and-roll-back) is on here. A cluster has those its operators enabled.

@@ -5,7 +5,7 @@ description: How facts are written to Postgres in fenced batches, how the state 
 
 # The journal
 
-A server can die at any moment. Whatever it knew only in memory dies with it. Worse, it may have told an agent to start a task and written nothing down. %product% avoids this with one place that holds every decision, the journal, and one rule: nobody acts on a decision before it is there.
+A server can die at any moment. Whatever it knew only in memory dies with it. It may also have told an agent to start a task and written nothing down. %product% avoids this with one place that holds every decision, the journal, and one rule: nobody acts on a decision before it is there.
 
 [How it works](/how-it-works#what-a-fact-is) shows a fact, and what decide and fold are. This page is about how facts are stored and how long they stay.
 
@@ -27,11 +27,12 @@ A single row, the [lease](/learn/leader-and-standbys#the-lease), says who leads 
 
 The leader does not commit each decision alone. It collects facts for 10 milliseconds and writes them together. While one batch is being written, the next one fills.
 
-A batch is one statement in one transaction. It does three things:
+A batch is one statement in one transaction. It does four things:
 
 1. It moves the last sequence number in the lease row forward, only if the epoch is the writer's and the number is the one the writer expects. It also renews the lease.
 2. It inserts the facts with the numbers that follow.
 3. It writes the [keys of new runs](/learn/runs-and-attempts#run-keys).
+4. It writes the rows of [the record of who did what](/guides/audit), when the batch has any.
 
 If the first step matches no row, nothing is written. This is [the fence](/learn/leader-and-standbys#the-fence). The sequence numbers are computed in the same statement, so no writer can commit a gap or use a number twice.
 
@@ -68,7 +69,7 @@ A new leader needs only the partition of the day in which it begins. It makes th
 
 The database can also record which days have been archived. Once archiving has begun, a day that is not recorded as archived is not dropped. No server or command of %product% archives yet.
 
-Run keys are not dropped. They stay for good, so a key is not used twice even when its run is long gone.
+Run keys are never dropped, so a key is not used twice even when its run is long gone.
 
 ## Run history
 

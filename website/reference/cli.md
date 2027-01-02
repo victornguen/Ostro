@@ -104,7 +104,7 @@ One program is both the server and the client of a cluster.
 
 A command that talks to a cluster tries each server in [`OSTRO_SERVERS`](/reference/settings#ostro-servers) until one
 takes it: a standby refuses a change, and a server that has not read the
-[roles](/guides/roles) yet cannot say what you may do, and the next is asked. The exit status is `0` on success and `1` on any error,
+[roles](/guides/roles) yet cannot say what you may do. Either way the next one is asked. The exit status is `0` on success and `1` on any error,
 which is written to standard error. There is no `--help`: run it with no arguments for the usage text.
 
 Where a command refuses, the message is the server's. These can come from any command that changes something:
@@ -345,8 +345,9 @@ Takes a role from a subject. It needs `admin` and prints nothing. Revoking what 
 ostro-server access
 ```
 
-Prints a line for each role, with its permissions, a line for each grant, how many subjects `OSTRO_ADMINS` names and
-how many changes there were, separated by tabs, and last `decided by`: `roles` or `webhook`. It needs `admin`.
+Prints a line for each role, with `built in` or `made` and its permissions, a line for each grant, how many subjects
+`OSTRO_ADMINS` names and how many changes there were, separated by tabs, and last `decided by`: `roles` or `webhook`. It
+needs `admin`.
 
 ### whoami
 
@@ -387,7 +388,7 @@ Prints who changed what, the newest first, one line for each change: the number,
 ostro-server cleanup [--dry-run] [--journal-days N] [--history-days N] [--audit-days N]
 ```
 
-Removes now what is older than it is kept, which the leader does each hour by itself. It needs `admin`, and only the leader answers: the command tries the servers in `OSTRO_SERVERS` until one takes it. One cleanup runs on a server at a time. Every run that the leader takes up, and that is not a dry run, is on [the record of who did what](/guides/audit). See [How long data is kept](/guides/retention).
+Removes now what is older than it is kept, which the leader does each hour by itself. It needs `admin`, and only the leader answers: the command tries the servers in `OSTRO_SERVERS` until one takes it. One cleanup runs on a server at a time. Every cleanup that the leader takes up, other than a dry run, is on [the record of who did what](/guides/audit). See [How long data is kept](/guides/retention).
 
 | Option | What it does |
 | --- | --- |
@@ -402,6 +403,7 @@ It prints a line for `journal`, `history` and `audit`, with tabs between the par
 | --- | --- |
 | `this server has no history database` | an age is set or asked for the history, and the server has no `OSTRO_HISTORY_URL`. So with `OSTRO_KEEP_HISTORY_DAYS` set and no history, every `cleanup` ends with exit status `1`, a dry run too |
 | `somebody reads it in a transaction that stays open, or has another lock on it: try again later` | the days of the journal or of the record could not be locked |
+| `its tables could not be locked in time: somebody reads it in a transaction that stays open, or has another lock on it, or its database was slow to answer: try again later` | the same in YugabyteDB, where taking a lock can run past its time limit with nobody in the way |
 | `its database did not answer as it should, and the log of this server says how` | the database failed |
 | `the clock of its database and that of this server are more than a day apart: set the wrong one right` | the two clocks differ by more than a day, either way |
 | `this server no longer leads` | another server took the lead during the call |

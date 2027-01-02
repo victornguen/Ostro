@@ -5,7 +5,7 @@ description: Let a server take callers from an OpenID Connect provider or from a
 
 # Connect your sign-in
 
-Your company has a place where people sign in already. A server can take that place's word about whose a token is. Servers, agents and automation go on with [tokens of a file](/guides/tokens).
+If your company already has a place where people sign in, a server can take its word about whose a token is. Servers, agents and automation keep using [tokens of a file](/guides/tokens).
 
 ::: warning
 Signing in gives a caller a name and groups, not a right: what it may do is decided by [roles](/guides/roles) or by [a service of yours](/guides/policy-service). With a provider, everyone who has a token of it that passes the audience or client check is known to the server. The servers have no TLS: every token crosses the network to them unencrypted. Use a network that nobody else listens to, or a proxy that encrypts. %product% is an early prototype, not usable yet.
@@ -59,7 +59,7 @@ With the settings above the server knows this caller as `alice`, in the groups `
 - Both addresses must begin with `https://`. `OSTRO_OIDC_INSECURE_HTTP=yes` allows `http://` for a test on one machine only: whoever can alter that answer can sign tokens.
 - The accepted algorithms are RS256, RS384, RS512, PS256, PS384, PS512, ES256 and ES384. RSA keys under 2048 bits are left out.
 - A token must have `exp`. The clocks of the server and the provider may differ by `OSTRO_OIDC_LEEWAY_S` seconds.
-- The kind of a token is not checked. An ID token that passes is taken like an access token.
+- The server does not check the kind of a token. It takes an ID token that passes like an access token.
 
 A server fetches the keys at start, every ten minutes, and when a token names a key that it does not hold, though for that reason once a minute at most. It starts even when the provider is down. Until it has the keys, it refuses the provider's tokens. It holds 100 keys at most. When the provider has more that can sign a token, the server holds the first 100 and warns `the sign-in provider has N keys that can sign a token, and the first 100 are held`.
 
@@ -91,7 +91,7 @@ export OSTRO_OIDC_NAME_CLAIMS=email,sub
 
 An address counts only in a token whose `email_verified` is `true`, the value and not a string. Without that it is passed over for the next claim. `OSTRO_OIDC_UNVERIFIED_EMAIL=yes` lifts this rule. Set it only for a provider that controls every address and does not send `email_verified`: where people set their own address, one could enter another's.
 
-The groups come from `OSTRO_OIDC_GROUPS_CLAIM`, `groups` by default. It is the name of a claim or a path to one with dots, such as `realm_access.roles`. A claim with the whole name is tried first. The claim is a list or one string, and a leading `/` of a group is left out. A token without the claim gives no groups.
+The groups come from `OSTRO_OIDC_GROUPS_CLAIM`, `groups` by default. It is the name of a claim or a path to one with dots, such as `realm_access.roles`. The server tries a claim with the whole name first. The claim is a list or one string, and a leading `/` of a group is left out. A token without the claim gives no groups.
 
 A caller is refused when the name is blank, begins or ends with white space, is longer than 256 bytes, or has a control, invisible or text-direction character. So is a caller with more than 256 groups. A single group that fails the same check is left out. The same holds for a webhook.
 
@@ -122,7 +122,7 @@ People can also [sign in from a browser](/guides/browser-sign-in), and then the 
 
 ## Ask a webhook
 
-For any other sign-in, a server asks a service of yours about each token that the file does not have. No code is loaded into the server.
+For any other sign-in, a server asks a service of yours about each token that the file does not have. The server loads no code of yours.
 
 ```sh
 export OSTRO_TOKENS=tokens.json
@@ -204,4 +204,4 @@ A token of a provider is good until it expires: nothing asks the provider whethe
 | start: `… is not encrypted, …` | an address begins with `http://` | use `https://` |
 | start: `… and OSTRO_NO_AUTH=yes contradict each other: set one of them` | both are set | remove `OSTRO_NO_AUTH` |
 
-The settings and what a wrong value does are listed in [Settings](/reference/settings#sign-in). The record behind this is `docs/adr/0029-sign-in-modules.md`.
+The settings and what a wrong value does are listed in [Settings](/reference/settings#sign-in). `docs/adr/0029-sign-in-modules.md` records this decision.

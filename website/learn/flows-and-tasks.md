@@ -5,7 +5,7 @@ description: What a flow and a task are in the SDK, how types connect them, what
 
 # Flows and tasks
 
-Work often has several steps. One step needs what another one made. If the steps are only calls in a script, nothing outside the script knows their order, and a wrong value shows up when the next step reads it. In %product% you declare the steps and what passes between them. The declaration is checked before anything runs.
+In %product% you declare the steps of a piece of work and what passes between them, and the declaration is checked before anything runs. When the steps are only calls in a script, nothing outside the script knows their order, and a wrong value shows up when the next step reads it.
 
 ## Tasks
 
@@ -60,11 +60,11 @@ def revenue(day: date, rate: Decimal = Decimal("1.2")) -> None:
     after(clean_up(), published)
 ```
 
-The body of a flow runs once, when the flow is compiled. It does not run in a run. A task called there does not execute: the call adds a task to the graph and returns a handle. Passing that handle to another task makes the dependency.
+The body of a flow runs once, when the flow is compiled. It does not run during a run. A task called there does not execute: the call adds a task to the graph and returns a handle. Passing that handle to another task makes the dependency.
 
 <FlowGraph />
 
-A handle has no value. So the body cannot decide anything from it. `if`, `for`, comparisons, arithmetic, indexing and f-strings on a handle are compile errors. Compute inside a task, which gets the value. There are no branch blocks, no map blocks and no flows inside flows.
+A handle has no value, so the body cannot decide anything from it. `if`, `for`, comparisons, arithmetic, indexing and f-strings on a handle are compile errors. Compute inside a task, which gets the value. There are no branch blocks, no map blocks and no flows inside flows.
 
 ## Order without data
 

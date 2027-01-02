@@ -23,7 +23,7 @@ Measured on 2026-12-26. Both systems ran in Linux containers in one Docker virtu
 
 At that time %product% did not yet keep task logs, and it ran with authentication off. Airflow ran with its logging as shipped and with a signing secret for its task API. What either adds to the cost of a task was not measured.
 
-There were three settings of Airflow. **Shipped** is its defaults. **Tuned** raises the per-DAG limits, shortens the scheduler's idle sleep to 0.1 s and changes three other settings. **Tuned, 4 API** adds four api-server processes. %product% had two, which differ only in the limits of a flow. The first is shown. The second gave almost the same times and CPU. Its idle memory was lower, 133 MiB against 180, which is not explained, and both are in the table.
+There were three settings of Airflow. **Shipped** is its defaults, with what the setup needs. **Tuned** raises the per-DAG limits, shortens the scheduler's idle sleep to 0.1 s and changes three other settings. **Tuned, 4 API** adds four api-server processes. %product% had two, which differ only in the limits of a flow. The first is shown. The second gave almost the same times and CPU. Its idle memory was lower, 133 MiB against 180, which is not explained, and both are in the table.
 
 ## Figures
 

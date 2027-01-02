@@ -5,7 +5,7 @@ description: Runs and their keys, the states of tasks, retries, whose failure a 
 
 # Runs and attempts
 
-A flow is a plan. Each time it is carried out, something has to say which steps are done, which failed, and whether a step may be tried again. It also has to make sure that the same work is not started twice. That is what runs, keys and attempts are for.
+Each time a flow is carried out, something has to say which steps are done, which failed, and whether a step may be tried again. It also has to make sure that the same work is not started twice. Runs, keys and attempts do this.
 
 ## A run
 
@@ -51,7 +51,7 @@ An attempt is one try at a task. It starts in [three steps](/how-it-works#the-li
 
 At most one result is accepted for a task. A repeated report of the accepted result changes nothing. A report from an older attempt changes nothing either.
 
-One case is less obvious. A leader that hears nothing from an attempt past its lease and a margin of 60 seconds marks it as suspected. If that attempt still reports success before a new one is assigned, the success is accepted, because the work was done. The exception is a task that has already failed.
+A leader that hears nothing from an attempt past its lease and a margin of 60 seconds marks it as suspected. If that attempt still reports success before a new one is assigned, the success is accepted, because the work was done. The exception is a task that has already failed.
 
 ## Retries
 

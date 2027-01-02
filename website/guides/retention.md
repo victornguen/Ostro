@@ -50,7 +50,7 @@ A removed run is gone from the console: a link to it says that history has no su
 
 ## Objects in the bucket
 
-No server removes an object. Logs, values, published source and published code stay in the bucket, also when their run has left the history. A lifecycle rule of the bucket can remove them. Writing and testing one is yours to do. No server or command of %product% writes days of the journal to the bucket yet.
+No server removes an object. Logs, values, published source and published code stay in the bucket, also when their run has left the history. A lifecycle rule of the bucket can remove them. You have to write and test such a rule. No server or command of %product% writes days of the journal to the bucket yet.
 
 ::: warning What a rule must not remove
 A rule must not expire noncurrent versions under `artifacts/`. A task that reads a value reads the exact version that was written, and a later write to the same key makes it noncurrent.
@@ -58,13 +58,13 @@ A rule must not expire noncurrent versions under `artifacts/`. A task that reads
 
 ## How old data is removed
 
-The leader removes it: when its term begins and then every hour, beside its other work. It takes the journal, then the record, then the history, for about 10 seconds each. The transaction that is under way then is the last, and ending it can take up to 35 seconds more for days and up to 8 for the history; those two figures were reckoned from the limits, not run. If more is left, or something could not be removed, it comes back after a minute. A run that is too large to remove is the exception, as below.
+The leader removes it: when its term begins and then every hour, beside its other work. It takes the journal, then the record, then the history, for about 10 seconds each. The transaction that is under way then is the last, and ending it can take up to 35 seconds more for days and up to 8 for the history; those two figures were reckoned from the limits, not run. If more is left, or something could not be removed, it comes back after a minute. The exception is a run too large to remove, described below.
 
 - Days of the journal and of the record go at most 8 in one transaction, the oldest first.
 - Runs leave the history 1,000 at a time, the oldest first, and no more in one transaction than have 20,000 tasks together. A run leaves whole, with its tasks and attempts.
 - A standby also drops old days of the journal, at most 8 after each of its snapshots, by its own setting.
 
-If the database cancels a batch of runs because it takes too long, half as many are tried, down to one run. While nothing has gone yet, this search does not count towards the 10 seconds. If one run alone takes too long, the history stops there, and the answer and the log name the run and its flow. The runs that ended after it wait too, until whoever runs the database [removes that run by hand](#remove-a-run-by-hand). Finding such a run holds up whoever writes the history for up to about 20 seconds. So the leader by itself then leaves the history alone for an hour, also when another kind has it come back after a minute. A `cleanup` tries at once. Each pass begins with 1,000 again.
+If the database cancels a batch of runs because it takes too long, half as many are tried, down to one run. While nothing has gone yet, this search does not count towards the 10 seconds. If one run alone takes too long, the history stops there, and the answer and the log name the run and its flow. The runs that ended after it wait too, until whoever runs the database [removes that run by hand](#remove-a-run-by-hand). Finding such a run holds up whoever writes the history for up to about 20 seconds. So on its own the leader then leaves the history alone for an hour, even when another kind of data brings it back after a minute. A `cleanup` tries at once. Each pass begins with 1,000 again.
 
 Three checks can hold a removal back:
 
@@ -116,7 +116,7 @@ The command runs the removal at once. It needs [`admin`](/guides/roles#permissio
 Only a backup of the database brings it back. Past the journal's age the history is the only copy of a run. Make a dry run first.
 :::
 
-A dry run changes nothing and leaves no row. It says what would go if you ran the command until nothing is left. Here no age is set, and the command asks about the record with 1 day:
+A dry run changes nothing and leaves no row. It says what would go if you ran the command until nothing is left. In this example no age is set, and the command passes an age of 1 day for the record:
 
 ```sh
 ostro-server cleanup --dry-run --audit-days 1
@@ -130,7 +130,7 @@ audit	1 days	9 days would go
 
 A real run prints `removed` where the dry run says `would go`. This command without `--dry-run` is refused there, because no age is set for the record: `audit_days: a call cannot remove the record of who did what sooner than the deployment has set by OSTRO_KEEP_AUDIT_DAYS, which is not set at this server, so the record is kept for ever. Nothing was removed. A dry run may ask with any age`.
 
-There is a line for each kind, with a tab between its parts:
+The output has one line for each kind, with tabs between its parts:
 
 | Part | What it says |
 | --- | --- |
@@ -147,19 +147,19 @@ The [command reference](/reference/cli#cleanup) lists every message.
 
 ### The record goes no sooner than is set
 
-A call cannot remove the record of who did what sooner than the leader's `OSTRO_KEEP_AUDIT_DAYS` says. A shorter `--audit-days` is refused, and so is any while that is not set. The refusal comes before anything of any kind is removed and before a row is written. A dry run may ask with any age, and an age that is as long or longer goes. With 90 days set, a shorter age is answered with `audit_days: a call cannot remove the record of who did what sooner than the deployment has set by OSTRO_KEEP_AUDIT_DAYS, which is 90 days at this server. Nothing was removed. A dry run may ask with any age`.
+A call cannot remove the record of who did what sooner than the leader's `OSTRO_KEEP_AUDIT_DAYS` says. A shorter `--audit-days` is refused, and so is any while that is not set. The refusal comes before anything of any kind is removed and before a row is written. A dry run may ask with any age, and an age as long as the setting or longer is accepted. With 90 days set, a shorter age is answered with `audit_days: a call cannot remove the record of who did what sooner than the deployment has set by OSTRO_KEEP_AUDIT_DAYS, which is 90 days at this server. Nothing was removed. A dry run may ask with any age`.
 
-Otherwise whoever has `admin` could remove, with one call, what the record says of them on all but the last day or two. To remove older days of the record, change the setting of the deployment: set `OSTRO_KEEP_AUDIT_DAYS` at every server and start it again. The leader then removes them by itself.
+Without this rule whoever has `admin` could remove, with one call, what the record says of them on all but the last day or two. To remove older days of the record, change the setting of the deployment: set `OSTRO_KEEP_AUDIT_DAYS` at every server and start it again. The leader then removes them by itself.
 
-This protects against `admin` and no more. Whoever sets the variables of the servers can shorten the age, and whoever can write to the database can remove rows. The record shows neither.
+This protects only against `admin`. Whoever sets the variables of the servers can shorten the age, and whoever can write to the database can remove rows. The record shows neither.
 
 ## On the record
 
 Every run of the command that the leader takes up, and that is not a dry run, is on [the record of who did what](/guides/audit), also when nothing was old. The row has the call `Cleanup`, the target `data` and the details `journal_days`, `history_days` and `audit_days`: the ages that the call goes by, and `null` for a kind that it leaves alone.
 
-The row is written first, in a transaction of its own, and nothing is removed before it is committed. So a row can stand for a run that removed less than was asked, or nothing. What went is in the answer and in the log. The row is of today, so the run that it records does not remove it.
+The row is written first, in a transaction of its own, and nothing is removed before it is committed. So a row can stand for a run that removed less than was asked, or nothing. What went is in the answer and in the log. The row has today's date, so the run that it records does not remove it.
 
-What the leader removes by itself has lines in the log and no row.
+The leader's own removals appear in the log and leave no row.
 
 ## Old and new servers together
 

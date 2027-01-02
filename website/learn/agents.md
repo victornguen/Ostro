@@ -5,7 +5,7 @@ description: What an agent is, how it starts, watches and stops an attempt, and 
 
 # Agents
 
-The leader decides what runs, and runs nothing itself. A task needs a process on some machine. The leader cannot see that machine, so someone there has to start the process, stop it, and report what became of it. That is the agent.
+The leader decides what runs, and runs nothing itself. A task needs a process on some machine, which the leader cannot see. The agent on that machine starts the process, stops it and reports what became of it.
 
 ## One agent on each worker
 
@@ -56,7 +56,7 @@ The agent runs your code through two kinds of process.
 - The **runner host** is `python -m ostro.runner MODULE...`. The agent starts it, and starts it again when it ends. It imports the modules once and starts no thread.
 - A **task process** is forked from the host for one attempt. It has the host's modules already, runs one function and ends. It imports published code itself. A task of a command [runs its program](/guides/command-tasks) from there.
 
-The agent writes a result to its disk before it sends it. It sends the result again every 5 seconds until the leader settles it. A restarted agent first ends everything that its records name. It sends the results it finds. An attempt that had started and has no result, it reports as a failure of the platform. With the feature `failure-cause` enabled, that spends one of the platform's three attempts. Until then it is charged to the task's own attempts, so a task with one attempt fails for good. A lost worker is different: it spends the platform's attempts either way. See [runs and attempts](/learn/runs-and-attempts).
+The agent writes a result to its disk before it sends it. It sends the result again every 5 seconds until the leader settles it. A restarted agent first ends everything that its records name. It sends the results it finds. It reports an attempt that had started and has no result as a failure of the platform. With the feature `failure-cause` enabled, that spends one of the platform's three attempts. Until then it is charged to the task's own attempts, so a task with one attempt fails for good. A lost worker is different: it spends the platform's attempts either way. See [runs and attempts](/learn/runs-and-attempts).
 
 ## Stopping a task
 
@@ -70,7 +70,7 @@ A process that detaches itself from its task, as a daemon does, outlives it and 
 
 ## When the connection breaks
 
-A broken connection ends nothing. The agent's tasks keep their slots, and it gets no new ones until it is back. If a worker is gone for good, `ostro-server agent-gone AGENT` tells the leader not to wait for the leases. Use it only when the machine is really dead: otherwise two attempts of one task can run at once.
+A broken connection ends nothing. The agent's tasks keep their slots, and it gets no new ones until it is back. If a worker is gone for good, `ostro-server agent-gone AGENT` tells the leader not to wait for the leases. Use it only when you know that the machine is dead: otherwise two attempts of one task can run at once.
 
 ## What an agent says when it connects
 

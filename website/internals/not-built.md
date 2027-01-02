@@ -5,7 +5,7 @@ description: What %product% does not have yet, so that you can judge whether it 
 
 # What is not built
 
-%product% is an early prototype, not usable yet. This page lists what is missing, from the code, the README and the decision records. This page is not a roadmap: nothing here is promised.
+%product% is an early prototype, not usable yet. This page lists what is missing, from the code, the README and the decision records. It is not a roadmap: nothing here is promised.
 
 ## Security
 
@@ -57,5 +57,6 @@ description: What %product% does not have yet, so that you can judge whether it 
 
 - **Real flows.** The check that was to port the 20 hardest flows is blocked: no flow repository was available.
 - **More than one machine.** See [Measurements](/internals/measurements).
+- **YugabyteDB beyond one node.** The journal can be in YugabyteDB, but it was tried on one node only, with the store's tests and with two servers by hand. Nothing shows yet that the system runs across regions.
 
 What is built and checked is in [Guarantees](/internals/guarantees).

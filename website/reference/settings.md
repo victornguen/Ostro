@@ -33,12 +33,15 @@ These are read by `ostro-server serve`.
 
 ### OSTRO_DATABASE_URL
 
-The Postgres database that holds the [journal](/learn/journal), as a URL. A password may also come from a `.pgpass`
-file.
+The database that holds the [journal](/learn/journal), as a URL: Postgres, or YugabyteDB 2026.1 or later, which has been
+tried on one node only. A password may also come from a `.pgpass` file.
 
 - Default: none. Required.
 - Wrong: without it the server does not start: `OSTRO_DATABASE_URL is not set`. At start the server creates its schema
   there, or brings it up to date.
+- A YugabyteDB needs three flags of its node and a colocated database, listed in record
+  `docs/adr/0036-the-journal-on-yugabytedb.md`. One that lacks something stops the start with
+  `this database cannot be used: ...`, which names all that is missing.
 - A server holds up to 14 connections to it: see [Connections a server holds](/learn/leader-and-standbys#connections-a-server-holds).
 
 ### OSTRO_LISTEN
@@ -151,12 +154,12 @@ server that runs alone writes none.
 
 ### OSTRO_HISTORY_URL
 
-A Postgres database in which every run that ended is kept, for the console. Old runs leave it only with [`OSTRO_KEEP_HISTORY_DAYS`](#ostro-keep-history-days), or by [`cleanup`](/reference/cli#cleanup).
+A database, Postgres or YugabyteDB, in which every run that ended is kept, for the console. Old runs leave it only with [`OSTRO_KEEP_HISTORY_DAYS`](#ostro-keep-history-days), or by [`cleanup`](/reference/cli#cleanup).
 
 - Default: not set, and then no history is kept.
 - Allowed: a URL with `://`.
 - Wrong: a value without `://`, the empty one too, stops the start. A database that is away does not: the server
-  connects when it first needs to.
+  connects when it first needs to. Nor does a YugabyteDB that lacks what the history needs: the server warns.
 - A server holds up to 5 connections to it: see [Connections a server holds](/learn/leader-and-standbys#connections-a-server-holds).
 
 ### OSTRO_KEEP_JOURNAL_DAYS
@@ -430,7 +433,7 @@ The servers of the cluster, as URLs separated by commas, without spaces. Read by
 
 ### OSTRO_TOKEN_FILE
 
-The file that holds the token this program presents to a server that [asks who calls](/guides/tokens). It may be a token of the file or one of your [sign-in](/guides/sign-in). Read by
+The file that holds the token this program presents to a server that [asks who calls](/guides/tokens). The token may be one of the server's token file, or one from your [sign-in](/guides/sign-in). Read by
 `ostro-agent`, by the client commands, and by `ostro-server serve`, which presents it to the leader. The agent keeps
 this setting and `OSTRO_TOKEN` from the runner host and so from tasks. A task still runs as the agent's user and can
 read what that user can, the token file among it.

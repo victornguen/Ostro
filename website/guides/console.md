@@ -8,7 +8,7 @@ description: What each page of the browser console shows, why a task waits, and 
 The console is a page in the browser that shows which runs are unfinished and why. From it you trigger a run, cancel one and pause a schedule.
 
 ::: warning
-By default the console asks nobody who they are. Whoever reaches it may trigger, cancel and pause, and reads what tasks were given, returned and printed. Nothing is redacted. If the server asks who calls, by [a file of tokens](/guides/tokens) or [your sign-in](/guides/sign-in), the console asks you to [sign in](#signing-in-and-rights). %product% is an early prototype, not usable yet.
+By default the console asks nobody who they are. Whoever reaches it may trigger, cancel and pause, and can read what tasks were given, returned and printed. The console redacts nothing. If the server asks who calls, by [a file of tokens](/guides/tokens) or [your sign-in](/guides/sign-in), the console asks you to [sign in](#signing-in-and-rights). %product% is an early prototype, not usable yet.
 :::
 
 ## Open it
@@ -23,7 +23,7 @@ On your own cluster, a server serves the console when `OSTRO_CONSOLE_LISTEN` is 
 | `OSTRO_CONSOLE_DIR` | the built app, required with `OSTRO_CONSOLE_LISTEN`: without it the server does not start. Build it with `(cd ui && npm ci && npm run build)`, which needs Node |
 | `OSTRO_CONSOLE_HOSTS` | the hosts that a browser may name, as `HOST:PORT` separated by commas. Set it for a mapped port or a proxy. Behind a proxy, or on port 80 or 443, a browser may send the host alone: name it as it is sent, without a port |
 
-Three parts of the console need more:
+Three parts of the console need more settings:
 
 - runs that ended, with `OSTRO_HISTORY_URL` set on the servers;
 - the source of tasks, with the `OSTRO_S3_*` settings on the servers and on `put-flow`;
@@ -35,7 +35,7 @@ To look at the pages with made-up data and no servers, run `VITE_FIXTURE=1 npm r
 
 If the server asks who calls, the console opens its sign-in page: see [Sign in from a browser](/guides/browser-sign-in). The top bar then shows who is signed in, and under the name the button `Sign out`.
 
-What you may do is decided by [roles](/guides/roles) or by [a service of yours](/guides/policy-service). The console says what is not for you:
+[Roles](/guides/roles), or [a service of yours](/guides/policy-service), decide what you may do. The console says what you may not do:
 
 | What | Needs | Without it the console says |
 | --- | --- | --- |
@@ -47,19 +47,19 @@ What you may do is decided by [roles](/guides/roles) or by [a service of yours](
 | what a task was given and returned | `read-data` | `What this task was given and returned needs the permission read-data.` |
 | the source of a task | `read-data` | `The source needs the permission read-data.` |
 
-A button that you may not use is dimmed, can still be reached with the keyboard, and has its line on the page. A dialog that is open follows your rights too, and says why it may not be used. A task's declared settings stay visible without `read-data`.
+The console dims a button that you may not use. The keyboard still reaches it, and its line is on the page. An open dialog follows your rights too, and says why you may not use it. A task's declared settings stay visible without `read-data`.
 
 Without `read`, the console shows `Nothing to show` in place of every page. It says who you are and names your subject, as `user:token:bob`, so that an administrator can grant you a role. Where a service decides, it says to ask whoever runs that service.
 
-The console asks again who is signed in when its window gets the focus. If you have just been given a role, you do not have to reload: come back to the window, or press `Look again` on that page. The button says `Looking` while it asks, and then `You still do not have it.` or `No server has answered.` if that is so.
+The console asks again who is signed in when its window gets the focus. If somebody has given you a role in the meantime, you do not have to reload: come back to the window, or press `Look again` on that page. The button says `Looking` while it asks. If you still do not have the role, or no server has answered, it then says `You still do not have it.` or `No server has answered.`
 
-The console only spares you a refusal: the server decides on every call. Where the server asks nobody, or does not answer who you are, everything is offered. Where a service decides, the server asks it about each permission before it answers who you are, so the console waits up to 20 seconds for that answer. After 10 seconds without it, the pages open with everything offered. A change that is refused shows the server's words where you asked for it, and the buttons then follow your new rights.
+What the console dims or leaves out only saves you from a refusal: the server decides on every call. Where the server asks nobody, or does not answer who you are, the console offers everything. Where a service decides, the server asks it about each permission before it answers who you are, so the console waits up to 20 seconds for that answer. After 10 seconds without it, the pages open with everything offered. When the server refuses a change, its words show where you asked for the change, and the buttons then follow your new rights.
 
-A read that the server refuses is shown as a refusal, with the server's words: on the page after `The server refuses this:`, and in the top bar after the server's name and `refuses this:`. A service that decides can refuse a read while it still says that you have the permission. One limit: where only a call for history is refused, the pages say `History does not answer`.
+The console shows a refused read as a refusal, with the server's words: on the page after `The server refuses this:`, and in the top bar after the server's name and `refuses this:`. A service that decides can refuse a read while it still says that you have the permission. When the server refuses only a call for history, the pages do not show the refusal: they say `History does not answer`.
 
 ## The top bar
 
-The bar holds the five pages: **Overview**, **Flows**, **Runs**, **Pools** and **Limits**. It names the leader and its epoch, or says `No leader`. It says which server answers, `Live from` that server.
+The bar holds the five pages: **Overview**, **Flows**, **Runs**, **Pools** and **Limits**. It names the leader and its epoch, or says `No leader`. It says which server answers, as `Live from` and the server's name.
 
 When the answers get old, the bar says how old they are. The pages of a run and of a flow then hold back their buttons, so that you do not act on old data.
 
@@ -92,17 +92,17 @@ A flow's page shows its runs, its graph, its parameters, its current version and
 
 ## Runs
 
-**Runs** lists unfinished runs and runs that ended. Filter them by a key or a run number, by flow and by state. An unfinished run is found by any part of its key, a run in history by the start of it. **Older** loads further back where history is kept.
+**Runs** lists unfinished runs and runs that ended. Filter them by a key or a run number, by flow and by state. The console finds an unfinished run by any part of its key, and a run in history by the start of the key. Where history is kept, **Older** loads earlier runs.
 
 Without history a server lists, beside the unfinished runs, only the latest ended runs that it remembers. It forgets those ended runs when it restarts.
 
 ## A run
 
-A run's page says under its heading why the run is not moving, when it is not. It shows the run's parameters, key, version, what triggered it, its partition and times, then its graph, its tasks against the clock and a table of its tasks.
+When a run is not moving, its page says why under the heading. It shows the run's parameters, key, version, what triggered it, its partition and times, then its graph, its tasks against the clock and a table of its tasks.
 
 From this page you can:
 
-- **Cancel run**. It asks first. Tasks that have not started will not run, and running tasks are told to stop.
+- **Cancel run**. It asks for confirmation first. Tasks that have not started will not run, and the leader tells running tasks to stop.
 - **Run again**. It opens the trigger dialog with the run's parameters and a new key. The new run is a run by hand, of the current version, with no partition.
 
 ## A task
@@ -115,13 +115,13 @@ Select a task to open it beside the run. It shows:
 - the source of the task, or the command of a command task;
 - the settings it was declared with.
 
-The line under the table of tasks on a run's page still says that logs are not shown. It is out of date: the task shows them.
+The line under the table of tasks on a run's page still says that logs are not shown. That line is out of date: selecting a task shows its log.
 
 ## Pools and Limits
 
 **Pools** lists each pool with its ready tasks and its agents, whether each is connected, and how many tasks it holds of its capacity.
 
-**Limits** lists each limit with how much of it is held, by which tasks, and how many tasks wait for it. A limit that tasks name and nobody created is marked `Does not exist`.
+**Limits** lists each limit with how much of it is held, by which tasks, and how many tasks wait for it. The page marks a limit that tasks name and nobody created as `Does not exist`.
 
 ## Why a task waits
 
@@ -153,4 +153,4 @@ Beside a task that waits, the console says why in one sentence:
 - The Pools and Limits pages show the present only, with no history.
 - It asks for data at intervals. No server pushes changes to it.
 
-The console is described in the records `docs/adr/0015-console.md` to `docs/adr/0019-task-logs.md`, and `0021` for pausing.
+The records `docs/adr/0015-console.md` to `docs/adr/0019-task-logs.md`, and `0021` for pausing, describe the console.

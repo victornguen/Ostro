@@ -19,7 +19,13 @@ Some records mark single points as provisional: they are built, and not yet conf
 | 0012 | New journal content behind a feature, and a failure's cause | A server first learns to read new content and an operator then enables it, so that a roll-back is safe until then. A failure says whether the task or the platform caused it |
 | 0024 | Schema changes that leave the roll-back open | A change of the database schema only adds, and an older build reads past what it does not know. One more row in the old migration table had stopped an older server from leading |
 | 0028 | Who is calling | With a file of tokens, every request has a known caller or is refused. Roles and a record of who did what both need that first |
-| 0029 | Sign-in modules | Beside the file of tokens, a server can take the word of an OpenID Connect provider or of a webhook about whose a token is, since people sign in where their company has them already. Servers keep tokens of the file |
+| 0029 | Sign-in modules | Beside the file of tokens, a server can take the word of an OpenID Connect provider or of a webhook about whose a token is, since a company already has a place where its people sign in. The servers themselves still need tokens of the file |
+| 0031 | Who may do what | A server that asks who calls allows only what a role gives, since a token made for one job could do every other. Roles are rows of Postgres, which the leader writes |
+| 0032 | A service that decides | A server can ask a service of yours about each call in place of the roles, since some keep such rules elsewhere already. No answer refuses the call |
+| 0033 | Sign-in in the browser | A server runs the provider's sign-in itself, or takes a token of the file, and the browser keeps a signed cookie, since the console's page could not say who used it. No server keeps a session |
+| 0034 | Who did what | Each change that a caller made has a row in Postgres, written in the transaction of the change, since a line in a log can be lost |
+| 0035 | How long data is kept | Old journal days, ended runs and days of the record leave the databases by ages that you set, and the journal keeps at least 30 days, since history is written from it |
+| 0036 | The journal on YugabyteDB | The journal and its lease can be in YugabyteDB, through the code that works with Postgres; shown on one node only, so nothing yet says that the system runs across regions |
 
 ## Agents, workers and data
 
@@ -51,9 +57,3 @@ Some records mark single points as provisional: they are built, and not yet conf
 | 0022 | Running one flow on a developer's machine | `python -m ostro run` starts the real core and worker without Postgres, so that a flow can be tried before it is published |
 | 0023 | Testing a flow | The test kit is the local run as a function: a real run and not a model of one |
 | 0030 | SDKs for compiled languages: one program that compiles its flows and runs its tasks | A project builds one Rust or Go program, and each of its tasks is a command task. So nothing changes in the servers, the agent or the runner |
-| 0031 | Who may do what | A server that asks who calls allows only what a role gives, since a token made for one job could do every other. Roles are rows of Postgres, which the leader writes |
-| 0032 | A service that decides | A server can ask a service of yours about each call in place of the roles, since some keep such rules elsewhere already. No answer refuses the call |
-| 0033 | Sign-in in the browser | A server runs the provider's sign-in itself, or takes a token of the file, and the browser keeps a signed cookie, since the console's page could not say who used it. No server keeps a session |
-| 0034 | Who did what | Each change that a caller made has a row in Postgres, written in the transaction of the change, since a line in a log can be lost |
-| 0035 | How long data is kept | Old journal days, ended runs and days of the record leave the databases by ages that you set, and the journal keeps at least 30 days, since history is written from it |
-| 0036 | The journal on YugabyteDB | The journal and its lease can be in YugabyteDB, through the code that works with Postgres; shown on one node only, so nothing yet says that the system runs across regions |

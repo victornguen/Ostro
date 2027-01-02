@@ -5,7 +5,7 @@ description: The three things a worker may run, who allows each, and why publish
 
 # What a worker runs
 
-A published flow says what to run. By default the servers ask nobody who they are, so whoever reaches them can publish one; where they ask who calls, by [a token](/guides/tokens) or [a sign-in](/guides/sign-in), it takes the permission [`publish`](/guides/roles). The workers hold your credentials and your network. By default a flow does not decide what a worker is able to run. The operator of the worker does.
+A published flow says what to run. By default the servers ask nobody who they are, so whoever reaches them can publish one; where they ask who calls, by [a token](/guides/tokens) or [a sign-in](/guides/sign-in), it takes the permission [`publish`](/guides/roles). The workers hold your credentials and your network. By default the operator of a worker decides what it is able to run.
 
 | A worker runs | Who allows it | By default |
 | --- | --- | --- |
@@ -23,7 +23,7 @@ ostro-agent python -m ostro.runner demo
 
 The host imports these modules once, when it starts. A task runs only if it is a function that `task` made a task, in one of these modules or in a module that one of them imports. Nothing is imported because a flow names it. So publishing a flow cannot run the top level of whatever happens to be installed on the worker.
 
-The price is that a flow in a new module needs the runner host restarted with that module named. Until then its tasks fail with `the runner has not loaded this module: name it when the worker's runner is started`, followed by the module's name.
+So a flow in a new module needs the runner host restarted with that module named. Until then its tasks fail with `the runner has not loaded this module: name it when the worker's runner is started`, followed by the module's name.
 
 Two rules follow for your code.
 
@@ -66,6 +66,6 @@ With the setting off, tasks of such a flow [wait for a worker that has it](/lear
 Without it, whoever starts the worker decides what Python runs there. With it, whoever can publish a flow and write to the bucket runs any Python on the worker, as the agent's user. A task can read the bucket's keys on Linux, so whoever has run one task can write to the bucket.
 :::
 
-That is why the setting is off by default, and why each worker has its own. Turn it on only where everyone who may publish may do anything that the worker can: that is everyone who reaches the server, or, where it asks who calls, everyone with the permission `publish`. Roles, which would limit who publishes, and signed code are not built.
+That is why the setting is off by default, and why each worker has its own. Turn it on only where everyone who may publish may do anything that the worker can: that is everyone who reaches the server, or, where it asks who calls, everyone with the permission `publish`. A role counts for all flows, and signed code is not built.
 
 [Publish code with a flow](/guides/published-code) has the steps.

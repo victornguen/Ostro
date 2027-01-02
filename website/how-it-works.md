@@ -5,7 +5,7 @@ description: The pieces of %product%, what a fact is, the life of one run, and w
 
 # How it works
 
-One server decides. It writes every decision to a journal, and nobody acts on a decision that is not there yet. The rest of the system follows from that one rule.
+One server decides. It writes every decision to a journal, and nobody acts on a decision that is not there yet.
 
 ## The pieces
 
@@ -17,7 +17,7 @@ The servers can also keep a history of the runs that have ended, in a Postgres d
 
 ## What a fact is
 
-A fact is a decision that has already been made. It is never a request. "The task `extract_orders` is ready" is a fact, and so is "attempt 1 of it is assigned to `agent-1`". There are 21 kinds. Each fact has a number and a time, and once it is written it is not changed.
+A fact is a decision that has already been made. "The task `extract_orders` is ready" is a fact, and so is "attempt 1 of it is assigned to `agent-1`". There are 21 kinds. Each fact has a number and a time, and once it is written it is not changed.
 
 In the journal a fact is a small piece of JSON. This one comes from the project's own test data. It says that an attempt failed, that the task's code was the cause, and when to try again:
 
@@ -41,11 +41,11 @@ So the state of the system is the list of facts, applied in order. Two servers t
 
 ## The life of one run
 
-The example flow `orders` has two tasks. The first makes a table, the second adds up a column of it. Here is its run, from the trigger to the end, with the journal below.
+The example flow `orders` has two tasks. The first makes a table, the second adds up a column of it. The diagram shows its run from the trigger to the end, with the journal below.
 
 <RunSteps />
 
-An attempt starts in three steps, not one: assigned, accepted, started. If the agent does not accept within 10 seconds, the leader takes the assignment back and gives it out again. That costs the task nothing, because its function has not run.
+An attempt starts in three steps: assigned, accepted, started. If the agent does not accept within 10 seconds, the leader takes the assignment back and gives it out again. That costs the task nothing, because its function has not run.
 
 ## When a task fails
 
@@ -65,7 +65,7 @@ For failures that an agent reports about itself, the second row holds once an op
 
 Silence does not prove that a worker is dead. So the leader waits before it starts a new attempt. The old one must be confirmed gone, or its lease must have run out and another 60 seconds must have passed.
 
-The agent keeps the other side of this bargain. It renews the lease of each attempt, and it ends an attempt whose lease has run out, with everything that attempt started. This has known gaps. A process that detaches itself from its task can outlive it, for example.
+On the worker, the agent renews the lease of each attempt, and it ends an attempt whose lease has run out, with everything that attempt started. This has known gaps: for example, a process that detaches itself from its task can outlive it.
 
 ## When the leader dies
 
@@ -75,9 +75,9 @@ Which server leads is written in one row in Postgres, the lease. It names the ho
 
 ### The fence
 
-Each batch of facts is one statement in one transaction. It names the writer's epoch and the number of the last fact that the writer knows. If either differs from the row, the batch writes nothing. A server that slept through a takeover cannot slip a decision in, however sure it is that it still leads.
+Each batch of facts is one statement in one transaction. It names the writer's epoch and the number of the last fact that the writer knows. If either differs from the row, the batch writes nothing. A server that slept through a takeover cannot write a decision, even if it still believes that it leads.
 
-A leader also steps down at the first doubt. If the connection breaks during a commit, it cannot know whether the batch went in. It does not guess. It gives up its state and reads the journal again.
+A leader also steps down at the first doubt. If the connection breaks during a commit, the leader cannot know whether the batch went in, so it gives up its state and reads the journal again.
 
 ### What was measured
 
@@ -85,15 +85,15 @@ The leading server was killed 100 times under load, and started again each time.
 
 The test ran on 20 December 2026 on an Apple M4 Pro with 14 cores and 24 GB. It had three servers, two agents played by the test, and Postgres 17.12 with a synchronous standby in Docker.
 
-The synchronous standby matters. In a run with an asynchronous one, a failover of Postgres itself lost facts that clients and agents had already been told of.
+In a run with an asynchronous standby, a failover of Postgres itself lost facts that clients and agents had already been told of.
 
 ### What running tasks notice
 
-Usually nothing. An attempt goes on while its own lease holds. With the default lease of 5 minutes, simulated tasks survive an outage of the control plane of up to 215 seconds. Longer outages are not tested. A task that must survive more can ask for a longer lease.
+A running task usually notices nothing: its attempt goes on while its own lease holds. With the default lease of 5 minutes, simulated tasks survive an outage of the control plane of up to 215 seconds. Longer outages are not tested. A task that must survive more can ask for a longer lease.
 
 ## What a worker may run
 
-A flow cannot make a worker run just anything. By default a worker runs two things:
+By default a worker runs two things, and a flow cannot add to them:
 
 - **Python functions** that were made tasks, in modules that its runner host loaded when it was started, or that those modules import. A flow in a new module needs a restart of the runner host with that module named.
 - **Programs** that the worker's operator has listed in `OSTRO_COMMANDS`. A program gets its inputs as files and names its outputs in a manifest file. With no list, a worker runs no programs.

@@ -5,7 +5,7 @@ description: How to cap what runs at once, how the leader keeps the cap, and why
 
 # Limits and pools
 
-A database accepts four heavy queries at once. Forty tasks that query it are ready. Something has to hold back thirty-six of them, across every flow that uses the database.
+Say a database accepts four heavy queries at once and forty tasks that query it are ready. Thirty-six of them must wait, whichever flow they belong to.
 
 ## Declare a limit
 
@@ -71,7 +71,7 @@ A pool has no capacity of its own. It is the sum of what its agents say.
 
 ## Why a task waits
 
-The [console](/guides/console) says why each waiting task waits. The reason is not a second opinion: the servers work it out with the same function that the leader uses to hand tasks out.
+The [console](/guides/console) says why each waiting task waits. The servers work the reason out with the same function that the leader uses to hand tasks out.
 
 | The console says | What holds the task |
 | --- | --- |

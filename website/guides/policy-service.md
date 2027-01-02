@@ -5,7 +5,7 @@ description: Let a service of your own say who may do what, call by call, in pla
 
 # A service that decides
 
-A server that asks who calls allows a call only if something says so. By default that is [the roles](/guides/roles). With `OSTRO_AUTHZ=webhook` it is a service of yours, which the server asks over HTTP. No code is loaded into the server.
+A server that asks who calls has to decide whether to allow each call. By default [the roles](/guides/roles) decide. With `OSTRO_AUTHZ=webhook` a service of yours decides, and the server asks it over HTTP. The server loads no code of yours.
 
 ::: warning
 The service can allow anybody anything, and it learns who calls what and when. Trust it as you trust the setting `OSTRO_ADMINS`. %product% is an early prototype, not usable yet.
@@ -13,11 +13,11 @@ The service can allow anybody anything, and it learns who calls what and when. T
 
 ## Roles or a service
 
-Keep the roles if they can say what you need. They are read from the database, and a call waits for nobody.
+Keep the roles if they can say what you need. The server reads them from the database, and no call waits for an outside service.
 
-Choose a service when your rules are kept elsewhere already, in a policy engine, a directory or a program of yours, and you do not want to copy them into roles and keep the copy right.
+Choose a service when you already keep your rules elsewhere, in a policy engine, a directory or a program of yours, and do not want to copy them into roles and keep the copy correct.
 
-With a service the roles and grants in the database are not asked and not read. They stay, and `put-role`, `grant` and the others still change them, for the day the setting goes back. These commands need `admin`, by the service's word.
+With a service the roles and grants in the database decide nothing. They stay, and `put-role`, `grant` and the others still change them, for when you go back to roles. The service decides who has the `admin` that these commands need.
 
 ## Turn it on
 
@@ -30,7 +30,7 @@ export OSTRO_AUTHZ_WEBHOOK_TOKEN_FILE=policy-token
 export OSTRO_ADMINS=user:token:alice
 ```
 
-Each server goes by its own settings, so give all of them the same. [`OSTRO_CA_FILE`](/reference/settings#ostro-ca-file) counts here as it does for a sign-in. The four settings are in [Settings](/reference/settings#ostro-authz).
+Each server goes by its own settings, so give all of them the same. [`OSTRO_CA_FILE`](/reference/settings#ostro-ca-file) applies here as it does to a sign-in. [Settings](/reference/settings#ostro-authz) lists the four settings.
 
 ## The question
 
@@ -50,7 +50,7 @@ The server sends a `POST` with this body. With a token file set, it also sends `
 | `service` and `call` | the names in the protocol: `Control` or `Console`, and one of its calls |
 | `permission` | the one of the [six permissions](/guides/roles#permissions) that the call needs. A service can go by these words and need not know the calls |
 
-The caller's token is not sent, and nothing of what the call is about: the question is asked before the body of the call is read.
+The server sends neither the caller's token nor anything about what the call acts on: it asks before it reads the body of the call.
 
 For [`whoami`](#what-whoami-and-access-show) the server asks six questions, one for each permission, in which `service` and `call` are empty:
 
@@ -59,7 +59,7 @@ For [`whoami`](#what-whoami-and-access-show) the server asks six questions, one 
  "service": "", "call": "", "permission": "run"}
 ```
 
-They mean: has this caller this permission at all? The answer is only shown. It never lets a call through.
+Such a question asks whether the caller has the permission at all. The server only shows the answer: no call goes through by it.
 
 ## The answer
 
@@ -79,49 +79,49 @@ The service answers with status 200 and a JSON object:
 | `reason` | optional, read only with `false`. The caller sees it and the log has it, so put no secret in it. It is left out if it is longer than 200 bytes, begins or ends with white space, or has a control, invisible or text-direction character |
 | `expires_s` | optional: a whole number of seconds from 0, for which the server may go by the answer without asking again |
 
-Other fields are ignored. Everything else is no answer: another status, a redirect too, a body that is not a JSON object, no `allowed` or one that is not `true` or `false`, another kind of `expires_s`, more than 1 MiB, or nothing within 3 seconds, the connection included.
+The server ignores other fields. Anything else counts as no answer: another status, a redirect too, a body that is not a JSON object, no `allowed` or one that is not `true` or `false`, another kind of `expires_s`, more than 1 MiB, or nothing within 3 seconds, the connection included.
 
-No answer refuses the call, as `UNAVAILABLE`. If calls went through while the service is down, whoever can bring it down could do everything.
+When there is no answer, the server refuses the call with `UNAVAILABLE`. If calls went through while the service is down, whoever can bring it down could do everything.
 
 ## What is remembered
 
-- Without `expires_s` nothing is remembered, and each call asks.
+- Without `expires_s` the server remembers nothing and asks on each call.
 - With it, a yes counts for 300 seconds at most and a no for 30, counted from when the question was sent. An answer that takes longer than its own `expires_s` serves the call that asked and is not remembered. Give a no an `expires_s` too.
-- An answer counts for one question: this caller, with these groups in this order and this `passed_on_by`, and this call. A caller whose groups have changed is asked about anew.
-- No answer is never remembered.
-- Each server remembers for itself, 10,000 answers at most. The oldest goes first.
+- An answer counts for one question: this caller, with these groups in this order and this `passed_on_by`, and this call. The server asks anew about a caller whose groups have changed.
+- The server never remembers a missing answer.
+- Each server keeps its own memory, of 10,000 answers at most, and drops the oldest first.
 - A server has at most 64 questions open at once, and at most 8 of them about one caller: here a name with the way it was proven, whatever its groups. A call waits for its turn within the same 3 seconds, first for one of its caller's places and then for one of the 64, and takes the answer that another call has got meanwhile.
-- A call that got no place, or got it too late for an answer, is refused as `UNAVAILABLE` with `there was no place in time to ask the service that decides who may do what`.
+- The server refuses a call that got no place, or got it too late for an answer, as `UNAVAILABLE` with `there was no place in time to ask the service that decides who may do what`.
 
 ## When nothing is asked
 
-- `leader` and `whoami`, which need no permission. `whoami` asks its six questions only to show. The console's [`WhoAmI` call](/guides/browser-sign-in#the-whoami-call) is the same: it needs no permission, and asks them to show a caller who is known.
-- An agent that attaches. It takes a token of the file in `system:agents` and nothing else.
+- `leader` and `whoami`, which need no permission. `whoami` asks its six questions only to show what you may do. The console's [`WhoAmI` call](/guides/browser-sign-in#the-whoami-call) is the same: it needs no permission, and asks them to show a caller who is known.
+- An agent that attaches. It needs a token of the file in `system:agents` and nothing else.
 - A server that asks the leader for its agents, with its token of the file in `system:servers`.
 - Whoever `OSTRO_ADMINS` names. They may do everything.
 
-So work goes on without the service: schedules, workers and the servers among themselves do not ask it. `OSTRO_ADMINS` is the way in when the service is down, or says no to everybody by mistake. If you want the service alone to decide, leave the setting out. The way back is then a restart with other settings.
+Work therefore goes on while the service is down: schedules, workers and the servers among themselves do not ask it. `OSTRO_ADMINS` is the way in when the service is down, or says no to everybody by mistake. If you want the service alone to decide, leave the setting out. Then the only way back is a restart with other settings.
 
 ## A call through a standby's console
 
-A change that a standby's console passes on is asked about twice: at the standby as a call of `Console`, and at the leader as the call of `Control` of the same name, with `passed_on_by`:
+The service is asked twice about a change that a standby's console passes on: by the standby, about a call of `Console`, and by the leader, about the call of `Control` with the same name, with `passed_on_by`:
 
 ```json
 {"caller": {"name": "alice", "proven": "token", "groups": ["data-eng"], "passed_on_by": "server-1"},
  "service": "Control", "call": "Trigger", "permission": "run"}
 ```
 
-The leader's answer is the one that counts. A rule that looks at `service` must allow both, or a person can start a run at one console and not at another. `permission` is the same in each.
+The change happens only if both answers are yes. A rule that looks at `service` must allow both, or a person can start a run at one console and not at another. `permission` is the same in both questions.
 
 ## What whoami and access show
 
-With `OSTRO_AUTHZ=webhook`, `whoami` has no roles: the line `permissions` is what the service answers to the six questions. The questions are asked one after another, so a slow service can keep `whoami` waiting for up to 18 seconds. If one gets no answer, `whoami` fails. For a subject of `OSTRO_ADMINS` it shows the role `admin` and all six, without a question. The console's `WhoAmI` call asks, waits and fails in the same way. The console waits up to 20 seconds for it. It asks what you may do only to show it: a service that decides call by call can still refuse a page's read, and the console then [shows the refusal](/guides/console#signing-in-and-rights) with the service's words.
+With `OSTRO_AUTHZ=webhook`, `whoami` has no roles: the line `permissions` lists what the service answers to the six questions. The server asks them one after another, so a slow service can keep `whoami` waiting for up to 18 seconds. If one gets no answer, `whoami` fails. For a subject of `OSTRO_ADMINS` it shows the role `admin` and all six, without a question. The console's `WhoAmI` call asks, waits and fails in the same way. The console waits up to 20 seconds for it. The console asks what you may do only to show it: a service that decides call by call can still refuse a page's read, and the console then [shows the refusal](/guides/console#signing-in-and-rights) with the service's words.
 
 `whoami` and `access` end with the line `decided by`, which says `webhook` or `roles`.
 
 ## An example service
 
-This is an example of the contract, not a product. It lets `platform-admins` do everything and `data-eng` read and run. It needs Python and nothing else.
+This example only shows the contract. It lets `platform-admins` do everything, and `data-eng` read and run. It needs only Python.
 
 ```python
 import hmac
@@ -195,20 +195,20 @@ The server logs a warning that starts with `refused a call:`.
 
 ## What it costs
 
-- Without `expires_s` each call asks, over a connection of its own, and waits. A page of the console makes several calls each time it looks. An `expires_s` of some seconds takes most of that away.
-- The service is in the path of every call. While it is down people can start, cancel and see nothing but what is still remembered.
-- A right that is taken away is late by what is remembered, and nothing but a restart makes a server forget sooner. A right that is given is late by 30 seconds at most.
+- Without `expires_s` the server asks on each call, over a connection of its own, and waits. A page of the console makes several calls each time it looks. An `expires_s` of some seconds removes most of that cost.
+- The service is in the path of every call. While it is down, people cannot start, cancel or see anything beyond what the servers still remember.
+- A right that is taken away stays until the remembered answers run out, and only a restart makes a server forget sooner. A right that is given takes at most 30 seconds to count.
 - Each server remembers its own answers, so the two checks of a call that is passed on can differ for that long.
-- A slow service takes the 64 places, and calls that find none within 3 seconds are refused. Eight callers together can still take all of them if the service gives no `expires_s`, so give one with a no as well.
+- A slow service can fill the 64 places, and the server refuses calls that find none within 3 seconds. Eight callers together can still take all of them if the service gives no `expires_s`, so give one with a no as well.
 - If the service stops answering without an error while every call has to wait for a place, the log says only that there are no places.
-- Nothing compares the roles in the database with the service. Look at `access` before the setting goes back.
+- Nothing compares the roles in the database with the service. Look at `access` before you switch the setting back.
 - A server of an older build does not know the setting and goes by the roles.
 
 ## What is not built
 
 - There are no limits by flow: the question names no flow.
 - The caller's roles are not in the question.
-- There is no program that gets the question on standard input. The service has an address.
-- The command line does not ask the next server when the service gives one no answer.
+- The server cannot run a program that gets the question on standard input: it calls a service at an address.
+- When the service gives one server no answer, the command line does not try the next server.
 
 The record behind this is `docs/adr/0032-a-service-that-decides.md`.

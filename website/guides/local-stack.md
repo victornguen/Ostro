@@ -8,7 +8,7 @@ description: Start a whole cluster on one machine with Docker Compose, run a flo
 The file `compose.yaml` at the root of the repository starts a whole cluster on one machine: Postgres, an object store, three servers and two agents that run the flows of `examples/demo.py`. You need Docker with Compose and a checkout of the repository. Run the commands below from its root.
 
 ::: warning
-This is not a deployment. The servers ask nobody who they are, and the passwords and keys are written in `compose.yaml`. Use it only to try the system. %product% is an early prototype, not usable yet.
+This is not a deployment. The servers ask nobody who they are, and `compose.yaml` holds the passwords and keys in plain text. Use it only to try the system. %product% is an early prototype, not usable yet.
 :::
 
 ## Start it
@@ -26,13 +26,13 @@ docker compose up -d --build
 | `setup` | runs once: creates the bucket, sets the limits, publishes the flows and enables the features |
 | `cli` | the command line. `up` does not start it; you use it with `docker compose run` |
 
-The only ports published to your machine are those of the browser console, and only to `127.0.0.1`. Each server has its own:
+The stack publishes only the ports of the browser console to your machine, and only on `127.0.0.1`. Each server has its own:
 
 - `http://localhost:7481`
 - `http://localhost:7482`
 - `http://localhost:7483`
 
-Every server answers the console, a standby too. [Use the console](/guides/console) says what you find there.
+Every server serves the console, a standby too. [Use the console](/guides/console) describes it.
 
 ## Know what was published
 
@@ -54,7 +54,7 @@ docker compose run --rm cli trigger chain my-first-run '{"n": 3}'
 docker compose run --rm cli trigger mixed my-second-run
 ```
 
-Each command prints the run's id and the word `created`. With a key that has a run already, it prints that run's id and `existed`, and starts nothing.
+Each command prints the run's id and the word `created`. With a key that already has a run, it prints that run's id and `existed`, and starts nothing.
 
 Ask how the run is doing, with the id in place of `RUN`:
 
@@ -62,11 +62,11 @@ Ask how the run is doing, with the id in place of `RUN`:
 docker compose run --rm cli get-run RUN
 ```
 
-The other client commands work the same way through `cli`. [Publish and run a flow](/guides/publish-and-run) goes through them.
+The other client commands work the same way through `cli`. [Publish and run a flow](/guides/publish-and-run) describes them.
 
 ## Read what a task printed
 
-What a task prints goes to a log of its attempt, not to the container's log. The console shows it. While the attempt is on an agent, its files are there too:
+What a task prints goes to a log of its attempt, not to the container's log. The console shows this log. While the attempt is on an agent, the agent has its files too:
 
 ```sh
 docker compose exec agent-1 ls /var/lib/ostro/logs
@@ -82,7 +82,7 @@ The agents and `setup` mount `./examples`. After you change a flow there, publis
 docker compose run --rm setup && docker compose restart agent-1 agent-2
 ```
 
-`setup` is safe to run again. The restart is needed because an agent's runner host loads its modules when it starts. A module other than `demo` has to be named in `compose.yaml`, in the command of `setup` and in the command of the agents.
+`setup` is safe to run again. The agents need the restart because an agent's runner host loads its modules when it starts. Name a module other than `demo` in `compose.yaml`, in the command of `setup` and in the command of the agents.
 
 The stack does not set `OSTRO_CODE`, so its workers run only the code they hold. See [Publish code with a flow](/guides/published-code).
 
@@ -92,11 +92,11 @@ The stack does not set `OSTRO_CODE`, so its workers run only the code they hold.
 docker compose down -v
 ```
 
-This stops the stack and removes its volumes: the journal, the objects and the agents' directories are gone. If you have started the [server for signing in](/guides/browser-sign-in#try-it-on-the-local-stack), add `--profile signin` before `down`, so that it goes too.
+This stops the stack and removes its volumes, with the journal, the objects and the agents' directories. If you have started the [server for signing in](/guides/browser-sign-in#try-it-on-the-local-stack), add `--profile signin` before `down`, so that it goes too.
 
 ## A stack with an old volume
 
-The database `history` is made when the Postgres volume is new. A stack with a volume from before that needs it made once. Until then the stack works, and the console says that history does not answer.
+Postgres makes the database `history` only when its volume is new. With a volume from before that database existed, make it once. Until you do, the stack works and the console says that history does not answer.
 
 ```sh
 docker compose exec postgres createdb -U postgres history

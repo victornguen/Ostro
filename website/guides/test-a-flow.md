@@ -168,7 +168,7 @@ The tasks run in other processes, which import the flow's module anew.
 - Call `run` inside a test. At the top level of the flow's own module it would start itself again.
 
 ::: warning
-Side effects are real. Tasks run as you, with your files, environment and credentials. What a task writes, it writes. Give it a directory of the test's own.
+Side effects are real. Tasks run as you, with your files, environment and credentials, and nothing undoes what a task writes. Give it a directory of the test's own.
 :::
 
 ## Write assertions that hold

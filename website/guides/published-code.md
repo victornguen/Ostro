@@ -46,7 +46,7 @@ python -m ostro compile demo --code examples --pool default --out ir
 
 The command packs the `.py` files under the directory into one file, named by its SHA-256, and writes it to `ir/code/`. The version of each flow then names that file. The same files always give the same name.
 
-Choose the directory with these rules in mind:
+These rules apply to the directory:
 
 | Rule | |
 | --- | --- |
@@ -95,14 +95,14 @@ A disk that hangs while the agent looks at the file or writes it holds up that c
 
 ## Know what you accept
 
-With `OSTRO_CODE=yes`, the one who decides what Python runs on the worker is no longer the one who starts the worker. It is whoever may publish.
+With `OSTRO_CODE=yes`, whoever may publish decides what Python runs on the worker. Without it, whoever starts the worker decides.
 
 - Where the servers ask nobody, whoever reaches the control port can publish. Where they ask who calls, everyone with the permission [`publish`](/guides/roles) can. It counts for all flows.
 - Publishing code also needs write access to the bucket. That comes with the first task: a task runs as the agent's user and, on Linux, can read the bucket's keys in the agent's environment.
-- A task cannot put other code in the place of an existing version, because the digest is checked. It can store code of its own.
-- A task that replaces the file on the worker between the check and the import is not stopped.
+- A task cannot put other code in the place of an existing version, because the agent checks the digest. It can store code of its own.
+- Nothing stops a task that replaces the file on the worker between the check and the import.
 - Such a task can also end the agent, or write results in its name, also for other running attempts. Only another user for tasks would close that, and it is not built.
 
 Turn it on only for workers whose publishers you trust with everything those workers can reach. Workers that several people share need roles that limit who publishes which flow, and signed code. Neither is built.
 
-The record behind this is `docs/adr/0026-published-code-on-a-worker.md`. [Measurements](/internals/measurements#published-code) has what a start of published code took.
+`docs/adr/0026-published-code-on-a-worker.md` records this decision. [Measurements](/internals/measurements#published-code) has what a start of published code took.
