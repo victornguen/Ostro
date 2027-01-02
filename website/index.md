@@ -13,7 +13,7 @@ You write flows in Python, Rust or Go with %product%'s own SDKs, and workers run
 
 <div class="hero-do">
 
-[How it works](./how-it-works){.cta}
+[How it works](./how-it-works){.cta} [Quick start](./quick-start){.cta .is-quiet}
 
 <p class="hero-state"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M6.5 2.5h5M7.5 2.5v5L3.6 14a1 1 0 0 0 .9 1.5h9a1 1 0 0 0 .9-1.5l-3.9-6.5v-5M5.6 11h6.8" /></svg>Early prototype, not usable yet</p>
 </div>

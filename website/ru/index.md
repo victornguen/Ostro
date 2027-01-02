@@ -13,7 +13,7 @@ description: Оркестратор, который записывает каж�
 
 <div class="hero-do">
 
-[Как это работает](./how-it-works){.cta}
+[Как это работает](./how-it-works){.cta} [Быстрый старт](./quick-start){.cta .is-quiet}
 
 <p class="hero-state"><svg viewBox="0 0 18 18" aria-hidden="true"><path d="M6.5 2.5h5M7.5 2.5v5L3.6 14a1 1 0 0 0 .9 1.5h9a1 1 0 0 0 .9-1.5l-3.9-6.5v-5M5.6 11h6.8" /></svg>Ранний прототип, пользоваться им пока нельзя</p>
 </div>

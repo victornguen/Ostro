@@ -23,7 +23,11 @@ const en = {
   hero: {
     flow: "Flow",
     note: "An example flow, slowed down. The task `flaky` fails its first attempt on purpose.",
-    alt: "Animation: four tasks, double, flaky, slow and total, run one after another. Each step is first written to the journal as a fact, and only then does the task change its state. The task flaky fails its first attempt, waits and succeeds in its second.",
+    leader: "Leader",
+    lease: (batch: number) => `lease renewed by batch ${batch}`,
+    worker: "Worker",
+    idle: "free for the next attempt",
+    alt: "Animation: the leader writes batches of facts to the journal, a ribbon that runs away into the distance. Above it are a worker and the flow chain, whose four tasks, double, flaky, slow and total, run one after another. Each step is first written to the journal as facts, and only then do the task and the worker change their state. The task flaky fails its first attempt, waits and succeeds in its second.",
   },
   pieces: {
     label: "The parts of the system and what travels between them",
@@ -400,7 +404,11 @@ const ru: typeof en = {
   hero: {
     flow: "Поток",
     note: "Поток из примеров, показанный замедленно. Первая попытка задачи `flaky` нарочно завершается ошибкой.",
-    alt: "Анимация: четыре задачи, double, flaky, slow и total, выполняются одна за другой. Каждый шаг сначала записывается в журнал как факт, и только после этого меняется состояние задачи. Первая попытка задачи flaky завершается ошибкой, после паузы вторая проходит успешно.",
+    leader: "Лидер",
+    lease: (batch: number) => `аренда продлена, пакет ${batch}`,
+    worker: "Воркер",
+    idle: "ждет следующую попытку",
+    alt: "Анимация: лидер пакетами записывает факты в журнал — ленту, которая уходит вдаль. Над ней воркер и поток chain, четыре задачи которого, double, flaky, slow и total, выполняются одна за другой. Каждый шаг сначала записывается в журнал как факты, и только после этого меняется состояние задачи и воркера. Первая попытка задачи flaky завершается ошибкой, после паузы вторая проходит успешно.",
   },
   pieces: {
     label: "Части системы и что между ними передается",
