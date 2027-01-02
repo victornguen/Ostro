@@ -333,6 +333,33 @@ impl Drop for Agent {
     }
 }
 
+/// The processes of the runner host whose pid is written to `started`, once it has started one of its own.
+async fn runner_tree(started: &Path) -> Vec<u32> {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let runner = std::fs::read_to_string(started).unwrap_or_default();
+        if let Ok(runner) = runner.trim().parse::<u32>()
+            && tree(runner).len() >= 2
+        {
+            return tree(runner);
+        }
+        assert!(Instant::now() < deadline, "the runner host did not start");
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// What the runner host wrote of its environment to `file`, once it has.
+async fn dumped_environment(file: &Path) -> String {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Ok(seen) = std::fs::read_to_string(file) {
+            return seen;
+        }
+        assert!(Instant::now() < deadline, "the runner host did not start: {}", file.display());
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// A directory of the test's own, short enough for a socket path.
 fn directory(name: &str) -> PathBuf {
     let directory = std::env::temp_dir().join(format!("oa-{name}-{}", std::process::id()));
@@ -1310,17 +1337,7 @@ async fn sigterm_ends_the_runner_host_and_what_it_started() {
     let started = directory.join("runner-pid");
     let command = format!("echo $$ > {}; sleep 322 & wait", started.display());
     let mut agent = Agent::start(&directory, &[&leader.address], &[], &["sh", "-c", &command]);
-    let deadline = Instant::now() + WAIT;
-    let runner = loop {
-        let runner = std::fs::read_to_string(&started).unwrap_or_default();
-        if let Ok(runner) = runner.trim().parse::<u32>()
-            && tree(runner).len() >= 2
-        {
-            break tree(runner);
-        }
-        assert!(Instant::now() < deadline, "the runner host did not start");
-        sleep(Duration::from_millis(20)).await;
-    };
+    let runner = runner_tree(&started).await;
     let _pids = Pids(runner.clone());
     let status = agent.terminate();
     assert!(status.success(), "{status}");
@@ -1377,18 +1394,7 @@ async fn a_configuration_the_server_would_refuse_is_refused_at_start() {
     for (number, (variable, value)) in refused.into_iter().enumerate() {
         let directory = directory(&format!("refused{number}"));
         let mut agent = Agent::start(&directory, &["http://127.0.0.1:1"], &[(variable, value)], &[]);
-        let mut child = agent.child.take().unwrap();
-        let deadline = Instant::now() + WAIT;
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break status;
-            }
-            if Instant::now() > deadline {
-                drop(child.kill());
-                panic!("started with {variable} the server refuses");
-            }
-            sleep(Duration::from_millis(20)).await;
-        };
+        let status = agent.ended(&format!("{variable}, which the server refuses"));
         assert!(!status.success());
         let log = std::fs::read_to_string(directory.join("agent.log")).unwrap();
         assert!(log.contains(variable), "{log}");
@@ -2048,14 +2054,7 @@ async fn the_runner_host_gets_none_of_the_storage_settings() {
     let dumped = directory.join("env");
     let command = format!("env > {}.part && mv {0}.part {0}; sleep 343", dumped.display());
     let agent = Agent::start(&directory, &[&leader.address], &borrowed(&env), &["sh", "-c", &command]);
-    let deadline = Instant::now() + WAIT;
-    let seen = loop {
-        if let Ok(seen) = std::fs::read_to_string(&dumped) {
-            break seen;
-        }
-        assert!(Instant::now() < deadline, "the runner host did not start: {}", agent.directory.display());
-        sleep(Duration::from_millis(20)).await;
-    };
+    let seen = dumped_environment(&dumped).await;
     drop(agent);
     drop(std::fs::remove_dir_all(directory));
     assert!(seen.contains("OSTRO_RUNNER_SOCKET="), "not the host's environment: {seen}");
@@ -2074,14 +2073,7 @@ async fn the_runner_host_does_not_get_the_agents_token() {
     let env = [("OSTRO_TOKEN", "given-alone"), ("OSTRO_TOKEN_FILE", file.to_str().unwrap())];
     let agent = Agent::start(&directory, &[&leader.address], &env, &["sh", "-c", &command]);
     let link = leader.link().await;
-    let deadline = Instant::now() + WAIT;
-    let seen = loop {
-        if let Ok(seen) = std::fs::read_to_string(&dumped) {
-            break seen;
-        }
-        assert!(Instant::now() < deadline, "the runner host did not start: {}", agent.directory.display());
-        sleep(Duration::from_millis(20)).await;
-    };
+    let seen = dumped_environment(&dumped).await;
     drop(agent);
     drop(std::fs::remove_dir_all(directory));
     assert_eq!(link.authorization.as_deref(), Some("Bearer from-the-file"));
@@ -3395,17 +3387,7 @@ async fn the_end_of_stdin_stops_an_agent_that_reaches_no_server_and_its_runner_h
     let env = [STOP_WITH_STDIN];
     let command = ["sh", "-c", &command];
     let mut agent = Agent::start_fed(&directory, &["http://127.0.0.1:1"], &env, &command, Stdio::piped());
-    let deadline = Instant::now() + WAIT;
-    let runner = loop {
-        let runner = std::fs::read_to_string(&started).unwrap_or_default();
-        if let Ok(runner) = runner.trim().parse::<u32>()
-            && tree(runner).len() >= 2
-        {
-            break tree(runner);
-        }
-        assert!(Instant::now() < deadline, "the runner host did not start");
-        sleep(Duration::from_millis(20)).await;
-    };
+    let runner = runner_tree(&started).await;
     let _pids = Pids(runner.clone());
     agent.close_stdin();
     let status = agent.ended("the end of its standard input");
@@ -3448,18 +3430,7 @@ async fn a_setting_that_is_neither_yes_nor_unset_and_kept_logs_with_storage_are_
     for (number, (named, env)) in refused.into_iter().enumerate() {
         let directory = directory(&format!("notyes{number}"));
         let mut agent = Agent::start(&directory, &["http://127.0.0.1:1"], &env, &[]);
-        let mut child = agent.child.take().unwrap();
-        let deadline = Instant::now() + WAIT;
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break status;
-            }
-            if Instant::now() > deadline {
-                drop(child.kill());
-                panic!("started with {env:?}");
-            }
-            sleep(Duration::from_millis(20)).await;
-        };
+        let status = agent.ended(&format!("{env:?}"));
         assert!(!status.success(), "{env:?}");
         let said = read(directory.join("agent.log"));
         assert!(said.contains(named), "{said}");

@@ -726,3 +726,16 @@ fn the_command_without_its_arguments_says_how_it_is_used() {
     let said = String::from_utf8(output.stderr).unwrap();
     assert!(said.contains("ostro-server local DIR FLOW REQUEST_FILE") && said.contains("mode 0600"));
 }
+
+/// Asking for the usage is no command to a server, so none is looked for: nothing listens at the address given here.
+#[test]
+fn asking_for_the_usage_needs_no_server() {
+    for flag in ["--help", "-h"] {
+        let mut command = Command::new(SERVER);
+        command.arg(flag).env("OSTRO_SERVERS", "http://127.0.0.1:1").env_remove("OSTRO_DATABASE_URL");
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{flag}: {output:?}");
+        let said = String::from_utf8(output.stdout).unwrap();
+        assert!(said.starts_with("usage:\n") && said.contains("ostro-server serve"), "{flag}: {said}");
+    }
+}

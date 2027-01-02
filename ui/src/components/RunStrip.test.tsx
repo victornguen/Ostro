@@ -1,15 +1,14 @@
 import "@testing-library/jest-dom/vitest";
 import { create, type MessageInitShape } from "@bufbuild/protobuf";
 import { Code } from "@connectrpc/connect";
-import { QueryClientProvider } from "@tanstack/react-query";
-import { RouterProvider } from "@tanstack/react-router";
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import { flowQuery, queryClient, recentRunsQuery } from "../api/client";
 import { changeSettings } from "../api/settings";
 import { FlowPageSchema, HeadSchema, type RunRowSchema, RunState } from "../gen/console_pb";
 import { router } from "../router";
+import { mount, stubLayout } from "../test/page";
 import { node, resetNode } from "../test/transport";
 
 vi.mock("@connectrpc/connect-web", () => import("../test/transport"));
@@ -36,18 +35,8 @@ function giveGapped(...runs: Row[]) {
 }
 const GAP = /Runs that ended or were under way before .*01:00:00 may be missing: the journal no longer had them\./;
 
-// The router's own: the one it gets when it is mounted cannot finish a load after it is gone.
-const { startTransition } = router;
-
 async function show(path = "/flows/chain") {
-  router.startTransition = startTransition;
-  router.history.push(path);
-  await router.load();
-  render(
-    <QueryClientProvider client={queryClient}>
-      <RouterProvider router={router} />
-    </QueryClientProvider>,
-  );
+  await mount(path);
   if (path.startsWith("/flows/")) await screen.findByRole("region", { name: "Flow" });
 }
 
@@ -69,15 +58,8 @@ const historySaid = () =>
 
 beforeEach(() => {
   localStorage.clear();
-  vi.stubGlobal("scrollTo", () => {});
   // The Overview, which some begin at, measures its clock.
-  vi.stubGlobal(
-    "ResizeObserver",
-    class {
-      observe() {}
-      disconnect() {}
-    },
-  );
+  stubLayout();
   resetNode();
   node.answers.getFlow = { flow: { id: "chain", active: true, version: "f4017147ad3d5c0b" } };
   changeSettings({ updates: 0, times: "utc", motion: "full" });

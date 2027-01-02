@@ -15,9 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use ostro_proto::OwnToken;
 use ostro_proto::v2::control_client::ControlClient;
 use ostro_proto::v2::{self as proto, FromAgent, ToAgent, from_agent, result::Outcome, to_agent};
+use ostro_proto::{MOST_ATTEMPTS, OwnToken};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
@@ -35,9 +35,6 @@ use crate::runner::{self, Conn, Event, FromRunner, Output, PENDING_LINES, ToRunn
 use crate::spool::{self, Cursor, Key, Record, Spool, Write, Written, key};
 use crate::storage::{Objects, Place, Storage, Unstored};
 
-/// The server refuses an `Up` with more capacity or attempts than these.
-pub const MOST_CAPACITY: u32 = 1_000;
-const MOST_ATTEMPTS: usize = 2 * MOST_CAPACITY as usize;
 // Every fork line of the attempts the agent holds fits what the runner host may leave unread.
 const _: () = assert!(PENDING_LINES > MOST_ATTEMPTS);
 /// The feature that packed code needs, in the core's word (`ostro_core::ir::CODE`), which a test holds it to.
@@ -273,6 +270,22 @@ enum Role {
 }
 
 impl Attempt {
+    /// One of which only its token and its stage are known.
+    fn of(token: proto::Token, stage: Stage) -> Self {
+        Self {
+            token,
+            id: String::new(),
+            entrypoint: String::new(),
+            log: None,
+            code: None,
+            lease: Duration::ZERO,
+            timeout: None,
+            start: None,
+            values: Values::default(),
+            stage,
+        }
+    }
+
     /// The digest whose file it waits for.
     fn waits_for(&self) -> Option<&str> {
         self.code.as_deref().filter(|_| matches!(self.stage, Stage::Preparing { forked: false, .. }))
@@ -368,19 +381,7 @@ impl Agent {
         let finished = results.into_iter().filter_map(|result| Some((result.token?, result))).zip(0..);
         let finished = finished.map(|((token, result), order)| {
             let stage = Stage::Finished { sent: now, order, result };
-            let attempt = Attempt {
-                token,
-                id: String::new(),
-                entrypoint: String::new(),
-                log: None,
-                code: None,
-                lease: Duration::ZERO,
-                timeout: None,
-                start: None,
-                values: Values::default(),
-                stage,
-            };
-            (key(&token), attempt)
+            (key(&token), Attempt::of(token, stage))
         });
         let attempts: HashMap<Key, Attempt> = finished.collect();
         let finishes = u64::try_from(attempts.len()).unwrap_or(u64::MAX);
@@ -1839,19 +1840,7 @@ mod tests {
 
     fn attempt(run: i64, stage: Stage) -> (Key, Attempt) {
         let token = proto::Token { run, task: 0, attempt: 1, nonce: 1 };
-        let attempt = Attempt {
-            token,
-            id: String::new(),
-            entrypoint: String::new(),
-            log: None,
-            code: None,
-            lease: Duration::ZERO,
-            timeout: None,
-            start: None,
-            values: Values::default(),
-            stage,
-        };
-        (key(&token), attempt)
+        (key(&token), Attempt::of(token, stage))
     }
 
     fn settings() -> Settings {
@@ -1891,6 +1880,13 @@ mod tests {
         wall
     }
 
+    /// The stage of an attempt that began just now under a 60 s lease, its record written or not.
+    fn begun(agent: &Agent, process: Proc, writer: Writer, recorded: bool) -> Stage {
+        let now = agent.now();
+        let ends = now + Duration::from_secs(60);
+        Stage::Running { process, writer, started: now, ends, credited: now, asked: now, recorded, answered: false }
+    }
+
     /// A `sleep` running under a 60 s lease, its record written or not, with its start line still to send.
     async fn running(
         agent: &mut Agent,
@@ -1900,19 +1896,7 @@ mod tests {
         let child = tokio::process::Command::new("sleep").arg(seconds).spawn().unwrap();
         let process = procs::identify(child.id().unwrap(), None).await.unwrap().unwrap();
         let (writer, lines) = mpsc::channel(PENDING_LINES);
-        let now = agent.now();
-        let ends = now + Duration::from_secs(60);
-        let stage = Stage::Running {
-            process,
-            writer,
-            started: now,
-            ends,
-            credited: now,
-            asked: now,
-            recorded,
-            answered: false,
-        };
-        let (key, mut attempt) = attempt(1, stage);
+        let (key, mut attempt) = attempt(1, begun(agent, process, writer, recorded));
         attempt.lease = Duration::from_secs(60);
         attempt.start = Some("start".into());
         agent.attempts.insert(key, attempt);
@@ -2167,19 +2151,8 @@ mod tests {
         recorded: bool,
     ) -> (Key, mpsc::Receiver<String>) {
         let (writer, lines) = mpsc::channel(PENDING_LINES);
-        let now = agent.now();
         let process = Proc { pid: 0, started: String::new(), leads_group: false };
-        let stage = Stage::Running {
-            process,
-            writer,
-            started: now,
-            ends: now + Duration::from_secs(60),
-            credited: now,
-            asked: now,
-            recorded,
-            answered: false,
-        };
-        let (key, mut attempt) = attempt(run, stage);
+        let (key, mut attempt) = attempt(run, begun(agent, process, writer, recorded));
         let outputs = outputs.iter().map(|(name, inline)| proto::Declared { name: (*name).into(), inline: *inline });
         let work = proto::Work {
             namespace: "n".into(),
@@ -2457,6 +2430,19 @@ mod tests {
         unread()
     }
 
+    /// Run 1 being prepared by an agent that has storage to sign for: its child is forked and not yet identified.
+    /// What the agent says to the leader comes to the receiver.
+    fn forked(agent: &mut Agent, now: Instant, child: u32, writer: Option<Writer>) -> (Key, mpsc::Receiver<FromAgent>) {
+        agent.settings.storage = signing_only();
+        let (outbound, said) = mpsc::channel(8);
+        agent.outbound = Some(outbound);
+        let stage =
+            Stage::Preparing { since: now, forked: true, child: Some(child), process: None, writer, ready: None };
+        let (key, preparing) = attempt(1, stage);
+        agent.attempts.insert(key, preparing);
+        (key, said)
+    }
+
     /// A real process, as the lookup finds it.
     async fn found(seconds: &str) -> (tokio::process::Child, std::io::Result<Option<Proc>>) {
         let child = tokio::process::Command::new("sleep").arg(seconds).kill_on_drop(true).spawn().unwrap();
@@ -2472,21 +2458,10 @@ mod tests {
     /// retry: never dropped for free.
     async fn held(name: &str, refused: Refused, lookup: Lookup) {
         let (mut agent, directory) = agent(name);
-        agent.settings.storage = signing_only();
-        let (outbound, mut said) = mpsc::channel(8);
-        agent.outbound = Some(outbound);
         let (writer, _unread) = mpsc::channel(PENDING_LINES);
         let now = agent.now();
-        let stage = Stage::Preparing {
-            since: now,
-            forked: true,
-            child: Some(4_000_003),
-            process: None,
-            writer: (!matches!(refused, Refused::Exited)).then_some(writer),
-            ready: None,
-        };
-        let (key, attempt) = attempt(1, stage);
-        agent.attempts.insert(key, attempt);
+        let writer = (!matches!(refused, Refused::Exited)).then_some(writer);
+        let (key, mut said) = forked(&mut agent, now, 4_000_003, writer);
         let reason = match refused {
             Refused::Flood => flood(&mut agent, key),
             Refused::Closed => {
@@ -2660,21 +2635,9 @@ mod tests {
     #[tokio::test]
     async fn a_process_found_after_the_preparing_deadline_is_ended_when_no_start_comes() {
         let (mut agent, directory) = agent("foundlatenostart");
-        agent.settings.storage = signing_only();
-        let (outbound, mut said) = mpsc::channel(8);
-        agent.outbound = Some(outbound);
         let (writer, _unread) = mpsc::channel(PENDING_LINES);
         let now = agent.now();
-        let stage = Stage::Preparing {
-            since: now,
-            forked: true,
-            child: Some(4_000_005),
-            process: None,
-            writer: Some(writer),
-            ready: None,
-        };
-        let (key, attempt) = attempt(1, stage);
-        agent.attempts.insert(key, attempt);
+        let (key, mut said) = forked(&mut agent, now, 4_000_005, Some(writer));
         flood(&mut agent, key);
         agent.tick(now + agent.settings.accept);
         let accepted = said.try_recv().ok().and_then(|said| said.message);
@@ -2965,19 +2928,7 @@ mod tests {
         let mut child = tokio::process::Command::new("sleep").arg("310").spawn().unwrap();
         let process = procs::identify(child.id().unwrap(), None).await.unwrap().unwrap();
         let (writer, _lines) = mpsc::channel(PENDING_LINES);
-        let now = agent.now();
-        let ends = now + Duration::from_secs(60);
-        let stage = Stage::Running {
-            process,
-            writer,
-            started: now,
-            ends,
-            credited: now,
-            asked: now,
-            recorded: true,
-            answered: false,
-        };
-        let (key, mut running) = attempt(1, stage);
+        let (key, mut running) = attempt(1, begun(&agent, process, writer, true));
         running.lease = Duration::from_secs(60);
         agent.attempts.insert(key, running);
         let dying = |agent: &Agent| matches!(agent.attempts.get(&key).unwrap().stage, Stage::Dying { report: None });
@@ -3007,19 +2958,7 @@ mod tests {
             let mut child = tokio::process::Command::new("sleep").arg("311").spawn().unwrap();
             let process = procs::identify(child.id().unwrap(), None).await.unwrap().unwrap();
             let (writer, _lines) = mpsc::channel(PENDING_LINES);
-            let now = agent.now();
-            let ends = now + Duration::from_secs(60);
-            let stage = Stage::Running {
-                process,
-                writer,
-                started: now,
-                ends,
-                credited: now,
-                asked: now,
-                recorded: true,
-                answered: false,
-            };
-            let (key, running) = attempt(1, stage);
+            let (key, running) = attempt(1, begun(&agent, process, writer, true));
             agent.attempts.insert(key, running);
             agent.conns.insert(1, (Role::Task(key), None));
             let (events, heard) = mpsc::channel(8);
@@ -3039,19 +2978,7 @@ mod tests {
         let mut child = tokio::process::Command::new("sleep").arg("312").spawn().unwrap();
         let process = procs::identify(child.id().unwrap(), None).await.unwrap().unwrap();
         let (writer, _lines) = mpsc::channel(PENDING_LINES);
-        let now = agent.now();
-        let ends = now + Duration::from_secs(60);
-        let stage = Stage::Running {
-            process,
-            writer,
-            started: now,
-            ends,
-            credited: now,
-            asked: now,
-            recorded: true,
-            answered: false,
-        };
-        let (key, running) = attempt(1, stage);
+        let (key, running) = attempt(1, begun(&agent, process, writer, true));
         agent.attempts.insert(key, running);
         agent.conns.insert(1, (Role::Task(key), None));
         // The result's write blocks until the FIFO is opened for reading, ten kill-afters from now.

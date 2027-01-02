@@ -15,17 +15,14 @@ use ostro_core::fact::{Fact, RunEnd};
 use tokio::time::{Instant, sleep, sleep_until};
 
 use crate::cluster::{
-    Cluster, RealAgent, clock_offset, compile, ends, percentiles, put_flow, set_limit, skip, test_python, trigger_with,
+    Cluster, RealAgent, clock_offset, compile, ends, percentiles, put_flow, set_limit, setting, skip, test_python,
+    trigger_with,
 };
 
 const MODULE: &str = "tests.flows.end_to_end";
 const POOL: &str = "e2e";
 /// Tasks of one run of `fan`.
 const WIDTH: u32 = 50;
-
-fn setting(name: &str, default: u32) -> u32 {
-    std::env::var(name).map_or(default, |text| text.parse().unwrap())
-}
 
 /// The offset of the database's clock from this machine's, in ms, from the read that took the least time, and that time.
 async fn best_offset(cluster: &Cluster) -> (f64, f64) {

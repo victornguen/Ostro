@@ -230,10 +230,7 @@ mod tests {
     /// their grammar only to refuse it.
     #[tokio::test]
     async fn a_statement_is_read_also_where_no_body_is_looked_at() {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
-            assert!(std::env::var_os("CI").is_none(), "SKIPPED: TEST_DATABASE_URL is not set (and CI is set)");
-            return eprintln!("SKIPPED: TEST_DATABASE_URL is not set");
-        };
+        let Some(url) = crate::kit::server() else { return };
         let mut session = PgConnection::connect(&url).await.unwrap();
         sqlx::raw_sql("set check_function_bodies = off").execute(&mut session).await.unwrap();
         let refused = read(&mut session, "create assertion a check (true)").await;

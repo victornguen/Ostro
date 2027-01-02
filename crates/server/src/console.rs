@@ -2394,19 +2394,8 @@ mod tests {
     /// The node's part is played by the test: it takes the questions and answers when it likes.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_page_keeps_its_turn_until_the_node_has_answered() {
-        let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
-            assert!(std::env::var_os("CI").is_none(), "SKIPPED: TEST_DATABASE_URL is not set (and CI is set)");
-            eprintln!("SKIPPED: TEST_DATABASE_URL is not set");
-            return;
-        };
-        let admin = sqlx::PgPool::connect(&admin_url).await.unwrap();
-        let database = format!("ostro_test_server_turns_{}", std::process::id());
-        let sql = |sql: String| sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&admin);
-        sql(format!("drop database if exists {database} with (force)")).await.unwrap();
-        sql(format!("create database {database}")).await.unwrap();
-        let url = format!("{}/{database}", admin_url.rsplit_once('/').unwrap().0);
-        let store = ostro_store::Store::connect(&url, 0, 5).await.unwrap();
-        store.create().await.unwrap();
+        let Some(scratch) = Scratch::new("turns").await else { return };
+        let store = scratch.store().await;
 
         let (reads, mut asked) = tokio::sync::mpsc::channel(100);
         let hub = Arc::new(crate::hub::Hub::new(reads));
@@ -2450,7 +2439,7 @@ mod tests {
         // Without its database the node says so at once, also when no turn is free.
         let _browsers = [overview(), overview()];
         let _questions = [asked.recv().await.unwrap(), asked.recv().await.unwrap()];
-        sql(format!("drop database {database} with (force)")).await.unwrap();
+        scratch.drop().await;
         let refused = timeout(TURN / 2, overview()).await.expect("it waited for a turn").unwrap().unwrap_err();
         let message = "the journal's database did not answer, so this server cannot say who leads";
         assert_eq!((refused.code(), refused.message()), (tonic::Code::Unavailable, message));
@@ -2460,7 +2449,5 @@ mod tests {
         let answer = router.oneshot(call(OVERVIEW).body(frame(&[])).unwrap()).await.unwrap();
         assert_eq!(answer.headers()["grpc-status"], "14");
         assert_eq!(answer.headers()["grpc-message"].to_str().unwrap().replace("%20", " "), message);
-        drop(pages);
-        sql(format!("drop database if exists {database} with (force)")).await.unwrap();
     }
 }

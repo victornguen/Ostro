@@ -1,9 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { create, type MessageInitShape } from "@bufbuild/protobuf";
 import { Code, ConnectError } from "@connectrpc/connect";
-import { QueryClientProvider } from "@tanstack/react-query";
-import { RouterProvider } from "@tanstack/react-router";
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import * as client from "../api/client";
@@ -19,6 +17,7 @@ import {
   TriggerReplySchema,
 } from "../gen/console_pb";
 import { router } from "../router";
+import { mount, standInForDialog } from "../test/page";
 import { node, resetNode } from "../test/transport";
 
 vi.mock("@connectrpc/connect-web", () => import("../test/transport"));
@@ -41,22 +40,9 @@ const NOW = BigInt(Date.UTC(2026, 11, 24, 3, 12, 30));
 const head = create(HeadSchema, { node: "server-1", leader: "server-3", nowMs: NOW, asOfMs: NOW });
 const { queryClient, overviewQuery, flowQuery, runQuery } = client;
 
-// The router's own: the one it gets when it is mounted cannot finish a load after it is gone.
-const { startTransition } = router;
-
 async function show(path: string, heading: string) {
   noteAnswer(head);
-  // At the address before anything is drawn: the router keeps the page it drew last, and would draw that one first,
-  // whose questions to the node would count as this test's.
-  router.startTransition = startTransition;
-  router.history.push(path);
-  await router.load();
-  render(
-    <QueryClientProvider client={queryClient}>
-      <RouterProvider router={router} />
-    </QueryClientProvider>,
-  );
-  await screen.findByRole("heading", { level: 1, name: heading });
+  await mount(path, heading);
 }
 
 const type = (kind: string) => JSON.stringify({ kind });
@@ -123,14 +109,7 @@ const taskRows = () =>
 beforeEach(() => {
   localStorage.clear();
   vi.stubGlobal("scrollTo", () => {});
-  // jsdom has the element, but not the calls that open it.
-  HTMLDialogElement.prototype.showModal = function () {
-    this.open = true;
-  };
-  HTMLDialogElement.prototype.close = function () {
-    this.open = false;
-    this.dispatchEvent(new Event("close"));
-  };
+  standInForDialog();
   resetNode();
   queryClient.setDefaultOptions({ queries: { ...queryClient.getDefaultOptions().queries, staleTime: Infinity } });
   changeSettings({ updates: 0, times: "utc", motion: "full" });

@@ -4,9 +4,7 @@
 use std::collections::BTreeMap;
 
 use ostro_core::fact::{Fact, decode, encode};
-
-pub type Ms = i64;
-pub type RunId = i64;
+pub use ostro_core::model::{Ms, RunId};
 
 /// A leader that commits nothing for this long loses the lease.
 pub const LEASE: Ms = 5_000;

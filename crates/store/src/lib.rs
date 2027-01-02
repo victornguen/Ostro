@@ -364,13 +364,8 @@ mod tests {
     /// As Postgres says it of the session's socket.
     #[tokio::test]
     async fn postgres_looks_whether_anybody_is_at_the_other_end_of_a_plain_session() {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
-            assert!(std::env::var_os("CI").is_none(), "SKIPPED: TEST_DATABASE_URL is not set (and CI is set)");
-            return eprintln!("SKIPPED: TEST_DATABASE_URL is not set");
-        };
-        let admin = sqlx::PgPool::connect(&url).await.unwrap();
-        kit::create(&admin, "ostro_test_keepalives").await;
-        let url = format!("{}/ostro_test_keepalives", url.rsplit_once('/').unwrap().0);
+        let Some(server) = kit::server() else { return };
+        let url = kit::database(&server, "ostro_test_keepalives").await;
         let store = Store::connect(&url, 0, 1).await.unwrap();
         let Journal::Postgres(pool) = &store.journal else { panic!("in memory") };
         let sql = "select array[current_setting('tcp_keepalives_idle'), current_setting('tcp_keepalives_interval'),

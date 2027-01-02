@@ -13,11 +13,7 @@ use ostro_core::fact::Fact;
 use sqlx::PgPool;
 use tokio::time::{Instant, sleep, sleep_until};
 
-use crate::cluster::{Cluster, TestAgent, ends, flow, history_seq, percentiles, put_flow, trigger};
-
-fn setting(name: &str, default: u32) -> u32 {
-    std::env::var(name).map_or(default, |text| text.parse().unwrap())
-}
+use crate::cluster::{Cluster, TestAgent, ends, flow, history_seq, percentiles, put_flow, setting, trigger};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn load() {

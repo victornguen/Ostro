@@ -24,7 +24,7 @@ use tonic::{Code, Request, Status};
 
 use crate::cluster::{
     Cluster, PERSON, Provider, SERVER_NAME, Service, Signer, Tokens, admin_url, app, browser, client, done, flow, from,
-    not_started, random, refused, seconds,
+    logs, not_started, random, refused, seconds,
 };
 
 /// A file with a key for the cookies, or with another secret, which nobody else may read. Removed when dropped.
@@ -188,10 +188,6 @@ impl Person {
         let request = TriggerRequest { flow: "f".into(), key: key.into(), ..Default::default() };
         browser(&self.console, false).trigger(self.request(request)).await.map(|reply| reply.into_inner().run)
     }
-}
-
-fn logs(cluster: &Cluster) -> String {
-    (0..3).map(|server| format!("server {server}:\n{}", cluster.log(server))).collect()
 }
 
 /// Waits until each console answers.

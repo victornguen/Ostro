@@ -6,14 +6,13 @@ use ostro_core::ir::{Flow, Ir, Kind};
 use ostro_core::leader::{Build, Effect, Input, MAX_FACTS, Outcome, Phase, Work};
 use ostro_proto::prost::Message as _;
 use ostro_proto::v2::{self as proto, from_agent, to_agent};
+use ostro_proto::{LONGEST_NAME, MOST_ATTEMPTS, MOST_CAPACITY};
 use serde_json::Value as Json;
 use tonic::Status;
 
 // The bounds keep out what the journal would refuse or could not hold in one batch: the leader cannot commit such a
 // fact, steps down, and the next one would get the same input again.
 
-/// As in Airflow.
-const LONGEST_NAME: usize = 250;
 /// A flow's IR becomes one fact.
 pub const MOST_IR_BYTES: usize = 4 * 1024 * 1024;
 pub const MOST_PARAMS_BYTES: usize = 64 * 1024;
@@ -22,14 +21,10 @@ const MOST_OUTPUTS: usize = 256;
 const MOST_RESULT_BYTES: usize = 1024 * 1024;
 /// The longest reason of a failure the journal keeps, in bytes: it is text for people, kept in the state per task.
 const MOST_REASON_BYTES: usize = 1000;
-/// How many tasks one decision may assign to one agent, a fact each.
-const MOST_CAPACITY: u32 = 1_000;
-/// The attempts an `Up` lists: up to its capacity running, and as many finished whose results are not settled yet.
-/// The core answers each with at most an effect, so this bounds the effects one `Up` makes.
-const MOST_ATTEMPTS: usize = 2 * MOST_CAPACITY as usize;
 /// The features an agent may name: kept as long as the agent is known, those that nobody here knows too.
 const MOST_FEATURES: usize = 100;
-// What one agent's `Up` can bring to one decision stays within what a decision may record.
+// What one agent's `Up` can bring to one decision stays within what a decision may record: the core answers each
+// attempt with at most an effect.
 const _: () = assert!(MOST_CAPACITY as usize + MOST_ATTEMPTS <= MAX_FACTS, "an agent must fit one decision");
 
 /// Names end up in text columns, which hold no zero character.

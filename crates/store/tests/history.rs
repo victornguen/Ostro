@@ -30,19 +30,7 @@ struct Scratch {
 
 impl Scratch {
     async fn new(name: &str) -> Option<Self> {
-        let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
-            // In CI a skipped suite would show as a pass.
-            assert!(
-                std::env::var_os("CI").is_none(),
-                "SKIPPED: TEST_DATABASE_URL is not set (and CI is set, so the suite fails)"
-            );
-            eprintln!("SKIPPED: TEST_DATABASE_URL is not set");
-            return None;
-        };
-        let name = format!("ostro_test_history_{name}");
-        let admin = PgPool::connect(&admin_url).await.unwrap();
-        kit::create(&admin, &name).await;
-        let url = format!("{}/{name}", admin_url.rsplit_once('/').unwrap().0);
+        let url = kit::database(&kit::server()?, &format!("ostro_test_history_{name}")).await;
         let pool = PgPool::connect(&url).await.unwrap();
         Some(Self { url, pool })
     }

@@ -31,17 +31,10 @@ impl Journal {
 
     /// In a database of the test's own.
     async fn postgres(case: &str) -> Option<Self> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
-            // In CI a skipped suite would show as a pass.
-            assert!(std::env::var_os("CI").is_none(), "SKIPPED: TEST_DATABASE_URL is not set (and CI is set)");
-            eprintln!("SKIPPED: TEST_DATABASE_URL is not set");
-            return None;
-        };
+        let server = kit::server()?;
         // Postgres cuts a name at 63 bytes.
         let name = format!("ostro_test_either_{}", &case[..case.len().min(40)]);
-        let admin = sqlx::PgPool::connect(&url).await.unwrap();
-        kit::create(&admin, &name).await;
-        let url = format!("{}/{name}", url.rsplit_once('/').unwrap().0);
+        let url = kit::database(&server, &name).await;
         Some(Self { plain: Store::connect(&url, 0, 2).await.unwrap(), url: Some(url) })
     }
 
@@ -349,7 +342,7 @@ async fn facts_are_read_back_as_written_and_nothing_follows_the_last(journal: &J
     let (a, plain) = (journal.store_of("a").await.unwrap(), &journal.plain);
     assert!(plain.read_after(0, 10).await.unwrap().is_empty());
     let now = a.take_over("a", "a:1", LEASE).await.unwrap().unwrap().now;
-    let bodies: [&[u8]; 4] = [b"", b"\x00\xff", b"{\"a\":1}", &[7; 30]];
+    let bodies: [&[u8]; 4] = [b"", b"\x00\xff", b"{\"a\":1}", &[7; 3000]];
     let kinds = ["one", "two", "three", "four"];
     let written = |n: usize| Entry {
         seq: n as i64 + 1,
@@ -363,6 +356,8 @@ async fn facts_are_read_back_as_written_and_nothing_follows_the_last(journal: &J
 
     assert_eq!(plain.read_after(0, 1_000).await.unwrap(), [0, 1, 2, 3].map(written));
     assert_eq!(plain.read_after(1, 2).await.unwrap(), [1, 2].map(written));
+    assert_eq!(a.read_after(3, 10).await.unwrap(), [written(3)]);
+    assert!(a.read_after(4, 10).await.unwrap().is_empty());
     let page = plain.read_page(3, 10).await.unwrap();
     assert_eq!((page.before, page.facts), (Some(now + 2), vec![written(3)]));
     for (after, limit) in [(4, 10), (5, 10), (i64::MAX, 10), (0, 0)] {
@@ -383,6 +378,8 @@ async fn pages_are_in_order_and_end_at_the_byte_bound(journal: &Journal) {
     a.append(1, seq, &vec![fact(now + 7, b"small"); 1_001], &[], &[], LEASE).await.unwrap();
     let page = async |after| {
         let page = journal.plain.read_page(after, 1_000).await.unwrap();
+        let bytes: usize = page.facts.iter().map(|entry| entry.payload.len()).sum();
+        assert!(bytes <= MOST_BYTES || page.facts.len() == 1, "{bytes} bytes");
         (page.facts.iter().map(|entry| entry.seq).collect::<Vec<_>>(), page.before.map(|at| at - now))
     };
     // The fact before a page comes with its time alone, and takes nothing of the bound.
@@ -410,7 +407,14 @@ async fn a_batch_over_the_caps_is_refused(journal: &Journal) {
     assert!(matches!(rows, Err(StoreError::TooBig { rows, .. }) if rows == MOST_ROWS + 1), "{rows:?}");
     let bytes = a.append(1, 0, &[fact(now, &large)], &[], &[row(now, "f")], LEASE).await;
     assert!(matches!(bytes, Err(StoreError::TooBig { rows: 2, bytes }) if bytes > MOST_BYTES), "{bytes:?}");
+    // Facts alone, too.
+    let rows = a.append(1, 0, &vec![fact(now, b"1"); MOST_ROWS + 1], &[], &[], LEASE).await;
+    assert!(matches!(rows, Err(StoreError::TooBig { .. })), "{rows:?}");
+    let bytes = a.append(1, 0, &[fact(now, &vec![0; MOST_BYTES + 1])], &[], &[], LEASE).await;
+    assert!(matches!(bytes, Err(StoreError::TooBig { .. })), "{bytes:?}");
     assert_eq!(a.last_seq().await.unwrap(), 0);
+    // The facts themselves too: on Postgres the number comes from the lease's row.
+    assert!(a.read_after(0, 10).await.unwrap().is_empty());
     assert_eq!(a.find_key("f", "k").await.unwrap(), None);
     assert_eq!(audit(&a, AuditFilter::default()).await, []);
 

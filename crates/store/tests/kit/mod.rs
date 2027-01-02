@@ -1,10 +1,65 @@
 //! What the suites share so that they ask the same of Postgres and of YugabyteDB.
 #![allow(clippy::unwrap_used, clippy::panic, dead_code)]
 
+use std::cell::RefCell;
+use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use ostro_store::{OldDays, Store, StoreError};
 use sqlx::{AssertSqlSafe, PgPool};
+use tracing_subscriber::filter::LevelFilter;
+
+/// The address of the tests' Postgres. `None`, after saying so, without `TEST_DATABASE_URL`.
+pub fn server() -> Option<String> {
+    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+        // In CI a skipped suite would show as a pass.
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "SKIPPED: TEST_DATABASE_URL is not set (and CI is set, so the suite fails)"
+        );
+        eprintln!("SKIPPED: TEST_DATABASE_URL is not set");
+        return None;
+    };
+    Some(url)
+}
+
+/// A new database of this name on that server, as [`create`] makes it; its address.
+pub async fn database(server: &str, name: &str) -> String {
+    create(&PgPool::connect(server).await.unwrap(), name).await;
+    format!("{}/{name}", server.rsplit_once('/').unwrap().0)
+}
+
+thread_local! {
+    static LOG: RefCell<Vec<u8>> = const { RefCell::new(vec![]) };
+}
+
+/// Writes to [`LOG`]. `#[tokio::test]` runs all of a test, what it spawns and sqlx's connections included, on one
+/// thread.
+struct Log;
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        LOG.with_borrow_mut(|log| log.write(bytes))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// One subscriber for all tests, there before any of them has a connection. With one for each test, `tracing` may learn of
+/// sqlx's warnings on the thread of a test that has none, and then never gives them to anybody.
+pub fn listen() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        tracing_subscriber::fmt().with_max_level(LevelFilter::WARN).with_ansi(false).with_writer(|| Log).init();
+    });
+}
+
+/// What has been logged on this test's thread, as a warning or worse, since the last call.
+pub fn logged() -> String {
+    String::from_utf8(LOG.take()).unwrap()
+}
 
 /// Whether `TEST_DATABASE_URL` is a YugabyteDB. A test that can only be true of Postgres says so and ends there.
 pub async fn yugabyte(pool: &PgPool) -> bool {

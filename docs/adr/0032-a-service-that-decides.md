@@ -104,10 +104,10 @@ again: a yes for 300 seconds at most and a no for 30. A no is remembered with it
   setting out. Its way back is then a restart with other settings.
 
 **A call that a standby's console passes on is asked about twice:** at the standby as a call of `Console`, and at the
-leader as the call of `Control` of the same name, where `passed_on_by` names the standby. The leader's answer is the one
-that counts, as with roles. At the leader's own console it is one question, as `Console`. So a rule that looks at
-`service` has to allow both, or it lets a person start a run at one console and not at another. `permission` is the same
-in each.
+leader as the call of `Control` of the same name, where `passed_on_by` names the standby. A no at the standby ends the
+call there, and the leader has the last word on what the standby lets through, as with roles: the change is made only
+if both say yes. At the leader's own console it is one question, as `Console`. So a rule that looks at `service` has to
+allow both, or it lets a person start a run at one console and not at another. `permission` is the same in each.
 
 ### What `whoami` and `access` show
 

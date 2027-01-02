@@ -110,7 +110,7 @@ impl State {
                 if let Some(row) = self.runs.get_mut(run) {
                     row.state = RunState::Running;
                     row.started_at = Some(*at);
-                    row.tasks = vec![Task::new(); count];
+                    row.tasks = vec![Task::default(); count];
                     row.open = open;
                 }
                 if let Some(entry) = self.flows.get_mut(&flow) {
@@ -302,25 +302,6 @@ impl State {
 }
 
 impl Task {
-    fn new() -> Self {
-        Self {
-            state: Pending,
-            attempts: 0,
-            user_failures: 0,
-            infra_failures: 0,
-            token: None,
-            agent: None,
-            suspected: false,
-            ready_at: None,
-            retry_at: None,
-            outputs: Vec::new(),
-            reason: None,
-            assigned_at: None,
-            started_at: None,
-            ended_at: None,
-        }
-    }
-
     /// The attempt is over without success: wait for the next one, or fail when none is left.
     fn retry(&mut self, retry_at: Option<Ms>) {
         self.retry_at = retry_at;

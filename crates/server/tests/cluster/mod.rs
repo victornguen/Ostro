@@ -1664,6 +1664,16 @@ pub async fn clock_offset(cluster: &Cluster) -> (f64, f64) {
     (database - (before + after) / 2.0, after - before)
 }
 
+/// The three servers' logs.
+pub fn logs(cluster: &Cluster) -> String {
+    (0..3).map(|server| format!("server {server}:\n{}", cluster.log(server))).collect()
+}
+
+/// A number that shapes a measurement, from the environment.
+pub fn setting(name: &str, default: u32) -> u32 {
+    std::env::var(name).map_or(default, |text| text.parse().unwrap())
+}
+
 /// The repository's Python project. The runner host runs in it, so that it imports flow modules from it.
 pub fn python_project() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../python")

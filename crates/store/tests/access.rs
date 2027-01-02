@@ -15,29 +15,13 @@ const HOLDER: &str = "access-a";
 
 /// A database of the test's own, and a store on it that somebody leads in epoch 1.
 async fn led(name: &str) -> Option<(String, Store, Store)> {
-    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
-        // In CI a skipped suite would show as a pass.
-        assert!(
-            std::env::var_os("CI").is_none(),
-            "SKIPPED: TEST_DATABASE_URL is not set (and CI is set, so the suite fails)"
-        );
-        eprintln!("SKIPPED: TEST_DATABASE_URL is not set");
-        return None;
-    };
-    let name = format!("ostro_test_access_{name}");
-    let admin = PgPool::connect(&url).await.unwrap();
-    kit::create(&admin, &name).await;
-    let url = format!("{}/{name}", url.rsplit_once('/').unwrap().0);
+    let url = kit::database(&kit::server()?, &format!("ostro_test_access_{name}")).await;
     let plain = Store::connect(&url, 0, 4).await.unwrap();
     plain.create().await.unwrap();
     plain.keep_partitions().await.unwrap(); // for the audit rows, as a leader does
     let leader = Store::connect_as(&url, 0, HOLDER).await.unwrap();
     assert_eq!(leader.take_over(HOLDER, "a:1", LEASE).await.unwrap().unwrap().epoch, 1);
     Some((url, plain, leader))
-}
-
-async fn drop_database(url: &str) {
-    kit::drop(url).await;
 }
 
 fn asker() -> Actor {
@@ -85,7 +69,7 @@ async fn the_change_that_makes_the_roles_tables_is_looked_for_and_made() {
     plain.migrate().await.unwrap();
     plain.check_schema().await.unwrap();
     assert_eq!(plain.access().await.unwrap(), Access::default());
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 /// Each step, whether it changed something, and what is there then.
@@ -137,7 +121,7 @@ async fn the_counter_moves_once_for_each_change_that_changed_something() {
     }
     let empty = Access { version: version + 3, ..Access::default() };
     assert_eq!(plain.access().await.unwrap(), empty);
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 #[tokio::test]
@@ -169,7 +153,7 @@ async fn a_replaced_role_comes_with_what_it_was_and_how_many_have_it() {
         row("PutRole", "nightly", json!({"before": null, "after": ["read"], "grants": 0})),
     ];
     assert_eq!(rows(&plain).await, wanted);
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 #[tokio::test]
@@ -199,7 +183,7 @@ async fn there_are_so_many_roles_and_grants_and_no_more() {
     ] {
         assert_eq!(plain.change_access(1, &change, &asker()).await.unwrap().anything, changes, "{change:?}");
     }
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 /// As a build that knew more built-in roles leaves it when it is rolled back: what it gave can still be taken away.
@@ -209,7 +193,7 @@ async fn a_grant_of_a_role_that_is_unknown_now_can_be_revoked() {
     plain.change_access(1, &grant("group:data-eng", "auditor", true), &asker()).await.unwrap();
     assert!(plain.change_access(1, &revoke("group:data-eng", "auditor", false), &asker()).await.unwrap().anything);
     assert_eq!(plain.access().await.unwrap().grants, []);
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 #[tokio::test]
@@ -254,7 +238,7 @@ async fn inv3_a_change_of_roles_with_an_old_epoch_writes_nothing() {
     });
     assert!(matches!(late, Err(StoreError::Fenced(2))), "{late:?}");
     assert_eq!((plain.access().await.unwrap(), rows(&plain).await), (before, recorded));
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 /// The row stands alone before anything is removed, so a leader that is none any more must fail at it.
@@ -271,7 +255,7 @@ async fn inv3_a_cleanup_is_recorded_only_under_the_lease_of_its_epoch() {
         assert!(matches!(refused, Err(StoreError::Fenced(of)) if of == epoch), "{refused:?}");
     }
     assert_eq!(rows(&plain).await, [("Cleanup".to_owned(), "data".to_owned(), ages)]);
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 fn super_user() -> AccessChange {
@@ -296,7 +280,7 @@ async fn a_role_is_not_deleted_beside_a_grant_of_it() {
         }
         drop(plain.change_access(1, &revoke("group:g", "r", false), &asker()).await);
     }
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 #[tokio::test]

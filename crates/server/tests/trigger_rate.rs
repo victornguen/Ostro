@@ -12,11 +12,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use ostro_proto::v2::TriggerRequest;
 use tokio::time::Instant;
 
-use crate::cluster::{ADMINS, Cluster, SERVER, SERVER_NAME, Tokens, admin_url, client, done, flow, from};
-
-fn setting(name: &str, default: u32) -> u32 {
-    std::env::var(name).map_or(default, |text| text.parse().unwrap())
-}
+use crate::cluster::{ADMINS, Cluster, SERVER, SERVER_NAME, Tokens, admin_url, client, done, flow, from, setting};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn trigger_rate() {

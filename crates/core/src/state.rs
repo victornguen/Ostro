@@ -18,9 +18,10 @@ use crate::fact::{Data, Feature, Token, Trigger};
 use crate::ir::Flow;
 use crate::model::{Ms, RunId};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskState {
+    #[default]
     Pending,
     Ready,
     Assigned,
@@ -53,7 +54,8 @@ pub enum RunState {
     Cancelling,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// The default is a task as a run starts with it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Task {
     pub state: TaskState,

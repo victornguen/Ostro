@@ -16,14 +16,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use ostro_proto::{OwnToken, v2 as proto};
+use ostro_proto::{LONGEST_NAME, MOST_CAPACITY, OwnToken, v2 as proto};
 use rustix::process::{Resource, Rlimit, getrlimit};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep};
 use tracing::{info, warn};
 
-use crate::agent::{Agent, MOST_CAPACITY, Settings};
+use crate::agent::{Agent, Settings};
 use crate::spool::{PROCESSES, Spool};
 use crate::storage::{AgentStorage as _, Directory, Objects, Storage, VARIABLES};
 
@@ -116,8 +116,6 @@ does not start, as it could never end a task or confirm that its processes are g
 const LONGEST_KILL_AFTER: Duration = Duration::from_secs(10);
 /// How long a new agent waits for the processes of the one before to end. It ends those it knows of first.
 const ORPHANS_END: Duration = Duration::from_secs(60);
-/// The server's bound on a name: it ends up in a text column.
-const LONGEST_NAME: usize = 250;
 /// The preparing deadline, below the core's accept deadline: the core gives an assignment up 10 s after it decided
 /// it (before its commit), and the `Accepted` that carries the refusal of a preparation that hangs must arrive before
 /// that, so that it spends the task's retry instead of having the attempt assigned again at no cost. If the commit,

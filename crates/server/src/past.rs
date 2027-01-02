@@ -8,7 +8,7 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use ostro_core::fact::{Data, Fact, RunEnd};
 use ostro_core::ir::{self, Flow};
-use ostro_core::state::{Run, RunState, State, Task, TaskState};
+use ostro_core::state::{Run, RunState, State, Task};
 use ostro_proto::console::{self, FailedBy, Rank, Remark, SpanKind, remark::Why};
 use ostro_store::{Blame, EndedRun, MOST_ATTEMPTS, Outcome, PastAttempt, PastOutputs, PastRun, Pinned};
 use serde_json::Value as Json;
@@ -65,23 +65,7 @@ pub fn page(past: PastRun) -> anyhow::Result<(console::RunPage, u32)> {
     let flow: Flow = serde_json::from_str(&graph_json).context("the graph of its version")?;
 
     // A run that never started has no tasks. In one that did, a task without a row stayed as it was.
-    let pending = Task {
-        state: TaskState::Pending,
-        attempts: 0,
-        user_failures: 0,
-        infra_failures: 0,
-        token: None,
-        agent: None,
-        suspected: false,
-        ready_at: None,
-        retry_at: None,
-        outputs: Vec::new(),
-        reason: None,
-        assigned_at: None,
-        started_at: None,
-        ended_at: None,
-    };
-    let mut tasks = vec![pending; ended.started_at.map_or(0, |_| flow.tasks().len())];
+    let mut tasks = vec![Task::default(); ended.started_at.map_or(0, |_| flow.tasks().len())];
     for kept in past.tasks {
         let task = tasks.get_mut(usize::try_from(kept.position)?).context("a task that its version does not have")?;
         task.state = serde_json::from_value(kept.state.into()).context("the state of a task")?;

@@ -4,13 +4,10 @@
 
 mod kit;
 
-use std::cell::RefCell;
-use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use ostro_store::{Actor, ArchivedDay, Archiver, Day, MOST_BYTES, NewAudit, NewFact, OldDays, Store, StoreError};
 use sqlx::PgPool;
-use tracing_subscriber::filter::LevelFilter;
 
 const LEASE: Duration = Duration::from_secs(60);
 const DAY: i64 = 24 * 60 * 60 * 1000;
@@ -33,20 +30,9 @@ struct Journal {
 
 impl Journal {
     async fn start(name: &str) -> Option<Self> {
-        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
-            // In CI a skipped suite would show as a pass.
-            assert!(
-                std::env::var_os("CI").is_none(),
-                "SKIPPED: TEST_DATABASE_URL is not set (and CI is set, so the suite fails)"
-            );
-            eprintln!("SKIPPED: TEST_DATABASE_URL is not set");
-            return None;
-        };
-        listen();
-        let admin = PgPool::connect(&url).await.unwrap();
-        let name = format!("ostro_test_archive_{name}");
-        kit::create(&admin, &name).await;
-        let url = format!("{}/{name}", url.rsplit_once('/').unwrap().0);
+        let server = kit::server()?;
+        kit::listen();
+        let url = kit::database(&server, &format!("ostro_test_archive_{name}")).await;
         let plain = Store::connect(&url, 0, 2).await.unwrap();
         plain.create().await.unwrap();
         plain.keep_partitions().await.unwrap();
@@ -163,36 +149,10 @@ fn done(day: &str, first: i64, last: i64) -> Option<(String, i64, i64)> {
     Some((day.to_owned(), first, last))
 }
 
-thread_local! {
-    static LOG: RefCell<Vec<u8>> = const { RefCell::new(vec![]) };
-}
-
-/// Writes to [`LOG`]. `#[tokio::test]` runs all of a test, sqlx's connections included, on one thread.
-struct Log;
-
-impl std::io::Write for Log {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        LOG.with_borrow_mut(|log| log.write(bytes))
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// One subscriber for all tests, there before any of them has a connection. With one for each test, `tracing` may learn of
-/// sqlx's warnings on the thread of a test that has none, and then never gives them to anybody.
-fn listen() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        tracing_subscriber::fmt().with_max_level(LevelFilter::WARN).with_ansi(false).with_writer(|| Log).init();
-    });
-}
-
 /// What Postgres has warned this test of since the last call, and sqlx of slow statements. Not those in YugabyteDB,
 /// where one that makes a day now and then takes longer than the second that sqlx allows.
 async fn warned(journal: &Journal) -> String {
-    let log = String::from_utf8(LOG.take()).unwrap();
+    let log = kit::logged();
     if !kit::yugabyte(&journal.db).await {
         return log;
     }
@@ -707,7 +667,7 @@ async fn a_day_is_due_a_full_day_after_it_ended() {
     journal.drop().await;
 }
 
-/// A page is cut as the journal's others are: `a_page_ends_before_the_fact_that_takes_it_over_the_bound`.
+/// A page is cut as the journal's others are: `pages_are_in_order_and_end_at_the_byte_bound`.
 #[tokio::test]
 async fn the_facts_of_a_day_come_in_pages_and_as_they_were_written() {
     let Some(journal) = Journal::start("pages").await else { return };

@@ -504,10 +504,7 @@ function Tasks({ page, row, answeredAt, frozen, past }: TasksProps) {
           </h2>
         </div>
         <TaskRows tasks={tasks} now={head.nowMs} linked={linked} past={recorded} />
-        <p className="note">
-          Select a task to see what it was given and what it returned. Its logs are not shown yet: they stay on the
-          agent that ran it.
-        </p>
+        <p className="note">Select a task to see what it was given, what it returned and what it printed.</p>
       </section>
     </>
   );

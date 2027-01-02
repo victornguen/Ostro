@@ -21,7 +21,7 @@ use tonic::{Code, Status};
 use tonic_prost::ProstCodec;
 
 use crate::cluster::{
-    Cluster, Forwarder, SERVER_NAME, Service, Tokens, app, browser, client, command, done, ends, flow, from,
+    Cluster, Forwarder, SERVER_NAME, Service, Tokens, app, browser, client, command, done, ends, flow, from, logs,
     not_started, random, refused, web,
 };
 
@@ -832,11 +832,6 @@ fn decided_at(url: &str) -> [(&'static str, &str); 4] {
         ("OSTRO_AUTHZ_WEBHOOK_INSECURE_HTTP", "yes"),
         ("OSTRO_ADMINS", "user:token:root"),
     ]
-}
-
-/// The three servers' logs.
-fn logs(cluster: &Cluster) -> String {
-    (0..3).map(|server| format!("server {server}:\n{}", cluster.log(server))).collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]

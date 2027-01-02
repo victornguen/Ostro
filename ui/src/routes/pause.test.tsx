@@ -1,15 +1,13 @@
 import "@testing-library/jest-dom/vitest";
 import type { MessageInitShape } from "@bufbuild/protobuf";
 import { Code } from "@connectrpc/connect";
-import { QueryClientProvider } from "@tanstack/react-query";
-import { RouterProvider } from "@tanstack/react-router";
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { queryClient } from "../api/client";
 import { changeSettings } from "../api/settings";
 import type { FlowPageSchema, FlowRowSchema } from "../gen/console_pb";
-import { router } from "../router";
+import { mount as show, stubLayout } from "../test/page";
 import { node, resetNode } from "../test/transport";
 
 vi.mock("@connectrpc/connect-web", () => import("../test/transport"));
@@ -32,19 +30,6 @@ function answerFlow(flow: Flow) {
   node.answers.getFlow = flowPage(flow);
 }
 
-const { startTransition } = router;
-
-async function show(path: string, heading: string) {
-  router.startTransition = startTransition;
-  router.history.push(path);
-  await router.load();
-  render(
-    <QueryClientProvider client={queryClient}>
-      <RouterProvider router={router} />
-    </QueryClientProvider>,
-  );
-  await screen.findByRole("heading", { level: 1, name: heading });
-}
 async function showFlow(flow: Flow) {
   answerFlow(flow);
   await show(`/flows/${flow.id}`, flow.id ?? "");
@@ -67,15 +52,8 @@ async function polled(flow: Flow) {
 
 beforeEach(() => {
   localStorage.clear();
-  vi.stubGlobal("scrollTo", () => {});
   // The overview's clock measures itself, which jsdom cannot.
-  vi.stubGlobal(
-    "ResizeObserver",
-    class {
-      observe() {}
-      disconnect() {}
-    },
-  );
+  stubLayout();
   resetNode();
   queryClient.setDefaultOptions({ queries: { ...queryClient.getDefaultOptions().queries, staleTime: Infinity } });
   // Nothing is asked on an interval: what the page shows after a press is the press's own doing.

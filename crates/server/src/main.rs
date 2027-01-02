@@ -237,6 +237,10 @@ async fn run() -> anyhow::Result<()> {
             .await
             .map_err(|error| anyhow::anyhow!("{error:#}")),
         ["local", ..] => bail!(USAGE),
+        ["--help" | "-h"] => {
+            println!("{USAGE}");
+            Ok(())
+        }
         [command, rest @ ..] => control(command, rest).await,
         [] => bail!(USAGE),
     }

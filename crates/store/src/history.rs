@@ -1307,14 +1307,8 @@ mod tests {
     /// database, Postgres could clean up nothing there, the row of the lease with it.
     #[tokio::test]
     async fn postgres_ends_an_idle_transaction_of_a_read_and_of_the_projector() {
-        let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
-            assert!(std::env::var_os("CI").is_none(), "SKIPPED: TEST_DATABASE_URL is not set (and CI is set)");
-            return eprintln!("SKIPPED: TEST_DATABASE_URL is not set");
-        };
-        let admin = sqlx::PgPool::connect(&admin_url).await.unwrap();
-        let name = "ostro_test_history_idle";
-        crate::kit::create(&admin, name).await;
-        let url = format!("{}/{name}", admin_url.rsplit_once('/').unwrap().0);
+        let Some(server) = crate::kit::server() else { return };
+        let url = crate::kit::database(&server, "ostro_test_history_idle").await;
         let history = History::new(&url, 0).unwrap();
         let mut projector = history.projector().await.unwrap().unwrap();
         let show = "show idle_in_transaction_session_timeout";

@@ -1,9 +1,8 @@
 // Who is there, signing in and out, a session that ends, and what a person may not do.
 import "@testing-library/jest-dom/vitest";
 import { Code } from "@connectrpc/connect";
-import { focusManager, QueryClientProvider } from "@tanstack/react-query";
-import { RouterProvider } from "@tanstack/react-router";
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { focusManager } from "@tanstack/react-query";
+import { act, cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { queryClient, trigger } from "../api/client";
@@ -11,6 +10,7 @@ import { PROJECT } from "../api/project";
 import { changeSettings } from "../api/settings";
 import { RunState, TaskState } from "../gen/console_pb";
 import { router } from "../router";
+import { mount as show, stubLayout } from "../test/page";
 import { node, resetNode } from "../test/transport";
 
 vi.mock("@connectrpc/connect-web", () => import("../test/transport"));
@@ -32,17 +32,6 @@ const specs = [
 ];
 const run = { run: "7", flow: "tick", key: "first", state: RunState.RUNNING, createdMs: 1n };
 
-const { startTransition } = router;
-async function show(path: string) {
-  router.startTransition = startTransition;
-  router.history.push(path);
-  await router.load();
-  render(
-    <QueryClientProvider client={queryClient}>
-      <RouterProvider router={router} />
-    </QueryClientProvider>,
-  );
-}
 // Longer than the second in which a page asks again.
 const signInHeading = () => screen.findByRole("heading", { level: 1, name: "Sign in" }, { timeout: 4000 });
 async function signInPage() {
@@ -69,15 +58,7 @@ const account = () => screen.queryByRole("button", { name: /^Account/ });
 
 beforeEach(() => {
   localStorage.clear();
-  vi.stubGlobal("scrollTo", () => {});
-  vi.stubGlobal(
-    "ResizeObserver",
-    class {
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    },
-  );
+  stubLayout();
   vi.stubGlobal("fetch", sent);
   sent.mockReset();
   HTMLDialogElement.prototype.showModal = function () {

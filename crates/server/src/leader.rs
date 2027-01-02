@@ -10,7 +10,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
-use std::io::Read as _;
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -172,7 +171,9 @@ pub async fn lead(
     let mut tasks = JoinSet::new(); // stops its task when the term ends
     tasks.spawn(upkeep(plain.clone(), keep.clone(), held.epoch));
 
-    let leader = Leader::take_over(follower.state, held.epoch, seed().context("no seed for tokens")?, clock.now());
+    // Tokens carry a nonce from this, so a token is never issued twice, even after lost writes.
+    let seed = getrandom::u64().context("no seed for tokens")?;
+    let leader = Leader::take_over(follower.state, held.epoch, seed, clock.now());
     let runs = leader.state().runs().len();
     info!(epoch = held.epoch, last_seq = held.last_seq, runs, took = ?asked_at.elapsed(), "leading");
     let (inbox, mut commands) = mpsc::channel::<Command>(INBOX);
@@ -457,13 +458,6 @@ fn describe(rows: &Rows) -> String {
     let keys = rows.keys.iter().map(|key| format!("run {} {}/{}", key.run, key.flow, key.key));
     let audit = rows.audit.iter().map(|row| format!("who did {} of {}", row.action, row.target));
     facts.chain(keys).chain(audit).collect::<Vec<_>>().join(", ")
-}
-
-/// Tokens carry a nonce from this, so a token is never issued twice, even after lost writes.
-fn seed() -> std::io::Result<u64> {
-    let mut bytes = [0; 8];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-    Ok(u64::from_le_bytes(bytes))
 }
 
 /// Makes the days ahead and removes what is older than it is kept, for as long as the term lasts.

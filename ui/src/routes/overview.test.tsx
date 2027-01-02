@@ -12,6 +12,7 @@ import { PROJECT } from "../api/project";
 import { changeSettings } from "../api/settings";
 import { HeadSchema, OverviewSchema, RunState, SpanKind } from "../gen/console_pb";
 import { router } from "../router";
+import { stubLayout } from "../test/page";
 import { node, resetNode } from "../test/transport";
 
 vi.mock("@connectrpc/connect-web", () => import("../test/transport"));
@@ -78,14 +79,7 @@ const DEFAULTS = queryClient.getDefaultOptions();
 
 beforeEach(() => {
   localStorage.clear();
-  vi.stubGlobal(
-    "ResizeObserver",
-    class {
-      observe() {}
-      disconnect() {}
-    },
-  );
-  vi.stubGlobal("scrollTo", () => {});
+  stubLayout();
   vi.useFakeTimers({ now: NOW, shouldAdvanceTime: true });
   resetNode();
   // Asking on mount would replace the answer a test put there.

@@ -6,70 +6,32 @@
 
 mod kit;
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
 use ostro_store::{NewFact, Store, Tail};
 use sqlx::postgres::PgConnectOptions;
 use tokio::sync::{Mutex, MutexGuard};
-use tracing_subscriber::filter::LevelFilter;
 
 const LEASE: Duration = Duration::from_secs(10);
-
-thread_local! {
-    static LOG: RefCell<Vec<u8>> = const { RefCell::new(vec![]) };
-}
-
-/// Writes to [`LOG`]. `#[tokio::test]` runs all of a test, the leader's notifier included, on one thread.
-struct Log;
-
-impl std::io::Write for Log {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        LOG.with_borrow_mut(|log| log.write(bytes))
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
 
 /// A database of its own for each test, named apart from the other suites', and the turn of the test.
 async fn database(name: &str) -> Option<(String, MutexGuard<'static, ()>)> {
     static TURN: Mutex<()> = Mutex::const_new(());
-    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
-        // In CI a skipped suite would show as a pass.
-        assert!(
-            std::env::var_os("CI").is_none(),
-            "SKIPPED: TEST_DATABASE_URL is not set (and CI is set, so the suite fails)"
-        );
-        eprintln!("SKIPPED: TEST_DATABASE_URL is not set");
-        return None;
-    };
-    // One subscriber for all tests, as in the suite of the archive.
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        tracing_subscriber::fmt().with_max_level(LevelFilter::WARN).with_ansi(false).with_writer(|| Log).init();
-    });
+    let server = kit::server()?;
+    kit::listen();
     let turn = TURN.lock().await;
-    let name = format!("ostro_test_notify_{name}");
-    let admin = sqlx::PgPool::connect(&url).await.unwrap();
-    if kit::yugabyte(&admin).await {
+    if kit::yugabyte(&sqlx::PgPool::connect(&server).await.unwrap()).await {
         eprintln!("NOT RUN: YugabyteDB tells nobody of commits. That followers hear of them there is in `journal.rs`");
         return None;
     }
-    kit::create(&admin, &name).await;
-    let url = format!("{}/{name}", url.rsplit_once('/').unwrap().0);
+    let url = kit::database(&server, &format!("ostro_test_notify_{name}")).await;
     let store = Store::connect(&url, 0, 1).await.unwrap();
     store.migrate().await.unwrap();
     store.keep_partitions().await.unwrap();
     Some((url, turn))
-}
-
-async fn drop_database(url: &str) {
-    kit::drop(url).await;
 }
 
 /// Holder names are unique per test: takeovers end sessions by that name.
@@ -156,7 +118,7 @@ async fn commits_with_notifications_in_another_database_do_not_hold_up_a_batch()
 
     // The standby hears of the last batch, though perhaps not of each.
     while heard(&a, 5, &mut tail).await != 5 {}
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 /// The wait for the lock of the notifications is limited, and by nothing but `lock_timeout`: it comes in the commit,
@@ -193,7 +155,7 @@ async fn a_notification_that_waits_too_long_is_given_up_and_a_later_one_arrives(
     assert!(waits.values().all(|waited| *waited < 1.0), "it waited too long, in s: {waits:?}");
     busy.shutdown().await;
     assert_eq!(heard(&a, 0, &mut tail).await, 0);
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 /// A host that vanished answers nothing and closes nothing, and sqlx would wait for ever.
@@ -230,7 +192,7 @@ async fn a_notifier_whose_connection_falls_silent_makes_a_new_one_and_says_so_on
     a.append(1, 0, &[], &[], &[], LEASE).await.unwrap();
     assert_eq!(heard(&a, 0, &mut tail).await, 0);
     assert!(connections.load(Ordering::SeqCst) >= 4, "it heard through a connection that passes nothing on");
-    let log = String::from_utf8(LOG.take()).unwrap();
+    let log = kit::logged();
     assert_eq!(log.matches("a notification of commits is lost").count(), 1, "{log}");
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }

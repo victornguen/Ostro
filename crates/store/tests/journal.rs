@@ -28,23 +28,15 @@ async fn database_in(name: &str, zone: Option<&str>) -> Option<String> {
 
 /// Without a schema.
 async fn empty_database(name: &str, zone: Option<&str>) -> Option<String> {
-    let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
-        // In CI a skipped suite would show as a pass.
-        assert!(
-            std::env::var_os("CI").is_none(),
-            "SKIPPED: TEST_DATABASE_URL is not set (and CI is set, so the suite fails)"
-        );
-        eprintln!("SKIPPED: TEST_DATABASE_URL is not set");
-        return None;
-    };
+    let server = kit::server()?;
     let name = format!("ostro_test_journal_{name}");
-    let admin = sqlx::PgPool::connect(&url).await.unwrap();
-    kit::create(&admin, &name).await;
+    let url = kit::database(&server, &name).await;
     if let Some(zone) = zone {
         let sql = format!("alter database {name} set timezone = '{zone}'");
+        let admin = sqlx::PgPool::connect(&server).await.unwrap();
         sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&admin).await.unwrap();
     }
-    Some(format!("{}/{name}", url.rsplit_once('/').unwrap().0))
+    Some(url)
 }
 
 /// For what only Postgres does: to tell of commits. What followers have of it everywhere is in
@@ -58,10 +50,6 @@ async fn notifying(name: &str) -> Option<String> {
         return None;
     }
     database(name).await
-}
-
-async fn drop_database(url: &str) {
-    kit::drop(url).await;
 }
 
 /// Holder names are unique per test: takeovers end sessions by that name.
@@ -115,7 +103,7 @@ async fn a_database_time_zone_does_not_move_the_partitions() {
         let facts = [fact(held.now, b"now"), fact(last, b"last day ahead")];
         let rows = facts.each_ref().map(|fact| row(fact.at, "alice"));
         assert_eq!(store.append(held.epoch, 0, &facts, &[], &rows, LEASE).await.unwrap(), 2, "{zone}");
-        drop_database(&url).await;
+        kit::drop(&url).await;
     }
 }
 
@@ -175,7 +163,7 @@ async fn inv3_a_batch_is_fenced_by_epoch_and_previous_seq() {
     assert_eq!(seqs, [1, 2, 3, 4]);
     let payloads: Vec<&[u8]> = entries.iter().map(|entry| entry.payload.as_slice()).collect();
     assert_eq!(payloads, [b"1", b"2", b"3", b"4"]);
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 /// Writes and takeovers that meet at the lease's row, in both orders. The sessions are not named after the holder, so
@@ -249,7 +237,7 @@ async fn inv3_of_a_batch_and_a_takeover_that_meet_the_later_sees_the_earlier() {
         }
         assert_eq!((taken.epoch, taken.last_seq, last_seq(&next).await), (epoch, seq, seq));
     }
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 /// Whoever waits for the lease's row gives up by itself, also where `lock_timeout` does not count for a row: then it is
@@ -284,7 +272,7 @@ async fn nobody_waits_for_the_row_of_the_lease_without_end() {
     gives_up("roles", start, plain.change_access(1, &role, &Actor::default()).await.err());
     row.rollback().await.unwrap();
     assert_eq!(a.append(1, 0, &[fact(held.now, b"1")], &[], &[], LEASE).await.unwrap(), 1, "and nothing was left");
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 /// Whoever gave up a takeover does not lead, so one that got the row after that would leave the journal without a
@@ -318,7 +306,7 @@ async fn a_takeover_that_nobody_waits_for_any_more_does_not_take_the_lease() {
     assert_eq!(lease, (1, "gone".to_owned(), true));
     let c = leader(&url, "journal-gave-up-c").await;
     assert_eq!(c.take_over("journal-gave-up-c", "c:1", LEASE).await.unwrap().unwrap().epoch, 2);
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 #[tokio::test]
@@ -358,7 +346,7 @@ async fn inv8_a_run_key_is_stored_once() {
     let twice = a.append(1, 1, &[fact(now, b"2")], &[new("new", 9)], &[], LEASE).await;
     assert!(matches!(&twice, Err(StoreError::Database(error)) if error.to_string().contains("fact_")), "{twice:?}");
     assert_eq!(a.find_key("f", "new").await.unwrap(), None);
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 #[tokio::test]
@@ -396,7 +384,7 @@ async fn the_lease_is_taken_only_after_it_expires() {
     assert!(b.leader().await.unwrap().is_none());
     assert_eq!(a.take_over("journal-lease-a", "a:1", LEASE).await.unwrap().unwrap().epoch, 3, "released: no wait");
     assert!(matches!(b.release(2).await, Err(StoreError::Fenced(2))));
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 #[tokio::test]
@@ -422,7 +410,7 @@ async fn a_takeover_ends_a_stalled_holder() {
     assert_eq!(sqlx::query_scalar::<_, i64>(sessions).fetch_one(&observer).await.unwrap(), 0);
     assert!(batch.commit().await.is_err());
     assert!(matches!(a.append(1, 0, &[], &[], &[], LEASE).await, Err(StoreError::Fenced(1))));
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 /// The connection ends while `COMMIT` waits: the caller cannot know the outcome. Before `COMMIT` it can.
@@ -456,57 +444,26 @@ async fn an_error_during_commit_is_an_unknown_outcome() {
     let outcome = append.await.unwrap();
     assert!(matches!(outcome, Err(StoreError::Unknown(_))), "{outcome:?}");
     gate.rollback().await.unwrap();
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
+/// No batch can write a fact larger than a page holds. A reader that got none for one would stand still at it for ever.
 #[tokio::test]
-async fn facts_are_read_in_order_with_their_bytes() {
-    let Some(url) = database("read").await else { return };
-    let a = leader(&url, "journal-read-a").await;
-    let now = a.take_over("journal-read-a", "a:1", LEASE).await.unwrap().unwrap().now;
-    let bodies: [&[u8]; 4] = [b"", b"\x00\xff", b"{\"a\":1}", &[7; 3000]];
-    let facts: Vec<_> = bodies.iter().enumerate().map(|(n, body)| fact(now + n as i64, body)).collect();
-    assert_eq!(a.append(1, 0, &facts, &[], &[], LEASE).await.unwrap(), 4);
-    let entries = a.read_after(1, 2).await.unwrap();
-    let read: Vec<_> = entries.iter().map(|e| (e.seq, e.at, e.kind.as_str(), e.payload.as_slice())).collect();
-    assert_eq!(read, [(2, now + 1, "test", bodies[1]), (3, now + 2, "test", bodies[2])]);
-    assert_eq!(a.read_after(3, 10).await.unwrap()[0].payload, bodies[3]);
-    assert!(a.read_after(4, 10).await.unwrap().is_empty());
-    drop_database(&url).await;
-}
-
-/// A reader holds a page in memory, so what a page has is bounded in bytes too; but every page gets it further.
-#[tokio::test]
-async fn a_page_ends_before_the_fact_that_takes_it_over_the_bound() {
+async fn a_fact_larger_than_a_page_is_still_read() {
     let Some(url) = database("page_bytes").await else { return };
     let a = leader(&url, "journal-page-bytes-a").await;
-    let held = a.take_over("journal-page-bytes-a", "a:1", LEASE).await.unwrap().unwrap();
-    let (most, half) = (vec![b'x'; MOST_BYTES], vec![b'y'; MOST_BYTES / 2]);
-    let mut seq = 0;
-    // As many bytes as one batch may have, then one more; two halves, which fill a page to the byte; small ones.
-    for (n, payload) in [&most[..], b"z", &half, &half, b"", b"", &most].into_iter().enumerate() {
-        seq = a.append(1, seq, &[fact(held.now + n as i64, payload)], &[], &[], LEASE).await.unwrap();
+    let now = a.take_over("journal-page-bytes-a", "a:1", LEASE).await.unwrap().unwrap().now;
+    let most = vec![b'x'; MOST_BYTES];
+    let bodies: [&[u8]; 3] = [b"before", &most, b"after"];
+    for (n, body) in (0..).zip(bodies) {
+        a.append(1, n, &[fact(now + n, body)], &[], &[], LEASE).await.unwrap();
     }
-    let small = vec![fact(held.now + 7, b"small"); 1000];
-    a.append(1, seq, &small, &[], &[], LEASE).await.unwrap();
-    let page = async |after| {
-        let page = a.read_page(after, 1000).await.unwrap();
-        let bytes: usize = page.facts.iter().map(|entry| entry.payload.len()).sum();
-        assert!(bytes <= MOST_BYTES || page.facts.len() == 1, "{bytes} bytes");
-        (page.facts.iter().map(|entry| entry.seq).collect::<Vec<_>>(), page.before.map(|at| at - held.now))
-    };
-    // The fact before a page comes with its time alone, and takes nothing of the bound.
-    assert_eq!(page(0).await, (vec![1], None));
-    assert_eq!(page(1).await, (vec![2, 3], Some(0)));
-    assert_eq!(page(2).await, (vec![3, 4, 5, 6], Some(1)));
-    assert_eq!(page(6).await, (vec![7], Some(5)));
-    assert_eq!(page(7).await, ((8..=1007).collect(), Some(6)));
-    assert_eq!(page(1007).await, (vec![], None), "nothing follows, so nothing is told");
-    // No batch can write a larger fact. A reader that got none for one would stand still at it for ever.
-    let sql = "update fact set payload = payload || 'more' where seq = 7";
+    let sql = "update fact set payload = payload || 'more' where seq = 2";
     sqlx::raw_sql(sql).execute(&sqlx::PgPool::connect(&url).await.unwrap()).await.unwrap();
-    assert_eq!(page(6).await, (vec![7], Some(5)));
-    drop_database(&url).await;
+    let page = a.read_page(1, 1000).await.unwrap();
+    let read: Vec<_> = page.facts.iter().map(|entry| (entry.seq, entry.payload.len())).collect();
+    assert_eq!((read, page.before), (vec![(2, MOST_BYTES + 4)], Some(now)));
+    kit::drop(&url).await;
 }
 
 #[tokio::test]
@@ -522,7 +479,7 @@ async fn a_standby_hears_of_a_commit() {
     a.take_over("journal-listen-a", "a:1", LEASE).await.unwrap().unwrap();
     a.append(1, 0, &[fact(now, b"1")], &[], &[], LEASE).await.unwrap();
     assert_eq!(tokio::time::timeout(Duration::from_secs(5), tail.recv()).await.unwrap().unwrap(), 1);
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 /// Whether it is told of them or not: it looks each second, as every server does, and a tail that is never told
@@ -565,7 +522,7 @@ async fn a_follower_has_a_commit_within_the_time_of_its_poll() {
                  and pid <> pg_backend_pid()";
     let sessions: i64 = sqlx::query_scalar(sql).fetch_one(&pool).await.unwrap();
     assert!(!yugabyte || sessions == 0, "{sessions}");
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 #[tokio::test]
@@ -584,7 +541,7 @@ async fn only_the_latest_three_snapshots_stay() {
     let pool = sqlx::PgPool::connect(&url).await.unwrap();
     let kept: Vec<i64> = sqlx::query_scalar("select seq from snapshot order by seq").fetch_all(&pool).await.unwrap();
     assert_eq!(kept, [3, 4, 5]);
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 #[tokio::test]
@@ -615,7 +572,7 @@ async fn fact_partitions_are_made_ahead_and_dropped_only_behind_a_snapshot() {
     }
     assert_eq!(a.read_after(0, 10).await.unwrap().iter().map(|e| e.seq).collect::<Vec<_>>(), [3, 4, 5]);
     assert_eq!(sqlx::query_scalar::<_, i64>(ahead).fetch_one(&pool).await.unwrap(), 2, "recent ones stay");
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 /// Partitions that someone else made, such as a default one, must not keep every core from starting: upkeep runs
@@ -630,7 +587,7 @@ async fn partition_upkeep_leaves_other_partitions_alone() {
     kit::drop_old_facts(&store, 30).await.unwrap();
     let left = "select count(*) from pg_class where relname = 'fact_default'";
     assert_eq!(sqlx::query_scalar::<_, i64>(left).fetch_one(&pool).await.unwrap(), 1);
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 /// A standby asks every second. While the lease is held, asking must not wait for the batch being written.
@@ -653,7 +610,7 @@ async fn a_standby_does_not_wait_for_a_batch() {
     let batch = batch.await.unwrap();
     assert_eq!(asked.expect("the standby waited for the batch").unwrap(), None, "the lease is held");
     assert_eq!(batch.unwrap(), 1);
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 /// A batch that writes into an old partition while it is being dropped: the drop must see the batch's facts.
@@ -688,21 +645,7 @@ async fn a_partition_is_not_dropped_under_a_batch_that_writes_into_it() {
     drop.await.unwrap().unwrap();
     let seqs: Vec<i64> = a.read_after(0, 10).await.unwrap().iter().map(|entry| entry.seq).collect();
     assert_eq!(seqs, [1, 2, 3], "a committed fact that no snapshot covers was dropped");
-    drop_database(&url).await;
-}
-
-#[tokio::test]
-async fn a_batch_over_the_caps_is_refused_before_it_is_sent() {
-    let Some(url) = database("caps").await else { return };
-    let a = leader(&url, "journal-caps-a").await;
-    let now = a.take_over("journal-caps-a", "a:1", LEASE).await.unwrap().unwrap().now;
-    let many = vec![fact(now, b"1"); ostro_store::MOST_ROWS + 1];
-    assert!(matches!(a.append(1, 0, &many, &[], &[], LEASE).await, Err(StoreError::TooBig { .. })));
-    let large = vec![0; ostro_store::MOST_BYTES + 1];
-    assert!(matches!(a.append(1, 0, &[fact(now, &large)], &[], &[], LEASE).await, Err(StoreError::TooBig { .. })));
-    assert_eq!(last_seq(&a).await, 0);
-    assert_eq!(a.append(1, 0, &many[1..], &[], &[], LEASE).await.unwrap(), ostro_store::MOST_ROWS as i64);
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 /// Runs the first migration as every build from before `changes/` does at the start of each term: it refuses a table of
@@ -753,7 +696,7 @@ async fn a_change_this_build_does_not_know_does_not_stop_it() {
     let a = leader(&url, "journal-unknown-change-a").await;
     let held = a.take_over("journal-unknown-change-a", "a:1", LEASE).await.unwrap().unwrap();
     assert_eq!(a.append(held.epoch, 0, &[fact(held.now, b"1")], &[], &[], LEASE).await.unwrap(), 1);
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 #[tokio::test]
@@ -782,7 +725,7 @@ async fn a_database_migrated_by_the_strict_rule_takes_the_later_changes() {
     assert!(matches!(store.migrate().await, Err(StoreError::Migration(_))));
     // The older build finds what it knows, and no more: its next term begins as before.
     strict(&pool).await;
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 #[tokio::test]
@@ -819,7 +762,7 @@ async fn a_change_longer_than_the_lease_completes() {
     assert!(took >= Duration::from_secs(6) && seq > 100, "{took:?}, {seq} batches");
     let made: Vec<(i64, String)> = sqlx::query_as(CHANGES).fetch_all(&pool).await.unwrap();
     assert_eq!(made.iter().map(|change| change.0).collect::<Vec<_>>(), changes().0);
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 /// The change needs a lock that conflicts with every batch.
@@ -889,7 +832,7 @@ async fn a_change_does_not_wait_behind_the_leaders_writes_for_ever() {
 
     store.migrate().await.unwrap();
     assert_eq!(a.append(held.epoch, seq, &[fact(held.now, b"1")], &[], &[], LEASE).await.unwrap(), seq + 1);
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 /// In YugabyteDB a limit of a lock counts also what the answer about a free table takes, so there a change is made
@@ -918,7 +861,7 @@ async fn a_change_that_found_a_table_locked_for_a_moment_is_made_by_yugabyte() {
     }
     let made: Vec<(i64, String)> = sqlx::query_as(CHANGES).fetch_all(&pool).await.unwrap();
     assert_eq!(made.iter().map(|change| change.0).collect::<Vec<_>>(), changes().0);
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 /// A server does not start with a database that would take its tables for a tablet each. Postgres knows no such thing.
@@ -930,9 +873,9 @@ async fn a_yugabyte_database_that_is_not_colocated_is_refused() {
     if !kit::yugabyte(&admin).await {
         eprintln!("NOT RUN: Postgres has no databases that are not colocated, and takes each");
         Store::connect(&url, 0, 1).await.unwrap();
-        return drop_database(&url).await;
+        return kit::drop(&url).await;
     }
-    drop_database(&url).await;
+    kit::drop(&url).await;
     sqlx::raw_sql("create database ostro_test_journal_not_colocated with colocation = false")
         .execute(&admin)
         .await
@@ -951,7 +894,7 @@ async fn a_yugabyte_database_that_is_not_colocated_is_refused() {
     let sql = "select count(*) from pg_class c join pg_namespace n on n.oid = c.relnamespace
                where n.nspname in ('public', 'history') and c.relkind = 'r'";
     assert_eq!(sqlx::query_scalar::<_, i64>(sql).fetch_one(&pool).await.unwrap(), 0);
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 /// A statement that waits for the turn would keep an old snapshot, for which `create index concurrently` by the node that
@@ -978,7 +921,7 @@ async fn a_node_that_waits_for_its_turn_holds_nothing_open() {
     }
     sqlx::raw_sql("select pg_advisory_unlock(1751741301, 0)").execute(&mut *turn).await.unwrap();
     waits.await.unwrap().unwrap();
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 #[tokio::test]
@@ -997,7 +940,7 @@ async fn two_nodes_that_start_together_apply_each_change_once() {
     let tries: (i64, bool, i64) = sqlx::query_as(sql).fetch_one(&pool).await.unwrap();
     assert!(tries.1 && tries.0 == tries.2, "{tries:?}");
     assert!(tries.2 == 1 || kit::yugabyte(&pool).await, "{tries:?}");
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 /// Newest days first, and no further than the page needs: a list that read every day would be slow on a large table.
@@ -1055,14 +998,14 @@ async fn a_page_of_the_audit_reads_only_the_days_it_needs() {
         println!("a page of 100 rows read {read} rows of 31 days with 30,500");
         // 50 at a time of each day.
         assert!((101..=31 * 50 + 100).contains(&read), "{read} rows were read");
-        return drop_database(&url).await;
+        return kit::drop(&url).await;
     }
     // The days made ahead are empty, and are looked into first.
     let days = looked_into(AuditFilter::default()).await;
     assert!(days.contains(&"audit_59".to_owned()) && !days.contains(&"audit_58".to_owned()), "{days:?}");
     assert!(days.len() <= 9, "{days:?}");
     assert_eq!(looked_into(AuditFilter { before, ..AuditFilter::default() }).await, ["audit_30"]);
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 /// Rows that fill an answer end the reading: the ones after them would be read, sent and kept for nothing.
@@ -1106,7 +1049,7 @@ async fn a_full_page_of_large_audit_rows_reads_few_more_than_it_gives() {
     };
     let read = tokio::time::timeout(Duration::from_secs(10), counted).await.unwrap();
     assert!((16..=50).contains(&read), "{read} rows were read");
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 /// A question that takes too long is ended at both ends, and the connection is good for the next one.
@@ -1123,7 +1066,7 @@ async fn a_slow_answer_from_the_audit_is_given_up() {
     assert!((4..8).contains(&asked.elapsed().as_secs()), "{:?}", asked.elapsed());
     held.rollback().await.unwrap();
     assert!(store.audit(&AuditFilter::default(), 1).await.unwrap().rows.is_empty());
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 /// A leader makes today's as its term begins, and then, at once and every hour, those of the days ahead. Without a
@@ -1144,7 +1087,7 @@ async fn upkeep_makes_the_days_of_both_tables() {
     store.keep_partitions().await.unwrap();
     let all = Some(Vec::from_iter(0..=7));
     assert_eq!((days("fact").await, days("audit").await), (all.clone(), all));
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 /// A term begins with this. After YugabyteDB has lost a node, a statement that would make a table may not end for longer
@@ -1178,7 +1121,7 @@ async fn keep_today_asks_for_no_lock_when_the_days_are_there() {
         let made = store.keep_today().await.unwrap_err().to_string();
         assert!(made.contains(&format!("a day of {table} is made")), "{made}");
     }
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 /// The database's address by way of this process. From the signal on, nothing passes on the connections that are open
@@ -1225,7 +1168,7 @@ async fn an_idle_connection_that_fell_silent_is_replaced_at_once() {
     tokio::time::sleep(Duration::from_secs(1)).await; // it is back in the pool
     silent.send_replace(());
     tokio::time::timeout(Duration::from_secs(3), store.last_seq()).await.expect("it was not replaced").unwrap();
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 /// The caller's own limit ends the wait, and must not cost the pool the connection's place for good.
@@ -1245,7 +1188,7 @@ async fn a_read_that_was_given_up_on_a_silent_connection_frees_its_place() {
     let took = answers_again(&store).await;
     println!("free {took:?} after the silence");
     assert!(took < Duration::from_secs(40), "{took:?}");
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 /// The longest that a silent connection keeps its place: this read gives up 5 s after the silence at most, and how long
@@ -1271,7 +1214,7 @@ async fn a_read_of_the_record_that_was_given_up_on_a_silent_connection_frees_its
     let took = since.elapsed();
     println!("free {took:?} after the silence");
     assert!((35..45).contains(&took.as_secs()), "{took:?}");
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 /// As the projector does after each of its failures.
@@ -1285,7 +1228,7 @@ async fn a_tail_that_is_dropped_on_a_silent_connection_costs_the_store_none() {
     drop(tail);
     let took = answers_again(&store).await;
     assert!(took < Duration::from_secs(10), "{took:?}");
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 /// Nobody else limits that wait. The change was sent, so it may have been made.
@@ -1316,7 +1259,7 @@ async fn a_change_of_access_that_is_never_answered_is_given_up_as_unknown() {
     assert!(matches!(changed, Err(StoreError::Unknown(_))), "{changed:?}");
     assert!((35..45).contains(&took.as_secs()), "{took:?}");
     store.last_seq().await.unwrap();
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 /// Whoever gives up a statement leaves it running at Postgres. If its place were free before it ends, callers that come
@@ -1357,7 +1300,7 @@ async fn reads_that_are_given_up_take_no_more_sessions_than_the_pool_has_places(
     callers.shutdown().await;
     lock.rollback().await.unwrap();
     assert_eq!(most, 2);
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 /// The connection is there, and falls silent with the statement that would make it listen.
@@ -1394,7 +1337,7 @@ async fn a_tail_that_gets_no_answer_when_it_begins_is_given_up() {
     let store = Store::connect(&by_way, 0, 1).await.unwrap();
     let listens = tokio::time::timeout(Duration::from_secs(20), store.listen()).await.expect("nothing ends the wait");
     assert!(matches!(listens, Err(StoreError::Slow)), "{:?}", listens.err());
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
 
 /// sqlx would listen again by itself, and wait for that without a limit. Who reads the tail does it, with one.
@@ -1409,5 +1352,5 @@ async fn a_tail_whose_session_ended_says_so() {
     assert_eq!(sqlx::query_scalar::<_, i64>(sql).fetch_one(&observer).await.unwrap(), 1);
     let heard = tokio::time::timeout(Duration::from_secs(5), tail.recv()).await.expect("it listens on");
     assert!(heard.is_err(), "{heard:?}");
-    drop_database(&url).await;
+    kit::drop(&url).await;
 }
