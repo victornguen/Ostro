@@ -65,6 +65,8 @@ How long one agent takes to end all its tasks at once, with 10 s given to each t
 | 1,000 attempts, nine runs, up to 9,005 processes on the machine | 10.6 to 11.2 s |
 | The same cases before a change to the agent | 27.6 to 64.5 s |
 
+Measured again on 2027-01-02, when the agent began to send its signals by system call: 10.7 to 12.1 s in twelve runs of 1,000 attempts, against 10.7 to 12.3 s in nine runs that day with the `kill` program it ran before.
+
 The design needs this to be under 30 s. The test ended the tasks by a command to kill and not by a lease running out, on a shared virtual machine, with shells for tasks.
 
 ## Values by reference
@@ -148,6 +150,21 @@ From the trigger to the result of a run whose task's [code was published](/guide
 The figures do not hold still from set to set. Published code had the higher median in all seven.
 
 Not measured: fetching the file, more than one machine, large code, or runs under way together.
+
+## A lost database node
+
+What a stopped node costs when the journal is in [YugabyteDB](/guides/yugabytedb), 2027-01-02. Three nodes ran in containers on the one machine, with no distance and no delay between them. Two servers, debug builds, each used a node of its own, and one agent ran a task that sleeps 75 s. Twenty trials, five cases four times, with one node stopped in each. Report: `yugabytedb-node-loss.md`, raw output: `raw/yugabytedb-node-loss.txt`.
+
+| | Result |
+| --- | --- |
+| The run under way | succeeded in 20 of 20, and its sleeping task ran once |
+| The leader lost the lease | in 14 of 20 |
+| A server led again, in those 14 | 9.8 to 39.2 s after the stop, median 16.3 s |
+| Longest time without a new run, in those 14 | 7.3 to 33.2 s, median 16.9 s |
+| Longest time without a new run, in the other 6 | 1.1 to 5.0 s |
+| Triggers that failed | 95 of 1,678, all in those 14 |
+
+Which node stopped did not tell whether the leader would keep the lease. Not measured: more than one machine, any delay between nodes, a region that stays away, two lost nodes, and load. Nothing here shows that the system runs across regions. See [Several regions](/learn/geo-distribution#what-was-measured).
 
 ## Against Airflow
 

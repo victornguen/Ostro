@@ -107,3 +107,42 @@ margin, and then the record's own consequence applied: two attempts of one task 
 remedies (a lower capacity, one read for all ending attempts, a wider margin in the core) the second was taken,
 because it removes the product and changes neither a limit nor the core. After it, the largest case measured here
 ends 1.2 s after the grace, with 18.8 s left to the 30 s and 48.8 s to the core's 60 s.
+
+## 2027-01-02: signals by system call
+
+The agent now sends its signals itself and no longer runs the `kill` program
+([0010](../adr/0010-agent.md), the amendment of that day). Measured again on 2027-01-02 (11:42 to 12:25 UTC), the
+change (`85ccb06`) and the commit before it (`97ff067`), in two stretches on one day.
+Raw: [every run](raw/agent-kill-timing-system-call.txt).
+
+**Result: the change made no difference that these runs can show with three processes for each attempt, and with nine
+it took 0.1 to 0.4 s less. Every run stayed under the 30 s.**
+
+| Attempts × processes each | Other processes | Processes on the machine | With the `kill` program, first `Kill` to the last result | By system call |
+| --- | --- | --- | --- | --- |
+| 50 × 3 | 0 | 157 | 10.1 s (one run) | 10.2 s (one run) |
+| 200 × 3 | 0 | 607 | not run | 10.1 s (one run) |
+| 500 × 3 | 0 | 1,507 | not run | 10.3 s (one run) |
+| 1,000 × 3 | 0 | 3,007 | 10.8 s, 10.8 s, 10.7 s | 10.7 s, 10.7 s, 10.7 s |
+| 1,000 × 3 | 2,000 | 5,007 | 10.9 s, 10.9 s, 10.9 s | 11.1 s, 10.8 s, 10.8 s |
+| 1,000 × 9 | 0 | 9,007 | 12.3 s, 12.2 s, 12.2 s | 12.1 s, 11.9 s, 12.0 s, and after the runs of the other column 12.0 s, 11.9 s, 11.8 s |
+
+The first result came 10.1 to 10.5 s after the first `Kill` in the runs of three processes each with either build, and
+10.6 to 12.0 s in those of nine.
+
+**Both builds took about a second longer with nine processes each than on 2026-12-20,** when that case took 11.1 to
+11.2 s. Why was not established: the code between the two days was not measured, and other work ran on the machine on
+both days. The largest case now ends 2.1 s after the grace at most, with 17.9 s left to the 30 s.
+
+Method: as [above](#method), with these differences. The runs were made as a user without privileges, with the two
+development containers beside them and nothing else of this project. The host's load was 3.7 to 7.8 at the start of a
+run. The image has rustc 1.100.1 and the build used the 1.100.0 that the repository pins. Both commits were built into
+one directory, and each archive's files were touched before its build, since cargo goes by file time and archived files
+carry the commit's; the line that the test prints about what it does not count differs between the two builds and is
+in every run. Left out of the raw file: one run of 50 attempts that tried the script (10.4 s, with eight more containers
+running and the build in the same container), and a first start of the second stretch that was stopped before its
+first result, because its sources had not been touched.
+
+What this does not show is what the list [above](#what-this-does-not-show) names, and also: an agent short of
+processes, memory or descriptors, which is the case the change was made for, and a sandbox that refuses the call.
+

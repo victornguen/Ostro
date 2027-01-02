@@ -1,0 +1,465 @@
+# Ending many attempts at once, with the production grace, on 2027-01-02: the agent that sends its signals by system
+# call (commit 85ccb06) and the commit before it, which ran the kill program (97ff067). Every run that was recorded,
+# in the order run, in two stretches. Each is one `docker run` of the agent's gated measurement in the Linux container
+# (release build, as a user without privileges) from a `git archive` of the commit named in its `# sources` line.
+# Lines that start with `#` were written by the script that ran the test; cargo's build lines and rustup's are left out. Both
+# commits were built into one directory, so each archive's files were touched before its build; the line
+# "table reads and runs of kill" is printed by the earlier code and "table reads" by the later, which shows what ran.
+# Not here: one run of 50 attempts that tried the script, with eight more containers running and the build in the
+# same container (10.4 s), and a first start of the second stretch that was stopped before its first result.
+
+# First stretch: the change.
+# beside the measurement: ostro-dev-pg ostro-dev-s3 
+
+## a50
+# host: 2027-01-02T11:42:50Z load { 7.77 6.50 6.50 }
+# sources: 85ccb066a5f36068f41d37a56fbd0e86428d42fe (git archive, no working tree)
+# KILL_ATTEMPTS=50 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+# vm: nproc 14 loadavg 1.47 0.72 0.62 1/410 753 kernel 7.0.14-linuxkit rustc 1.100.1 (20ddd0171 2026-11-25); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal:        4260916 kB MemAvailable:    2863712 kB
+
+running 1 test
+50 attempts of 3 processes (150 in all), 0 bystanders, 157 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10126, p50 10165, p95 10165, max 10165; all ended in 10165 ms
+table reads: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 111 filtered out; finished in 12.95s
+
+# vm after: loadavg 1.36 0.76 0.63 1/410 1428; processes left: 5; oom_kill 0; mem MemAvailable:    3115048 kB
+# exit 0; host after: 2027-01-02T11:43:23Z load { 6.16 6.23 6.40 }
+
+## a200
+# host: 2027-01-02T11:43:23Z load { 6.16 6.23 6.40 }
+# sources: 85ccb066a5f36068f41d37a56fbd0e86428d42fe (git archive, no working tree)
+# KILL_ATTEMPTS=200 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+# vm: nproc 14 loadavg 1.38 0.78 0.64 1/410 753 kernel 7.0.14-linuxkit rustc 1.100.1 (20ddd0171 2026-11-25); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal:        4260916 kB MemAvailable:    3035432 kB
+
+running 1 test
+200 attempts of 3 processes (600 in all), 0 bystanders, 607 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10057, p50 10126, p95 10127, max 10127; all ended in 10127 ms
+table reads: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 111 filtered out; finished in 21.50s
+
+# vm after: loadavg 1.12 0.77 0.64 1/408 3113; processes left: 5; oom_kill 0; mem MemAvailable:    3100380 kB
+# exit 0; host after: 2027-01-02T11:44:01Z load { 5.13 5.97 6.30 }
+
+## a500
+# host: 2027-01-02T11:44:02Z load { 5.13 5.97 6.30 }
+# sources: 85ccb066a5f36068f41d37a56fbd0e86428d42fe (git archive, no working tree)
+# KILL_ATTEMPTS=500 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+# vm: nproc 14 loadavg 1.19 0.80 0.65 1/408 753 kernel 7.0.14-linuxkit rustc 1.100.1 (20ddd0171 2026-11-25); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal:        4260916 kB MemAvailable:    3066372 kB
+
+running 1 test
+500 attempts of 3 processes (1500 in all), 0 bystanders, 1507 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10138, p50 10307, p95 10314, max 10315; all ended in 10315 ms
+table reads: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 111 filtered out; finished in 41.59s
+
+# vm after: loadavg 1.00 0.80 0.66 1/408 6402; processes left: 5; oom_kill 0; mem MemAvailable:    3113784 kB
+# exit 0; host after: 2027-01-02T11:45:00Z load { 5.35 5.88 6.24 }
+
+## a1000-1
+# host: 2027-01-02T11:45:00Z load { 5.35 5.88 6.24 }
+# sources: 85ccb066a5f36068f41d37a56fbd0e86428d42fe (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+# vm: nproc 14 loadavg 1.30 0.87 0.68 1/409 753 kernel 7.0.14-linuxkit rustc 1.100.1 (20ddd0171 2026-11-25); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal:        4260916 kB MemAvailable:    3070520 kB
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 3 processes (3000 in all), 0 bystanders, 3007 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10360, p50 10686, p95 10714, max 10719; all ended in 10719 ms
+table reads: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 111 filtered out; finished in 79.48s
+
+# vm after: loadavg 0.87 0.83 0.69 1/404 11897; processes left: 5; oom_kill 0; mem MemAvailable:    3039036 kB
+# exit 0; host after: 2027-01-02T11:46:34Z load { 5.16 5.67 6.12 }
+
+## a1000-2
+# host: 2027-01-02T11:46:34Z load { 5.16 5.67 6.12 }
+# sources: 85ccb066a5f36068f41d37a56fbd0e86428d42fe (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+# vm: nproc 14 loadavg 0.82 0.82 0.68 1/405 753 kernel 7.0.14-linuxkit rustc 1.100.1 (20ddd0171 2026-11-25); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal:        4260916 kB MemAvailable:    3039632 kB
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 3 processes (3000 in all), 0 bystanders, 3007 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10303, p50 10622, p95 10651, max 10655; all ended in 10655 ms
+table reads: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 111 filtered out; finished in 77.71s
+
+# vm after: loadavg 5.60 1.83 1.03 1/400 11899; processes left: 5; oom_kill 0; mem MemAvailable:    3055424 kB
+# exit 0; host after: 2027-01-02T11:48:09Z load { 4.66 5.28 5.91 }
+
+## a1000-3
+# host: 2027-01-02T11:48:09Z load { 4.66 5.28 5.91 }
+# sources: 85ccb066a5f36068f41d37a56fbd0e86428d42fe (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+# vm: nproc 14 loadavg 4.98 1.82 1.03 1/402 753 kernel 7.0.14-linuxkit rustc 1.100.1 (20ddd0171 2026-11-25); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal:        4260916 kB MemAvailable:    3092712 kB
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 3 processes (3000 in all), 0 bystanders, 3007 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10316, p50 10574, p95 10659, max 10663; all ended in 10663 ms
+table reads: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 111 filtered out; finished in 79.47s
+
+# vm after: loadavg 1.98 1.61 1.03 1/401 11908; processes left: 5; oom_kill 0; mem MemAvailable:    3075764 kB
+# exit 0; host after: 2027-01-02T11:49:45Z load { 4.28 5.02 5.75 }
+
+## b2000-1
+# host: 2027-01-02T11:49:45Z load { 4.28 5.02 5.75 }
+# sources: 85ccb066a5f36068f41d37a56fbd0e86428d42fe (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_BYSTANDERS=2000 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+# vm: nproc 14 loadavg 1.47 1.51 1.01 1/404 753 kernel 7.0.14-linuxkit rustc 1.100.1 (20ddd0171 2026-11-25); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal:        4260916 kB MemAvailable:    3057776 kB
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 3 processes (3000 in all), 2000 bystanders, 5007 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10463, p50 11049, p95 11076, max 11080; all ended in 11080 ms
+table reads: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 111 filtered out; finished in 85.54s
+
+# vm after: loadavg 1.18 1.40 1.01 1/404 13900; processes left: 5; oom_kill 0; mem MemAvailable:    3125932 kB
+# exit 0; host after: 2027-01-02T11:51:48Z load { 4.92 4.95 5.61 }
+
+## b2000-2
+# host: 2027-01-02T11:51:48Z load { 4.92 4.95 5.61 }
+# sources: 85ccb066a5f36068f41d37a56fbd0e86428d42fe (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_BYSTANDERS=2000 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+# vm: nproc 14 loadavg 1.15 1.39 1.01 1/406 753 kernel 7.0.14-linuxkit rustc 1.100.1 (20ddd0171 2026-11-25); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal:        4260916 kB MemAvailable:    3089984 kB
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 3 processes (3000 in all), 2000 bystanders, 5007 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10454, p50 10797, p95 10828, max 10832; all ended in 10832 ms
+table reads: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 111 filtered out; finished in 85.28s
+
+# vm after: loadavg 1.13 1.32 1.02 1/402 13899; processes left: 5; oom_kill 0; mem MemAvailable:    3188008 kB
+# exit 0; host after: 2027-01-02T11:53:30Z load { 5.08 4.87 5.49 }
+
+## b2000-3
+# host: 2027-01-02T11:53:30Z load { 5.08 4.87 5.49 }
+# sources: 85ccb066a5f36068f41d37a56fbd0e86428d42fe (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_BYSTANDERS=2000 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+# vm: nproc 14 loadavg 1.27 1.35 1.03 1/404 753 kernel 7.0.14-linuxkit rustc 1.100.1 (20ddd0171 2026-11-25); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal:        4260916 kB MemAvailable:    3156120 kB
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 3 processes (3000 in all), 2000 bystanders, 5007 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10414, p50 10690, p95 10757, max 10760; all ended in 10760 ms
+table reads: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 111 filtered out; finished in 81.03s
+
+# vm after: loadavg 1.21 1.35 1.07 1/400 13914; processes left: 5; oom_kill 0; mem MemAvailable:    3183012 kB
+# exit 0; host after: 2027-01-02T11:55:06Z load { 4.66 4.78 5.39 }
+
+## c8-1
+# host: 2027-01-02T11:55:06Z load { 4.66 4.78 5.39 }
+# sources: 85ccb066a5f36068f41d37a56fbd0e86428d42fe (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_CHILDREN=8 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+# vm: nproc 14 loadavg 1.10 1.33 1.06 1/402 753 kernel 7.0.14-linuxkit rustc 1.100.1 (20ddd0171 2026-11-25); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal:        4260916 kB MemAvailable:    3155424 kB
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 9 processes (9000 in all), 0 bystanders, 9007 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 11585, p50 12042, p95 12072, max 12076; all ended in 12076 ms
+table reads: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 111 filtered out; finished in 108.68s
+
+# vm after: loadavg 2.07 1.50 1.15 1/400 29920; processes left: 5; oom_kill 0; mem MemAvailable:    3161404 kB
+# exit 0; host after: 2027-01-02T11:57:17Z load { 5.28 4.85 5.33 }
+
+## c8-2
+# host: 2027-01-02T11:57:17Z load { 5.28 4.85 5.33 }
+# sources: 85ccb066a5f36068f41d37a56fbd0e86428d42fe (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_CHILDREN=8 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+# vm: nproc 14 loadavg 1.98 1.50 1.16 1/403 753 kernel 7.0.14-linuxkit rustc 1.100.1 (20ddd0171 2026-11-25); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal:        4260916 kB MemAvailable:    3163372 kB
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 9 processes (9000 in all), 0 bystanders, 9007 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10642, p50 11914, p95 11943, max 11947; all ended in 11947 ms
+table reads: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 111 filtered out; finished in 108.66s
+
+# vm after: loadavg 1.26 1.38 1.15 1/403 29910; processes left: 5; oom_kill 0; mem MemAvailable:    3247060 kB
+# exit 0; host after: 2027-01-02T11:59:22Z load { 4.53 4.69 5.19 }
+
+## c8-3
+# host: 2027-01-02T11:59:23Z load { 4.53 4.69 5.19 }
+# sources: 85ccb066a5f36068f41d37a56fbd0e86428d42fe (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_CHILDREN=8 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+# vm: nproc 14 loadavg 1.38 1.40 1.16 1/404 753 kernel 7.0.14-linuxkit rustc 1.100.1 (20ddd0171 2026-11-25); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal:        4260916 kB MemAvailable:    3252040 kB
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 9 processes (9000 in all), 0 bystanders, 9007 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10780, p50 11993, p95 12022, max 12026; all ended in 12026 ms
+table reads: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 111 filtered out; finished in 108.68s
+
+# vm after: loadavg 7.42 2.77 1.63 1/402 29910; processes left: 5; oom_kill 0; mem MemAvailable:    3206504 kB
+# exit 0; host after: 2027-01-02T12:01:28Z load { 4.53 4.66 5.11 }
+
+# play stack started again: 8 containers
+
+# Second stretch: the commit before the change, then the change again.
+# beside the measurement: ostro-dev-pg ostro-dev-s3 
+
+## warm
+# host: 2027-01-02T12:02:32Z load { 6.21 5.07 5.22 }
+# sources: 97ff0671a1d0d378a57d2d49209a3f9e04ea9f66 (git archive, no working tree)
+# KILL_ATTEMPTS=50 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+# vm: nproc 14 loadavg 2.88 2.41 1.60 1/413 753 kernel 7.0.14-linuxkit rustc 1.100.1 (20ddd0171 2026-11-25); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal:        4260916 kB MemAvailable:    3193696 kB
+
+running 1 test
+50 attempts of 3 processes (150 in all), 0 bystanders, 157 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10086, p50 10113, p95 10113, max 10113; all ended in 10113 ms
+table reads and runs of kill: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 112 filtered out; finished in 13.33s
+
+# vm after: loadavg 2.18 2.29 1.58 1/410 1784; processes left: 5; oom_kill 0; mem MemAvailable:    3245380 kB
+# exit 0; host after: 2027-01-02T12:03:15Z load { 7.55 5.73 5.47 }
+
+## a1000-1
+# host: 2027-01-02T12:03:15Z load { 7.55 5.73 5.47 }
+# sources: 97ff0671a1d0d378a57d2d49209a3f9e04ea9f66 (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+# vm: nproc 14 loadavg 2.38 2.33 1.61 1/410 753 kernel 7.0.14-linuxkit rustc 1.100.1 (20ddd0171 2026-11-25); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal:        4260916 kB MemAvailable:    3220684 kB
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 3 processes (3000 in all), 0 bystanders, 3007 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10373, p50 10652, p95 10783, max 10787; all ended in 10787 ms
+table reads and runs of kill: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 112 filtered out; finished in 77.66s
+
+# vm after: loadavg 1.22 1.95 1.54 1/410 15004; processes left: 5; oom_kill 0; mem MemAvailable:    3219240 kB
+# exit 0; host after: 2027-01-02T12:04:51Z load { 4.61 5.27 5.32 }
+
+## a1000-2
+# host: 2027-01-02T12:04:51Z load { 4.61 5.27 5.32 }
+# sources: 97ff0671a1d0d378a57d2d49209a3f9e04ea9f66 (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+# vm: nproc 14 loadavg 1.21 1.93 1.53 1/408 753 kernel 7.0.14-linuxkit rustc 1.100.1 (20ddd0171 2026-11-25); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal:        4260916 kB MemAvailable:    3230052 kB
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 3 processes (3000 in all), 0 bystanders, 3007 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10313, p50 10662, p95 10797, max 10801; all ended in 10801 ms
+table reads and runs of kill: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 112 filtered out; finished in 77.05s
+
+# vm after: loadavg 0.84 1.63 1.46 1/408 14940; processes left: 5; oom_kill 0; mem MemAvailable:    3245228 kB
+# exit 0; host after: 2027-01-02T12:06:22Z load { 4.93 5.21 5.29 }
+
+## a1000-3
+# host: 2027-01-02T12:06:22Z load { 4.93 5.21 5.29 }
+# sources: 97ff0671a1d0d378a57d2d49209a3f9e04ea9f66 (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+# vm: nproc 14 loadavg 0.85 1.62 1.45 1/410 753 kernel 7.0.14-linuxkit rustc 1.100.1 (20ddd0171 2026-11-25); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal:        4260916 kB MemAvailable:    3246152 kB
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 3 processes (3000 in all), 0 bystanders, 3007 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10441, p50 10586, p95 10658, max 10662; all ended in 10662 ms
+table reads and runs of kill: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 112 filtered out; finished in 79.62s
+
+# vm after: loadavg 0.78 1.39 1.39 1/399 15127; processes left: 5; oom_kill 0; mem MemAvailable:    3269788 kB
+# exit 0; host after: 2027-01-02T12:07:55Z load { 3.88 4.72 5.08 }
+
+## b2000-1
+# host: 2027-01-02T12:07:55Z load { 3.88 4.72 5.08 }
+# sources: 97ff0671a1d0d378a57d2d49209a3f9e04ea9f66 (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_BYSTANDERS=2000 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+# vm: nproc 14 loadavg 0.82 1.38 1.38 1/401 753 kernel 7.0.14-linuxkit rustc 1.100.1 (20ddd0171 2026-11-25); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal:        4260916 kB MemAvailable:    3238180 kB
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 3 processes (3000 in all), 2000 bystanders, 5007 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10472, p50 10827, p95 10877, max 10881; all ended in 10881 ms
+table reads and runs of kill: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 112 filtered out; finished in 77.65s
+
+# vm after: loadavg 0.92 1.27 1.34 1/401 17108; processes left: 5; oom_kill 0; mem MemAvailable:    3345196 kB
+# exit 0; host after: 2027-01-02T12:09:26Z load { 3.91 4.54 4.98 }
+
+## b2000-2
+# host: 2027-01-02T12:09:26Z load { 3.91 4.54 4.98 }
+# sources: 97ff0671a1d0d378a57d2d49209a3f9e04ea9f66 (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_BYSTANDERS=2000 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+# vm: nproc 14 loadavg 1.01 1.28 1.34 1/403 753 kernel 7.0.14-linuxkit rustc 1.100.1 (20ddd0171 2026-11-25); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal:        4260916 kB MemAvailable:    3271412 kB
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 3 processes (3000 in all), 2000 bystanders, 5007 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10473, p50 10894, p95 10929, max 10933; all ended in 10933 ms
+table reads and runs of kill: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 112 filtered out; finished in 77.45s
+
+# vm after: loadavg 0.96 1.20 1.31 1/403 16943; processes left: 5; oom_kill 0; mem MemAvailable:    3328036 kB
+# exit 0; host after: 2027-01-02T12:10:57Z load { 5.10 4.71 4.99 }
+
+## b2000-3
+# host: 2027-01-02T12:10:57Z load { 5.10 4.71 4.99 }
+# sources: 97ff0671a1d0d378a57d2d49209a3f9e04ea9f66 (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_BYSTANDERS=2000 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+# vm: nproc 14 loadavg 0.89 1.18 1.31 1/405 753 kernel 7.0.14-linuxkit rustc 1.100.1 (20ddd0171 2026-11-25); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal:        4260916 kB MemAvailable:    3299992 kB
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 3 processes (3000 in all), 2000 bystanders, 5007 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10420, p50 10855, p95 10890, max 10894; all ended in 10894 ms
+table reads and runs of kill: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 112 filtered out; finished in 77.08s
+
+# vm after: loadavg 0.87 1.08 1.26 1/403 17068; processes left: 5; oom_kill 0; mem MemAvailable:    3334828 kB
+# exit 0; host after: 2027-01-02T12:12:28Z load { 3.84 4.35 4.82 }
+
+## c8-1
+# host: 2027-01-02T12:12:28Z load { 3.84 4.35 4.82 }
+# sources: 97ff0671a1d0d378a57d2d49209a3f9e04ea9f66 (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_CHILDREN=8 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+# vm: nproc 14 loadavg 0.88 1.08 1.25 1/406 753 kernel 7.0.14-linuxkit rustc 1.100.1 (20ddd0171 2026-11-25); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal:        4260916 kB MemAvailable:    3255528 kB
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 9 processes (9000 in all), 0 bystanders, 9007 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 12026, p50 12177, p95 12250, max 12254; all ended in 12254 ms
+table reads and runs of kill: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 112 filtered out; finished in 105.80s
+
+# vm after: loadavg 0.98 1.05 1.22 1/404 32914; processes left: 5; oom_kill 0; mem MemAvailable:    3224956 kB
+# exit 0; host after: 2027-01-02T12:14:28Z load { 3.67 4.14 4.68 }
+
+## c8-2
+# host: 2027-01-02T12:14:28Z load { 3.67 4.14 4.68 }
+# sources: 97ff0671a1d0d378a57d2d49209a3f9e04ea9f66 (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_CHILDREN=8 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+# vm: nproc 14 loadavg 1.06 1.06 1.22 1/404 753 kernel 7.0.14-linuxkit rustc 1.100.1 (20ddd0171 2026-11-25); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal:        4260916 kB MemAvailable:    3258748 kB
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 9 processes (9000 in all), 0 bystanders, 9007 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 11073, p50 12142, p95 12170, max 12174; all ended in 12174 ms
+table reads and runs of kill: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 112 filtered out; finished in 108.45s
+
+# vm after: loadavg 3.32 1.58 1.37 1/401 32974; processes left: 5; oom_kill 0; mem MemAvailable:    3252376 kB
+# exit 0; host after: 2027-01-02T12:16:33Z load { 4.79 4.28 4.65 }
+
+## c8-3
+# host: 2027-01-02T12:16:33Z load { 4.79 4.28 4.65 }
+# sources: 97ff0671a1d0d378a57d2d49209a3f9e04ea9f66 (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_CHILDREN=8 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+# vm: nproc 14 loadavg 2.96 1.56 1.36 1/405 753 kernel 7.0.14-linuxkit rustc 1.100.1 (20ddd0171 2026-11-25); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal:        4260916 kB MemAvailable:    3272560 kB
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 9 processes (9000 in all), 0 bystanders, 9007 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10722, p50 12127, p95 12156, max 12160; all ended in 12160 ms
+table reads and runs of kill: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 112 filtered out; finished in 106.59s
+
+# vm after: loadavg 1.17 1.32 1.30 1/402 32937; processes left: 5; oom_kill 0; mem MemAvailable:    3291016 kB
+# exit 0; host after: 2027-01-02T12:18:38Z load { 4.78 4.42 4.65 }
+
+## after-c8-4
+# host: 2027-01-02T12:18:38Z load { 4.78 4.42 4.65 }
+# sources: 85ccb066a5f36068f41d37a56fbd0e86428d42fe (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_CHILDREN=8 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+# vm: nproc 14 loadavg 1.23 1.33 1.30 1/404 753 kernel 7.0.14-linuxkit rustc 1.100.1 (20ddd0171 2026-11-25); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal:        4260916 kB MemAvailable:    3284596 kB
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 9 processes (9000 in all), 0 bystanders, 9007 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 11641, p50 11963, p95 11992, max 11996; all ended in 11996 ms
+table reads: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 111 filtered out; finished in 110.16s
+
+# vm after: loadavg 1.01 1.22 1.26 1/403 30102; processes left: 5; oom_kill 0; mem MemAvailable:    3279536 kB
+# exit 0; host after: 2027-01-02T12:20:54Z load { 5.54 5.40 5.06 }
+
+## after-c8-5
+# host: 2027-01-02T12:20:54Z load { 5.54 5.40 5.06 }
+# sources: 85ccb066a5f36068f41d37a56fbd0e86428d42fe (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_CHILDREN=8 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+# vm: nproc 14 loadavg 1.16 1.25 1.27 1/407 753 kernel 7.0.14-linuxkit rustc 1.100.1 (20ddd0171 2026-11-25); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal:        4260916 kB MemAvailable:    3313220 kB
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 9 processes (9000 in all), 0 bystanders, 9007 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 11674, p50 11845, p95 11874, max 11878; all ended in 11878 ms
+table reads: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 111 filtered out; finished in 108.86s
+
+# vm after: loadavg 1.01 1.15 1.23 1/403 29925; processes left: 5; oom_kill 0; mem MemAvailable:    3304644 kB
+# exit 0; host after: 2027-01-02T12:23:01Z load { 4.74 4.98 4.92 }
+
+## after-c8-6
+# host: 2027-01-02T12:23:01Z load { 4.74 4.98 4.92 }
+# sources: 85ccb066a5f36068f41d37a56fbd0e86428d42fe (git archive, no working tree)
+# KILL_ATTEMPTS=1000 KILL_CHILDREN=8 KILL_AFTER_MS=10000 cargo test --release -p ostro-agent --locked --test agent measure_ending_many_attempts_at_once -- --nocapture
+# vm: nproc 14 loadavg 0.93 1.13 1.22 1/406 753 kernel 7.0.14-linuxkit rustc 1.100.1 (20ddd0171 2026-11-25); open files 1048576; processes unlimited; oom_kill 0; mem MemTotal:        4260916 kB MemAvailable:    3309848 kB
+
+running 1 test
+test measure_ending_many_attempts_at_once has been running for over 60 seconds
+1000 attempts of 9 processes (9000 in all), 0 bystanders, 9007 processes on the machine, grace 10000 ms
+from the Kills to each result, ms: min 10983, p50 11728, p95 11838, max 11842; all ended in 11842 ms
+table reads: not counted
+test measure_ending_many_attempts_at_once ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 111 filtered out; finished in 104.75s
+
+# vm after: loadavg 1.14 1.14 1.21 1/403 29911; processes left: 5; oom_kill 0; mem MemAvailable:    3270016 kB
+# exit 0; host after: 2027-01-02T12:25:00Z load { 4.58 4.76 4.84 }
+
+# play stack started again: 8 containers

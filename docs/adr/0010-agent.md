@@ -205,6 +205,8 @@ What this replaces above:
   the process table takes 2 once for the whole agent. The limit is read by a system call too. It is still not checked
   on macOS, where the default limit of 256 would refuse a capacity above 46.
 - In "Known gaps", a kill no longer takes three runs of `kill`. The times given there were measured with them.
+  Measured again on the day of this change, 1,000 attempts ended in 10.7 to 12.1 s by system call and in 10.7 to
+  12.3 s with the program ([the record](../evidence/agent-kill-timing.md#2027-01-02-signals-by-system-call)).
 
 Whom the agent signals, in which order and when an end counts as confirmed are as they were. What is never signalled
 is refused once more in the one function through which every signal is sent (`send` in `crates/agent/src/procs.rs`);
