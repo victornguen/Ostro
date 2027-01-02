@@ -1752,9 +1752,9 @@ async fn build(storage: &Objects, answers: Vec<Answer>, at: SystemTime) -> Outco
 }
 
 /// 128 bits from the operating system, as hex.
-pub fn secret() -> std::io::Result<String> {
+pub fn secret() -> Result<String, getrandom::Error> {
     let mut bytes = [0u8; 16];
-    std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut bytes)?;
+    getrandom::fill(&mut bytes)?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 

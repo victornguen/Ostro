@@ -1,6 +1,7 @@
 # 0010. The agent
 
-Status: accepted, 2026-12-19. One point marked provisional below is not yet confirmed by the owner.
+Status: accepted, 2026-12-19; amended 2027-01-02, for how the agent sends signals (at the end). Two points marked
+provisional below are not yet confirmed by the owner.
 
 **The agent's process handling is still being revised.** What may change: how an attempt whose start record is not on
 disk yet is listed in `Up`; how the process table is read when one entry cannot be read or a process shows as ended
@@ -180,3 +181,36 @@ The start rate, the spool's cost and the time an attempt holds its slot are meas
 `docs/evidence/gate-start-rate.md`; the spool's one-write-at-a-time cap found there is changed by 0014. The kill path
 was timed only on empty tasks (about 22 ms from the result to the processes gone) and not under tasks that resist the
 soft signal. Its tests that end processes use real ones.
+
+## Amended by the owner, 2027-01-02: signals by system call, no `kill` program
+
+The agent sends its signals itself, with the system call, through the crate `rustix`. It ran the program `kill` before,
+because signalling a process it did not start needed a system call that "the rule against `unsafe` and the dependency
+list do not offer". That no longer holds: `rustix` has functions for it that are safe to call, its licence is on the
+list, and it was in `Cargo.lock` already, as a dependency of a build tool. `unsafe_code = "forbid"` stays.
+
+Why change it: the agent had to start a process in order to end one, which fails just when a machine is short of
+processes, memory or descriptors, and it ran whatever `PATH` called `kill`.
+
+What this replaces above:
+
+- "What a deployment must provide" no longer has a `kill` program. At start the agent asks by the call, with signal 0,
+  whether it may signal itself, and refuses to start if not, as under a sandbox that refuses the call. It no longer
+  asks about its own group: that is the same call, and in group 1 it would mean every process. Provisional, not yet
+  confirmed by the owner and not tried: it also refuses to start when its process group is outside its pid namespace,
+  where the group's id reads 0 and the agent could not tell its own group. This refusal is new. Starting it in a
+  session of its own (`setsid`) should be enough then.
+- The soft limit of open files is at least **4** per unit of `OSTRO_CAPACITY` plus 72, and 42 more with storage
+  settings. It was 10, for a run of `kill` took 8 descriptors while it started. An attempt may hold 3 now, and a read of
+  the process table takes 2 once for the whole agent. The limit is read by a system call too. It is still not checked
+  on macOS, where the default limit of 256 would refuse a capacity above 46.
+- In "Known gaps", a kill no longer takes three runs of `kill`. The times given there were measured with them.
+
+Whom the agent signals, in which order and when an end counts as confirmed are as they were. What is never signalled
+is refused once more in the one function through which every signal is sent (`send` in `crates/agent/src/procs.rs`);
+the question at start, which sends nothing, is the one call outside it. One thing is new: the call answers for each
+target. A target that is gone is fine, as before; anything else, such as "not permitted", is logged, at most once a
+minute for all ends together. It changes nothing else: only the process table says that a process is gone.
+
+On macOS the system answers "not permitted" for a group whose members have all ended and wait for their parents, so
+that line can appear there without a fault.

@@ -458,6 +458,5 @@ All else comes from [settings](/reference/settings#agent): `OSTRO_AGENT` and `OS
 stops on `SIGTERM` or Ctrl-C, ending every task it runs. The exit status is `0` after such a stop and `1` when it cannot
 start.
 
-It does not start unless it can read every process in the process table and run a `kill` that takes
-`kill -s NAME -- PID -PGID`. On Linux, `/proc` must be mounted without `hidepid`, and the soft limit of open files must
-cover the capacity.
+It does not start unless it can read every process in the process table and may send signals. On Linux, `/proc` must
+be mounted without `hidepid`, and the soft limit of open files must cover the capacity.

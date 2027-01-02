@@ -1034,8 +1034,8 @@ async fn a_task_that_ends_without_a_result_after_its_runner_host_was_lost_is_sti
 /// The attempts are started as usual, then ended by a `Kill` each, all sent at once: the agent ends each through the
 /// same `die` and `end` as when its lease runs out (leases count from each `Accepted`, so here they would not all end
 /// at one instant). An attempt's time runs from the first `Kill` to its result, which the agent sends once all of
-/// its processes are confirmed gone and the result is written to its spool. Table reads and runs of `kill` are not
-/// counted: they happen inside the agent's binary.
+/// its processes are confirmed gone and the result is written to its spool. Table reads are not counted: they happen
+/// inside the agent's binary.
 #[tokio::test]
 async fn measure_ending_many_attempts_at_once() {
     let setting = |name: &str, default: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
@@ -1101,7 +1101,7 @@ async fn measure_ending_many_attempts_at_once() {
         at(1.0),
         all.as_millis()
     );
-    println!("table reads and runs of kill: not counted");
+    println!("table reads: not counted");
     assert!(all_dead(&processes, WAIT).await, "outlived their end: {:?}", living(&processes));
 }
 
@@ -1394,34 +1394,6 @@ async fn a_configuration_the_server_would_refuse_is_refused_at_start() {
         assert!(log.contains(variable), "{log}");
         drop(std::fs::remove_dir_all(directory));
     }
-}
-
-/// Without a `kill` it could take work but never end it. The `PATH` keeps `ps`, which reads the process table outside
-/// Linux, so that the refusal is for `kill` alone.
-#[tokio::test]
-async fn an_agent_that_cannot_run_kill_refuses_to_start() {
-    let directory = directory("nokill");
-    let bin = directory.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink("/bin/ps", bin.join("ps")).unwrap();
-    let mut agent = Agent::start(&directory, &["http://127.0.0.1:1"], &[("PATH", bin.to_str().unwrap())], &[]);
-    let mut child = agent.child.take().unwrap();
-    let deadline = Instant::now() + WAIT;
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        if Instant::now() > deadline {
-            drop(child.kill());
-            panic!("started without kill");
-        }
-        sleep(Duration::from_millis(20)).await;
-    };
-    let log = std::fs::read_to_string(directory.join("agent.log")).unwrap();
-    drop(std::fs::remove_dir_all(directory));
-    assert!(!status.success());
-    assert!(log.contains("must be able to run a kill program"), "{log}");
-    assert!(!log.contains("must be able to read every process"), "refused for the process table: {log}");
 }
 
 /// Gives the directories their mode back, also when an assertion fails, so that they can be removed.

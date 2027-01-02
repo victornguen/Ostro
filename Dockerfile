@@ -27,8 +27,8 @@ COPY ui ./
 RUN npm run build
 
 FROM python:3.12-slim-bookworm
-# procps: the agent reads the process table and ends tasks with its `kill`. curl: the stack's setup script.
-RUN apt-get update && apt-get install -y --no-install-recommends procps curl && rm -rf /var/lib/apt/lists/*
+# For the stack's setup script.
+RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
 COPY --from=build /usr/local/bin/ostro-server /usr/local/bin/ostro-agent /usr/local/bin/ostro-example-task /usr/local/bin/
 COPY --chmod=755 examples/add-one.sh /usr/local/bin/
 COPY --from=console /src/ui/dist /usr/share/ostro/console

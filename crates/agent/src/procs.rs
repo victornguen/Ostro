@@ -4,7 +4,8 @@
 //! lead, which keep a child started through a shell even after its parent is gone. A child in a session of its own
 //! is found only while the process that started it lives: the agent therefore ends a task before it lets the task's
 //! process go. Everything found is stopped before it is killed, so that nothing can start another process unseen.
-//! `kill` sends the signals, as the agent has no other safe way to signal processes it did not start itself.
+//! The signals are system calls: no program is started to send one, which a machine short of processes, memory or
+//! descriptors could not do.
 //!
 //! A process is told apart from a later one with the same pid by when it started. On Linux that is its start time in
 //! clock ticks since boot, read from `/proc`, together with the boot's id: both come from the kernel's own count,
@@ -18,8 +19,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use rustix::io::Errno;
+use rustix::process::{Pid, Signal};
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
 use tokio::time::{Instant, sleep};
 
 /// How often the process table is read while processes are dying.
@@ -66,8 +68,9 @@ async fn read_table() -> io::Result<Table> {
 /// `ps` shows a process whose first thread has ended while others run as running, not as a zombie.
 #[cfg(not(target_os = "linux"))]
 async fn read_table() -> io::Result<Table> {
-    let output =
-        Command::new("ps").env("LC_ALL", "C").args(["-A", "-o", "pid=,ppid=,pgid=,stat=,lstart="]).output().await?;
+    let mut ps = tokio::process::Command::new("ps");
+    ps.env("LC_ALL", "C").args(["-A", "-o", "pid=,ppid=,pgid=,stat=,lstart="]);
+    let output = ps.output().await?;
     if !output.status.success() {
         return Err(io::Error::other(format!("ps failed: {}", output.status)));
     }
@@ -199,8 +202,8 @@ fn whole(table: &Table) -> io::Result<()> {
 /// that new members lead. A group is kept with its leader's start: once its id belongs to a live process that started
 /// otherwise, the group is gone (the kernel does not reuse the id of a group that has members) and is dropped.
 ///
-/// Never the agent's own group, the group of pid 1, nor the ids 0 and 1, whatever a record says: `kill` takes `-0` for
-/// its own group and `-1` for every process it may signal.
+/// Never the agent's own group, the group of pid 1, nor the ids 0 and 1, whatever a record says: the system call takes
+/// 0 for the caller's own group and -1 for every process it may signal.
 fn members(rows: &[Row], known: &[Proc], groups: &mut HashMap<u32, String>) -> Vec<Proc> {
     let me = std::process::id();
     let usable = |row: &&Row| row.pid > 1 && row.pid != me;
@@ -234,56 +237,87 @@ fn members(rows: &[Row], known: &[Proc], groups: &mut HashMap<u32, String>) -> V
     }
 }
 
-/// The one form in which the agent runs `kill`: a signal name, the end of the options, then pids and negative group
-/// ids. The check at start runs this form too.
-fn kill(name: &str, targets: &[String]) -> Command {
-    let mut kill = Command::new("kill");
-    kill.args(["-s", name, "--"]).args(targets);
-    kill
+/// Whom a signal is for: a process, or every process of a group, by its id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Process(u32),
+    Group(u32),
 }
 
-/// When the agent last said that it cannot run `kill`: once a minute for all ends together, not every round of each.
-static KILL_UNRUNNABLE_SAID: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+/// Sends one signal; a target that is gone by now is fine. Every signal that is sent passes here, and the ids that
+/// must never get one are refused here, right before the calls, whatever was found or recorded: 0 and 1 (group 1 is
+/// every process the agent may signal), the agent itself and its own group. An id too large for a pid is refused too:
+/// made one, it would be negative, and name a group.
+///
+/// Without a signal it only asks whether one could be sent (signal 0): what is refused can be tested without harm.
+fn send(target: Target, signal: Option<Signal>) -> io::Result<()> {
+    let (Target::Process(id) | Target::Group(id)) = target;
+    let own = match target {
+        Target::Process(_) => rustix::process::getpid(),
+        Target::Group(_) => rustix::process::getpgrp(),
+    };
+    let pid = i32::try_from(id).ok().and_then(Pid::from_raw);
+    let Some(pid) = pid.filter(|pid| !pid.is_init() && *pid != own) else {
+        return Err(io::Error::other("the agent never signals it"));
+    };
+    unless_gone(match (target, signal) {
+        (Target::Process(_), Some(signal)) => rustix::process::kill_process(pid, signal),
+        (Target::Group(_), Some(signal)) => rustix::process::kill_process_group(pid, signal),
+        (Target::Process(_), None) => rustix::process::test_kill_process(pid),
+        (Target::Group(_), None) => rustix::process::test_kill_process_group(pid),
+    })
+}
 
-/// Sends the signal to each; some may be gone by now, which is fine.
-async fn signal(name: &str, targets: impl IntoIterator<Item = String>) {
-    let targets: Vec<String> = targets.into_iter().collect();
-    if targets.is_empty() {
-        return;
+fn unless_gone(sent: Result<(), Errno>) -> io::Result<()> {
+    match sent {
+        Ok(()) | Err(Errno::SRCH) => Ok(()),
+        Err(error) => Err(io::Error::from_raw_os_error(error.raw_os_error())),
     }
-    // Its exit status is not looked at: `kill` fails when one target is gone by now, which is normal here. That it
-    // runs and takes this form is checked at start (`can_signal`).
-    let Err(error) = kill(name, &targets).output().await else { return };
-    let mut said = KILL_UNRUNNABLE_SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+}
+
+/// Sends the signal to each. One that cannot be signalled holds up no other.
+fn signal(signal: Signal, targets: impl IntoIterator<Item = Target>) {
+    /// When the agent last said that it could not send one: for all ends together, not every round of each.
+    static UNSENT_SAID: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    for target in targets {
+        if let Err(error) = send(target, Some(signal)) {
+            say_unsent(target, &error, &mut UNSENT_SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        }
+    }
+}
+
+/// At most once every `UNCONFIRMED_LOG`; `said` is when it last said so.
+fn say_unsent(target: Target, error: &io::Error, said: &mut Option<Instant>) {
     if said.is_none_or(|said| said.elapsed() >= UNCONFIRMED_LOG) {
-        tracing::error!("cannot run kill, so no task can be ended: {error}");
+        tracing::error!("cannot signal {target:?}, so its task may not end: {error}");
         *said = Some(Instant::now());
     }
 }
 
-/// Fails unless `kill` runs in the form the agent uses and succeeds with signal 0, which sends nothing, against the
-/// agent itself and its own group: without it no task could ever be ended, and every end would wait for ever.
+/// Fails unless the agent can send signals and tell its own group from others: no task could be ended otherwise, and
+/// every end would wait for ever. It asks about the agent itself, with signal 0, which sends nothing: a sandbox may
+/// refuse the system call. This is the one call outside `send`, which refuses the agent.
 pub async fn can_signal() -> io::Result<()> {
-    let me = std::process::id();
-    let table = read_table().await?;
-    let group = table.rows.iter().find(|row| row.pid == me).map(|row| row.pgid);
-    let group = group.ok_or_else(|| io::Error::other("the agent does not find itself in the process table"))?;
-    let targets = [me.to_string(), format!("-{group}")];
-    let output = kill("0", &targets).output().await?;
-    if !output.status.success() {
-        let said = String::from_utf8_lossy(&output.stderr);
-        return Err(io::Error::other(format!(
-            "kill -s 0 -- {}: {}: {}",
-            targets.join(" "),
-            output.status,
-            said.trim()
-        )));
-    }
-    Ok(())
+    knows_itself(&read_table().await?.rows, std::process::id())?;
+    rustix::process::test_kill_process(rustix::process::getpid())
+        .map_err(|error| io::Error::from_raw_os_error(error.raw_os_error()))
 }
 
-fn pids(procs: &[Proc]) -> impl Iterator<Item = String> + '_ {
-    procs.iter().map(|proc| proc.pid.to_string())
+/// A table of another pid namespace does not show the agent. A group outside the agent's own namespace reads 0, which
+/// `send` could not compare with: `getpgrp` must not be called then, as its result is taken for an id without a check.
+fn knows_itself(rows: &[Row], me: u32) -> io::Result<()> {
+    match rows.iter().find(|row| row.pid == me).map(|row| row.pgid) {
+        None => Err(io::Error::other("the agent does not find itself in the process table")),
+        Some(0) => Err(io::Error::other(
+            "the agent's process group is outside its pid namespace: start the agent in a session of its own, for \
+             example with setsid",
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
+fn processes(procs: &[Proc]) -> impl Iterator<Item = Target> + '_ {
+    procs.iter().map(|proc| Target::Process(proc.pid))
 }
 
 /// Asks the processes to stop, kills what is left after `grace`, and returns once none of them, and nothing they
@@ -318,7 +352,7 @@ async fn end_reading<T: Borrow<Table>, F: Future<Output = io::Result<T>>>(
     let mut failed = None;
     let mut seen_all = complete(table, &mut said);
     let mut known = still(table, roots, &mut groups);
-    signal("TERM", pids(&seen(table, &known))).await;
+    signal(Signal::TERM, processes(&seen(table, &known)));
     let soft_until = Instant::now() + grace;
     loop {
         if known.is_empty() && seen_all {
@@ -344,7 +378,7 @@ async fn end_reading<T: Borrow<Table>, F: Future<Output = io::Result<T>>>(
         if unseen.is_empty() {
             break;
         }
-        signal("STOP", pids(&seen(table, &unseen))).await;
+        signal(Signal::STOP, processes(&seen(table, &unseen)));
         stopped.extend(unseen);
     }
     loop {
@@ -356,7 +390,7 @@ async fn end_reading<T: Borrow<Table>, F: Future<Output = io::Result<T>>>(
             return Ok(());
         }
         let readable = seen(table, &stopped);
-        signal("KILL", kill_targets(&table.rows, &groups, &readable)).await;
+        signal(Signal::KILL, kill_targets(&table.rows, &groups, &readable));
         sleep(if readable.is_empty() { UNCONFIRMED_POLL } else { POLL }).await;
     }
 }
@@ -413,9 +447,10 @@ fn complete(table: &Table, said: &mut Option<Instant>) -> bool {
 
 /// The groups that have members in this read, then the processes. An empty group's id may soon be another
 /// process's.
-fn kill_targets(rows: &[Row], groups: &HashMap<u32, String>, stopped: &[Proc]) -> Vec<String> {
-    let live = groups.keys().filter(|group| rows.iter().any(|row| row.pgid == **group)).map(|g| format!("-{g}"));
-    live.chain(pids(stopped)).collect()
+fn kill_targets(rows: &[Row], groups: &HashMap<u32, String>, stopped: &[Proc]) -> Vec<Target> {
+    let live =
+        groups.keys().filter(|group| rows.iter().any(|row| row.pgid == **group)).map(|group| Target::Group(*group));
+    live.chain(processes(stopped)).collect()
 }
 
 #[cfg(target_os = "linux")]
@@ -518,6 +553,8 @@ mod tests {
     use std::process::Stdio;
     use std::sync::OnceLock;
 
+    use tokio::process::Command;
+
     fn alive(pid: u32) -> bool {
         let state = std::process::Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
         let state = String::from_utf8(state.stdout).unwrap();
@@ -600,7 +637,7 @@ mod tests {
         stranger.started = "Thu Jan  1 00:00:00 1970".into();
         ended_within(&[stranger], Duration::from_secs(5)).await;
         let survived = alive(pids[0]);
-        signal("KILL", pids.iter().map(u32::to_string)).await;
+        signal(Signal::KILL, pids.iter().copied().map(Target::Process));
         assert!(survived, "killed a process that is not the attempt's");
     }
 
@@ -624,7 +661,7 @@ mod tests {
         let (_child, pids) = tree("sleep 307 & wait", 2).await;
         let own = identify(pids[1], Some(pids[0])).await.unwrap();
         let other = identify(pids[1], Some(std::process::id())).await.unwrap();
-        signal("KILL", pids.iter().map(u32::to_string)).await;
+        signal(Signal::KILL, pids.iter().copied().map(Target::Process));
         assert!(own.is_some());
         assert!(other.is_none(), "found under another parent");
     }
@@ -633,8 +670,8 @@ mod tests {
         Row { pid, ppid, pgid, started: format!("s{pid}") }
     }
 
-    /// A record may name any group: one that is ours or pid 1's is never taken, nor are the ids that `kill` reads
-    /// as "my group" and "everybody". Rows only: nothing is signalled.
+    /// A record may name any group: one that is ours or pid 1's is never taken, nor are the ids that the system
+    /// call reads as "my group" and "everybody". Rows only: nothing is signalled.
     #[test]
     fn the_agents_own_group_and_that_of_pid_1_are_never_taken() {
         let (me, ours, theirs) = (std::process::id(), 4_000_000_001, 4_000_000_010);
@@ -657,7 +694,65 @@ mod tests {
     fn only_groups_with_members_in_the_latest_read_are_killed() {
         let rows = [row(4_000_000_021, 1, 4_000_000_020)];
         let groups: HashMap<u32, String> = [(4_000_000_020, "a".into()), (4_000_000_030, "b".into())].into();
-        assert_eq!(kill_targets(&rows, &groups, &[]), ["-4000000020"]);
+        assert_eq!(kill_targets(&rows, &groups, &[]), [Target::Group(4_000_000_020)]);
+    }
+
+    /// Whatever a caller asks for. Asked with signal 0, so that only this test fails when the refusal is gone, and
+    /// nothing is signalled.
+    #[test]
+    fn what_must_never_be_signalled_is_refused_right_before_the_call() {
+        let (me, ours) = (std::process::id(), rustix::process::getpgrp().as_raw_pid().cast_unsigned());
+        let mut refused = vec![Target::Process(me), Target::Group(ours)];
+        // `-1` and `-2` as an unsigned id, and the first id that is too large.
+        for id in [0, 1, u32::MAX, u32::MAX - 1, 1 << 31] {
+            refused.extend([Target::Process(id), Target::Group(id)]);
+        }
+        let reached: Vec<Target> = refused
+            .into_iter()
+            // An error of the system has a number: then the call was made.
+            .filter(|target| !matches!(send(*target, None), Err(error) if error.raw_os_error().is_none()))
+            .collect();
+        assert_eq!(reached, [], "a call was made for these");
+    }
+
+    /// The other side of the refusals: a process and a group that are not the agent's are signalled, and once they are
+    /// gone that is no error.
+    #[tokio::test]
+    async fn a_process_and_a_group_of_others_are_signalled_and_gone_is_no_error() {
+        for target in [Target::Process, Target::Group] {
+            let mut child = Command::new("sleep").arg("348").process_group(0).spawn().unwrap();
+            let target = target(child.id().unwrap());
+            send(target, Some(Signal::KILL)).unwrap();
+            let ended = tokio::time::timeout(Duration::from_secs(5), child.wait()).await.unwrap().unwrap();
+            assert!(!ended.success());
+            // Asked with signal 0: the id is free now, and may be somebody else's.
+            send(target, None).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_agent_that_does_not_know_itself_or_its_group_is_told_why() {
+        let rows = [row(1, 0, 1), row(70, 1, 0), row(71, 1, 1)];
+        assert!(knows_itself(&rows, 71).is_ok());
+        let said = knows_itself(&rows, 70).unwrap_err().to_string();
+        assert!(said.contains("outside its pid namespace") && said.contains("setsid"), "{said}");
+        let said = knows_itself(&rows, 72).unwrap_err().to_string();
+        assert!(said.contains("does not find itself"), "{said}");
+    }
+
+    /// Gone is what every end is after. Anything else, above all "not permitted", keeps a task alive: it is said, once
+    /// a minute.
+    #[test]
+    fn a_signal_that_is_not_sent_is_an_error_unless_its_target_is_gone_and_said_once_a_minute() {
+        assert!(unless_gone(Err(Errno::SRCH)).is_ok());
+        let refused = unless_gone(Err(Errno::PERM)).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        let mut said = None;
+        say_unsent(Target::Process(4_000_000_100), &refused, &mut said);
+        let first = said;
+        assert!(first.is_some(), "not said");
+        say_unsent(Target::Group(4_000_000_101), &refused, &mut said);
+        assert_eq!(said, first, "said again within a minute");
     }
 
     /// A process that cannot be read holds up only the confirmation: everything that can be read is signalled.
@@ -680,7 +775,7 @@ mod tests {
             tokio::select! {
                 ended = &mut end => {
                     let left = alive(pids[0]);
-                    signal("KILL", [pids[0].to_string()]).await;
+                    signal(Signal::KILL, [Target::Process(pids[0])]);
                     panic!("ended while a process could not be read ({ended:?}); the task's process alive: {left}");
                 }
                 () = sleep(POLL) => {}
@@ -885,7 +980,7 @@ mod tests {
         );
         ended.await.unwrap().unwrap();
         let left = alive(pids[0]);
-        signal("KILL", [pids[0].to_string()]).await;
+        signal(Signal::KILL, [Target::Process(pids[0])]);
         assert!(!left, "confirmed gone while it lived");
     }
 
@@ -906,7 +1001,7 @@ mod tests {
         let ended = tokio::time::timeout(Duration::from_secs(3), end).await;
         let reads = reads.load(std::sync::atomic::Ordering::SeqCst);
         let left = alive(pids[0]);
-        signal("KILL", [pids[0].to_string()]).await;
+        signal(Signal::KILL, [Target::Process(pids[0])]);
         assert!(ended.is_err(), "confirmed while a process could not be read");
         assert!(!left, "the task's process was not ended");
         // The soft phase (100 ms at 20 ms), the search for what to stop, then one read a second.
@@ -944,8 +1039,8 @@ mod tests {
                 }
             }
             // The first read after the failure ends the wait, the second finds whom to stop, and the third comes after
-            // they were stopped. In a grace that began again none is stopped yet. Counted in reads and not in time: a
-            // read and a signal start a program each, which on a busy machine takes seconds in all.
+            // they were stopped. In a grace that began again none is stopped yet. Counted in reads and not in time:
+            // outside Linux a read starts a program, which on a busy machine takes seconds in all.
             if failed.get().is_some_and(|failed| number == failed + 3) {
                 let state =
                     std::process::Command::new("ps").args(["-o", "stat=", "-p", &root.pid.to_string()]).output();
@@ -960,15 +1055,15 @@ mod tests {
         });
         ended.await.unwrap();
         let left: Vec<u32> = pids.iter().copied().filter(|pid| alive(*pid)).collect();
-        signal("KILL", left.iter().map(u32::to_string)).await;
+        signal(Signal::KILL, left.iter().copied().map(Target::Process));
         let terms = std::fs::read_to_string(&terms).unwrap_or_default().lines().count();
         std::fs::remove_dir_all(&directory).unwrap();
         assert!(left.is_empty(), "still alive: {left:?}");
         assert_eq!(terms, 1, "the soft signal was sent {terms} times");
         let stopped = stopped.get().expect("it ended before the third read after the failure");
         assert!(stopped.starts_with('T'), "the grace was waited again: the task is in state {stopped:?}");
-        // Nor was it waited without reading. Between two reads there is the pause of a second after the failed one, or
-        // at most one signal.
+        // Nor was it waited without reading. Between two reads there is at most the pause of a second after the
+        // failed one.
         assert!(gap.get() < grace, "the grace was waited again, without a read: {:?}", gap.get());
     }
 
@@ -1005,13 +1100,13 @@ mod tests {
         };
         if !alive(daemon) || descendants(pids[0]).await.contains(&daemon) {
             // Left alive, they would keep the test's output open.
-            signal("KILL", [daemon.to_string(), pids[0].to_string()]).await;
+            signal(Signal::KILL, [Target::Process(daemon), Target::Process(pids[0])]);
             panic!("the test needs a daemon apart from the task");
         }
         let root = identify(pids[0], None).await.unwrap().unwrap();
         ended_within(&[root], Duration::from_secs(1)).await;
         let survived = alive(daemon);
-        signal("KILL", [daemon.to_string()]).await;
+        signal(Signal::KILL, [Target::Process(daemon)]);
         std::fs::remove_dir_all(&directory).unwrap();
         assert!(survived, "the daemon was ended with its task: the gap is closed, so update the ADR and this test");
     }
@@ -1097,7 +1192,7 @@ mod tests {
             let stat = std::fs::read_to_string(format!("/proc/{}/stat", pids[0])).unwrap();
             let ticks = stat[stat.rfind(')').unwrap() + 1..].split_whitespace().nth(19).unwrap().to_owned();
             let again = identify(pids[0], None).await.unwrap();
-            signal("KILL", pids.iter().map(u32::to_string)).await;
+            signal(Signal::KILL, pids.iter().copied().map(Target::Process));
             assert_eq!(proc.started, format!("{}/{ticks}", boot.trim()));
             assert_eq!(again, Some(proc), "the same process read twice differs");
         }
@@ -1119,7 +1214,7 @@ mod tests {
                 Proc { pid: leader, started: "00000000-0000-0000-0000-000000000000/1".into(), leads_group: true };
             ended_within(&[earlier], Duration::from_secs(5)).await;
             let survived = alive(member);
-            signal("KILL", [member.to_string()]).await;
+            signal(Signal::KILL, [Target::Process(member)]);
             assert!(survived, "a record of another boot killed a live process");
         }
 

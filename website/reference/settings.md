@@ -546,7 +546,7 @@ The pool whose tasks this agent takes. A flow is compiled for one pool.
 How many tasks may run on this agent at once.
 
 - Default: `16`.
-- Allowed: a whole number up to 1000. On Linux the soft limit of open files must cover it: 10 files a task plus 72,
+- Allowed: a whole number up to 1000. On Linux the soft limit of open files must cover it: 4 files a task plus 72,
   and 42 more with object storage.
 - Wrong: the agent does not start. With `0` it is given no work.
 
