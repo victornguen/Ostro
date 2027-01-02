@@ -5,7 +5,7 @@ description: What the servers keep and for how long, the three settings that cha
 
 # How long data is kept
 
-The servers remove old data from their Postgres databases: days of the journal, ended runs in the history and days of [the record of who did what](/guides/audit). By default only the journal's days go. The servers remove nothing from the bucket.
+The servers remove old data from their databases: days of the journal, ended runs in the history and days of [the record of who did what](/guides/audit). By default only the journal's days go. The servers remove nothing from the bucket.
 
 ## What is kept, and for how long
 
@@ -31,7 +31,7 @@ Each setting is a whole number of days. Give every server the same.
 | [`OSTRO_KEEP_HISTORY_DAYS`](/reference/settings#ostro-keep-history-days) | 1 to 3650 | for ever |
 | [`OSTRO_KEEP_AUDIT_DAYS`](/reference/settings#ostro-keep-audit-days) | 1 to 3650 | for ever |
 
-A server reads them at start. Any other value stops the start, and the message names the setting and its range. The server then writes one line to its log with the ages that it goes by: `how long data is kept: where servers differ, the shortest counts for the journal, and the leader's for the rest`. With an age for the history and no `OSTRO_HISTORY_URL`, that line says `does not apply here: no OSTRO_HISTORY_URL`, and a warning follows.
+A server reads them at start. Any other value stops the start, and the message names the setting and its range. The server then writes one line to its log with the ages that it goes by: `how long data is kept: where servers differ, the shortest counts for the journal, and the leader's for the rest`. With the journal in [YugabyteDB](/guides/yugabytedb) the line ends `where servers differ, the leader's counts`. With an age for the history and no `OSTRO_HISTORY_URL`, that line says `does not apply here: no OSTRO_HISTORY_URL`, and a warning follows.
 
 Days are whole days in UTC. With 40, the day 41 days ago goes and the day 40 days ago stays. A run is as old as its end, by the clock of the history database.
 
@@ -62,7 +62,7 @@ The leader removes it: when its term begins and then every hour, beside its othe
 
 - Days of the journal and of the record go at most 8 in one transaction, the oldest first.
 - Runs leave the history 1,000 at a time, the oldest first, and no more in one transaction than have 20,000 tasks together. A run leaves whole, with its tasks and attempts.
-- A standby also drops old days of the journal, at most 8 after each of its snapshots, by its own setting.
+- In Postgres a standby also drops old days of the journal, at most 8 after each of its snapshots, by its own setting. In YugabyteDB it drops none.
 
 If the database cancels a batch of runs because it takes too long, half as many are tried, down to one run. While nothing has gone yet, this search does not count towards the 10 seconds. If one run alone takes too long, the history stops there, and the answer and the log name the run and its flow. The runs that ended after it wait too, until whoever runs the database [removes that run by hand](#remove-a-run-by-hand). Finding such a run holds up whoever writes the history for up to about 20 seconds. So on its own the leader then leaves the history alone for an hour, even when another kind of data brings it back after a minute. A `cleanup` tries at once. Each pass begins with 1,000 again.
 
@@ -74,7 +74,7 @@ Three checks can hold a removal back:
 
 The log says what went: `dropped old days of the journal`, `dropped old days of the audit record`, `removed old runs from the history` and `removed versions of flows that no run of the history uses`, each with how many. Nothing is logged if nothing went. A database that failed, or a table that is held, gives a warning that starts with `cannot`.
 
-Somebody who reads a table in a transaction that stays open, as a dump does, keeps its days from going. The leader waits up to 200 ms for the table, tries again after a minute and stays the leader.
+Somebody who reads a table in a transaction that stays open, as a dump does, keeps its days from going. The leader waits for the table, tries again after a minute and stays the leader. In Postgres it waits up to 200 ms. In YugabyteDB a wait ends later than its limit, a drop is tried three times, two seconds apart, and the leader's writes are held up for seconds.
 
 ### Remove a run by hand
 
@@ -165,7 +165,7 @@ The leader's own removals appear in the log and leave no row.
 
 Where the settings of servers differ, it depends on the kind:
 
-- **The journal:** the shortest age counts. The leader goes by its own setting, and a standby drops days of the journal by its own. To keep the journal for longer, set the longer age at every server before the data is that old.
+- **The journal:** in Postgres the shortest age counts. The leader goes by its own setting, and a standby drops days of the journal by its own. To keep the journal for longer, set the longer age at every server before the data is that old. In YugabyteDB the leader's age counts alone, since a standby removes no days there.
 - **The history and the record:** the leader's age counts. While a server leads that has none, they are kept for ever, and a leader without `OSTRO_HISTORY_URL` removes no runs. What a shorter age removed under one leader stays removed under the next.
 
 While servers are replaced, and after a roll-back:

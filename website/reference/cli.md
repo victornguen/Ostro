@@ -107,6 +107,12 @@ takes it: a standby refuses a change, and a server that has not read the
 [roles](/guides/roles) yet cannot say what you may do. Either way the next one is asked. The exit status is `0` on success and `1` on any error,
 which is written to standard error. There is no `--help`: run it with no arguments for the usage text.
 
+Before it sends a command to a server, the command line asks that server who leads. It gives the connection and that
+answer 5 seconds together, and passes over a server that cannot be reached or does not answer in that time. The command
+itself then has no time limit, since a leader may need long for it. `leader` and `audit`, which only read, also go on
+from a server that cannot read its database. If no server takes the command, you get what the last one said, for example
+`http://HOST:PORT gave no answer within 5s`.
+
 Where a command refuses, the message is the server's. These can come from any command that changes something:
 
 | Message | When |
@@ -302,7 +308,8 @@ An unknown name is refused with `the leader does not know this feature`.
 ostro-server leader
 ```
 
-Prints the leader's epoch, a tab, and its address, or `nobody leads`.
+Prints the leader's epoch, a tab, and its address, or `nobody leads`. A server that cannot read the lease within 1 second
+answers `the lease cannot be read`, and the next one is asked.
 
 ### put-role
 
@@ -381,6 +388,7 @@ Prints who changed what, the newest first, one line for each change: the number,
 | `limit: must be 1 to 1000` | the number is outside these limits |
 | `--before is what the last line of an answer says` | the value is not one that `audit` printed |
 | `the answer took too long: narrow the question, with another filter or a later time to begin at` | reading took longer than 5 seconds: give a later `--since` or a smaller `--limit`; a filter that matches few rows still reads every day |
+| `the journal's database did not answer` | the last server asked could not read its database. It gives the lease 1 second, so a server that is only busy can answer so too |
 
 ### cleanup
 

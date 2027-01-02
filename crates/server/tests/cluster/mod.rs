@@ -381,10 +381,12 @@ impl Forwarder {
                 tokio::spawn(async move {
                     let Ok(mut outbound) = tokio::net::TcpStream::connect(to).await else { return };
                     tokio::select! {
-                        _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                        biased; // one that fell silent stays so when the others move
+                        // Holds both ends open for as long as the forwarder is there. Postgres waits up to a minute for
+                        // one that was still logging in, and drops no database meanwhile.
+                        _ = silenced.changed() => while silenced.changed().await.is_ok() {},
                         _ = moved.changed() => {}
-                        // Holds both ends open.
-                        _ = silenced.changed() => std::future::pending().await,
+                        _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
                     }
                 });
             }
@@ -395,6 +397,14 @@ impl Forwarder {
     /// Passes nothing more on the connections that are open, and closes none, as when a host vanishes. New ones work.
     pub fn fall_silent(&self) {
         self.silent.send_replace(());
+    }
+
+    /// As [`Forwarder::fall_silent`], and nothing answers on new ones either, for as long as the listener is there.
+    pub async fn vanish(&self) -> TcpListener {
+        let nobody = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        self.fall_silent();
+        self.repoint(nobody.local_addr().unwrap().to_string());
+        nobody
     }
 
     pub fn repoint(&self, target: String) {
@@ -673,14 +683,30 @@ impl Drop for Tokens {
 
 /// The command line with these settings and no others of who it is: whether it succeeded, and what it said.
 pub fn command(cluster: &Cluster, env: &[(&str, &str)], arguments: &[&str]) -> (bool, String) {
+    let output = command_line(cluster, env, arguments).output().unwrap();
+    let said = String::from_utf8(output.stdout).unwrap() + &String::from_utf8(output.stderr).unwrap();
+    (output.status.success(), said)
+}
+
+/// The same for one that may never end: it is ended then.
+pub fn command_within(within: Duration, cluster: &Cluster, env: &[(&str, &str)], arguments: &[&str]) -> (bool, String) {
+    let mut command = command_line(cluster, env, arguments);
+    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let (mut out, mut err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let Some(status) = Process(child).wait(within) else { return (false, format!("it did not end in {within:?}")) };
+    let mut said = String::new();
+    std::io::Read::read_to_string(&mut out, &mut said).unwrap();
+    std::io::Read::read_to_string(&mut err, &mut said).unwrap();
+    (status.success(), said)
+}
+
+fn command_line(cluster: &Cluster, env: &[(&str, &str)], arguments: &[&str]) -> Command {
     let mut command = Command::new(SERVER);
     for name in ostro_blob::VARIABLES.iter().chain(&CALLERS) {
         command.env_remove(name);
     }
     command.args(arguments).env("OSTRO_SERVERS", cluster.addresses().join(",")).envs(env.iter().copied());
-    let output = command.output().unwrap();
-    let said = String::from_utf8(output.stdout).unwrap() + &String::from_utf8(output.stderr).unwrap();
-    (output.status.success(), said)
+    command
 }
 
 /// Repeats a command until a leader is there to take it.

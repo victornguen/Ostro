@@ -484,9 +484,12 @@ async fn upkeep(store: Store, keep: Keep, epoch: i64) {
 mod tests {
     use ostro_core::leader::Build;
     use serde_json::json;
+    use sqlx::PgPool;
     use tokio::sync::oneshot;
 
     use super::*;
+    use crate::keep::Ages;
+    use crate::node::tests::Scratch;
     use crate::views::tests::{flow, task};
 
     /// A message is for the stream whose `Up` the core has been given, not for the newest one the hub has: while the
@@ -547,6 +550,82 @@ mod tests {
             ended = led => panic!("the term ended: {ended:?}"),
             done = tokio::time::timeout(Duration::from_secs(10), test) => done.unwrap(),
         }
+    }
+
+    /// Somebody reads the journal and the record in a transaction that stays open, as a dump does, from before the term
+    /// until well into it. Meanwhile the leader makes the days ahead and drops old ones, as it does at the start of each
+    /// term, and none of that gets its lock. In YugabyteDB each try keeps the batches behind it for up to two seconds.
+    /// The record's day ahead is not tried: that waits for the next pass once the journal's could not be made.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_term_begins_and_goes_on_while_the_days_cannot_be_made_or_dropped() {
+        let Some(scratch) = Scratch::new("long_reader").await else { return };
+        let plain = scratch.store().await;
+        plain.keep_partitions().await.unwrap();
+        let db = PgPool::connect(&scratch.url).await.unwrap();
+        let days = "do $$ declare part text; begin
+                        foreach part in array array['fact', 'audit'] loop
+                            execute format('drop table %I', part || '_' || to_char(current_date + 7, 'YYYYMMDD'));
+                            execute format('create table %I partition of %I for values from (%L) to (%L)',
+                                           part || '_20200101', part, '2020-01-01Z', '2020-01-02Z');
+                        end loop;
+                    end $$";
+        sqlx::raw_sql(days).execute(&db).await.unwrap();
+        // So that upkeep tries to drop one of each.
+        assert_eq!(plain.old_fact_partitions(30).await.unwrap().gone, 1);
+        assert_eq!(plain.old_audit_partitions(1).await.unwrap().gone, 1);
+        let mut reader = db.begin().await.unwrap();
+        sqlx::raw_sql("select from fact; select from audit").execute(&mut *reader).await.unwrap();
+        // Postgres has one try for each lock, of 200 ms, and no pause after it.
+        let yugabyte = plain.database().unwrap().yugabyte;
+        let reads = Duration::from_secs(if yugabyte { 40 } else { 5 });
+
+        let own = Store::connect_as(&scratch.url, 0, "holder").await.unwrap();
+        let (begun, asked_at) = (Instant::now(), Instant::now());
+        let held = own.take_over("holder", "http://node.test", LEASE).await.unwrap().unwrap();
+        let follower = Follower::load(&plain).await.unwrap();
+        let (reads_of, mut asked) = mpsc::channel(1);
+        let (hub, (_stop, mut stopping)) = (Hub::new(reads_of), watch::channel(false));
+        let keep = Keep::new(Ages { audit: Some(1), ..Ages::default() }, None);
+        let led = lead(Term { own, held, asked_at }, (&plain, &keep), follower, &hub, &mut asked, &mut stopping);
+
+        let batches = async {
+            while hub.leader().is_none() {
+                sleep(Duration::from_millis(1)).await;
+            }
+            println!("it leads after {:?}", begun.elapsed());
+            let (_, inbox) = hub.leader().unwrap();
+            let (mut written, mut longest, mut behind) = (vec![Instant::now()], Duration::ZERO, Duration::ZERO);
+            while begun.elapsed() < reads {
+                let sent = Instant::now();
+                let (reply, answer) = oneshot::channel();
+                let input = Input::SetLimit { name: "l".into(), capacity: written.len() as u32 };
+                let by = Some(Actor { name: "a".into(), ..Actor::default() });
+                assert!(inbox.try_send(Command { input, reply: Some(reply), session: None, by }).is_ok());
+                answer.await.unwrap().unwrap();
+                behind = behind.max(sent.elapsed());
+                longest = longest.max(written.last().unwrap().elapsed());
+                written.push(Instant::now());
+                sleep(Duration::from_secs(1).saturating_sub(sent.elapsed())).await;
+            }
+            println!(
+                "{} batches in {reads:?}: {longest:?} at most from one written batch to the next, {behind:?} at most for one",
+                written.len() - 1
+            );
+            longest
+        };
+        // Or nothing would have been in the way of the batches, and all of this would say nothing.
+        let waited = crate::kit::until_upkeep_waits(&db);
+        let longest = tokio::select! {
+            ended = led => panic!("the term ended: {ended:?}"),
+            (longest, ()) = async { tokio::join!(batches, waited) } => longest,
+        };
+        // The reader was in the way of each.
+        let there = "select to_regclass('fact_20200101') is not null and to_regclass('audit_20200101') is not null
+                        and to_regclass('fact_' || to_char(current_date + 7, 'YYYYMMDD')) is null";
+        assert!(sqlx::query_scalar::<_, bool>(there).fetch_one(&db).await.unwrap());
+        assert!(longest < LEASE - Duration::from_secs(1), "{longest:?}");
+        reader.rollback().await.unwrap();
+        scratch.drop().await;
     }
 
     /// An output also has facts of what was due by then, so that there are facts says nothing of the call.

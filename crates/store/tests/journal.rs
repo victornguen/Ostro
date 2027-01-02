@@ -85,9 +85,16 @@ async fn last_seq(store: &Store) -> i64 {
 /// Returns once every one of these sessions waits for a lock, so the test knows the race is really on.
 /// Not for that of the notifications: a leader's store sends them by a session of its own, whatever its batches wait for.
 async fn waiting(observer: &sqlx::PgPool, holders: &[&str]) {
-    let names = holders.join("', '");
-    let which = format!("application_name in ('{names}') and query not like 'select pg_notify%'");
-    kit::until_waiting(observer, &which, holders.len() as i64).await;
+    kit::until_waiting(observer, &named(holders), holders.len() as i64).await;
+}
+
+/// The same for two that may be at two nodes, each with an observer there.
+async fn both_waiting(one: (&sqlx::PgPool, &str), other: (&sqlx::PgPool, &str)) {
+    kit::until_each_waits(&[(one.0, &named(&[one.1])), (other.0, &named(&[other.1]))]).await;
+}
+
+fn named(holders: &[&str]) -> String {
+    format!("application_name in ('{}') and query not like 'select pg_notify%'", holders.join("', '"))
 }
 
 /// Partitions are cut on UTC days, and the upkeep names them by the session's date. The store relies on sqlx opening
@@ -115,7 +122,9 @@ async fn a_database_time_zone_does_not_move_the_partitions() {
 #[tokio::test]
 async fn inv3_a_batch_is_fenced_by_epoch_and_previous_seq() {
     let Some(url) = database("fence").await else { return };
-    let (a, b) = (leader(&url, "journal-fence-a").await, leader(&url, "journal-fence-b").await);
+    // Each pair that meets comes from two nodes if there are two.
+    let url_2 = kit::second(&url);
+    let (a, b) = (leader(&url, "journal-fence-a").await, leader(&url_2, "journal-fence-b").await);
     let held = a.take_over("journal-fence-a", "a:1", LEASE).await.unwrap().unwrap();
     assert_eq!((held.epoch, held.last_seq), (1, 0));
     let now = held.now;
@@ -132,12 +141,13 @@ async fn inv3_a_batch_is_fenced_by_epoch_and_previous_seq() {
     // the second re-reads the row and finds the journal moved.
     let c = leader(&url, "journal-fence-c").await;
     let observer = sqlx::PgPool::connect(&url).await.unwrap();
+    let observer_2 = sqlx::PgPool::connect(&url_2).await.unwrap();
     let facts = [fact(now, b"3"), fact(now, b"4")];
     let mut row = observer.begin().await.unwrap();
     sqlx::query("select from core_lease for update").execute(&mut *row).await.unwrap();
     let (one, two, ()) =
         tokio::join!(b.append(2, 2, &facts, &[], &[], LEASE), c.append(2, 2, &facts, &[], &[], LEASE), async {
-            waiting(&observer, &["journal-fence-b", "journal-fence-c"]).await;
+            both_waiting((&observer_2, "journal-fence-b"), (&observer, "journal-fence-c")).await;
             row.rollback().await.unwrap();
         });
     let won = [&one, &two].iter().filter(|outcome| matches!(outcome, Ok(4))).count();
@@ -146,14 +156,14 @@ async fn inv3_a_batch_is_fenced_by_epoch_and_previous_seq() {
 
     // Two standbys taking over at the same moment: the second re-reads the row and finds the lease held.
     assert_eq!(b.append(2, 4, &[], &[], &[], Duration::ZERO).await.unwrap(), 4);
-    let (d, e) = (leader(&url, "journal-fence-d").await, leader(&url, "journal-fence-e").await);
+    let (d, e) = (leader(&url, "journal-fence-d").await, leader(&url_2, "journal-fence-e").await);
     let mut row = observer.begin().await.unwrap();
     sqlx::query("select from core_lease for update").execute(&mut *row).await.unwrap();
     let (one, two, ()) = tokio::join!(
         d.take_over("journal-fence-d", "d:1", LEASE),
         e.take_over("journal-fence-e", "e:1", LEASE),
         async {
-            waiting(&observer, &["journal-fence-d", "journal-fence-e"]).await;
+            both_waiting((&observer, "journal-fence-d"), (&observer_2, "journal-fence-e")).await;
             row.rollback().await.unwrap();
         }
     );
@@ -169,17 +179,20 @@ async fn inv3_a_batch_is_fenced_by_epoch_and_previous_seq() {
 }
 
 /// Writes and takeovers that meet at the lease's row, in both orders. The sessions are not named after the holder, so
-/// that it is the fence that decides and not that a takeover ends them.
+/// that it is the fence that decides and not that a takeover ends them. Who takes over does so from the other node if
+/// there are two.
 #[tokio::test]
 async fn inv3_of_a_batch_and_a_takeover_that_meet_the_later_sees_the_earlier() {
     let Some(url) = database("fence_meet").await else { return };
-    let (old, next) = (leader(&url, "journal-meet-a").await, leader(&url, "journal-meet-b").await);
+    let url_2 = kit::second(&url);
+    let (old, next) = (leader(&url, "journal-meet-a").await, leader(&url_2, "journal-meet-b").await);
     let now = old.take_over("journal-meet-a", "a:1", LEASE).await.unwrap().unwrap().now;
     let observer = sqlx::PgPool::connect(&url).await.unwrap();
+    let observer_2 = sqlx::PgPool::connect(&url_2).await.unwrap();
     sqlx::query("update core_lease set holder = 'gone'").execute(&observer).await.unwrap();
 
     // The takeover is first and not committed: the batch waits, and then finds the new epoch.
-    let mut takeover = observer.begin().await.unwrap();
+    let mut takeover = observer_2.begin().await.unwrap();
     let sql = "update core_lease set epoch = epoch + 1, holder = 'gone'";
     sqlx::query(sql).execute(&mut *takeover).await.unwrap();
     let key = [NewKey { flow: "f", key: "k", run: 7, generation: 1 }];
@@ -209,7 +222,7 @@ async fn inv3_of_a_batch_and_a_takeover_that_meet_the_later_sees_the_earlier() {
         });
         waiting(&observer, &["journal-meet-a"]).await;
         let (taken, batch) = tokio::join!(next.take_over("journal-meet-b", "b:1", LEASE), async {
-            waiting(&observer, &["journal-meet-a", "journal-meet-b"]).await;
+            both_waiting((&observer, "journal-meet-a"), (&observer_2, "journal-meet-b")).await;
             gate.rollback().await.unwrap();
             batch.await.unwrap()
         });
@@ -1131,6 +1144,40 @@ async fn upkeep_makes_the_days_of_both_tables() {
     store.keep_partitions().await.unwrap();
     let all = Some(Vec::from_iter(0..=7));
     assert_eq!((days("fact").await, days("audit").await), (all.clone(), all));
+    drop_database(&url).await;
+}
+
+/// A term begins with this. After YugabyteDB has lost a node, a statement that would make a table may not end for longer
+/// than a lease, also where the table is there. So none is sent then: here each of them fails, and says of which table.
+#[tokio::test]
+async fn keep_today_asks_for_no_lock_when_the_days_are_there() {
+    let Some(url) = database("today_there").await else { return };
+    let (store, pool) = (Store::connect(&url, 0, 1).await.unwrap(), sqlx::PgPool::connect(&url).await.unwrap());
+    let run = async |sql: String| {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&pool).await.unwrap();
+    };
+    for table in ["fact", "audit"] {
+        let makes = format!("function keep_{table}_partitions(days_ahead integer) returns void language plpgsql");
+        run(format!("create or replace {makes} as $$ begin raise exception 'a day of {table} is made'; end $$")).await;
+    }
+    store.keep_today().await.unwrap();
+    store.keep_partitions().await.unwrap();
+
+    // Only that of the table that lacks a day is called, and only if it is one of the days that are asked for. Those of
+    // the journal come first, so the record's are missing alone at first.
+    let sql = "select to_char(current_date + 7, 'YYYYMMDD'), to_char(current_date, 'YYYYMMDD')";
+    let (last, today): (String, String) = sqlx::query_as(sql).fetch_one(&pool).await.unwrap();
+    for table in ["audit", "fact"] {
+        run(format!("drop table {table}_{last}")).await;
+        store.keep_today().await.unwrap();
+        let made = store.keep_partitions().await.unwrap_err().to_string();
+        assert!(made.contains(&format!("a day of {table} is made")), "{made}");
+    }
+    for table in ["audit", "fact"] {
+        run(format!("drop table {table}_{today}")).await;
+        let made = store.keep_today().await.unwrap_err().to_string();
+        assert!(made.contains(&format!("a day of {table} is made")), "{made}");
+    }
     drop_database(&url).await;
 }
 

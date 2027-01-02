@@ -49,6 +49,7 @@ const SECTIONS: { en: string; ru: string; pages: Entry[] }[] = [
       ["learn/runs-and-attempts", "Runs and attempts", "Запуски и попытки"],
       ["learn/journal", "The journal", "Журнал"],
       ["learn/leader-and-standbys", "Leader and standbys", "Лидер и резервные узлы"],
+      ["learn/geo-distribution", "Several regions", "Несколько регионов"],
       ["learn/agents", "Agents", "Агенты"],
       ["learn/limits", "Limits and pools", "Лимиты и пулы"],
       ["learn/data", "How data moves between tasks", "Как данные переходят между задачами"],
@@ -76,6 +77,7 @@ const SECTIONS: { en: string; ru: string; pages: Entry[] }[] = [
       ["guides/audit", "Who did what", "Кто что сделал"],
       ["guides/retention", "How long data is kept", "Сколько хранятся данные"],
       ["guides/pause-a-schedule", "Pause a schedule", "Приостановить расписание"],
+      ["guides/yugabytedb", "Keep the journal in YugabyteDB", "Хранить журнал в YugabyteDB"],
     ],
   },
   {

@@ -34,13 +34,14 @@ These are read by `ostro-server serve`.
 ### OSTRO_DATABASE_URL
 
 The database that holds the [journal](/learn/journal), as a URL: Postgres, or YugabyteDB 2026.1 or later, which has been
-tried on one node only. A password may also come from a `.pgpass` file.
+tried on three nodes on one machine and not across regions: see [Keep the journal in YugabyteDB](/guides/yugabytedb).
+A password may also come from a `.pgpass` file.
 
 - Default: none. Required.
 - Wrong: without it the server does not start: `OSTRO_DATABASE_URL is not set`. At start the server creates its schema
   there, or brings it up to date.
-- A YugabyteDB needs three flags of its node and a colocated database, listed in record
-  `docs/adr/0036-the-journal-on-yugabytedb.md`. One that lacks something stops the start with
+- A YugabyteDB needs flags of its nodes and a colocated database: see
+  [Keep the journal in YugabyteDB](/guides/yugabytedb). One that lacks something stops the start with
   `this database cannot be used: ...`, which names all that is missing.
 - A server holds up to 14 connections to it: see [Connections a server holds](/learn/leader-and-standbys#connections-a-server-holds).
 
@@ -169,7 +170,8 @@ How many days of the [journal](/learn/journal) are kept. The leader removes a da
 - Default: `30`.
 - Allowed: a whole number of days, 30 to 3650.
 - Wrong: the server does not start: `OSTRO_KEEP_JOURNAL_DAYS is a whole number of days, 30 to 3650`.
-- Give every server the same. Where they differ, the shortest counts.
+- Give every server the same. Where they differ, the shortest counts in Postgres. In YugabyteDB the leader's counts
+  alone, since a standby removes no days there.
 
 ### OSTRO_KEEP_HISTORY_DAYS
 
@@ -428,7 +430,7 @@ The servers of the cluster, as URLs separated by commas, without spaces. Read by
 `ostro-server` command that talks to a cluster.
 
 - Default: `http://127.0.0.1:7400`.
-- Wrong: a server that cannot be reached is passed over. When none takes the command, it fails with the last error. An
+- Wrong: a server that cannot be reached, or does not answer within 5 seconds, is passed over. When none takes the command, it fails with the last error. An
   agent keeps trying.
 
 ### OSTRO_TOKEN_FILE

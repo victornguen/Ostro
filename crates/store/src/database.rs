@@ -102,14 +102,22 @@ async fn reads_committed(connection: &mut PgConnection) -> Result<bool, StoreErr
 async fn locks_tables(connection: &mut PgConnection) -> Result<bool, StoreError> {
     let words = |mode| format!("lock table pg_class in {mode} mode");
     match read(connection, &words("share row exclusive")).await {
-        // Whatever the code is that it has for it. If even the second is refused, the database is in trouble, and
-        // nothing is known of its locks.
-        Err(sqlx::Error::Database(_)) => {
+        // If even the second is refused, the database is in trouble, and nothing is known of its locks.
+        Err(sqlx::Error::Database(error)) if refuses_the_words(error.code().as_deref()) => {
             read(connection, &words("access share")).await?;
             Ok(false)
         }
         done => Ok(done.map(|()| true)?),
     }
+}
+
+/// Whether an error with this code is about the statement as it is written. A node without the flag answers `0A000`;
+/// the rule was written before one was seen, so it is all codes but those of a moment: a lost connection, a transaction
+/// to be made again, no room, a lock or a state that is not there yet, a statement or a session that was ended, and
+/// trouble of the database's own, as which YugabyteDB also tells that one of its servers did not answer in time.
+fn refuses_the_words(code: Option<&str>) -> bool {
+    let of_a_moment = ["08", "40", "53", "55", "57", "58", "XX"];
+    !code.is_some_and(|code| of_a_moment.iter().any(|class| code.starts_with(class)))
 }
 
 /// Has the database read a statement and not run it: what stands in a branch that never runs is read all the same,
@@ -233,6 +241,19 @@ mod tests {
         assert!(locks_tables(&mut session).await.unwrap());
         let set: String = sqlx::query_scalar("show check_function_bodies").fetch_one(&mut session).await.unwrap();
         assert_eq!(set, "off", "the session's own setting stays");
+    }
+
+    /// While YugabyteDB's masters change their leader a statement may be ended or fail, and the next one is answered. A
+    /// server that took that for a database without table locks would end, and say that a fit one cannot be used.
+    #[test]
+    fn only_a_refusal_of_the_words_says_that_tables_cannot_be_locked() {
+        // What it says of words that it does not have, and what others would.
+        for code in [Some("0A000"), Some("42601"), Some("25P01"), None] {
+            assert!(refuses_the_words(code), "{code:?}");
+        }
+        for code in ["57014", "57P01", "57P03", "40001", "40P01", "55P03", "08006", "53300", "58000", "XX000"] {
+            assert!(!refuses_the_words(Some(code)), "{code}");
+        }
     }
 
     #[test]

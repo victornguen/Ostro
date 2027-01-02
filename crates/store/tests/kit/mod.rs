@@ -61,6 +61,13 @@ pub async fn create(admin: &PgPool, name: &str) {
     sqlx::raw_sql(AssertSqlSafe(format!("create database {name}{how}"))).execute(admin).await.unwrap();
 }
 
+/// The same database by way of `TEST_DATABASE_URL_2`, which is another node of the same cluster, so that two who contend
+/// for something meet there from two nodes. Without that variable it is the address itself.
+pub fn second(url: &str) -> String {
+    let Ok(server) = std::env::var("TEST_DATABASE_URL_2") else { return url.to_owned() };
+    format!("{}/{}", server.rsplit_once('/').unwrap().0, url.rsplit_once('/').unwrap().1)
+}
+
 /// The database of this address.
 pub async fn drop(url: &str) {
     let (server, name) = url.rsplit_once('/').unwrap();
@@ -126,6 +133,12 @@ const KEEPS_OUT: &str = "(values ('AccessShareLock', '{AccessExclusiveLock}'::te
 /// for each table, also for one that is free: both are not granted. So a lock of a table counts only if another
 /// transaction has one that keeps it out. A row comes into the view only once it is waited for.
 pub async fn waiting(observer: &PgPool, which: &str) -> i64 {
+    waiting_beside(observer, which, 0).await
+}
+
+/// The same while so many others wait for whom `which` does not hold, as at another node of YugabyteDB: of sessions
+/// `pg_stat_activity` has only those of its own node, and of locks `pg_locks` has those of every node.
+async fn waiting_beside(observer: &PgPool, which: &str, others: i64) -> i64 {
     let named = format!(
         "select pid from pg_stat_activity where datname = current_database() and state = 'active'
            and pid <> pg_backend_pid() and ({which})"
@@ -147,15 +160,31 @@ pub async fn waiting(observer: &PgPool, which: &str) -> i64 {
                  select from locks h, {KEEPS_OUT}
                  where h.granted and h.relation = w.relation and h.by <> w.by
                    and k.wants = w.mode and h.mode = any(k.by))))
-         select least((select count(*) from ({named}) n), (select count(*) from waits))"
+         select least((select count(*) from ({named}) n), (select count(*) from waits) - {others})"
     );
     sqlx::query_scalar(AssertSqlSafe(sql)).fetch_one(&mut *session).await.unwrap()
 }
 
 /// Returns once so many of them wait, so that the test knows that the race is really on.
 pub async fn until_waiting(observer: &PgPool, which: &str, many: i64) {
+    until_waiting_beside(observer, which, many, 0).await;
+}
+
+/// The same for one of each of these, who are each asked for at the node where they are.
+pub async fn until_each_waits(sessions: &[(&PgPool, &str)]) {
+    for (observer, which) in sessions {
+        until_waiting_beside(observer, which, 1, sessions.len() as i64 - 1).await;
+    }
+}
+
+/// Returns once a leader's upkeep, which makes the days ahead and drops old ones, waits for somebody who has the journal.
+pub async fn until_upkeep_waits(observer: &PgPool) {
+    until_waiting(observer, "query like '%keep_fact_partitions(%' or query like '%drop_old_fact_days(%'", 1).await;
+}
+
+async fn until_waiting_beside(observer: &PgPool, which: &str, many: i64, others: i64) {
     let start = Instant::now();
-    while waiting(observer, which).await < many {
+    while waiting_beside(observer, which, others).await < many {
         assert!(start.elapsed() < Duration::from_secs(5), "not all of them waited for a lock: {which}");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }

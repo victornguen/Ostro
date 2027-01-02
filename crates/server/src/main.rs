@@ -8,6 +8,10 @@ mod gateway;
 mod hub;
 mod identity;
 mod keep;
+// Of the store's suites: what sees in either database that a session waits.
+#[cfg(test)]
+#[path = "../../store/tests/kit/mod.rs"]
+mod kit;
 mod leader;
 mod local;
 mod logs;
@@ -56,6 +60,10 @@ use crate::webhook::Webhook;
 const GRACE: Duration = Duration::from_secs(5);
 /// Reads the node has not answered yet.
 const READS: usize = 1000;
+/// How long a command waits for one server, until that has taken the connection and answered a first question. An agent
+/// waits as long. Above what that question may cost a server that is well: `outside::WITHIN`, for the service that says
+/// whose a token is, and `gateway::LEASE_READ`. Whoever raises one of them looks here too.
+const REACHED: Duration = Duration::from_secs(5);
 /// What is logged when `RUST_LOG` is not set. sqlx warns there of a key it does not know in a database's URL, with its
 /// value, and of a line it cannot read in a `.pgpass` file, with the line: either may be a password.
 const LOGGED: &str = "info,sqlx=warn,sqlx_postgres::options=error";
@@ -673,6 +681,30 @@ fn did_nothing(status: &tonic::Status) -> bool {
     ostro_proto::is_standby(status) || status.metadata().contains_key(ostro_proto::ROLES_UNREAD)
 }
 
+/// Whether to go on to the next node after this answer. What only reads, and what any node answers that can, does nothing
+/// at one that cannot, and then that has no mark to say so.
+fn next(command: &str, status: &tonic::Status) -> bool {
+    did_nothing(status) || (matches!(command, "leader" | "audit") && status.code() == tonic::Code::Unavailable)
+}
+
+/// A client of the server at this address, once that itself has answered anything at all. A server that is cut off refuses
+/// nothing and answers nothing, and the system may wait for it for minutes. The call that the command is for has no limit
+/// of its own, as a leader may need long for it, and whoever gave it up would not know what came of it. So another one
+/// goes first, which changes nothing and takes no server long.
+async fn reach(server: &str, bearer: Bearer) -> anyhow::Result<ControlClient<InterceptedService<Channel, Bearer>>> {
+    let reached = async {
+        let channel = Endpoint::from_shared(server.to_owned())?.connect().await?;
+        let mut client = ControlClient::with_interceptor(channel, bearer);
+        match client.leader(proto::LeaderRequest {}).await {
+            // No server sent this: the connection itself failed, as behind a proxy whose server is gone.
+            Err(status) if std::error::Error::source(&status).is_some() => Err(status.into()),
+            _ => anyhow::Ok(client), // a refusal is an answer too
+        }
+    };
+    let reached = tokio::time::timeout(REACHED, reached).await;
+    reached.with_context(|| format!("{server} gave no answer within {REACHED:?}"))?.with_context(|| server.to_owned())
+}
+
 /// Tries every node, because only the leader accepts changes.
 async fn control(command: &str, arguments: &[&str]) -> anyhow::Result<()> {
     // Once, before any node is asked: after a standby's refusal the command is sent again. The description is read once
@@ -697,16 +729,15 @@ async fn control(command: &str, arguments: &[&str]) -> anyhow::Result<()> {
     };
     let (mut last, mut older) = (None, false);
     for server in servers.split(',') {
-        let connect = async { Endpoint::from_shared(server.to_owned())?.connect().await };
-        let client = match connect.await {
-            Ok(channel) => ControlClient::with_interceptor(channel, bearer.clone()),
+        let client = match reach(server, bearer.clone()).await {
+            Ok(client) => client,
             Err(error) => {
-                last = Some(anyhow::Error::from(error).context(server.to_owned()));
+                last = Some(error);
                 continue;
             }
         };
         match ask(client, command, &arguments).await {
-            Err(error) if error.downcast_ref::<tonic::Status>().is_some_and(did_nothing) => {
+            Err(error) if error.downcast_ref::<tonic::Status>().is_some_and(|status| next(command, status)) => {
                 last = Some(error);
             }
             // A build from before the call answers so, with no words, leading or not: the next one may lead.

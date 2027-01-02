@@ -14,8 +14,8 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::Code;
 
 use crate::cluster::{
-    Cluster, FakeAgent, Forwarder, TestAgent, address, ask, client, enable_feature, flow, put_flow, trigger,
-    trigger_with,
+    Cluster, FakeAgent, Forwarder, TestAgent, address, ask, client, command_within, enable_feature, flow, put_flow,
+    trigger, trigger_with,
 };
 
 const ONE: [(&str, &[&str]); 1] = [("only", &[])];
@@ -744,4 +744,182 @@ async fn a_node_whose_read_of_the_journal_is_never_answered_leads_again() {
     println!("it led {took:?} after the silence");
     assert!(took < Duration::from_secs(50), "{took:?}\n{log}");
     assert!(log.contains("cannot read the journal") && log.contains("no answer within 35s"), "{log}");
+}
+
+/// A cluster with a flow `f`, one server whose database has vanished, and the one that leads, by their numbers. The
+/// others have to be kept until the end: with them the database would come back, or refuse at once.
+async fn without_its_database(name: &str) -> Option<(Cluster, usize, usize, (Forwarder, tokio::net::TcpListener))> {
+    let mut cluster = Cluster::start(name, &[]).await?;
+    put_flow(&cluster.addresses(), flow("f", &ONE, None)).await;
+    let (leader, _) = cluster.lease().await.unwrap();
+    let (lost, url) = ((leader + 1) % 3, cluster.url.clone());
+    let forwarder = Forwarder::start(address(&url)).await;
+    cluster.servers[lost].kill();
+    cluster.url = forwarder.url(&url);
+    cluster.servers[lost] = cluster.server(lost);
+    cluster.url = url;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while client_of(&cluster, lost).await.is_none() {
+        assert!(Instant::now() < deadline, "the server does not start:\n{}", cluster.log(lost));
+        sleep(Duration::from_millis(50)).await;
+    }
+    let nobody = forwarder.vanish().await;
+    Some((cluster, lost, leader, (forwarder, nobody)))
+}
+
+/// Who leads, as this server says it.
+async fn client_of(cluster: &Cluster, server: usize) -> Option<String> {
+    let channel = tonic::transport::Endpoint::from_shared(cluster.addresses()[server].clone()).unwrap();
+    let mut client = proto::control_client::ControlClient::new(channel.connect().await.ok()?);
+    Some(client.leader(proto::LeaderRequest {}).await.ok()?.into_inner().address)
+}
+
+/// Whoever looks for the leader asks one server after the other, and may come to this one first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_standby_whose_database_vanished_says_soon_that_it_does_not_lead() {
+    let Some((cluster, lost, _, _kept)) = without_its_database("vanished").await else { return };
+    let at = &cluster.addresses()[lost];
+    let soon = Duration::from_secs(3);
+    let role = || proto::GrantRequest { subject: "group:g".into(), role: "viewer".into() };
+    let (flow, key) = (|| "f".to_owned(), || "k".to_owned());
+    for (what, refused) in [
+        ("Trigger", {
+            let request = proto::TriggerRequest { flow: flow(), key: key(), params_json: String::new() };
+            timeout(soon, client(at).trigger(request)).await.map(|answer| answer.map(drop))
+        }),
+        ("SetPaused", {
+            let request = proto::SetPausedRequest { flow: flow(), paused: true };
+            timeout(soon, client(at).set_paused(request)).await.map(|answer| answer.map(drop))
+        }),
+        ("Grant", timeout(soon, client(at).grant(role())).await.map(|answer| answer.map(drop))),
+        ("Cleanup", {
+            let request = proto::CleanupRequest { dry_run: true, ..Default::default() };
+            timeout(soon, client(at).cleanup(request)).await.map(|answer| answer.map(drop))
+        }),
+        ("Attach", {
+            let (_silent, messages) = mpsc::channel::<FromAgent>(1);
+            timeout(soon, client(at).attach(ReceiverStream::new(messages))).await.map(|answer| answer.map(drop))
+        }),
+    ] {
+        let refused = refused.unwrap_or_else(|_| panic!("{what}: no answer")).unwrap_err();
+        assert!(ostro_proto::is_standby(&refused), "{what}: {refused:?}");
+    }
+    // These two change nothing and are no refusal of a standby: any server answers them that can read.
+    let who = timeout(soon, client(at).leader(proto::LeaderRequest {})).await.expect("Leader: no answer");
+    assert_eq!(who.unwrap_err().code(), Code::Unavailable);
+    let record = timeout(soon, client(at).get_audit(proto::GetAuditRequest::default())).await;
+    assert_eq!(record.expect("GetAudit: no answer").unwrap_err().code(), Code::Unavailable);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_goes_on_from_a_server_whose_database_vanished() {
+    let Some((cluster, lost, leader, _kept)) = without_its_database("vanished_command").await else { return };
+    let servers = [lost, leader].map(|server| cluster.addresses()[server].clone()).join(",");
+    for (arguments, says) in
+        [(&["trigger", "f", "k"][..], "created"), (&["leader"], &cluster.addresses()[leader]), (&["audit"], "Trigger")]
+    {
+        let start = Instant::now();
+        let env = [("OSTRO_SERVERS", servers.as_str())];
+        let (succeeded, said) = command_within(Duration::from_secs(60), &cluster, &env, arguments);
+        println!("{arguments:?} took {:?}", start.elapsed());
+        assert!(succeeded && said.contains(says), "{arguments:?}: {said}");
+        assert!(start.elapsed() < Duration::from_secs(5), "{arguments:?}: {:?}", start.elapsed());
+    }
+}
+
+/// As a server in a region that is cut off: nothing refuses, and nothing answers. One address takes connections and
+/// says nothing, the other does not even take them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_goes_on_from_an_address_that_never_answers() {
+    let Some(cluster) = Cluster::start("cut_off", &[]).await else { return };
+    put_flow(&cluster.addresses(), flow("f", &ONE, None)).await;
+    let (leader, _) = cluster.lease().await.unwrap();
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let full = tokio::net::TcpSocket::new_v4().unwrap();
+    full.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let full = full.listen(1).unwrap();
+    // Its queue has room for a few that nobody accepts. To the next one the system says nothing.
+    let mut waiting = vec![];
+    while let Ok(taken) =
+        timeout(Duration::from_millis(500), tokio::net::TcpStream::connect(full.local_addr().unwrap())).await
+    {
+        waiting.push(taken.unwrap());
+        assert!(waiting.len() < 1000, "it takes every connection");
+    }
+    for (key, listener) in [("silent", &silent), ("full", &full)] {
+        let servers = format!("http://{},{}", listener.local_addr().unwrap(), cluster.addresses()[leader]);
+        let start = Instant::now();
+        let env = [("OSTRO_SERVERS", servers.as_str())];
+        let (succeeded, said) = command_within(Duration::from_secs(20), &cluster, &env, &["trigger", "f", key]);
+        println!("{key}: {:?}", start.elapsed());
+        assert!(succeeded && said.contains("created"), "{key}: {said}");
+        assert!(start.elapsed() < Duration::from_secs(8), "{key}: {:?}", start.elapsed());
+    }
+}
+
+/// As a proxy does whose server is gone. Nothing was sent by then that changes anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_goes_on_from_an_address_that_closes_the_connection() {
+    let Some(cluster) = Cluster::start("closes", &[]).await else { return };
+    put_flow(&cluster.addresses(), flow("f", &ONE, None)).await;
+    let (leader, _) = cluster.lease().await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let servers = format!("http://{},{}", listener.local_addr().unwrap(), cluster.addresses()[leader]);
+    let closes = tokio::spawn(async move {
+        loop {
+            drop(listener.accept().await.unwrap());
+        }
+    });
+    let env = [("OSTRO_SERVERS", servers.as_str())];
+    let (succeeded, said) = command_within(Duration::from_secs(20), &cluster, &env, &["trigger", "f", "k"]);
+    assert!(succeeded && said.contains("created"), "{said}");
+    closes.abort();
+}
+
+/// It was asked while it led, and its term is over before it knows that it cannot write. By then another leads.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_roles_at_a_leader_whose_database_vanished_goes_on_to_the_next_one() {
+    let Some(mut cluster) = Cluster::start("vanished_leader", &[]).await else { return };
+    put_flow(&cluster.addresses(), flow("f", &ONE, None)).await;
+    let (_, epoch) = cluster.lease().await.unwrap();
+    cluster.servers.iter_mut().for_each(cluster::Process::kill);
+    let url = cluster.url.clone();
+    let forwarder = Forwarder::start(address(&url)).await;
+    cluster.url = forwarder.url(&url);
+    cluster.servers[0] = cluster.server(0);
+    cluster.url = url;
+    let (_, epoch) = cluster.leader(epoch).await;
+    for other in [1, 2] {
+        cluster.servers[other] = cluster.server(other);
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    for server in 0..3 {
+        while client_of(&cluster, server).await.is_none() {
+            assert!(Instant::now() < deadline, "server {server} does not start:\n{}", cluster.log(server));
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+    assert_eq!(cluster.lease().await, Some((0, epoch)));
+    let _nobody = forwarder.vanish().await;
+
+    let asked = Instant::now();
+    let at = &cluster.addresses()[0];
+    let (mut grants, mut cleans) = (client(at), client(at));
+    let grant = proto::GrantRequest { subject: "group:g".into(), role: "viewer".into() };
+    let granted = tokio::spawn(async move { grants.grant(grant).await.map(drop) });
+    let cleaned = tokio::spawn(async move { cleans.cleanup(proto::CleanupRequest::default()).await.map(drop) });
+    let servers = cluster.addresses().join(",");
+    let env = [("OSTRO_SERVERS", servers.as_str())];
+    let arguments = ["grant", "group:data-eng", "viewer"];
+    let (succeeded, said) = command_within(Duration::from_secs(60), &cluster, &env, &arguments);
+    println!("the command took {:?}", asked.elapsed());
+    for (what, refused) in [("Grant", granted), ("Cleanup", cleaned)] {
+        let refused = refused.await.unwrap().unwrap_err();
+        assert!(ostro_proto::is_standby(&refused), "{what}: {refused:?}");
+    }
+    assert!(succeeded, "{said}");
+    let (next, _) = cluster.leader(epoch).await;
+    assert_ne!(next, 0);
+    let roles = client(&cluster.addresses()[next]).get_access(proto::GetAccessRequest {}).await.unwrap().into_inner();
+    assert_eq!(roles.grants.iter().map(|grant| grant.subject.as_str()).collect::<Vec<_>>(), ["group:data-eng"]);
 }

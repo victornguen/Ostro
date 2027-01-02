@@ -53,8 +53,6 @@ use crate::{logs, past, signin};
 const TURNS: usize = 2;
 /// How long a request may wait for its turn. With what follows it stays below the 10 s the app waits for an answer.
 const TURN: Duration = Duration::from_secs(5);
-/// How long the lease row may take to read.
-const LEASE_READ: Duration = Duration::from_secs(1);
 /// How long a request may take in all, its body included: one that never ends must not be waited for.
 pub const REQUEST: Duration = Duration::from_secs(30);
 /// How long the leader may take to tell its agents, and how long what it said, or that it said nothing, is kept.
@@ -373,11 +371,11 @@ impl Pages {
         read: impl FnOnce(Leads, Reply) -> Read + Send + 'static,
     ) -> Result<(Answer, Option<LeaderInfo>), Status> {
         // Before the turn: a database that does not answer must not make the node look busy.
-        let leader = match timeout(LEASE_READ, self.gateway.store.leader()).await {
-            Ok(Ok(leader)) => leader,
-            failed => {
+        let leader = match self.gateway.lease().await {
+            Ok(leader) => leader,
+            Err(error) => {
                 if let Some(times) = self.unread.happened() {
-                    warn!(times, "cannot read the lease: {failed:?}");
+                    warn!(times, "cannot read the lease: {error}");
                 }
                 return Err(Status::unavailable(
                     "the journal's database did not answer, so this server cannot say who leads",

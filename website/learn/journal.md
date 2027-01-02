@@ -19,7 +19,7 @@ Not everything is a fact. Which agents are connected, lease renewals, deadlines 
 
 ## Sequence numbers
 
-The journal is a table in Postgres. Each row is one fact: its sequence number, its time, its kind and the JSON bytes. The numbers have no gaps. Whoever reads the journal folds fact after fact in order. A reader that finds a gap, a kind it does not know, or a fact that does not fit the state stops. It does not fold past it.
+The journal is a table in Postgres, or [in YugabyteDB](/guides/yugabytedb). Each row is one fact: its sequence number, its time, its kind and the JSON bytes. The numbers have no gaps. Whoever reads the journal folds fact after fact in order. A reader that finds a gap, a kind it does not know, or a fact that does not fit the state stops. It does not fold past it.
 
 A single row, the [lease](/learn/leader-and-standbys#the-lease), says who leads and what the last sequence number is.
 

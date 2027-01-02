@@ -242,9 +242,10 @@ async fn inv3_a_change_of_roles_with_an_old_epoch_writes_nothing() {
     assert!(matches!(other.change_access(2, &super_user(), &asker()).await, Err(StoreError::Fenced(2))));
     assert_eq!(plain.access().await.unwrap(), before);
 
-    // One that waits for the lease row while another core takes it finds the new epoch there.
+    // One that waits for the lease row while another core takes it, from another node if there are two, finds the new
+    // epoch there.
     let pool = PgPool::connect(&url).await.unwrap();
-    let mut takeover = pool.begin().await.unwrap();
+    let mut takeover = PgPool::connect(&kit::second(&url)).await.unwrap().begin().await.unwrap();
     sqlx::query("update core_lease set epoch = 3").execute(&mut *takeover).await.unwrap();
     let (change, by) = (super_user(), asker());
     let (late, ()) = tokio::join!(plain.change_access(2, &change, &by), async {

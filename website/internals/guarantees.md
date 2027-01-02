@@ -31,11 +31,11 @@ Held by `inv1_the_server_runs_no_user_code` in `crates/server/tests/no_python.rs
 
 ### 2. Nothing is sent before its facts are committed
 
-A task is offered to a worker only after the decision to offer it is committed to Postgres.
+A task is offered to a worker only after the decision to offer it is committed to the journal's database, Postgres or [YugabyteDB](/guides/yugabytedb).
 
 Held by `inv2_nothing_is_sent_before_its_facts_are_committed`, which holds the leader's lease row in the database so that no batch can commit, and sees that nothing leaves, and by the simulator.
 
-The limit: "committed" means committed to the Postgres that you gave it. The leader asks for synchronous commit, which waits for a standby of Postgres only if the database has a synchronous one. Nothing checks at start that it does.
+The limit: "committed" means committed to the database that you gave it. The leader asks for synchronous commit, which in Postgres waits for a standby only if the database has a synchronous one. Nothing checks at start that it does.
 
 ### 3. An old leader writes nothing
 

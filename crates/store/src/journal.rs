@@ -505,7 +505,8 @@ impl Store {
         self.make_partitions(DAYS_AHEAD).await
     }
 
-    /// The same for today alone, which is all that a term needs to begin. It takes no lock if they are there.
+    /// The same for today alone, which is all that a term needs to begin. If they are there it takes no lock and only
+    /// reads.
     pub async fn keep_today(&self) -> Result<(), StoreError> {
         self.make_partitions(0).await
     }
@@ -514,9 +515,11 @@ impl Store {
         // In memory nothing is split by day.
         let Journal::Postgres(pool) = &self.journal else { return Ok(()) };
         // Each in a transaction of its own: while one waits for a lock, the other's must not be held.
-        for sql in ["select keep_fact_partitions($1)", "select keep_audit_partitions($1)"] {
+        for (table, make) in
+            [("fact", "select keep_fact_partitions($1)"), ("audit", "select keep_audit_partitions($1)")]
+        {
             let mut tries = self.tries();
-            while let Err(error) = pool.run(async |c| sqlx::query(sql).bind(days_ahead).execute(c).await).await {
+            while let Err(error) = pool.run(async |c| make_missing(c, table, make, days_ahead).await).await {
                 tries.again(error.into()).await?;
             }
         }
@@ -559,6 +562,24 @@ impl Store {
         let Journal::Postgres(pool) = &self.journal else { return Ok(OldDays::default()) };
         Ok(pool.run(async |c| sqlx::query_as(sql).bind(days).fetch_one(c).await).await?)
     }
+}
+
+/// Calls the function `make` if the table lacks one of the days. The function would find out by itself, but by a change of
+/// the schema for each day: after YugabyteDB has lost a node such a statement does not end for longer than a lease, also
+/// where the day is there, while the catalog can be read as soon as rows can be written.
+async fn make_missing(
+    connection: &mut PgConnection,
+    table: &str,
+    make: &'static str,
+    days_ahead: i32,
+) -> Result<(), sqlx::Error> {
+    // The days and their names as the function has them.
+    let sql = "select bool_or(to_regclass($1 || '_' || to_char(current_date + n, 'YYYYMMDD')) is null)
+               from generate_series(0, $2) n";
+    if sqlx::query_scalar(sql).bind(table).bind(days_ahead).fetch_one(&mut *connection).await? {
+        sqlx::query(make).bind(days_ahead).execute(connection).await?;
+    }
+    Ok(())
 }
 
 /// Notifies of commits, until the last clone of the leader's store is gone. Not in the batch's own transaction: Postgres

@@ -8,7 +8,7 @@ use ostro_core::leader::Input;
 use ostro_core::model::RunId;
 use ostro_proto::v2::control_server::Control;
 use ostro_proto::v2::{self as proto, from_agent};
-use ostro_store::{AccessChange, Actor, AuditFilter, Store, StoreError};
+use ostro_store::{AccessChange, Actor, AuditFilter, LeaderInfo, Store, StoreError};
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
@@ -28,6 +28,9 @@ const UNREAD: usize = 10_000;
 /// The most rows of the audit record in one answer, and how many there are if nobody says.
 const MOST_AUDIT: u32 = 1_000;
 const AUDIT: u32 = 100;
+/// How long the lease row may take to read, far shorter than the store itself waits for a connection: whoever asks may
+/// only be looking for the leader, and another server can answer.
+const LEASE_READ: Duration = Duration::from_secs(1);
 /// How long a new stream may stay silent before its `Up`: each one holds a task and a connection.
 const FIRST: Duration = Duration::from_secs(5);
 
@@ -45,9 +48,26 @@ fn stepped_down() -> Status {
     Status::unavailable("the leader stepped down; the change may or may not have been made")
 }
 
+/// The answer where the database did not answer and nothing was done for certain. If the term of this epoch is over by now,
+/// as it soon is without the database, it is the refusal of a standby, so that whoever asked goes on to the next leader.
+fn not_done(hub: &Hub, epoch: i64, said: &str) -> Status {
+    match hub.leader() {
+        Some((now, _)) if now == epoch => Status::unavailable(said),
+        _ => ostro_proto::standby(),
+    }
+}
+
 impl Gateway {
     async fn inbox(&self) -> Result<mpsc::Sender<Command>, Status> {
         Ok(self.term().await?.1)
+    }
+
+    /// Who leads, as the database says it, or why this server cannot tell.
+    pub async fn lease(&self) -> Result<Option<LeaderInfo>, String> {
+        match timeout(LEASE_READ, self.store.leader()).await {
+            Ok(leader) => leader.map_err(|error| error.to_string()),
+            Err(_) => Err(format!("no answer within {LEASE_READ:?}")),
+        }
     }
 
     /// The leader's epoch and inbox, or the refusal of a standby that names the leader if it knows one.
@@ -55,7 +75,7 @@ impl Gateway {
         if let Some(term) = self.hub.leader() {
             return Ok(term);
         }
-        Err(match self.store.leader().await {
+        Err(match self.lease().await {
             Ok(Some(leader)) => ostro_proto::standby_of(&leader.address),
             _ => ostro_proto::standby(),
         })
@@ -83,10 +103,11 @@ impl Gateway {
     ) -> Answered<proto::Done> {
         let by = caller.actor()?;
         let (epoch, _) = self.term().await?;
-        let store = self.store.clone();
+        let (store, hub) = (self.store.clone(), self.hub.clone());
         // A task of its own, since a client that goes away ends its request: the change could be made and nobody told
         // of it, neither the log nor this server's copy.
-        let made = tokio::spawn(async move { make_change(&store, epoch, (&caller, &by), &access, change).await });
+        let made =
+            tokio::spawn(async move { make_change((&store, &hub), epoch, (&caller, &by), &access, change).await });
         made.await.map_err(|_| stepped_down())??;
         Ok(Response::new(proto::Done {}))
     }
@@ -104,13 +125,17 @@ impl Gateway {
         wire::check_name("flow", &flow)?;
         wire::check_name("key", &key)?;
         let params = wire::params(params_json)?;
-        self.inbox().await?; // a standby need not read anything
+        let inbox = self.inbox().await?; // a standby need not read anything
         // Keys of runs that finished long ago are only in the store, which the leader does not read. A key that is
         // not there yet is in the leader's state, and the leader prefers that.
-        let existing = self.store.find_key(&flow, &key).await.map_err(|error| {
-            warn!("cannot read the run keys: {error}");
-            Status::unavailable("the journal's database did not answer, and nothing was changed")
-        })?;
+        let existing = tokio::select! {
+            existing = self.store.find_key(&flow, &key) => existing.map_err(|error| {
+                warn!("cannot read the run keys: {error}");
+                Status::unavailable("the journal's database did not answer, and nothing was changed")
+            })?,
+            // The term is over, as it soon is without the database. The leader was given nothing yet.
+            () = inbox.closed() => return Err(ostro_proto::standby()),
+        };
         match self.decide(Input::Trigger { flow, key, params, existing, partition }, by).await? {
             Answer::Run { run, existed } => Ok((run, existed)),
             other => Err(unexpected(other)),
@@ -150,7 +175,7 @@ impl Drop for Cut {
 }
 
 async fn make_change(
-    store: &Store,
+    (store, hub): (&Store, &Hub),
     epoch: i64,
     (caller, by): (&Principal, &Actor),
     access: &Access,
@@ -179,7 +204,7 @@ async fn make_change(
         }
         Err(error) => {
             warn!("cannot change roles or grants: {error}");
-            return Err(Status::unavailable("the journal's database did not answer, and nothing was changed"));
+            return Err(not_done(hub, epoch, "the journal's database did not answer, and nothing was changed"));
         }
     };
     if !changed.anything {
@@ -199,7 +224,12 @@ async fn make_change(
 
 /// The row first and alone, and then what it says was asked for: nothing goes for a caller who is not on record. Without
 /// `by` nothing goes at all.
-async fn clean_up((store, keep): (&Store, &Keep), epoch: i64, ages: &Ages, by: Option<&Actor>) -> Result<Pass, Status> {
+async fn clean_up(
+    (store, hub, keep): (&Store, &Hub, &Keep),
+    epoch: i64,
+    ages: &Ages,
+    by: Option<&Actor>,
+) -> Result<Pass, Status> {
     let Some(by) = by else { return Ok(keep.pass((store, Some(epoch)), ages, true).await) };
     let details = json!({"journal_days": ages.journal, "history_days": ages.history, "audit_days": ages.audit});
     match store.record_cleanup(epoch, by, details).await {
@@ -211,7 +241,7 @@ async fn clean_up((store, keep): (&Store, &Keep), epoch: i64, ages: &Ages, by: O
         }
         Err(error) => {
             warn!("cannot record a cleanup: {error}");
-            return Err(Status::unavailable("the journal's database did not answer, and nothing was removed"));
+            return Err(not_done(hub, epoch, "the journal's database did not answer, and nothing was removed"));
         }
     }
     info!(caller = by.name, proven = by.proven, ?ages, "asked to remove what is older than it is kept");
@@ -364,7 +394,7 @@ impl Control for Gateway {
     }
 
     async fn leader(&self, _: Request<proto::LeaderRequest>) -> Answered<proto::LeaderReply> {
-        let leader = self.store.leader().await.map_err(|error| {
+        let leader = self.lease().await.map_err(|error| {
             warn!("cannot read the lease: {error}");
             Status::unavailable("the lease cannot be read")
         })?;
@@ -454,6 +484,12 @@ impl Control for Gateway {
         }
         let before = before.map(|place| (place.at_ms, place.id));
         let filter = AuditFilter { actor, action, target, since: since_ms, before };
+        // A page may take longer than it may take to find out that the database is gone, and that another server is to be
+        // asked.
+        self.lease().await.map_err(|error| {
+            warn!("cannot read the record of who did what: {error}");
+            Status::unavailable("the journal's database did not answer")
+        })?;
         let page = self.store.audit(&filter, limit).await.map_err(|error| {
             warn!("cannot read the record of who did what: {error}");
             match error {
@@ -490,11 +526,11 @@ impl Control for Gateway {
         }
         // Also for a dry run: many at once would be in the way of the server's other work.
         let turn = self.keep.turn().ok_or_else(|| Status::aborted("a cleanup is under way"))?;
-        let (store, keep) = (self.store.clone(), self.keep.clone());
+        let (store, hub, keep) = (self.store.clone(), self.hub.clone(), self.keep.clone());
         // A task of its own, as for a change of roles: what is on record as asked for is also done.
         let done = tokio::spawn(async move {
             let _turn = turn;
-            clean_up((&store, &keep), epoch, &ages, by.as_ref()).await
+            clean_up((&store, &hub, &keep), epoch, &ages, by.as_ref()).await
         });
         let Pass { journal, history, audit } = done.await.map_err(|_| stepped_down())??;
         let [journal, history, audit] = [journal, history, audit].map(|went| Some(cleaned(went)));
@@ -504,5 +540,42 @@ impl Control for Gateway {
     async fn get_my_access(&self, request: Request<proto::GetMyAccessRequest>) -> Answered<proto::MyAccess> {
         let (caller, access) = asked(&request)?;
         Ok(Response::new(access.shown(&caller).await?))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use sqlx::PgPool;
+    use tokio::time::Instant;
+
+    use super::*;
+    use crate::node::tests::Scratch;
+
+    /// A leader that lost its database reads the key for as long as its pool waits, and its term is over before that.
+    /// Whoever asked must not wait for the rest: another server leads soon, and nothing was handed to this one.
+    #[tokio::test]
+    async fn a_trigger_does_not_wait_for_its_key_longer_than_the_term_lasts() {
+        let Some(scratch) = Scratch::new("key_read").await else { return };
+        let (reads, _reads) = mpsc::channel(1);
+        let hub = Arc::new(Hub::new(reads));
+        let (inbox, commands) = mpsc::channel(1);
+        hub.set_leader(Some((1, inbox)));
+        let gateway = Gateway { store: scratch.store().await, hub, keep: Keep::default() };
+        let db = PgPool::connect(&scratch.url).await.unwrap();
+        let mut lock = db.begin().await.unwrap();
+        sqlx::raw_sql("lock table run_key in access exclusive mode").execute(&mut *lock).await.unwrap();
+        let term = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            gateway.hub.set_leader(None);
+            drop(commands);
+            Instant::now()
+        };
+        let (made, ended) = tokio::join!(gateway.create("f".into(), "k".into(), "", None, None), term);
+        let refused = made.unwrap_err();
+        assert!(ostro_proto::is_standby(&refused), "{refused:?}");
+        assert!(ended.elapsed() < Duration::from_secs(1), "{:?}", ended.elapsed());
+        lock.rollback().await.unwrap();
+        scratch.drop().await;
     }
 }

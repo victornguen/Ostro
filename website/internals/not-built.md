@@ -57,6 +57,6 @@ description: What %product% does not have yet, so that you can judge whether it 
 
 - **Real flows.** The check that was to port the 20 hardest flows is blocked: no flow repository was available.
 - **More than one machine.** See [Measurements](/internals/measurements).
-- **YugabyteDB beyond one node.** The journal can be in YugabyteDB, but it was tried on one node only, with the store's tests and with two servers by hand. Nothing shows yet that the system runs across regions.
+- **Several regions.** The journal can be in [YugabyteDB](/guides/yugabytedb), and [a node was stopped](/learn/geo-distribution#what-was-measured) on three nodes on one machine. No test had more than one machine, a delay between nodes, a lost region or two lost nodes, and a server takes one database address. Nothing shows yet that the system runs across regions.
 
 What is built and checked is in [Guarantees](/internals/guarantees).

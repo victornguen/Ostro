@@ -1,0 +1,161 @@
+ERROR:  database "ostro_live" is being accessed by other users
+DETAIL:  There is 1 other session using the database.
+ERROR:  database "ostro_live" already exists
+put-flow chain True 
+put-flow tick True 
+leads: (3, 'a') masters: ostro-yb-2
+  C1: slow run 12884901889 (12884901889	created), its tasks ('running', {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']})
+  C1: watched, 36 of 42 calls made a run; last: 25769803812	created
+C1: stopped ostro-yb-1 (took 0.4 s); led a at ostro-yb-1, masters ostro-yb-1, tablet ostro-yb-2; epoch 3 -> 6 (b leads); longest without a made run 27.2 s, slowest call 7.0 s, 6 of 42 calls failed; leases taken 3 (expected 1); first leading again at 10.3 s; the taker stepped down before leading: no; stepped down after leading: 2  <-- NOT AS EXPECTED; slow run succeeded, its task before the stop ['running', '1'], tasks at the end {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']}
+    +4.9 s a: stepped down (the lease ran out on this node's clock)
+    +10.3 s b: leading
+    +10.3 s b: took the lease
+    +16.0 s b: stepped down (the lease ran out on this node's clock)
+    +17.3 s b: leading
+    +17.3 s b: took the lease
+    +23.1 s b: stepped down (the lease ran out on this node's clock)
+    +25.3 s b: leading
+    +25.3 s b: took the lease
+    a call at +0.4 s failed after 4.5 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+    a call at +4.9 s failed after 2.0 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+    a call at +23.1 s failed after 2.1 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+  A1: slow run 25769803814 (25769803814	created), its tasks ('running', {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']})
+  A1: watched, 100 of 100 calls made a run; last: 25769803914	created
+A1: stopped ostro-yb-3 (took 0.3 s); led b at ostro-yb-2, masters ostro-yb-2, tablet ostro-yb-2; epoch 6 -> 6 (b leads); longest without a made run 1.1 s, slowest call 0.1 s, 0 of 100 calls failed; leases taken 0 (expected 0); first leading again at - s; the taker stepped down before leading: no; stepped down after leading: 0; slow run succeeded, its task before the stop ['running', '1'], tasks at the end {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']}
+  B1: slow run 25769803916 (25769803916	created), its tasks ('running', {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']})
+  B1: watched, 83 of 87 calls made a run; last: 30064771155	created
+B1: stopped ostro-yb-2 (took 0.3 s); led b at ostro-yb-2, masters ostro-yb-1, tablet ostro-yb-2; epoch 6 -> 7 (a leads); longest without a made run 16.9 s, slowest call 4.3 s, 4 of 87 calls failed; leases taken 1 (expected 1); first leading again at 15.5 s; the taker stepped down before leading: no; stepped down after leading: 0; slow run succeeded, its task before the stop ['running', '1'], tasks at the end {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['succeeded', '1'], 'total': ['running', '1']}
+    +4.6 s b: stepped down (the lease ran out on this node's clock)
+    +15.5 s a: leading
+    +15.5 s a: took the lease
+    a call at +0.3 s failed after 4.3 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+    a call at +4.6 s failed after 4.0 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+    a call at +12.7 s failed after 4.1 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+  D1: slow run 30064771157 (30064771157	created), its tasks ('running', {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']})
+  D1: watched, 94 of 96 calls made a run; last: 34359738452	created
+D1: stopped ostro-yb-2 (took 0.3 s); led a at ostro-yb-1, masters ostro-yb-2, tablet ostro-yb-1; epoch 7 -> 8 (a leads); longest without a made run 7.3 s, slowest call 4.2 s, 2 of 96 calls failed; leases taken 1 (expected 0); first leading again at 15.8 s; the taker stepped down before leading: no; stepped down after leading: 0  <-- NOT AS EXPECTED; slow run succeeded, its task before the stop ['running', '1'], tasks at the end {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']}
+    +14.5 s a: stepped down (the lease ran out on this node's clock)
+    +15.8 s a: leading
+    +15.8 s a: took the lease
+    a call at +10.3 s failed after 4.2 s: Error: code: 'The service is currently unavailable', message: "the leader stepped down; th
+    a call at +14.5 s failed after 2.0 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+    a call at +14.5 s failed after 2.0 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+  E1: slow run 34359738454 (34359738454	created), its tasks ('running', {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']})
+  E1: watched, 88 of 94 calls made a run; last: 42949673043	created
+E1: stopped ostro-yb-3 (took 0.4 s); led a at ostro-yb-1, masters ostro-yb-3, tablet ostro-yb-1; epoch 8 -> 10 (b leads); longest without a made run 13.3 s, slowest call 4.2 s, 6 of 94 calls failed; leases taken 2 (expected 0); first leading again at 9.8 s; the taker stepped down before leading: no; stepped down after leading: 1  <-- NOT AS EXPECTED; slow run succeeded, its task before the stop ['running', '1'], tasks at the end {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']}
+    +9.7 s a: stepped down (the lease ran out on this node's clock)
+    +9.8 s b: leading
+    +9.8 s b: took the lease
+    +14.7 s b: stepped down (the lease ran out on this node's clock)
+    +16.9 s b: leading
+    +16.9 s b: took the lease
+    a call at +5.4 s failed after 4.2 s: Error: code: 'The service is currently unavailable', message: "the leader stepped down; th
+    a call at +9.7 s failed after 0.0 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+    a call at +16.7 s failed after 0.1 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+  C2: slow run 42949673045 (42949673045	created), its tasks ('running', {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']})
+  C2: watched, 82 of 89 calls made a run; last: 47244640338	created
+C2: stopped ostro-yb-2 (took 0.2 s); led b at ostro-yb-2, masters ostro-yb-2, tablet ostro-yb-1; epoch 10 -> 11 (a leads); longest without a made run 16.7 s, slowest call 4.2 s, 7 of 89 calls failed; leases taken 1 (expected 1); first leading again at 15.6 s; the taker stepped down before leading: no; stepped down after leading: 0; slow run succeeded, its task before the stop ['running', '1'], tasks at the end {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']}
+    +4.4 s b: stepped down (the lease ran out on this node's clock)
+    +15.6 s a: leading
+    +15.6 s a: took the lease
+    a call at +0.2 s failed after 4.2 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+    a call at +4.4 s failed after 2.0 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+    a call at +14.6 s failed after 2.0 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+  A2: slow run 47244640340 (47244640340	created), its tasks ('running', {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']})
+  A2: watched, 100 of 100 calls made a run; last: 47244640440	created
+A2: stopped ostro-yb-3 (took 0.2 s); led a at ostro-yb-1, masters ostro-yb-1, tablet ostro-yb-1; epoch 11 -> 11 (a leads); longest without a made run 1.3 s, slowest call 0.3 s, 0 of 100 calls failed; leases taken 0 (expected 0); first leading again at - s; the taker stepped down before leading: no; stepped down after leading: 0; slow run succeeded, its task before the stop ['running', '1'], tasks at the end {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['succeeded', '1'], 'total': ['running', '1']}
+  B2: slow run 47244640442 (47244640442	created), its tasks ('running', {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']})
+  B2: watched, 41 of 45 calls made a run; last: 51539607593	created
+B2: stopped ostro-yb-1 (took 1.4 s); led a at ostro-yb-1, masters ostro-yb-2, tablet ostro-yb-1; epoch 11 -> 12 (b leads); longest without a made run 18.7 s, slowest call 5.1 s, 4 of 45 calls failed; leases taken 1 (expected 1); first leading again at 16.7 s; the taker stepped down before leading: no; stepped down after leading: 0; slow run succeeded, its task before the stop ['running', '1'], tasks at the end {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']}
+    +4.5 s a: stepped down (the lease ran out on this node's clock)
+    +16.7 s b: leading
+    +16.7 s b: took the lease
+    a call at +1.4 s failed after 5.1 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+    a call at +6.6 s failed after 4.0 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+    a call at +14.6 s failed after 2.0 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+  D2: slow run 51539607595 (51539607595	created), its tasks ('running', {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']})
+  D2: watched, 47 of 47 calls made a run; last: 51539607642	created
+D2: stopped ostro-yb-1 (took 0.3 s); led b at ostro-yb-2, masters ostro-yb-1, tablet ostro-yb-2; epoch 12 -> 12 (b leads); longest without a made run 5.0 s, slowest call 5.0 s, 0 of 47 calls failed; leases taken 0 (expected 0); first leading again at - s; the taker stepped down before leading: no; stepped down after leading: 0; slow run succeeded, its task before the stop ['running', '1'], tasks at the end {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']}
+  E2: slow run 51539607644 (51539607644	created), its tasks ('running', {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']})
+  E2: watched, 92 of 96 calls made a run; last: 55834574930	created
+E2: stopped ostro-yb-3 (took 0.6 s); led b at ostro-yb-2, masters ostro-yb-3, tablet ostro-yb-2; epoch 12 -> 13 (b leads); longest without a made run 8.6 s, slowest call 4.5 s, 4 of 96 calls failed; leases taken 1 (expected 0); first leading again at 17.4 s; the taker stepped down before leading: no; stepped down after leading: 0  <-- NOT AS EXPECTED; slow run succeeded, its task before the stop ['running', '1'], tasks at the end {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']}
+    +15.1 s b: stepped down (the lease ran out on this node's clock)
+    +17.4 s b: leading
+    +17.4 s b: took the lease
+    a call at +10.6 s failed after 4.5 s: Error: code: 'The service is currently unavailable', message: "the leader stepped down; th
+    a call at +15.1 s failed after 0.0 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+    a call at +17.1 s failed after 0.0 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+  C3: slow run 55834574932 (55834574932	created), its tasks ('running', {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']})
+  C3: watched, 84 of 88 calls made a run; last: 60129542228	created
+C3: stopped ostro-yb-2 (took 1.3 s); led b at ostro-yb-2, masters ostro-yb-2, tablet ostro-yb-2; epoch 13 -> 14 (a leads); longest without a made run 16.8 s, slowest call 4.0 s, 4 of 88 calls failed; leases taken 1 (expected 1); first leading again at 16.6 s; the taker stepped down before leading: no; stepped down after leading: 0; slow run succeeded, its task before the stop ['running', '1'], tasks at the end {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']}
+    +4.6 s b: stepped down (the lease ran out on this node's clock)
+    +16.6 s a: leading
+    +16.6 s a: took the lease
+    a call at +1.3 s failed after 3.3 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+    a call at +4.6 s failed after 4.0 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+    a call at +12.6 s failed after 4.0 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+  A3: slow run 60129542230 (60129542230	created), its tasks ('running', {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']})
+  A3: watched, 83 of 89 calls made a run; last: 64424509523	created
+A3: stopped ostro-yb-3 (took 1.3 s); led a at ostro-yb-1, masters ostro-yb-1, tablet ostro-yb-3; epoch 14 -> 15 (b leads); longest without a made run 16.9 s, slowest call 5.5 s, 6 of 89 calls failed; leases taken 1 (expected 0); first leading again at 16.0 s; the taker stepped down before leading: no; stepped down after leading: 0  <-- NOT AS EXPECTED; slow run succeeded, its task before the stop ['running', '1'], tasks at the end {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']}
+    +4.7 s a: stepped down (the lease ran out on this node's clock)
+    +16.0 s b: leading
+    +16.0 s b: took the lease
+    a call at +1.3 s failed after 5.5 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+    a call at +6.8 s failed after 4.0 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+    a call at +15.9 s failed after 0.0 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+  B3: slow run 64424509525 (64424509525	created), its tasks ('running', {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']})
+  B3: watched, 84 of 88 calls made a run; last: 68719476820	created
+B3: stopped ostro-yb-2 (took 0.3 s); led b at ostro-yb-2, masters ostro-yb-1, tablet ostro-yb-2; epoch 15 -> 16 (a leads); longest without a made run 16.8 s, slowest call 4.3 s, 4 of 88 calls failed; leases taken 1 (expected 1); first leading again at 15.6 s; the taker stepped down before leading: no; stepped down after leading: 0; slow run succeeded, its task before the stop ['running', '1'], tasks at the end {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']}
+    +4.6 s b: stepped down (the lease ran out on this node's clock)
+    +15.5 s a: took the lease
+    +15.6 s a: leading
+    a call at +0.3 s failed after 4.3 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+    a call at +4.6 s failed after 4.0 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+    a call at +12.7 s failed after 4.0 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+  D3: slow run 68719476822 (68719476822	created), its tasks ('running', {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']})
+  D3: watched, 100 of 100 calls made a run; last: 68719476922	created
+D3: stopped ostro-yb-2 (took 0.4 s); led a at ostro-yb-1, masters ostro-yb-2, tablet ostro-yb-3; epoch 16 -> 16 (a leads); longest without a made run 2.0 s, slowest call 1.0 s, 0 of 100 calls failed; leases taken 0 (expected 0); first leading again at - s; the taker stepped down before leading: no; stepped down after leading: 0; slow run succeeded, its task before the stop ['running', '1'], tasks at the end {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']}
+  E3: slow run 68719476924 (68719476924	created), its tasks ('running', {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']})
+  E3: watched, 99 of 99 calls made a run; last: 68719477023	created
+E3: stopped ostro-yb-3 (took 0.7 s); led a at ostro-yb-1, masters ostro-yb-3, tablet ostro-yb-1; epoch 16 -> 16 (a leads); longest without a made run 2.1 s, slowest call 1.1 s, 0 of 99 calls failed; leases taken 0 (expected 0); first leading again at - s; the taker stepped down before leading: no; stepped down after leading: 0; slow run succeeded, its task before the stop ['running', '1'], tasks at the end {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']}
+  C4: slow run 68719477025 (68719477025	created), its tasks ('running', {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']})
+  C4: watched, 34 of 44 calls made a run; last: 73014444066	created
+C4: stopped ostro-yb-1 (took 1.2 s); led a at ostro-yb-1, masters ostro-yb-1, tablet ostro-yb-1; epoch 16 -> 17 (b leads); longest without a made run 33.2 s, slowest call 5.6 s, 10 of 44 calls failed; leases taken 1 (expected 1); first leading again at 31.5 s; the taker stepped down before leading: no; stepped down after leading: 0; slow run succeeded, its task before the stop ['running', '1'], tasks at the end {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']}
+    +4.8 s a: stepped down (the lease ran out on this node's clock)
+    +31.4 s b: took the lease
+    +31.5 s b: leading
+    a call at +1.2 s failed after 5.6 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+    a call at +6.8 s failed after 4.0 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+    a call at +29.0 s failed after 2.0 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+  A4: slow run 73014444068 (73014444068	created), its tasks ('running', {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']})
+  A4: watched, 79 of 96 calls made a run; last: 77309411401	created
+A4: stopped ostro-yb-3 (took 0.4 s); led b at ostro-yb-2, masters ostro-yb-2, tablet ostro-yb-2; epoch 17 -> 18 (b leads); longest without a made run 21.2 s, slowest call 4.1 s, 17 of 96 calls failed; leases taken 1 (expected 0); first leading again at 25.9 s; the taker stepped down before leading: no; stepped down after leading: 0  <-- NOT AS EXPECTED; slow run succeeded, its task before the stop ['running', '1'], tasks at the end {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']}
+    +10.6 s b: stepped down (the lease ran out on this node's clock)
+    +25.9 s b: leading
+    +25.9 s b: took the lease
+    a call at +6.4 s failed after 4.1 s: Error: code: 'The service is currently unavailable', message: "the leader stepped down; th
+    a call at +10.6 s failed after 0.0 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+    a call at +25.6 s failed after 0.0 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+  B4: slow run 77309411403 (77309411403	created), its tasks ('running', {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']})
+  B4: watched, 78 of 85 calls made a run; last: 81604378702	created
+B4: stopped ostro-yb-2 (took 0.5 s); led b at ostro-yb-2, masters ostro-yb-1, tablet ostro-yb-2; epoch 18 -> 19 (a leads); longest without a made run 22.6 s, slowest call 4.0 s, 7 of 85 calls failed; leases taken 1 (expected 1); first leading again at 20.6 s; the taker stepped down before leading: no; stepped down after leading: 0; slow run succeeded, its task before the stop ['running', '1'], tasks at the end {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']}
+    +4.4 s b: stepped down (the lease ran out on this node's clock)
+    +20.5 s a: took the lease
+    +20.6 s a: leading
+    a call at +0.5 s failed after 3.8 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+    a call at +4.4 s failed after 4.0 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+    a call at +20.5 s failed after 2.0 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+  D4: slow run 81604378704 (81604378704	created), its tasks ('running', {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']})
+  D4: watched, 99 of 99 calls made a run; last: 81604378803	created
+D4: stopped ostro-yb-2 (took 1.5 s); led a at ostro-yb-1, masters ostro-yb-2, tablet ostro-yb-1; epoch 19 -> 19 (a leads); longest without a made run 1.8 s, slowest call 0.8 s, 0 of 99 calls failed; leases taken 0 (expected 0); first leading again at - s; the taker stepped down before leading: no; stepped down after leading: 0; slow run succeeded, its task before the stop ['running', '1'], tasks at the end {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']}
+  E4: slow run 81604378805 (81604378805	created), its tasks ('running', {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['running', '1'], 'total': ['pending', '0']})
+  E4: watched, 80 of 94 calls made a run; last: 85899345979	created
+E4: stopped ostro-yb-3 (took 1.1 s); led a at ostro-yb-1, masters ostro-yb-3, tablet ostro-yb-1; epoch 19 -> 20 (b leads); longest without a made run 18.5 s, slowest call 4.3 s, 14 of 94 calls failed; leases taken 1 (expected 0); first leading again at 39.2 s; the taker stepped down before leading: no; stepped down after leading: 0  <-- NOT AS EXPECTED; slow run succeeded, its task before the stop ['running', '1'], tasks at the end {'double': ['succeeded', '1'], 'flaky': ['succeeded', '2'], 'slow': ['succeeded', '1'], 'total': ['running', '1']}
+    +26.4 s a: stepped down (the lease ran out on this node's clock)
+    +39.1 s b: took the lease
+    +39.2 s b: leading
+    a call at +22.2 s failed after 4.3 s: Error: code: 'The service is currently unavailable', message: "the leader stepped down; th
+    a call at +26.5 s failed after 0.0 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+    a call at +38.5 s failed after 0.2 s: Error: code: 'The service is currently unavailable', message: "this node is a standby"
+STOPPING: 24 GiB free
+nodes started at the end: []

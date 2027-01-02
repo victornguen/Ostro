@@ -9,7 +9,7 @@ One server must decide, or two of them could give the same task to two workers. 
 
 ## The lease
 
-Who leads is one row in Postgres, the lease. It holds the holder's name, its address, the epoch, the time the lease expires and the [last sequence number](/learn/journal#sequence-numbers) of the journal. The epoch is a number that grows by one with every takeover.
+Who leads is one row in the journal's database, Postgres or [YugabyteDB](/guides/yugabytedb). This row is the lease. It holds the holder's name, its address, the epoch, the time the lease expires and the [last sequence number](/learn/journal#sequence-numbers) of the journal. The epoch is a number that grows by one with every takeover.
 
 The lease lasts 5 seconds. Every batch the leader writes renews it, and an idle leader writes an empty batch each second. The database decides by its own clock whether it has expired. The clocks of the servers are never compared.
 
@@ -21,14 +21,14 @@ Every [batch](/learn/journal#one-batch-one-transaction) checks the epoch and the
 
 ## What a standby does
 
-A standby folds the journal. It hears of each commit through a Postgres notification, and reads every second in case one was lost. From its state it answers reads. It writes [snapshots](/learn/journal#snapshots). It decides nothing. A call that only the leader may answer is refused, and the refusal names the leader. The console of a standby passes triggers, cancels, pauses and resumes on to the leader instead.
+A standby folds the journal. It hears of each commit through a Postgres notification, and reads every second in case one was lost. YugabyteDB sends no such notification, and there a standby only reads. From its state it answers reads. It writes [snapshots](/learn/journal#snapshots). It decides nothing. A call that only the leader may answer is refused, and the refusal names the leader. The console of a standby passes triggers, cancels, pauses and resumes on to the leader instead.
 
 It also asks every 100 milliseconds whether the lease is free.
 
 ## A takeover, step by step
 
 1. **The lease is free.** It expired, or its holder gave it up.
-2. **The old leader's database sessions are ended.** A leader that froze in the middle of a batch can then not hold the lease row locked.
+2. **The old leader's database sessions are ended.** A leader that froze in the middle of a batch can then not hold the lease row locked. In YugabyteDB this reaches only the sessions at the node that the new leader is connected to; the fence holds without it.
 3. **The standby takes the row.** The epoch goes up by one. The last sequence number stays.
 4. **It folds the journal up to exactly that number.** It decides from nothing else.
 5. **It rebuilds what was never written down.** Every running attempt, and every one that is being cancelled, gets a full new task lease, counted from now. Every assigned attempt gets a new deadline to be accepted. Timers for retries and schedules are set again, and queued runs that have room are started.
@@ -69,6 +69,8 @@ So a server can lead again at most about 35 seconds after its connections fell s
 The 45 seconds are reckoned, not measured. Measured: a server whose read of the journal was under way when its connections fell silent led 35.1 to 37.1 seconds after that, in ten runs, on an Apple M4 Pro with Postgres 17.12 in a container on the same machine and a debug build. The silence was made by a forwarder that passes nothing on. A network that drops packets was not tried.
 
 Every session that a server opens has TCP keepalives set in Postgres: `tcp_keepalives_idle` 5, `tcp_keepalives_interval` 1 and `tcp_keepalives_count` 3. So Postgres ends a dead session that is idle after about 8 seconds, and not after hours; one at a statement ends no sooner than the statement. If an answer was sent and never confirmed, the system's own limit for sending again counts instead, which is minutes. When Postgres ends a dead session was not measured.
+
+A server also says soon that it cannot reach its database, so that whoever asks can go to another. A standby refuses a change within about 1 second, `ostro-server leader` and `ostro-server audit` are refused as soon, and the command line then [asks the next server](/reference/cli#ostro-server). What a lost database node costs in YugabyteDB is in [Several regions](/learn/geo-distribution#what-was-measured).
 
 ### Connections a server holds
 
@@ -136,4 +138,4 @@ A server applies missing changes by itself, beside its normal work and not while
 
 ## Next
 
-[Agents](/learn/agents): the other side of an attempt.
+[Several regions](/learn/geo-distribution): what a deployment needs when a region is lost.

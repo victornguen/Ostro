@@ -1,7 +1,7 @@
 # 0036. The journal on YugabyteDB
 
-Status: accepted, 2027-01-02, for one node. Several nodes and regions are not decided here. Amends 0008, whose journal
-was in Postgres alone.
+Status: accepted, 2027-01-02, first for one node and amended the same day for several, below. Regions are not decided
+here. Amends 0008, whose journal was in Postgres alone.
 
 The journal and its lease were in one Postgres. A deployment that has to survive the loss of a region needs a database
 that is replicated across regions, and Postgres is not by itself. The lease cannot move to another service: what keeps
@@ -62,14 +62,13 @@ Seven tests of the store and half of one need a session that listens or tells, a
 
 ## What it costs, and what is not covered
 
-- **One node only.** Nothing here was tried with more than one node, with regions, or with a node lost. By hand, on
-  two nodes, a node neither saw nor could end the sessions of the other, so what a takeover does to the old leader's
-  sessions reaches only the node it asks; the fence does not rest on it. Until several nodes are shown to hold, nothing
-  says that the system runs across regions.
-- **Only the store's suite ran there**, one test at a time: 160 passed, none failed, in about 1,100 s on one node with
-  2.4 GB, where Postgres takes about 170 s for the journal's part. Two real servers on that node were tried by hand: one
-  led a second after the start, and after the leader was killed the other held the lease after 5.0 to 5.1 s and took a
-  run 0.35 s later, three times. The server's own suites were not run there.
+- **No region was tried.** Three nodes on one machine are the most that was tried (below). Nothing says that the system
+  runs across regions.
+- **Of the suites only the store's ran there**, one test at a time: 160 passed, none failed, in about 1,100 s on one node
+  with 2.4 GB, where Postgres takes about 170 s for the journal's part. Two real servers on that node were tried by hand:
+  one led a second after the start, and after the leader was killed the other held the lease after 5.0 to 5.1 s and took
+  a run 0.35 s later, three times. The server's own suites were not run there, but for one test that came later, of a
+  term that begins and goes on beside a long reader.
 - **A drop of old days that meets a long reader holds the leader's writes up for 3 to 4 s**, where it is 200 ms on
   Postgres. With somebody reading both the journal and the record in a transaction that stays open, the longest time
   from one written batch to the next was 3.01 to 3.74 s in twenty passes, with a lease of 5 s. Without room between the
@@ -82,8 +81,9 @@ Seven tests of the store and half of one need a session that listens or tells, a
   `OSTRO_KEEP_JOURNAL_DAYS` alone says how long the journal is kept there, where on Postgres the shortest of the
   servers' counts (0035). A leader whose clock and the database's differ by more than a day removes nothing, as
   everywhere, and warns.
-- **The refusals for a missing flag and an old version were tried on what the database would have said**, not on such a
-  node: there was none. The one for a database that is not colocated ran against a real one.
+- **Only one refusal for a missing flag was seen on such a node**, that for table locks (below). The others, and the one
+  for an old version, were tried on what the database would have said. The one for a database that is not colocated ran
+  against a real one.
 - **The history** may be in YugabyteDB too, by the same checks, which its writer makes when it connects; a history that
   is unfit is a warning there and not a refused start, as for a history that cannot be reached.
 - **Do not switch `ysql_yb_enable_listen_notify` on together with `ysql_colocate_database_by_default`.** The node then
@@ -96,13 +96,62 @@ Seven tests of the store and half of one need a session that listens or tells, a
   same.
 - **No job of the continuous integration runs the suite there yet.**
 
+## 2027-01-02: more than one node
+
+The code was made ready for a database of several nodes, and tried on three.
+
+**A term begins without a table lock if today's day is there.** The store asks the catalog with one `to_regclass`
+statement for each table, and calls the function that makes the days only for a table that lacks one. The function would
+find that out by a change of the schema for each day, and after YugabyteDB has lost a node such a statement can take
+longer than a lease, also where the day is there. Postgres takes the same path, at the price of one more short read for
+each table.
+
+**A takeover ends the old leader's sessions only at its own node.** `pg_stat_activity` and `pg_terminate_backend` answer
+for one node. Across nodes the fence alone holds: an old leader that stalls in a batch keeps the lease's row until its
+own limits end it, so the takeover waits and is given up, and nothing wrong is written. The test
+`a_takeover_ends_a_stalled_holder` needs the holder's node and stays at one address. The two nodes on which the first
+version of this record saw that a node neither sees nor ends the other's sessions had the two flags above that must not
+be combined. Two of the three nodes, which had no such pair, ran the store's `inv3_` tests, `TEST_DATABASE_URL` at one
+and `TEST_DATABASE_URL_2` at the other: 10 passed in one run, and three of them put the two that contend at the two
+nodes. They show the fence across two nodes and do not look at what a takeover ends.
+
+**"Tables cannot be locked" is said only for a refusal of the words.** The server has the database read a `lock table`
+statement in a branch that never runs. An error of the classes 08, 40, 53, 55, 57, 58 or XX is of a moment and is handed
+on as it is; any other says that the node has no words for such a lock. When that rule was written, nobody had seen what
+a node without the flag answers. One has been seen since: SQLSTATE `0A000`, "SHARE ROW EXCLUSIVE not supported yet",
+while the same statement with `access share` was taken.
+
+**A server that lost its database says so after 1 s**, so that whoever asks can go to another. It reads the lease with a
+limit of that length, for a standby's refusal, `leader`, `GetAudit` and the console's pages. The command line gives a
+server 5 s to take the connection and answer a first question, and then goes on to the next. The price: a server that is
+only busy, with all ten of its connections held, may refuse `GetAudit` after 1 s, where the call waited up to 10 s for a
+connection before.
+
+**A node of three is stopped.** Five cases, four trials each. In all 20 trials the run under way succeeded and its sleeping
+task ran once. In 14 the lease was taken anew and a server led again 9.8 to 39.2 s after the stop (median 16.3 s); the
+longest time without a new run was 7.3 to 33.2 s there (median 16.9 s), and 1.1 to 5.0 s where the leader kept the
+lease. The nodes shared one machine, and were started without `yb_enable_read_committed_isolation`: they gave read
+committed all the same, and the servers accepted them. Method and every trial are in
+[the record of the measurement](../evidence/yugabytedb-node-loss.md).
+
+**The store's suite on one node, with this code,** on the same machine: 162 tests counted, none failed, one at a time.
+Eight of them say that they do not run there, seven for lack of notifications and one for a property that only Postgres
+has, so 154 ran.
+
+**Not tried:** any region, more than one machine, a delay between nodes, clocks that differ, two nodes lost, a node that
+comes back while the lease is being taken, more than two servers, the server's suites but for the one test, a day that is
+missing just after a node is lost, and load. A server connects to one database address, and several are not built: when
+its node is gone, that server cannot lead until the node is back.
+
 ## Verification
 
 `crates/store/src/database.rs` has the tests of what is refused. `crates/store/tests/journal.rs`:
 `inv3_of_a_batch_and_a_takeover_that_meet_the_later_sees_the_earlier`,
 `inv3_a_batch_is_fenced_by_epoch_and_previous_seq`, `nobody_waits_for_the_row_of_the_lease_without_end`,
-`a_follower_has_a_commit_within_the_time_of_its_poll`, `a_yugabyte_database_that_is_not_colocated_is_refused` and the
-tests of the three tries; `crates/store/tests/access.rs`: `inv3_a_change_of_roles_with_an_old_epoch_writes_nothing`.
+`a_follower_has_a_commit_within_the_time_of_its_poll`, `a_yugabyte_database_that_is_not_colocated_is_refused`,
+`keep_today_asks_for_no_lock_when_the_days_are_there` and the tests of the three tries; `crates/store/tests/access.rs`:
+`inv3_a_change_of_roles_with_an_old_epoch_writes_nothing`. `crates/server/src/leader.rs`:
+`a_term_begins_and_goes_on_while_the_days_cannot_be_made_or_dropped`.
 To run the suite there:
 
 ```sh
@@ -111,4 +160,5 @@ TEST_DATABASE_URL=postgres://USER:PASSWORD@localhost:5433/yugabyte \
 ```
 
 against a node of 2026.1 started with the three flags above, `ysql_colocate_database_by_default=true` and
-`ysql_enable_auto_analyze=false`.
+`ysql_enable_auto_analyze=false`. With `TEST_DATABASE_URL_2` set to a second node of the same cluster, the three fence
+tests that contend from two addresses use both.
